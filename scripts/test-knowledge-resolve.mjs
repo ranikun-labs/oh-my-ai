@@ -522,7 +522,7 @@ test("text: partial 항목만 대체 문서 id 를 덧붙인다(RPL-608)", () =>
 });
 
 test("임시 폴더를 만들 수 없으면 스택 없이 한 줄 오류와 exit 3 으로 끝난다(RPL-608)", () => {
-  // 직접 읽기가 허용되지 않는 환경(전역 제외 파일 설정)에서만 임시 폴더 방식을 쓴다. 그 경로의 오류 계약을 본다.
+  // 직접 읽기 조건이 맞지 않는 환경(전역 제외 파일 설정)이면 기존 오류 계약 그대로 끝나야 한다.
   const gitcfg = path.join(base, "gitcfg-excludes");
   fs.writeFileSync(gitcfg, "[core]\n\texcludesFile = /dev/null\n");
   const r = cli(["resolve", "--offline", "--root", rulesRoot, "--repos", ID], { env: { TMPDIR: path.join(base, "no-such-dir"), GIT_CONFIG_GLOBAL: gitcfg } });
@@ -539,6 +539,54 @@ test("직접 읽기 가능한 저장소는 쓰기 불가 TMPDIR 에서도 같은
   const ro = cli(args, { env: { TMPDIR: path.join(base, "no-such-dir") } });
   assert.equal(ro.code, 0, ro.err);
   assert.equal(ro.out, normal.out, "쓰기 불가 TMPDIR 에서 결과가 달라졌다");
+  assert.equal(normal.err, "", "쓰기 가능한 환경의 stderr 가 달라졌다");
+  assert.match(ro.err, /^note: [^\n]*직접 읽었다[^\n]*\n$/, "직접 읽기 알림은 stderr 한 줄이어야 한다");
+});
+
+test("무시 규칙이 임시 폴더에서만 보이는 네 반례는 직접 읽지 않고 exit 3 으로 끝난다(RPL-608 F1)", () => {
+  const root = path.join(base, "f1-root");
+  makeRepo(root, "docs-f1", { ".gitignore": "Private/\n", "adr/ADR-F1.md": doc({ id: "ADR-F1", status: "accepted" }, "ADR-F1"), "private/ADR-F2.md": doc({ id: "ADR-F2", status: "accepted" }, "ADR-F2") });
+  const plain = path.join(base, "f1-plain");
+  makeRepo(plain, "docs-f1", { "private/ADR-F2.md": doc({ id: "ADR-F2", status: "accepted" }, "ADR-F2") });
+  const tpl = path.join(base, "f1-tpl");
+  fs.mkdirSync(path.join(tpl, "info"), { recursive: true });
+  fs.writeFileSync(path.join(tpl, "info", "exclude"), "private/\n");
+  const cfg = (name, text) => {
+    const f = path.join(base, `f1-${name}`);
+    fs.writeFileSync(f, text);
+    return { GIT_CONFIG_GLOBAL: f };
+  };
+  const ignore = cfg("ignore", "private/\n").GIT_CONFIG_GLOBAL;
+  const inc = cfg("inc", `[core]\n\texcludesFile = ${ignore}\n`).GIT_CONFIG_GLOBAL;
+  for (const [name, r, env] of [
+    ["대소문자", root, cfg("case", "[core]\n\tignorecase = true\n")],
+    ["GIT_TEMPLATE_DIR", plain, { GIT_TEMPLATE_DIR: tpl }],
+    ["init.templateDir", plain, cfg("tplcfg", `[init]\n\ttemplateDir = ${tpl}\n`)],
+    ["includeIf", plain, cfg("incif", `[includeIf "gitdir:${tmpDir}/"]\n\tpath = ${inc}\n`)],
+  ]) {
+    const x = cli(["resolve", "--offline", "--root", r], { env: { TMPDIR: path.join(base, "no-such-dir"), ...env } });
+    assert.equal(x.code, 3, `${name}: ${x.err}`);
+    assert.equal(x.out, "", name);
+    assert.equal(x.err.trim().split("\n").length, 1, x.err);
+  }
+});
+
+test("직접 읽기 중 예외는 그 저장소만 unreachable 로 두고 다른 저장소 결과는 유지한다(RPL-608 F3)", () => {
+  const f3Root = path.join(base, "f3-root");
+  makeRepo(f3Root, "docs-x", { "adr/ADR-X1.md": doc({ id: "ADR-X1", status: "accepted" }, "ADR-X1") });
+  const Y = makeRepo(f3Root, "docs-y", { "adr/ADR-Y1.md": doc({ id: "ADR-Y1", status: "accepted" }, "ADR-Y1") });
+  // docs-y 클론에서 문서 객체 하나를 지워 읽기가 실패하게 한다(작은 push 는 느슨한 객체로 저장된다).
+  const oid = git(Y.clone, ["rev-parse", "origin/main:adr/ADR-Y1.md"]);
+  fs.rmSync(path.join(Y.clone, ".git", "objects", oid.slice(0, 2), oid.slice(2)));
+  const args = ["resolve", "--offline", "--root", f3Root, "--format", "json"];
+  const ro = cli(args, { env: { TMPDIR: path.join(base, "no-such-dir") } });
+  assert.equal(ro.code, 0, ro.err);
+  const found = JSON.parse(ro.out);
+  assert.equal(found.coverage["docs-y"].state, "unreachable");
+  assert.equal(found.coverage["docs-x"].state, "offline");
+  assert.deepEqual(found.results.map(r => r.id), ["ADR-X1"], "읽지 못한 저장소만 빠져야 한다");
+  const normal = cli(args);
+  assert.deepEqual(JSON.parse(normal.out).results, found.results, "임시 폴더 방식과 결과가 다르다");
 });
 
 fs.rmSync(base, { recursive: true, force: true });

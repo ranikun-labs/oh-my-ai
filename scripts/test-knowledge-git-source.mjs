@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLocalSource } from "./lib/knowledge-local.mjs";
-import { createGitSource, directReadEligibility, listTree } from "./lib/knowledge-git-source.mjs";
+import { createGitSource, directReadEligibility } from "./lib/knowledge-git-source.mjs";
 
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "knowledge-git-source-test-")));
 const GIT = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
@@ -32,7 +32,7 @@ function referenceSource(clone, sha) {
   return createLocalSource(tmp);
 }
 
-function mkRepo(name, files, { setup } = {}) {
+function mkRepo(name, files, { setup, after } = {}) {
   const dir = path.join(base, `repo-${name}`);
   fs.mkdirSync(dir, { recursive: true });
   git(dir, ["init", "-q", "-b", "main"]);
@@ -46,6 +46,7 @@ function mkRepo(name, files, { setup } = {}) {
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "fixture", "--allow-empty"]);
   const sha = git(dir, ["rev-parse", "HEAD"]);
+  if (after) after(dir);
   return { dir, sha };
 }
 
@@ -75,30 +76,62 @@ const CASES = [
   { name: "nomatch_simple_rule", expect: true, files: { [MANIFEST]: "{}\n", ".gitignore": "tmpdir\n", "adr/A.md": md("A") } },
   { name: "global_excludes", expect: false, global: true, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "case_insensitive_rule_vs_path", expect: false, files: { [MANIFEST]: "{}\n", ".gitignore": "ADR\n", "adr/A.md": md("A") } },
-  { name: "init_templatedir_config", expect: false, setup: d => git(d, ["config", "init.templateDir", "/nonexistent-template"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "includeif_config", expect: false, setup: d => git(d, ["config", "includeIf.gitdir:/nowhere/.path", "/nonexistent-include"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "init_templatedir_config", expect: false, why: "config:init.templatedir", setup: d => git(d, ["config", "init.templateDir", "/nonexistent-template"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "includeif_config", expect: false, why: "config:includeif", setup: d => git(d, ["config", "includeIf.gitdir:/nowhere/.path", "/nonexistent-include"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "core_symlinks_false", expect: false, setup: d => git(d, ["config", "core.symlinks", "false"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "info_attributes_rule", expect: false, setup: d => fs.appendFileSync(path.join(d, ".git", "info", "attributes"), "* text eol=crlf\n"), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "user_attributes_file", expect: false, env: { XDG_CONFIG_HOME: "__USER_ATTR__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "user_ignore_file_xdg", expect: false, env: { XDG_CONFIG_HOME: "__USER_IGNORE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "template_dir_env", expect: false, env: { GIT_TEMPLATE_DIR: "__TEMPLATE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
-  { name: "manifest_symlink", expect: false, files: { [MANIFEST]: { link: "adr/A.md" }, "adr/A.md": md("A") } },
+  { name: "info_attributes_rule", expect: false, why: "rules:info/attributes", setup: d => fs.appendFileSync(path.join(d, ".git", "info", "attributes"), "* text eol=crlf\n"), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "user_attributes_file", expect: false, why: "user_file:attributes", env: { XDG_CONFIG_HOME: "__USER_ATTR__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "user_ignore_file_xdg", expect: false, why: "user_file:ignore", env: { XDG_CONFIG_HOME: "__USER_IGNORE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "template_dir_env", expect: false, why: "env:GIT_TEMPLATE_DIR", env: { GIT_TEMPLATE_DIR: "__TEMPLATE__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "manifest_symlink", expect: false, why: "manifest_not_regular_file", files: { [MANIFEST]: { link: "adr/A.md" }, "adr/A.md": md("A") } },
   { name: "env_config_excludes_rejected", expect: false, env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.excludesFile", GIT_CONFIG_VALUE_0: "/dev/null" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "env_config_harmless_allowed", expect: true, env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "x" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
   { name: "env_object_directory_rejected", expect: false, env: { GIT_OBJECT_DIRECTORY: "/nonexistent-objects" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "case_differs_folder_rule", expect: false, why: "gitignore_matches_doc", files: { [MANIFEST]: "{}\n", ".gitignore": "Private/\n", "private/A.md": md("A") } },
+  { name: "ignorecase_config", expect: false, why: "config:core.ignorecase", setup: d => git(d, ["config", "core.ignorecase", "true"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "case_colliding_paths", expect: false, why: "tree_case_collision", files: { [MANIFEST]: "{}\n", "adr/A.md": md("A"), "adr/a.md": md("a") } },
+  { name: "core_symlinks_no", expect: false, why: "config:core.symlinks", setup: d => git(d, ["config", "core.symlinks", "no"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "attr_tree_config", expect: false, why: "config:attr", setup: d => git(d, ["config", "attr.tree", "HEAD"]), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "worktree_gitattributes_uncommitted", expect: false, why: "worktree_gitattributes", after: d => fs.writeFileSync(path.join(d, "adr", ".gitattributes"), "* text eol=crlf\n"), files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "gitignore_symlink", expect: false, why: "gitignore_not_root_file", files: { [MANIFEST]: "{}\n", rules: "adr/\n", ".gitignore": { link: "rules" }, "adr/A.md": md("A") } },
+  { name: "manifest_missing", expect: true, files: { "adr/A.md": md("A") } },
+  { name: "user_ignore_file_home", expect: false, why: "user_file:ignore", env: { XDG_CONFIG_HOME: "", HOME: "__USER_HOME__" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "env_git_dir", expect: false, why: "env:GIT_DIR", env: { GIT_DIR: "/nonexistent-git-dir" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "env_git_index_file", expect: false, why: "env:GIT_INDEX_FILE", env: { GIT_INDEX_FILE: "/nonexistent-index" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "env_git_config_file", expect: false, why: "env:GIT_CONFIG", env: { GIT_CONFIG: "/dev/null" }, files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  // 아래는 git 이 실패하거나 시스템 파일이 다른 환경을 흉내 낸다: 지정한 인자가 있을 때만 가짜로 답하고 나머지는 진짜 git 에 넘긴다.
+  { name: "config_list_exit_3", expect: false, why: "config_unreadable", fake: ["--list", "exit 3"], files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "config_get_exit_128", expect: false, why: "config:core.symlinks", fake: ["--type=bool", "exit 128"], files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "system_attributes_file", expect: false, why: "system_attributes", fake: ["GIT_ATTR_SYSTEM", "echo __BASE__/sys-attributes"], files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "default_template_exclude", expect: false, why: "default_template_rules", fake: ["--man-path", "echo __BASE__/share/man"], files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
+  { name: "default_template_unknown", expect: false, why: "default_template_unknown", fake: ["--man-path", "echo /nonexistent-prefix/share/man"], files: { [MANIFEST]: "{}\n", "adr/A.md": md("A") } },
 ];
+
+// 지정한 인자가 있으면 가짜 동작을 하고, 아니면 진짜 git 을 실행하는 git 을 만든다. 반환: PATH 앞에 붙일 폴더.
+const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+fs.writeFileSync(path.join(base, "sys-attributes"), "* text eol=crlf\n");
+fs.mkdirSync(path.join(base, "share", "git-core", "templates", "info"), { recursive: true });
+fs.writeFileSync(path.join(base, "share", "git-core", "templates", "info", "exclude"), "# 주석\nadr/\n");
+function fakeGit(name, [arg, action]) {
+  const bin = path.join(base, `bin-${name}`);
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "${arg}" ]; then ${action.replace("__BASE__", base)}; exit; fi\ndone\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  return bin;
+}
 
 for (const c of CASES) {
   const name = `case ${c.name}`;
   try {
-    const { dir, sha } = mkRepo(c.name, c.files, { setup: c.setup });
+    const { dir, sha } = mkRepo(c.name, c.files, { setup: c.setup, after: c.after });
     const saved = {};
-    if (c.env) {
-      for (const [k, v] of Object.entries(c.env)) {
+    const env = { ...c.env, ...(c.fake ? { PATH: `${fakeGit(c.name, c.fake)}${path.delimiter}${process.env.PATH}` } : {}) };
+    {
+      for (const [k, v] of Object.entries(env)) {
         saved[k] = process.env[k];
         let val = v;
         if (v === "__USER_ATTR__") { fs.mkdirSync(path.join(base, "xdg-attr", "git"), { recursive: true }); fs.writeFileSync(path.join(base, "xdg-attr", "git", "attributes"), "* text eol=crlf\n"); val = path.join(base, "xdg-attr"); }
         if (v === "__USER_IGNORE__") { fs.mkdirSync(path.join(base, "xdg-ign", "git"), { recursive: true }); fs.writeFileSync(path.join(base, "xdg-ign", "git", "ignore"), "zzz\n"); val = path.join(base, "xdg-ign"); }
+        if (v === "__USER_HOME__") { val = path.join(base, "home"); fs.mkdirSync(path.join(val, ".config", "git"), { recursive: true }); fs.writeFileSync(path.join(val, ".config", "git", "ignore"), "adr/\n"); }
         if (v === "__TEMPLATE__") { fs.mkdirSync(path.join(base, "tpl", "info"), { recursive: true }); fs.writeFileSync(path.join(base, "tpl", "info", "exclude"), "adr/\n"); val = path.join(base, "tpl"); }
         process.env[k] = val;
       }
@@ -113,9 +146,9 @@ for (const c of CASES) {
     try {
       const elig = directReadEligibility(dir, sha);
       assert.equal(elig.ok, c.expect, `eligibility ${elig.ok} (${elig.reasons.join(",")}) != expected ${c.expect}`);
+      if (c.why) assert.ok(elig.reasons.includes(c.why), `거부 사유가 ${c.why} 이 아니다: ${elig.reasons.join(",")}`);
       if (elig.ok) {
-        const tree = listTree(dir, sha);
-        const direct = createGitSource(dir, sha, tree);
+        const direct = createGitSource(dir, elig.tree);
         const ref = referenceSource(dir, sha);
         assert.deepEqual(direct.listMarkdown(), ref.listMarkdown(), "markdown list differs");
         for (const rel of direct.listMarkdown()) {
@@ -141,6 +174,20 @@ for (const c of CASES) {
     failed += 1;
     console.log(`FAIL ${name}\n${e.stack}`);
   }
+}
+
+// 문서가 아닌 blob 이 없어도 임시 폴더 방식은 그 저장소를 읽지 못한다. 직접 읽기도 일부 결과를 내지 않고 예외를 던져야 한다.
+try {
+  const { dir, sha } = mkRepo("missing_non_doc_blob", { [MANIFEST]: "{}\n", "adr/A.md": md("A"), "a.txt": "zz" });
+  const oid = git(dir, ["rev-parse", "HEAD:a.txt"]);
+  fs.rmSync(path.join(dir, ".git", "objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+  const elig = directReadEligibility(dir, sha);
+  assert.equal(elig.ok, true, elig.reasons.join(","));
+  assert.throws(() => createGitSource(dir, elig.tree), /git 객체 없음/);
+  console.log("PASS missing_non_doc_blob (예외)");
+} catch (e) {
+  failed += 1;
+  console.log(`FAIL missing_non_doc_blob\n${e.stack}`);
 }
 
 fs.rmSync(base, { recursive: true, force: true });

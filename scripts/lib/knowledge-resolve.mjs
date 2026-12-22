@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
-import { createGitSource, directReadEligibility, listTree } from "./knowledge-git-source.mjs";
+import { createGitSource, directReadEligibility } from "./knowledge-git-source.mjs";
 
 export { judge } from "./knowledge-core.mjs";
 
@@ -182,9 +182,9 @@ export function processRepo(repo, root, opts, keys) {
     coverage.state = "offline";
     warnings.push({ repo: repo.id, code: "offline", message: `--offline: fetch 없이 로컬 ${ref}(${coverage.manifest_sha.slice(0, 7)}) 기준. 최신이 아닐 수 있다` });
   }
-  // RPL-608 2단계(수정): 임시 폴더 방식이 기본이다. 임시 폴더를 만들 수 없을 때만 직접 읽기 조건을 확인한다.
+  // RPL-608 2단계: 임시 폴더 방식이 기본이다. 임시 폴더를 만들 수 없을 때만 직접 읽기 조건을 확인한다.
   // 조건이 하나라도 불확실하면 기존처럼 TmpDirError(종료 3)로 끝낸다. 쓰기 가능한 환경의 결과·속도는 그대로다.
-  let tmp = null;
+  let tmp;
   try {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-resolve-"));
   } catch (e) {
@@ -193,8 +193,7 @@ export function processRepo(repo, root, opts, keys) {
       throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 직접 읽기 조건을 확인하지 못했다(${elig.reasons.join(",")}). 결과 없음이 아니다.`);
     }
     try {
-      const tree = listTree(clone, coverage.manifest_sha);
-      const snap = judgeSnapshot({ repoId: repo.id, ref, source: createGitSource(clone, coverage.manifest_sha, tree), opts, keys });
+      const snap = judgeSnapshot({ repoId: repo.id, ref, source: createGitSource(clone, elig.tree), opts, keys });
       for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
       if (snap.state !== "ok") {
         coverage.state = snap.state;
@@ -203,7 +202,7 @@ export function processRepo(repo, root, opts, keys) {
       return { coverage, warnings, judged: snap.judged, direct: true };
     } catch (err) {
       // 직접 읽기 중 예외는 이 저장소만 unreachable로 둔다. 다른 저장소 결과는 유지한다.
-      return stop("unreachable", `직접 읽기 실패(이 저장소만 제외): ${err.code ?? err.message}`);
+      return stop("unreachable", `직접 읽기 실패(이 저장소만 제외): ${firstLine(err.message)}`);
     }
   }
   try {
