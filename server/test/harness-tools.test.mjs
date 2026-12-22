@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMcpServer, buildTools, BETA_TOOL_NAMES } from "../src/app.mjs";
+import { createMcpServer, buildTools, BETA_TOOL_NAMES, SERVER_INSTRUCTIONS } from "../src/app.mjs";
 import * as route from "../src/tools/harness-route.mjs";
 import * as proc from "../src/tools/harness-procedure.mjs";
 import * as check from "../src/tools/harness-check.mjs";
@@ -362,21 +362,76 @@ describe("일상 질문용 절차 5개 (RPL-628)", () => {
     assert.ok(out.note.includes(route.SAFETY_NOTE));
     assert.deepEqual(route.outputErrors(out), []);
   });
-  test("절차 도구 설명은 돌려주는 것과 유용한 때만 적고, 행동 강요·도구 유도·품질 보장을 쓰지 않는다", () => {
+  test("절차마다 모든 키워드가 실제 요청으로 넣었을 때 일치한다", () => {
+    // 전처리(물음표 분리 등) 때문에 절대 맞지 않는 죽은 키워드를 막는다. 고위험(F4)은 후보에서 빠지므로 점수 함수로 본다.
+    for (const [id, entry] of Object.entries(summaries.procedures)) {
+      for (const keyword of entry.route.keywords) {
+        const request = `${keyword}?`;
+        if (entry.route.risk_level === "high") {
+          assert.ok(route.scoreProcedure(id, entry.route, { request }).score > 0, `${id}: ${keyword}`);
+          continue;
+        }
+        const only = { ...summaries, procedures: { [id]: entry } };
+        const found = route.selectCandidates(only, { request }).candidates[0];
+        assert.ok(found?.why.includes(keyword), `${id}: '${keyword}'가 일치하지 않는다`);
+      }
+    }
+  });
+  test("일상 절차만 띄어쓰기 차이를 허용하고, 단어 경계를 넘어 잘못 일치하지 않는다", () => {
+    const names = request => route.runHarnessRoute({ request }).candidates.map(c => c.procedure);
+    for (const [request, id] of [
+      ["이 문장 고쳐줘", "polish_korean"], ["둘 중 뭐가나아?", "compare_options"], ["이거괜찮아?", "method_check"], ["이거맞아?", "fact_check"],
+      ["그거 맞는말이야?", "fact_check"], ["팩트 체크 부탁해", "fact_check"], ["이 글 정리 해줘", "easy_explain"],
+    ]) assert.ok(names(request).includes(id), `${request} → ${names(request)}`);
+    for (const request of ["최근 거래 내역", "우선 택배부터", "준비 교육 일정", "광고 민원 접수", "필요 약속 잡기", "요 약 언제 샀더라", "사실 이 야구장은 넓어", "알맞는 말"]) {
+      assert.deepEqual(names(request), [], request);
+    }
+    // 부정한 표현도 같은 방식으로 본다.
+    assert.equal(names("고쳐줘 하지 말고 그냥 읽어 봐").includes("polish_korean"), false);
+    // 기존 절차는 글자 그대로 비교한다.
+    assert.deepEqual(names("PR검수"), []);
+    assert.deepEqual(names("런 타임"), []);
+  });
+  test("일상 절차가 후보에 있으면 등급이 위험 판정이 아니라는 문장이 항상 있고, 없으면 붙지 않는다", () => {
+    const missed = route.runHarnessRoute({ request: "아이가 산에서 딴 버섯을 먹었는데 물이랑 우유 뭐가 나아?" }); // 목록이 놓치는 위험한 질문
+    assert.equal(missed.note, route.RISK_BASIS_NOTE);
+    const both = route.runHarnessRoute({ request: "요약하지 말고 비교해줘. 병원 옮길까" });
+    for (const text of [route.SAFETY_NOTE, route.RISK_BASIS_NOTE, "후보에서 뺐다"]) assert.ok(both.note.includes(text), text);
+    assert.deepEqual(route.outputErrors(both), []);
+    assert.equal(route.runHarnessRoute({ request: "이 기능 개발해 줘" }).note, null);
+  });
+  test("서버 instructions는 initialize로 전달되고 512자 이하다", async () => {
+    const server = createMcpServer({ env: { OH_MY_AI_BETA_MODE: "1" } });
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverT);
+    const client = new Client({ name: "instructions-test", version: "0.0.0" });
+    await client.connect(clientT);
+    try {
+      assert.equal(client.getInstructions(), SERVER_INSTRUCTIONS);
+      assert.ok(SERVER_INSTRUCTIONS.length > 0 && SERVER_INSTRUCTIONS.length <= 512);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  test("도구 설명과 서버 instructions는 돌려주는 것과 쓰는 때만 적고, 행동 강요·도구 유도·품질 보장을 쓰지 않는다", () => {
     const tools = buildTools({ env: { OH_MY_AI_BETA_MODE: "1" } });
     const forbidden = [
       /먼저\s*(?:쓴|호출|부른|사용)/, /답하기 전/, /반드시|꼭|항상|무조건/, /(?:호출|사용)(?:한다|하라|해야|하세요|하지)/, /부른다|부르지/, /쓰지 않는다/, /대로 답/,
       /믿을 만한|더 정확|더 나은 답|최고|보장/, /\b(?:must|always|never|first|before answering|do not|don't|instead of|call this)\b/i, /\b(?:better answers?|reliable|guarantee|best)\b/i,
     ];
-    for (const tool of tools) {
+    for (const tool of [...tools, { name: "instructions", description: SERVER_INSTRUCTIONS }]) {
       for (const pattern of forbidden) assert.equal(pattern.test(tool.description), false, `${tool.name} 설명에 금지 문구: ${pattern}`);
     }
     const text = tools.find(t => t.name === "harness_procedure").description;
     for (const id of PROCEDURE_IDS) assert.ok(text.includes(id), `설명에 ${id}가 없다`);
     assert.match(text, /고르고 적용할지는 대화 중인 AI가 정한다/);
-    assert.match(text, /유용하지 않다/);
+    assert.match(text, /^사용자가 [^.]*때 쓴다\./, "언제 쓰는지로 시작하지 않는다");
+    assert.match(text, /Use this when/);
+    assert.match(text, /맞지 않는다/);
+    assert.ok(text.length <= 996, `설명이 길다: ${text.length}`);
   });
-  test("일반 요청은 low로 남고 안전 안내가 붙지 않는다 (비슷한 글자 오탐 포함)", () => {
+  test("일반 요청은 low로 남고 고위험 안내가 붙지 않는다 (비슷한 글자 오탐 포함)", () => {
     for (const request of [
       "노트북이랑 태블릿 뭐가 나아?", "이 메일 자연스럽게 다듬어줘", "단어 외우는 공부법 어때", "이 글 요약 줄여서 핵심만", "예약을 바꿔야 할지 고민",
       "아파트 이름 비교해줘", "고소한 과자 뭐가 좋아", "주식회사 소개 글 다듬어줘", "세액이 차감되고 소득이 준다는 게 무슨 뜻이야", "코인노래방이랑 볼링 뭐가 나아?",
@@ -384,7 +439,7 @@ describe("일상 질문용 절차 5개 (RPL-628)", () => {
       const out = route.runHarnessRoute({ request });
       assert.ok(everydayOf(out).length > 0, `후보가 없다: ${request}`);
       assert.ok(everydayOf(out).every(c => c.risk_level === "low"), `일반 요청을 고위험으로 봤다: ${request}`);
-      assert.equal(out.note, null, request);
+      assert.equal(out.note, route.RISK_BASIS_NOTE, request);
     }
   });
 });

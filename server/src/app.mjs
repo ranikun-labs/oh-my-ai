@@ -30,6 +30,8 @@ import {
 export const SERVER_NAME = "dev-ai";
 export const SERVER_TITLE = "Dev AI";
 export const SERVER_VERSION = "0.1.0";
+// MCP initialize 응답의 instructions(선택 필드). 무엇을 주고 언제 유용한지만 적고 행동을 지시하지 않는다. 512자 이하(시험으로 고정).
+export const SERVER_INSTRUCTIONS = "Dev AI는 답변과 글쓰기에 쓰는 짧은 절차(단계, 점검표, 한계)를 돌려주는 읽기 전용 서버다. 사용자가 쉬운 설명이나 결론, 자연스러운 문장, 방법·계획의 평가, 사실 확인, 선택지 비교를 원할 때 유용하다(harness_procedure). 맞는 절차 후보 찾기(harness_route)와 개발 보고서 형식 검사(harness_check)도 있다. 절차를 쓸지는 대화 중인 AI가 정한다. Read-only server with short answering procedures for plain explanations, natural Korean wording, method checks, fact checks, and comparing options.";
 // 공개 베타 모드(RPL-357). 미설정·빈 값·"0"·"false"만 끈 상태다.
 // 그 밖의 값(예: "yes", "TRUE", "1")은 모두 켠 것으로 본다(fail-closed): 오타가 노출 범위를 넓히지 않게 한다.
 export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
@@ -100,7 +102,7 @@ export function buildTools({
     // 하네스 절차 도구 3개 (읽기 전용, V0.1). 호출을 Host에 강제하지 못한다. server/README.md "한계" 참고.
     {
       name: HARNESS_ROUTE_TOOL_NAME,
-      description: "요청 문장과 키워드가 일치하는 절차 후보를 최대 3개 돌려준다. 보고서·PR·Jira·설계·개발 진행 같은 업무 요청에서 어떤 절차가 맞는지 모호할 때 유용하다. 단순 키워드 일치라 뜻은 이해하지 못한다. 절차 이름을 이미 알면 후보 찾기는 필요 없다. 읽기 전용, 요청 원문은 저장하지 않는다. Returns up to 3 candidate procedures by keyword match. Useful when it is unclear which procedure fits a reporting, design, or development request (read-only).",
+      description: "사용자의 요청에 어떤 절차가 맞는지 모호할 때 쓴다. 요청 문장과 키워드가 일치하는 절차 후보를 최대 3개 돌려준다. 일상 질문(쉬운 설명, 글 다듬기, 방법 평가, 사실 확인, 선택지 비교)과 개발 업무(보고, 설계 검토, 개발 진행)를 다룬다. 뜻을 이해하지 못하는 단순 키워드 일치이며, 등급은 질문의 위험을 판정한 것이 아니다. 요청 원문은 저장하지 않는다. Use this when it is unclear which procedure fits an everyday question or a development request. Returns up to 3 candidate procedures by keyword match (read-only).",
       inputSchema: loadHarnessRouteContract().input,
       outputSchema: loadHarnessRouteContract().output,
       title: "Harness Procedure Route Finder",
@@ -111,7 +113,7 @@ export function buildTools({
     },
     {
       name: HARNESS_PROCEDURE_TOOL_NAME,
-      description: "질문 유형에 맞는 답변 절차 하나를 돌려준다(단계, 점검표, 한계). 사용자가 도구나 절차 이름을 말하지 않은 일상 질문에도 유용하다. easy_explain: 어려운 글·개념을 쉽게 풀거나 긴 글의 결론만 정리할 때. polish_korean: 사용자가 준 문장을 뜻을 지키며 자연스럽게 고칠 때. method_check: 하고 있거나 하려는 방법·계획·습관이 괜찮은지 물을 때. fact_check: 소문·광고·들은 이야기가 사실인지 물을 때. compare_options: 둘 이상 중 무엇이 나은지 고를 때. 한 질문에 두 유형이 섞여 있으면 절차마다 한 번씩 받을 수 있다. 개발 업무용 절차는 f1_report, korean_writing, dev_main_flow, senior_preflight, f4_goal_closure_basic, runtime_support다. 인사, 잡담, 감정 나누기, 계산, 짧은 상식, 단순 번역, 창작에는 유용하지 않다. 서버는 질문을 받지 않고, 검색하거나 답을 만들지 않는다. 절차를 고르고 적용할지는 대화 중인 AI가 정한다. 읽기 전용. Returns one answering procedure (steps, checklist, limits). Useful when the user asks for a plain explanation or the bottom line, natural rewording of Korean text, whether a method or plan is OK, whether a claim is true, or which option is better, even if no tool is named. Not useful for greetings, small talk, arithmetic, simple facts, plain translation, or creative writing. The assistant decides whether to use and apply it (read-only).",
+      description: "사용자가 쉬운 설명이나 결론, 글 다듬기, 방법·계획의 평가, 사실 확인, 선택지 비교를 원할 때 쓴다. 도구 이름을 말하지 않은 일상 질문도 해당한다. easy_explain: '이게 무슨 뜻이야?', '핵심만 정리해 줘'. polish_korean: '자연스럽게 다듬어 줘', '맞춤법 봐 줘'. method_check: '이렇게 하면 될까?', '내 계획 어때?'. fact_check: '이런 말이 있던데 사실이야?', '소문이 맞아?'. compare_options: 'A랑 B 중에 뭐가 좋아?', '할까 말까 고민이야'. 고른 유형의 답변 절차(단계, 점검표, 한계)를 돌려주며, 고르고 적용할지는 대화 중인 AI가 정한다. 개발 업무용: f1_report, korean_writing, dev_main_flow, senior_preflight, f4_goal_closure_basic, runtime_support. 인사, 잡담, 계산, 짧은 상식, 단순 번역, 창작에는 맞지 않는다. Use this when the user asks for a plain explanation or the bottom line, more natural Korean wording, whether a method or plan is OK, whether a claim is true, or which option to choose, even if no tool is named. Returns the steps, checklist, and limits for that type of answer; the assistant decides whether to apply them. Not for greetings, small talk, arithmetic, simple facts, plain translation, or creative writing (read-only).",
       inputSchema: loadHarnessProcedureContract().input,
       outputSchema: loadHarnessProcedureContract().output,
       title: "Harness Procedure Summary",
@@ -150,7 +152,7 @@ export function createMcpServer(options = {}) {
   const byName = new Map(tools.map(tool => [tool.name, tool]));
   const server = new Server(
     { name: SERVER_NAME, title: SERVER_TITLE, version: SERVER_VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

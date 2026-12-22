@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_version": "harness-procedures.v1.1",
+  "source_version": "harness-procedures.v1.2",
   "description": "공개용 요약 절차. 각 skills/*/SKILL.md 의 공개 본문을 짧게 줄인 것이다. 개인 정책·승인 기록·티켓 키·계정·로드맵·가격 정보를 담지 않는다. 정본은 각 SKILL.md다. 일상 질문용 절차 5개(easy_explain, polish_korean, method_check, fact_check, compare_options)는 이 파일이 정본이다.",
   "procedures": {
     "f1_report": {
@@ -337,7 +337,8 @@
         "summary": "사실·수치·소문이 맞는지 원출처로 확인하고 확인 상태를 밝히는 절차",
         "keywords": [
           "사실이야",
-          "맞아?",
+          "이거 맞아",
+          "맞는 말이야",
           "진짜야",
           "근거",
           "출처",
