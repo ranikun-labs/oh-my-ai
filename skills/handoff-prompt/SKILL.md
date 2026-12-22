@@ -135,6 +135,7 @@ git remote -v         # remote 확인 (credential 제거)
 git branch            # 현재 브랜치
 git status            # worktree 상태
 git log --oneline -3  # 최근 커밋
+git rev-parse HEAD    # observed_head에 적을 전체 SHA
 gh pr list            # 열린 PR 목록
 ```
 
@@ -163,6 +164,7 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 - Scope와 Scope 밖 대상
 - allowed_actions / prohibited_actions / do_not_touch
 - 중요한 결정과 이유
+- observed_head, verified_sha, 결정별 원문 링크
 - confirmed_facts / confirmed_decisions / assumptions / open_issues
 - 필요한 validation_required와 실행할 수 없는 검증의 보고 방식
 - expected_output과 completion_criteria
@@ -218,13 +220,13 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 
 ## Confirmed Facts
 - observed_head: <전체 SHA> (<YYYY-MM-DDTHH:MM:SSZ>)
-- verified_sha: <검수·시험 이름과 결과> @ <전체 SHA> (안 했으면 NOT_RUN). 현재 HEAD와 다르면 현재 결과로 쓰지 말고 다시 확인한다.
+- verified_sha: <검수·시험 이름과 결과> @ <전체 SHA> (안 했으면 NOT_RUN). 현재 HEAD와 다르면 `git diff --stat <SHA>..HEAD`를 보고, 맥락 문서만 바뀌었으면 시험은 다시 돌리지 않고 그 사실을 적고, 아니면 다시 확인한다. 검수 결과는 새 HEAD의 것으로 옮겨 적지 않는다.
 - <확인된 사실과 source>
 - <없으면 N/A>
 
 ## Confirmed Decisions
 - <이미 결정된 내용과 이유> (원문: <결정별 링크>)
-- 이유가 비어 있으면 원문을 열어 확인한다. 열 수 없으면 "이유 미확인"이라고 말하고 추측하지 않는다.
+- 이유가 비어 있으면 이미 읽을 수 있는 범위의 원문에서 확인한다(권한 요청·clone·전체 검색 금지). 열 수 없으면 추측하지 말고 "이유 미확인"으로 적는다.
 - <없으면 N/A>
 
 ## Assumptions
