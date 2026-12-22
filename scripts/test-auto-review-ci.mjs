@@ -106,17 +106,20 @@ await t("정상 응답이면 호출 1회, advisory 결과", async () => {
   const { init } = h.calls[0];
   assert.equal(init.method, "POST");
   assert.equal(init.headers["x-api-key"], KEY);
-  assert.equal(init.headers["anthropic-version"], "2023-06-01");
+  assert.equal(init.headers["anthropic-version"], "2026-10-21");
   assert.equal(init.headers["content-type"], "application/json");
   const body = JSON.parse(init.body);
   assert.equal(body.model, REQUEST_MODEL);
-  assert.ok(Number.isInteger(body.max_tokens) && body.max_tokens <= 2048);
+  assert.equal(body.max_tokens, 4096);
   assert.equal(body.tools, undefined);
   assert.equal(body.effort, undefined);
+  // RPL-541: 추론 강도는 최상위 effort 가 아니라 output_config.effort 로 보낸다(CI 는 medium 고정).
+  assert.deepEqual(body.output_config, { effort: "medium" });
   assert.equal(r.status, "COMPLETED");
   assert.equal(r.verdict, "MERGE_READY");
   assert.equal(r.advisory, true);
   assert.equal(r.receipt_recorded, false);
+  assert.equal(r.effort.requested, "medium");
   assert.equal(r.effort.observed, null);
   assert.equal(r.model.requested, REQUEST_MODEL);
   assert.equal(r.model.observed, "claude-observed-model");
@@ -125,7 +128,7 @@ await t("정상 응답이면 호출 1회, advisory 결과", async () => {
   assert.equal(r.api_calls, 1);
   const md = renderComment(r);
   assert.equal(md.split("\n")[1], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
-  assert.match(md, /추론 강도: UNKNOWN/);
+  assert.match(md, /추론 강도: 요청 medium \/ 실제 UNKNOWN/);
 });
 
 for (const [status, kind] of [[429, "API_OR_USAGE"], [401, "API_ACCESS"]]) {
@@ -180,6 +183,52 @@ await t("키 문자열이 결과·코멘트·stdout 어디에도 없다", async 
     assert.ok(!renderComment(r).includes(KEY));
   }
   assert.ok(!written.includes(KEY));
+});
+
+// RPL-541 RESP: thinking 이 켜진 응답(thinking 블록 + text 1개)은 정상 판정이다. thinking 원문은 어디에도 싣지 않는다.
+const THINK_SECRET = "THINKING-SECRET-DO-NOT-LEAK";
+await t("thinking + text 응답은 COMPLETED 이고 thinking 원문이 결과·코멘트·stdout 에 없다", async () => {
+  let written = "";
+  const orig = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (s) => {
+    written += s;
+    return true;
+  };
+  let r;
+  try {
+    const content = [
+      { type: "thinking", thinking: THINK_SECRET, signature: "sig-fake" },
+      { type: "text", text: goodVerdict(["src/foo.mjs"]) },
+    ];
+    r = await harness({ ok: true, status: 200, json: async () => ({ model: "claude-observed-model", stop_reason: "end_turn", content, usage: { input_tokens: 10, output_tokens: 5 } }) }).run();
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.verdict, "MERGE_READY");
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET));
+  assert.ok(!renderComment(r).includes(THINK_SECRET));
+  assert.ok(!written.includes(THINK_SECRET));
+});
+
+await t("thinking + tool_use 응답은 ERROR 이고 thinking 원문이 결과에 없다", async () => {
+  const content = [
+    { type: "thinking", thinking: THINK_SECRET, signature: "sig-fake" },
+    { type: "tool_use", id: "t", name: "x", input: {} },
+  ];
+  const h = harness({ ok: true, status: 200, json: async () => ({ stop_reason: "end_turn", content }) });
+  const r = await h.run();
+  assert.equal(r.status, "ERROR");
+  assert.equal(r.verdict, null);
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET));
+  assert.equal(h.calls.length, 1);
+});
+
+await t("thinking 만 있는 응답은 ERROR 이고 PASS 가 아니다", async () => {
+  const content = [{ type: "thinking", thinking: THINK_SECRET, signature: "sig-fake" }];
+  const r = await harness({ ok: true, status: 200, json: async () => ({ stop_reason: "end_turn", content }) }).run();
+  assert.equal(r.status, "ERROR");
+  assert.ok(!JSON.stringify(r).includes(THINK_SECRET));
 });
 
 await t("워크플로 YAML 정적 단언", async () => {

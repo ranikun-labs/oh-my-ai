@@ -4,7 +4,7 @@
 // - 결과는 병합 자격 없는 advisory 다(advisory:true, receipt_recorded:false). 검수 영수증(review-receipt)을 쓰지 않는다.
 // - 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL).
 // - API Key 는 환경 변수 ANTHROPIC_API_KEY 에서만 읽는다. 출력·결과·오류 어디에도 쓰지 않고 오류 원문도 싣지 않는다.
-// - 호출은 1회, 재시도 0회. 추론 강도는 요청 본문에 싣지 않고, 관측 강도는 항상 null(UNKNOWN)이다.
+// - 호출은 1회, 재시도 0회. 추론 강도는 output_config.effort 로 medium 고정 요청하고, 관측 강도는 항상 null(UNKNOWN)이다.
 // - 비용 금액은 계산하지 않는다(가격표 검증 불가). 토큰만 기록한다.
 // 사용: node scripts/auto-review-ci.mjs --repo <owner/repo> --pr <N> --head <40자 SHA> --base <40자 SHA> [--out-json <경로>] [--out-md <경로>]
 import { execFileSync } from "node:child_process";
@@ -15,10 +15,14 @@ import { buildReviewRequest, classifyApiFailure, parseReviewResponse } from "./l
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
-export const ANTHROPIC_VERSION = "2023-06-01";
+// RPL-541: effort(output_config)는 문서 예제 버전 2026-10-21 에서 확인된 값이다. 이 버전은 temperature/top_p/top_k 를 제거했고 우리는 보내지 않는다.
+export const ANTHROPIC_VERSION = "2026-10-21";
 // 모델: 코드에 고정하지 않는다. 모델 선택은 비공개 정책과 Environment 변수 AI_REVIEW_MODEL 몫이다. 미설정·형식 오류면 호출하지 않는다(NOT_RUN).
 export const MODEL_FORMAT = /^claude-[a-z0-9.-]{1,64}$/;
-export const MAX_TOKENS = 1024;
+// thinking 이 켜진 모델은 thinking 과 본문을 합쳐 max_tokens 를 쓴다. 1024 면 잘리므로 4096 으로 올린다.
+export const MAX_TOKENS = 4096;
+// 추론 강도 요청값. 관측값은 응답에서 얻지 못하므로 항상 null(UNKNOWN)이다.
+export const EFFORT_REQUESTED = "medium";
 export const MAX_INPUT_BYTES = 200000;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const TIMEOUT_MS = 120000;
@@ -84,7 +88,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   if (!MODEL_FORMAT.test(model)) return out({ status: "NOT_RUN", reason: "모델 미설정(AI_REVIEW_MODEL)" });
   ctx.model = { requested: model, observed: null };
 
-  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
+  ctx.effort = { requested: EFFORT_REQUESTED, observed: null };
+  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort: EFFORT_REQUESTED, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
   if (key === "") return out({ status: "NOT_RUN", reason: "키 없음(ANTHROPIC_API_KEY 미설정)" });
@@ -129,7 +134,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
     findings_count: c.blocker + c.major + c.minor,
     // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
     model: { requested: model, observed: parsed.model },
-    effort: { requested: null, observed: parsed.effortObserved },
+    effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
     usage,
   });
 }
@@ -152,7 +157,7 @@ export function renderComment(r) {
     `- 요청 모델: ${show(r.model?.requested)}`,
     `- 관측 모델: ${show(r.model?.observed)}`,
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
-    "- 추론 강도: UNKNOWN",
+    `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
     "- 비용 금액: UNKNOWN",
     "",
   ].join("\n");
