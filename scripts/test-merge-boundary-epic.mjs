@@ -41,7 +41,7 @@ const PENDING = run("in_progress", null);
 const NONE = { total_count: 0, check_runs: [] };
 const SYNC = { headInSource: "diverged", parentCount: 2, firstInEpic: "identical", secondInSource: "behind" };
 const NOT_SYNC = { headInSource: "diverged", parentCount: 1 };
-const history = (contains) => ({ [EPIC559]: { state: "read", contains } });
+const history = (contains, complete = true) => ({ [EPIC559]: { state: "read", contains, complete } });
 
 // 가드 판정 한 번. 기본값은 "기능 브랜치 → 등록된 에픽, 검수·체크 통과".
 function guard(o = {}) {
@@ -194,9 +194,13 @@ await check("이력: 에픽 자신이 대상이거나 커밋이 없으면 기존
   expect({ base: "dev", head: EPIC }, "pass");
 });
 await check("이력: 읽기 실패·형식 이상은 다시 실행하도록 거부", () => {
-  for (const h of [null, {}, { [EPIC559]: null }, { [EPIC559]: { state: "read" } }, { [EPIC559]: { state: "read", contains: "false" } }]) {
+  for (const h of [null, {}, { [EPIC559]: null }, { [EPIC559]: { state: "read" } }, { [EPIC559]: { state: "read", contains: "false" } }, { [EPIC559]: { state: "read", contains: false } }]) {
     for (const base of ["dev", EPIC]) expect({ base, history: h }, "deny", /다시 실행/);
   }
+});
+await check("이력: 파일 목록을 끝까지 확인하지 못하면 들어 있는 것과 같게 다룬다", () => {
+  expect({ base: "dev", history: history(false, false) }, "ask", /끝까지 확인하지 못했습니다/);
+  expect({ base: EPIC, history: history(false, false) }, "deny", /끝까지 확인하지 못했습니다/);
 });
 await check("이력: 등록된 에픽 브랜치가 원격에 없으면 정책 항목을 정리하도록 안내하며 거부", () => expect({ base: "dev", history: { [EPIC559]: { state: "missing" } } }, "deny", /overrides 에서 이 항목을 정리/));
 
@@ -277,12 +281,12 @@ const repo = { full_name: "${SVC}" };
 const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
 if (ep.includes("/matching-refs/heads/epic/")) out([{ ref: "refs/heads/${EPIC559}" }]);
 else if (ep.includes("/matching-refs/")) out([]);
-else if (ep.includes("per_page=100&page=") && ep.includes("/compare/")) out({ total: 0, shas: [] });
+else if (ep.includes("per_page=100&page=") && ep.includes("/compare/")) out({ total: 0, shas: [], commits: [], files: [] });
 else if (ep.includes("/git/commits/")) { if (s.fail) process.exit(1); out(s.parents); }
 else if (ep.includes("/compare/refs%2Fheads%2Fdev...${HEAD}")) out(s.headInDev ?? "diverged");
 else if (ep.includes("/compare/refs%2Fheads%2Fdev...")) out(s.second ?? "behind");
 else if (ep.includes("/compare/")) out("ahead");
-else if (ep.endsWith("/files")) out("${CODE}\\t\\n");
+else if (ep.endsWith("/files")) out("${CODE}\\t\\t${OLD}\\tmodified\\n");
 else if (ep.includes("/comments")) out([${JSON.stringify(rec())}]);
 else if (ep.includes("/check-runs")) out(${JSON.stringify(GREEN)});
 else out({ state: "open", title: "t", user: { login: "w" }, mergeable: true, mergeable_state: "clean", changed_files: 1,
@@ -313,31 +317,70 @@ await check("읽기 경로: 동기화 병합 커밋은 두 경로 모두 merge �
   const bin = path.join(tmp, "bin");
   fs.mkdirSync(repoDir);
   fs.mkdirSync(bin);
-  const git = (...a) => execFileSync("git", ["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  const commit = (m) => { git("commit", "-q", "--allow-empty", "-m", m); return git("rev-parse", "HEAD"); };
-  git("init", "-q", "-b", "dev");
-  const d0 = commit("d0");
-  git("checkout", "-q", "-b", EPIC559);
-  const e1 = commit("e1");
-  commit("e2");
-  git("checkout", "-q", "dev");
-  commit("d1");
-  git("checkout", "-q", EPIC559);
-  git("merge", "-q", "--no-ff", "-m", "sync", "dev");
-  git("checkout", "-q", "dev");
-  const d2 = commit("d2");
-  const on = (start, m, mergeDev = false) => {
-    git("checkout", "-q", "--detach", start);
-    const c = commit(m);
-    if (!mergeDev) return c;
-    git("merge", "-q", "--no-ff", "-m", "merge dev", "dev");
+  // 커밋마다 시각을 1분씩 늘린다. 실제 커밋처럼 원저작 시각이 서로 다르고, 옮긴 커밋은 git 이 원래 값을 보존한다.
+  let clock = Date.UTC(2026, 0, 1);
+  const git = (...a) => {
+    clock += 60000;
+    const at = new Date(clock).toISOString();
+    return execFileSync("git", ["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at },
+    }).trim();
+  };
+  const lines = (tag, count) => Array.from({ length: count }, (_, k) => `${tag} ${k}\n`).join("");
+  const commit = (m, files = {}) => {
+    for (const [name, body] of Object.entries(files)) {
+      const at = path.join(repoDir, name);
+      if (body === null) { fs.rmSync(at); continue; }
+      fs.mkdirSync(path.dirname(at), { recursive: true });
+      fs.writeFileSync(at, body);
+    }
+    git("add", "-A");
+    git("commit", "-q", "--allow-empty", "-m", m);
     return git("rev-parse", "HEAD");
   };
-  const heads = { part: e1, partPlus: on(e1, "x1"), crossed: on(e1, "x2", true), clean: on(d2, "y1"), old: on(d0, "y2"), oldSynced: on(d0, "y3", true) };
-  let many = on(d2, "z0");
-  for (let i = 1; i < 130; i++) many = commit(`z${i}`);
-  heads.many = many;
-  assert.equal(git("merge-base", "--all", EPIC559, heads.crossed).split("\n").length, 2, "공통 조상이 여러 개인 이력이어야 한다");
+  const at = (start) => git("checkout", "-q", "--detach", start);
+  const head = () => git("rev-parse", "HEAD");
+  const mergeDev = () => { git("merge", "-q", "--no-ff", "-m", "merge dev", "dev"); return head(); };
+  git("init", "-q", "-b", "dev");
+  const d0 = commit("d0", { "src/a": lines("a", 20), "src/b": lines("b", 20), "src/gone": lines("gone", 20) });
+  git("checkout", "-q", "-b", EPIC559);
+  const e1 = commit("e1", { "src/a": lines("a", 20) + "epic\n" });
+  const e2 = commit("e2", { "src/new": lines("new", 15) });
+  const e3 = commit("e3", { "src/gone": null, "src/empty": "", "src/tiny": "x\n" });
+  git("checkout", "-q", "dev");
+  commit("d1", { "src/c": lines("c", 20) });
+  git("checkout", "-q", EPIC559);
+  mergeDev();
+  git("checkout", "-q", "dev");
+  const d2 = commit("d2", { "src/d": lines("d", 20) });
+  const make = (start, fn) => { at(start); fn(); return head(); };
+  const own = (n) => ({ [`work/${n}`]: lines(n, 20) });
+  // 에픽 작업이 든 head
+  const held = {
+    part: e1,
+    partPlus: make(e1, () => commit("x1", own("x1"))),
+    crossed: make(e1, () => { commit("x2", own("x2")); mergeDev(); }),
+    rebased: make(e3, () => git("rebase", "-q", "--onto", d2, d0)),
+    picked: make(d2, () => git("cherry-pick", e2)),
+    pickedEdited: make(d2, () => { git("cherry-pick", e1); fs.appendFileSync(path.join(repoDir, "src/a"), "more\n"); git("commit", "-q", "-a", "--amend", "--no-edit"); }),
+    squashed: make(d2, () => { git("merge", "-q", "--squash", EPIC559); commit("sq"); }),
+    someFiles: make(d2, () => commit("some", { "src/new": lines("new", 15), ...own("some") })),
+    renamed: make(d2, () => commit("ren", { "lib/other": lines("new", 15) })),
+  };
+  // 에픽 작업이 없는 정상 head
+  const clean = {
+    plain: make(d2, () => commit("y1", own("y1"))),
+    old: make(d0, () => commit("y2", own("y2"))),
+    oldSynced: make(d0, () => { commit("y3", own("y3")); mergeDev(); }),
+    many: make(d2, () => { for (let k = 0; k < 130; k++) commit(`z${k}`, k === 0 ? own("z") : {}); }),
+    sameFileOtherEdit: make(d2, () => commit("y4", { "src/a": lines("a", 20) + "other\n" })),
+    sameDelete: make(d2, () => commit("y5", { "src/gone": null })),
+    sameEmpty: make(d2, () => commit("y6", { "src/empty": "", "src/blank": "" })),
+    sameTinyElsewhere: make(d2, () => commit("y7", { "lib/tiny": "x\n" })),
+  };
+  const child = make(EPIC559, () => commit("child", own("child")));
+  assert.notEqual(git("rev-parse", `${held.rebased}~2`), e1, "옮긴 커밋은 SHA 가 달라야 한다");
+  assert.equal(git("merge-base", "--all", EPIC559, held.crossed).split("\n").length, 2, "공통 조상이 여러 개인 이력이어야 한다");
   fs.writeFileSync(path.join(bin, "gh"), `#!/usr/bin/env node
 const { execFileSync } = require("node:child_process");
 const s = JSON.parse(process.env.STUB);
@@ -345,6 +388,17 @@ const ep = process.argv[3] ?? "";
 const git = (...a) => execFileSync("git", ["-C", ${JSON.stringify(repoDir)}, ...a], { encoding: "utf8" }).trim();
 const repo = { full_name: "${SVC}" };
 const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
+const NAMES = { A: "added", M: "modified", D: "removed", R: "renamed", T: "changed", C: "copied" };
+const changed = (range) => {
+  const count = Object.fromEntries(git("diff", "--numstat", "--no-renames", range).split("\\n").filter(Boolean).map((l) => { const [a, d, p] = l.split("\\t"); return [p, [Number(a), Number(d)]]; }));
+  return git("diff", "--raw", "--no-abbrev", "-M", range).split("\\n").filter(Boolean).map((l) => {
+    const [meta, a, b] = l.split("\\t");
+    const f = meta.split(" ");
+    const [add, del] = count[b ?? a];
+    return { path: b ?? a, prev: b ? a : "", blob: f[4][0] === "D" ? f[2] : f[3], status: NAMES[f[4][0]], additions: add, changes: add + del };
+  });
+};
+const prFiles = changed("refs/heads/" + (s.base === "${EPIC559}" ? s.base : "dev") + "..." + s.head);
 const cmp = /compare\\/(.+)\\.\\.\\.([^?]+)\\?per_page=100&page=(\\d+)/.exec(ep);
 if (ep.includes("/matching-refs/heads/epic/")) { if (s.refs === "fail") process.exit(1); out(s.refs ?? [{ ref: "refs/heads/${EPIC559}" }]); }
 else if (ep.includes("/matching-refs/")) out([]);
@@ -352,14 +406,18 @@ else if (cmp) {
   if (s.compare === "fail") process.exit(1);
   const all = git("rev-list", decodeURIComponent(cmp[1]) + ".." + decodeURIComponent(cmp[2])).split("\\n").filter(Boolean);
   const from = (Number(cmp[3]) - 1) * 100;
-  out({ total: all.length, shas: s.compare === "short" ? all.slice(from, from + 100).slice(1) : all.slice(from, from + 100) });
+  const shas = all.slice(from, from + 100).slice(s.compare === "short" ? 1 : 0);
+  const commits = shas.map((sha) => { const [by, at] = git("show", "-s", "--format=%ae %at", sha).split(" "); return { sha, by, at }; });
+  const files = s.compare === "noFiles" ? null : from > 0 ? [] : changed(decodeURIComponent(cmp[1]) + "..." + decodeURIComponent(cmp[2]));
+  while (s.compare === "cut" && files.length < 300) files.push({ path: "pad/" + files.length, blob: "${OLD}", status: "modified", additions: 1, changes: 1 });
+  out({ total: all.length, shas, commits, files });
 }
 else if (ep.includes("/git/commits/")) out(["${BASE_SHA}"]);
 else if (ep.includes("/compare/")) out("diverged");
-else if (ep.endsWith("/files")) out("${CODE}\\t\\n");
+else if (ep.endsWith("/files")) out(prFiles.map((f) => [f.path, f.prev, s.noBlob ? "" : f.blob, f.status].join("\\t") + "\\n").join(""));
 else if (ep.includes("/comments")) out([{ author_association: "MEMBER", body: "Review: MERGE_READY\\nHEAD: " + s.head + "\\nWriter: w\\nReviewer: r" }]);
 else if (ep.includes("/check-runs")) out(${JSON.stringify(GREEN)});
-else out({ state: "open", title: "t", user: { login: "w" }, mergeable: true, mergeable_state: "clean", changed_files: 1,
+else out({ state: "open", title: "t", user: { login: "w" }, mergeable: true, mergeable_state: "clean", changed_files: prFiles.length,
   base: { ref: s.base ?? "dev", sha: "${BASE_SHA}", repo }, head: { ref: "feat/x", sha: s.head, repo } });
 `, { mode: 0o755 });
   const decide = (head, s = {}) => {
@@ -371,17 +429,30 @@ else out({ state: "open", title: "t", user: { login: "w" }, mergeable: true, mer
     const input = { tool_name: "Bash", cwd: tmp, permission_mode: "default", tool_input: { command: `gh api -X PUT repos/${SVC}/pulls/${PR}/merge -f merge_method=rebase -f sha=${head}` } };
     return evaluateMergeBoundaryGuard(input, env, { branchPolicy: file, delta: policy.delta })?.hookSpecificOutput.permissionDecision ?? "pass";
   };
-  await check("이력 읽기: 에픽 커밋이 하나라도 있으면 찾는다(dev 를 따로 병합해 공통 조상이 여러 개인 경우 포함)", () => {
-    for (const k of ["part", "partPlus", "crossed"]) {
-      assert.equal(decide(heads[k]), "ask", k);
-      assert.equal(decide(heads[k], { base: EPIC }), "deny", k);
-    }
+  for (const [k, sha] of Object.entries(held)) {
+    await check(`이력·내용 판정: 에픽 작업이 든 head(${k}) → dev 는 확인 창, 다른 에픽은 거부`, () => {
+      assert.equal(decide(sha), "ask", "dev");
+      assert.equal(decide(sha, { base: EPIC }), "deny", "다른 에픽");
+    });
+  }
+  await check("이력·내용 판정: 에픽 자신으로 가는 하위 PR 은 허용", () => {
+    assert.equal(decide(child, { base: EPIC559 }), "pass");
+    assert.equal(decide(held.rebased, { base: EPIC559 }), "pass");
   });
-  await check("이력 읽기: 정상 dev PR 은 오탐하지 않는다(오래된 시작점·dev 병합·커밋 100개 초과 포함)", () => {
-    for (const k of ["clean", "old", "oldSynced", "many"]) assert.equal(decide(heads[k]), "pass", k);
-  });
+  for (const [k, sha] of Object.entries(clean)) {
+    await check(`이력·내용 판정: 정상 head(${k})는 dev 와 다른 에픽 모두 오탐하지 않는다`, () => {
+      assert.equal(decide(sha), "pass", "dev");
+      assert.equal(decide(sha, { base: EPIC }), "pass", "다른 에픽");
+    });
+  }
   await check("이력 읽기: 조회 실패·불완전한 목록·브랜치 없음은 정상 PR 도 거부", () => {
-    for (const s of [{ compare: "fail" }, { compare: "short" }, { refs: "fail" }, { refs: {} }, { refs: [] }]) assert.equal(decide(heads.clean, s), "deny", JSON.stringify(s));
+    for (const s of [{ compare: "fail" }, { compare: "short" }, { refs: "fail" }, { refs: {} }, { refs: [] }]) assert.equal(decide(clean.plain, s), "deny", JSON.stringify(s));
+  });
+  await check("내용 읽기: 파일 목록이 잘렸거나 내용 값이 없으면 dev 는 확인 창, 다른 에픽은 거부", () => {
+    for (const s of [{ compare: "cut" }, { compare: "noFiles" }, { noBlob: true }]) {
+      assert.equal(decide(clean.plain, s), "ask", JSON.stringify(s));
+      assert.equal(decide(clean.plain, { ...s, base: EPIC }), "deny", JSON.stringify(s));
+    }
   });
 }
 

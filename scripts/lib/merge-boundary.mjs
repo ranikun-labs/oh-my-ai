@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // 보호 규칙 파일 목록과 Owner APPROVED 판정은 병합 승인 검사기가 정본이다(이 모듈을 가져와도 부작용은 없다).
 import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
-import { EPIC_NAME_RE, EPIC_SYNC_SOURCE, mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
+import { EPIC_NAME_RE, EPIC_SYNC_SOURCE, PR_FILES_JQ, applyEpicContent, mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -415,21 +415,26 @@ export function ownerConfirmEpics(repo, bp) {
   return Object.entries(epicRepoSpec(repo, bp)?.overrides ?? {}).filter(([, o]) => o.toIntegration === "owner_confirm").map(([name]) => name);
 }
 
-// 브랜치 이름뿐 아니라 커밋 이력으로도 에픽 예외를 판정한다. 대상 에픽 자신과 이름으로 이미 잡힌 에픽은 뺀다.
-// 반환: { problem } | { held: 에픽 이름 | null }.
+// 브랜치 이름뿐 아니라 커밋 이력과 변경 내용으로도 에픽 예외를 판정한다. 대상 에픽 자신과 이름으로 이미 잡힌 에픽은 뺀다.
+// 파일 목록이 잘려 내용을 끝까지 확인하지 못했으면 들어 있는 것과 같게 다룬다(정상 PR 도 확인 창으로는 진행할 수 있다).
+// 반환: { problem } | { held: 에픽 이름 | null, why }.
 function epicHistoryRule(repo, base, headRef, facts, bp) {
   if (bp?.epics?.open !== true) {
     return EPIC_POLICY_REQUIRED_REPOS.includes(repo) ? { problem: "에픽 정책을 읽지 못해 Owner 확인이 필요한 에픽의 커밋인지 판정할 수 없습니다(fail-closed). config/review-policy.json 의 epic_branches 를 확인하세요" } : { held: null };
   }
   let held = null;
+  let why = null;
   for (const epic of ownerConfirmEpics(repo, bp)) {
     if (epic === base || epic === headRef) continue;
     const h = facts.epicHistory?.[epic];
     if (h?.state === "missing") return { problem: `등록된 에픽 ${epic} 브랜치가 원격에 없어 그 커밋이 들어 있는지 판정할 수 없습니다. 에픽이 끝났으면 config/review-policy.json 의 epic_branches overrides 에서 이 항목을 정리하세요(Owner 확인을 거친 정책 PR). 실수로 지웠으면 브랜치를 복구하세요` };
-    if (h?.state !== "read" || typeof h.contains !== "boolean") return { problem: `에픽 ${epic} 의 커밋 이력을 GitHub 에서 읽지 못했습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)` };
-    if (h.contains) held ??= epic;
+    if (h?.state !== "read" || typeof h.contains !== "boolean" || typeof h.complete !== "boolean") return { problem: `에픽 ${epic} 의 커밋 이력을 GitHub 에서 읽지 못했습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)` };
+    if (held === null && (h.contains || !h.complete)) {
+      held = epic;
+      why = h.contains ? "의 작업이 들어 있습니다" : "의 작업이 들어 있는지 파일 목록이 잘려 끝까지 확인하지 못했습니다";
+    }
   }
-  return { held };
+  return { held, why };
 }
 
 // 에픽 대상 merge commit 허용 조건: 통합 브랜치(dev)를 에픽으로 가져오는 동기화 PR 일 때만. 입력은 GitHub 읽기 사실이다.
@@ -486,7 +491,7 @@ export function pureSyncVerdict({ repo, sha, base, facts, delta }) {
   return { ok: true, reason: "순수 동기화(main 현재 끝, 충돌 없음, Owner 확인 경로 없음)" };
 }
 
-// 파일 목록 텍스트("이름\t이전이름" 줄)를 PR 의 changed_files 개수와 대조한다. 이전 경로(rename)도 검사 목록에 넣는다.
+// 파일 목록 텍스트("이름\t이전이름" 줄, 뒤에 다른 열이 더 있어도 된다)를 PR 의 changed_files 개수와 대조한다. 이전 경로(rename)도 검사 목록에 넣는다.
 export function parsePrFileRecords(text, changedFilesCount) {
   if (typeof text !== "string" || !Number.isInteger(changedFilesCount) || changedFilesCount <= 0) return null;
   const lines = text.split("\n").filter((l) => l !== "");
@@ -530,7 +535,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
     title: a.title ?? null,
     files,
     epicSync: epicSync ?? null,
-    epicHistory: epicHistory ?? null,
+    epicHistory: applyEpicContent(epicHistory, filesText),
   };
 }
 
@@ -557,7 +562,7 @@ export function prMergeFacts(repo, pr, cwd, processEnv = process.env, { epics = 
     const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
     const mainTipSha = parseMainTip(gh([mainRefEndpoint(repo)]));
     const compareStatus = gh([`repos/${repo}/compare/${before.base.sha}...${before.head.sha}`, "--jq", ".status"]).trim();
-    const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", ".[] | [.filename, (.previous_filename // \"\")] | @tsv"]);
+    const filesText = gh([`repos/${repo}/pulls/${pr}/files`, "--paginate", "--jq", PR_FILES_JQ]);
     const epic = epicFacts(repo, before, epics, cwd, processEnv);
     const after = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
     const facts = buildPrMergeFacts({ detailBefore: before, detailAfter: after, mainTipSha, compareStatus, filesText, epicSync: epic?.epicSync, epicHistory: epic?.epicHistory });
@@ -838,7 +843,7 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
       if (!Array.isArray(facts.files) || facts.files.length === 0 || facts.files.length >= SYNC_FILES_LIMIT) return refused("PR 전체 변경 파일 목록을 확인하지 못했거나 목록이 잘렸을 수 있어 거부합니다(fail-closed)");
     }
     if (history.problem) return refused(history.problem);
-    if (toEpic && history.held) return refused(`Owner 확인이 필요한 에픽(${history.held})의 커밋이 들어 있어 다른 에픽으로 병합할 수 없습니다`);
+    if (toEpic && history.held) return refused(`Owner 확인이 필요한 에픽(${history.held})${history.why}. 다른 에픽으로 병합할 수 없습니다`);
     if (toEpic && !facts.epicSync) return refused("dev 동기화 PR 인지 GitHub 에서 읽지 못해 병합 방식을 정할 수 없습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)");
     const epicReview = toEpic || fromEpic;
     // confirmReason 은 확인 창에, message 는 거부 문구에 쓴다.
@@ -862,7 +867,7 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
     }
     if (history.held) {
       const basis = epicRepoSpec(repo, branchPolicy).overrides[history.held].basis;
-      return ownerConfirm(`이 PR 에는 통합 브랜치 병합에 Owner 확인이 필요한 에픽(${history.held})의 커밋이 들어 있습니다(근거: ${basis})`, ownerPaths);
+      return ownerConfirm(`이 PR 에는 통합 브랜치 병합에 Owner 확인이 필요한 에픽(${history.held})${history.why}(근거: ${basis})`, ownerPaths);
     }
     if (headRule?.override?.toIntegration === "owner_confirm") {
       return ownerConfirm(`이 에픽(${facts.headRef})은 통합 브랜치 병합에 Owner 확인이 필요합니다(근거: ${headRule.override.basis})`, ownerPaths);
