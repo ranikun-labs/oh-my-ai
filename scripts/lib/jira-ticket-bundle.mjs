@@ -126,6 +126,8 @@ export function applyJiraBundleApproval(state, approval) {
   if (state.preview_status !== "published" || !state.preview) return blocked(state, "발행되지 않은 Preview는 승인할 수 없다", { approval_status: "stale_or_missing" });
   if (approval?.status === "pending") return blocked(state, "Obtain explicit approval for this bundle Preview", { approval_status: "pending" });
   if (approval?.status === "rejected") return blocked(state, "Keep the preview without creating Jira Issues", { approval_status: "rejected" });
+  // RPL-225: 묶음은 standing_scope 근거를 받지 않는다(정본 §8.3 단건 task_83 경로 밖). 건별 Preview 승인만 허가한다.
+  if (approval?.authority !== undefined) return blocked(state, "묶음 생성은 standing_scope 근거를 지원하지 않는다. 자식별 Preview 승인을 받는다", { approval_status: "blocked" });
   let current = null;
   try { current = previewId(bundlePayload(state)); } catch { /* fail closed below */ }
   const stored = previewId(state.preview);

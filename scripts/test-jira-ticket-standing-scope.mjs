@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow,
 } from "./lib/jira-ticket-create-workflow.mjs";
+import { applyJiraBundleApproval } from "./lib/jira-ticket-bundle.mjs";
 
 // Preview 승인 소비 원장을 테스트 전용 임시 디렉터리로 돌린다(사용자 state 디렉터리에 쓰지 않는다).
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "rpl225-standing-"));
@@ -107,6 +108,15 @@ function previewState(metadata = baseMetadata()) {
   const result = applyJiraPreviewApproval(current.state, { status: "approved", preview_id: stale.state.preview_id, authority });
   assert.notEqual(result.required_action?.type, "jira.create_required", "stale preview with authority: no Create");
   console.log("passed: stale-preview-with-authority-blocks");
+}
+
+// 5. 묶음 승인도 authority를 거부하고 preview를 소비하지 않는다
+{
+  const state = { report: {}, preview_status: "published", preview: { children: [] }, preview_id: "f".repeat(64) };
+  const result = applyJiraBundleApproval(state, { status: "approved", preview_id: state.preview_id, authority: { kind: "standing_scope", ref: REF, scope: SCOPE } });
+  assert.equal(result.report.approval_status, "blocked", "bundle rejects authority");
+  assert.equal(result.state.preview_status, "published", "bundle preview not consumed");
+  console.log("passed: bundle-rejects-authority");
 }
 
 console.log("jira standing scope: all cases passed");
