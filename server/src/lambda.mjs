@@ -15,11 +15,12 @@
 //
 // 인스턴스 상태: guard(한도 카운터)와 techHiveGate(동시 실행 슬롯)는 인스턴스마다 하나씩 만든다. 요청마다 새로 만들지 않는다.
 // 콜드 스타트 (RPL-547): MCP SDK·도구·토큰 검증기 모듈은 정적으로 읽지 않는다. 검사만으로 끝나는 응답(401·403·404·405·PRM)은
-// 이 모듈들이 필요 없다. 검사를 통과한 요청이 처음 필요할 때 한 번만 읽는다.
+// 이 모듈들이 필요 없다. Lambda에서는 함수가 뜰 때(INIT) 미리 읽고(oauth/init-warmup.mjs), 못 읽었으면 필요한 첫 요청이 다시 읽는다.
 // MCP 서버와 transport는 요청마다 새로 만들고 끝나면 닫는다 (stateless, http.mjs와 같다).
 import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
 import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
+import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
@@ -260,7 +261,7 @@ export function createLambdaHandler(env = {}, options = {}) {
   }
   const serverOptions = { env };
   const mcpRuntime = once(loadMcpRuntime);
-  return async function lambdaHandler(event) {
+  const lambdaHandler = async (event) => {
     try {
       return await handleEvent(event ?? {}, guard, serverOptions, oauth, prmBody, mcpRuntime);
     } catch {
@@ -268,18 +269,18 @@ export function createLambdaHandler(env = {}, options = {}) {
       return rpcError(500, -32603, INTERNAL_MESSAGE);
     }
   };
+  lambdaHandler.prepare = () => Promise.all([mcpRuntime(), options.prepareVerifier?.()]); // 요청 없이 모듈만 미리 읽는다
+  return lambdaHandler;
 }
 
 // 람다 진입점. 처음 호출될 때 process.env로 한 번만 만든다. OAuth 모드면 그때 검증기 설정을 검사하고, 잘못됐으면 500으로 닫힌다.
 let defaultHandlerPromise;
-export const handler = (event) => {
-  defaultHandlerPromise ??= buildDefaultHandler(process.env);
-  return defaultHandlerPromise.then((h) => h(event));
-};
+const defaultHandler = () => (defaultHandlerPromise ??= buildDefaultHandler(process.env));
+export const handler = (event) => defaultHandler().then((h) => h(event));
 
 /**
  * 기본 handler를 만든다. 검증기 설정이 없거나 잘못됐으면 createLambdaHandler가 모든 요청을 500으로 닫는다.
- * 검증기 모듈(oidc-provider·AWS SDK)은 토큰이 있는 첫 요청이 읽는다. 읽지 못하면 그 요청을 500으로 닫는다(통과시키지 않는다).
+ * 검증기 모듈(oidc-provider·AWS SDK)은 INIT 준비나 토큰이 있는 첫 요청이 읽는다. 읽지 못하면 그 요청을 500으로 닫는다(통과시키지 않는다).
  * loadVerifier: 시험용 주입점.
  */
 export async function buildDefaultHandler(env, { loadVerifier = loadRuntimeVerifier } = {}) {
@@ -290,10 +291,13 @@ export async function buildDefaultHandler(env, { loadVerifier = loadRuntimeVerif
     if (typeof verify !== "function") throw new VerifierUnavailableError("검증기를 준비하지 못했다");
     return verify;
   });
-  return createLambdaHandler(env, { verifyAccess: async (raw) => (await verifier())(raw) });
+  return createLambdaHandler(env, { verifyAccess: async (raw) => (await verifier())(raw), prepareVerifier: verifier });
 }
 
 async function loadRuntimeVerifier(env) {
   const { createRuntimeVerifier } = await import("../oauth/runtime-verifier.mjs");
   return createRuntimeVerifier(env);
 }
+
+// 설정이 틀린 handler에는 prepare가 없다(모든 요청이 500이므로 읽을 것이 없다).
+await warmUpInInit(process.env, async () => (await defaultHandler()).prepare?.());
