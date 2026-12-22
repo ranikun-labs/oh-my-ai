@@ -23,9 +23,9 @@
    - `node evals/knowledge-resolve/prepare-docs-root.mjs --src <루트> --out <빈 임시 디렉터리>`
    - 잠긴 SHA가 원본 클론에 없으면 "클론에 없다" 오류로 끝나고 아무 것도 만들지 않는다.
 3. 23문항 또는 보충 세트를 임시 루트로 실행한다(항상 `--offline`):
-   - `node evals/knowledge-resolve/run-eval.mjs --root <임시 루트> --offline --out <결과 디렉터리>`
+   - `node evals/knowledge-resolve/run-eval.mjs --root <임시 루트> --offline --lock-check --out <결과 디렉터리>` (`--lock-check`는 선택. 재지정 루트 문항이 조회한 레포 전체를 잠금과 대조하고 `resolved-sha.json`을 남긴다)
    - `node evals/knowledge-resolve/run-supplement.mjs --root <임시 루트> --out <결과 디렉터리>`
-4. `run-supplement.mjs`는 resolver가 본 manifest SHA가 잠금과 다르면 `lock-mismatch.json`을 쓰고 종료 코드 1로 끝난다.
+4. `run-supplement.mjs`는 문항이 조회한 레포 중 하나라도 resolver가 본 manifest SHA가 잠금과 다르거나 대조할 수 없으면(접근 불가 등) `lock-mismatch.json`을 쓰고 종료 코드 1로 끝난다. 재현 결과는 전 레포가 잠금과 일치해야 한다.
 5. 보충 세트의 `scorecard.json`은 시간·경로 없이 결정적으로 만들어진다. 같은 임시 루트에서 두 번 실행해 파일을 비교하면 된다.
 
 고정 정보: oh-my-ai는 실행한 커밋 SHA를, docs는 `docs-lock.json` SHA를 같이 적는다. `scorecard.json`의 `oh_my_ai_sha`·`docs_lock`이 그 기록이다.
@@ -37,7 +37,7 @@
 - 기준점: `supplement-baseline-2026-12-22.md` (PASS 5 / PARTIAL 0 / FAIL 3 / NOT_RUN 0).
 
 ### 채점 규칙 (eval-supplement-lib.mjs와 같다)
-- NOT_RUN: resolver가 실행되지 않았거나(종료 코드 ≠ 0, spawn 오류), stdout이 JSON이 아니거나, 결과를 낸 docs 레포가 하나도 없다. NOT_RUN은 PASS·PARTIAL·FAIL과 따로 센다.
+- NOT_RUN: resolver가 실행되지 않았거나(종료 코드 ≠ 0, spawn 오류), stdout이 JSON이 아니거나, 문항이 조회한 docs 레포 중 하나라도 ok·offline·stale_clone이 아니다(접근 불가·제외 상태). 일부만 읽힌 결과는 음성 문항을 포함해 채점하지 않는다. NOT_RUN은 PASS·PARTIAL·FAIL과 따로 센다.
 - 기대 문서가 있는 문항:
   - PASS: 모든 기대 문서가 맞는 위치·상태(eligibility 또는 제외 사유)로 있고, 금지 문서가 결과에 없다.
   - FAIL: 기대 문서가 하나도 맞지 않는다.

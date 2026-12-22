@@ -23,20 +23,33 @@ export function validateLock(lock) {
   return problems;
 }
 
-// resolver coverage(manifest_sha)와 잠금 SHA를 비교한다. 다르면 실패 사유를 돌려준다(없으면 null).
-// coverage 상태가 ok·offline·stale_clone인 레포만 SHA를 확인한다. 그 밖(접근 불가 등)은 별도 NOT_RUN으로 처리한다.
+// resolver가 한 번 실행에서 조회한 레포(coverage의 키 전체)를 잠금과 대조한다.
+// 반환: { mismatches, resolved }. resolved는 레포 id → resolver가 본 manifest_sha(없으면 null)다.
+// 조회한 레포 중 하나라도 잠금에 없거나, 결과 상태가 아니거나(접근 불가 등), SHA가 다르면 mismatch다.
+// 잠금에만 있고 이번 실행에서 조회하지 않은 레포는 대조 대상이 아니다.
 export function checkCoverageAgainstLock(lock, coverage) {
+  const lockById = new Map(lock.repos.map(r => [r.id, r]));
   const mismatches = [];
-  for (const r of lock.repos) {
-    const c = coverage?.[r.id];
-    if (!c) {
-      mismatches.push({ id: r.id, reason: 'coverage에 없다' });
+  const resolved = {};
+  if (Object.keys(coverage ?? {}).length === 0) mismatches.push({ id: '(없음)', reason: '조회 결과 coverage가 비어 있어 검증된 레포가 없다' });
+  for (const [id, c] of Object.entries(coverage ?? {})) {
+    resolved[id] = c?.manifest_sha ?? null;
+    const r = lockById.get(id);
+    if (!r) {
+      mismatches.push({ id, reason: '잠금 파일에 없는 레포를 조회했다' });
       continue;
     }
-    if (c.manifest_sha !== r.sha) mismatches.push({ id: r.id, reason: `잠금 ${r.sha.slice(0, 12)} ≠ 실제 ${c.manifest_sha ? c.manifest_sha.slice(0, 12) : '(없음)'}` });
+    if (!RESULT_STATES.has(c?.state)) {
+      mismatches.push({ id, reason: `대조 불가: 상태 ${c?.state ?? '(없음)'}` });
+      continue;
+    }
+    if (c.manifest_sha !== r.sha) mismatches.push({ id, reason: `잠금 ${r.sha.slice(0, 12)} ≠ 실제 ${c.manifest_sha ? c.manifest_sha.slice(0, 12) : '(없음)'}` });
   }
-  return mismatches;
+  return { mismatches, resolved };
 }
+
+// 결과 상태로 볼 수 있는 coverage 상태. offline·stale_clone은 로컬 기준이지만 SHA는 확인된다.
+const RESULT_STATES = new Set(['ok', 'offline', 'stale_clone']);
 
 // 임시 루트 준비 단계에서 원본 클론의 잠긴 SHA 존재를 확인하는 판단. 없으면 명확한 사유 문자열, 있으면 null.
 export function missingShaMessage(id, sha) {

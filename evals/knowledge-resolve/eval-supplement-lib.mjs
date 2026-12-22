@@ -2,7 +2,7 @@
 //
 // 판정 규칙 (README.md와 같게 유지한다):
 //  NOT_RUN  실행하지 못함. resolver가 JSON을 내지 않았거나 종료 코드가 0이 아니거나,
-//           결과를 낸 docs 레포가 하나도 없다(모든 coverage가 ok·offline·stale_clone 밖).
+//           조회한 docs 레포 중 하나라도 ok·offline·stale_clone 밖이다(일부만 읽힌 결과는 채점하지 않는다).
 //  기대 문서가 있는 문항(include ≥ 1):
 //    PASS     모든 include가 맞는 위치·상태로 있고, exclude 문서가 결과에 없다.
 //    FAIL     include가 하나도 맞지 않는다.
@@ -14,10 +14,11 @@
 
 const RESULT_STATES = new Set(['ok', 'offline', 'stale_clone']);
 
-// coverage에서 결과를 낼 수 있었던 레포가 하나라도 있는지.
-export function anyRepoProduced(coverage) {
+// 조회한 레포 전체가 결과를 낼 수 있는 상태(ok·offline·stale_clone)인지. coverage는 문항이 조회한 레포만 담는다.
+// 일부라도 제외(unreachable·drift·remote_mismatch 등)되면 false: 일부만 읽힌 결과로 채점하지 않는다.
+export function allQueriedReadable(coverage) {
   const states = Object.values(coverage ?? {}).map(c => c?.state);
-  return states.some(s => RESULT_STATES.has(s));
+  return states.length > 0 && states.every(s => RESULT_STATES.has(s));
 }
 
 // 한 문항을 채점한다.
@@ -31,7 +32,7 @@ export function scoreItem(item, run) {
   } catch {
     return { ...base, status: 'NOT_RUN', reason: 'stdout이 JSON이 아니다' };
   }
-  if (!anyRepoProduced(doc.coverage)) return { ...base, status: 'NOT_RUN', reason: '결과를 낸 docs 레포가 없다(접근 불가·구성 문제)' };
+  if (!allQueriedReadable(doc.coverage)) return { ...base, status: 'NOT_RUN', reason: '조회한 docs 레포 중 일부 이상이 결과를 낼 수 없는 상태다(접근 불가·제외 상태). 일부만 읽힌 결과로 채점하지 않는다' };
 
   const results = Array.isArray(doc.results) ? doc.results : [];
   const excluded = Array.isArray(doc.excluded) ? doc.excluded : [];

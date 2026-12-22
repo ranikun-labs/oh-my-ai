@@ -2,6 +2,7 @@
 
 ## 결론
 - 보충 세트 8문항을 잠긴 docs SHA에서 2회 실행했다. 두 번의 점수표(scorecard.json)가 바이트 단위로 같았다.
+- 채점 정정 뒤 1회 재실행: 점수 PASS 5 / PARTIAL 0 / FAIL 3 / NOT_RUN 0으로 같았다(scorecard의 oh_my_ai_sha만 새 커밋 SHA로 바뀜).
 - 결과: PASS 5, PARTIAL 0, FAIL 3, NOT_RUN 0 (총 8).
 - S01은 검색어를 예비 실행 뒤 바꾼 예외 항목이다(아래 표의 ⚠ 표시).
 - 낮은 점수를 그대로 남긴다. FAIL 3건은 본문에만 답이 있는 질문 2건과 음성 문항 1건(관련 없는 문서 ADR-0020 노출)이다.
@@ -10,7 +11,7 @@
 - 품질 개선은 아직 이루지 못했다. 이번 작업은 재현 가능한 평가 체계를 만든 것이고, 검색 품질 개선은 별도 일이다.
 
 ## 기준
-- oh-my-ai: `0383837c7819f5a71edfbb3fdff16b9d88ed0c33` (작업 브랜치 `test/RPL-574-eval-supplement-set`의 base, 이번 측정에 쓴 코드 HEAD).
+- oh-my-ai 측정 코드 SHA: `0383837c7819f5a71edfbb3fdff16b9d88ed0c33` (측정에 쓴 코드의 SHA. 채점기·러너 코드는 이후 커밋에서 바뀌었지만 점수는 같다. 재실행 scorecard의 oh_my_ai_sha는 해당 커밋을 기록한다).
 - docs 잠금: `evals/knowledge-resolve/docs-lock.json`
 
 | 레포 | 잠긴 SHA (origin/main) | 실행 중 resolver가 본 SHA |
@@ -21,7 +22,9 @@
 | finance-harness-architecture | a0b1d4a911bb72c637de6f8fa2939082857ff900 | 같음 |
 
 - docs SHA 출처는 하나다: 기존 기준점 `baseline-2026-12-21.md`의 17–20행 "docs 레포 SHA" 표에 같은 4개 값이 적혀 있다. 이번 잠금 값(2026-12-22 `git ls-remote` 확인)과 같다.
-- 기존 23문항 기준점의 docs SHA는 UNKNOWN이 아니다. 다만 그 실행의 원시 출력이 남아 있지 않아, 이번 재실행 출력이 기준점과 같은지는 확인하지 못했다.
+- 기존 23문항 기준점과의 출력 비교: 2026-12-22에 dev `326276b54265acf0cd83860bf6ce019c667e0db7`에서 같은 잠금 문서로 23문항을 다시 돌렸고, 세션에 남아 있던 최초 원시 출력과 비교했다(보고 기준). 찾은 문서, 판정, 대체 관계, 일치 단어가 23/23 같았다.
+- 이 비교의 원시 출력은 저장소에 없다. 저장소만으로는 이 비교를 재현할 수 없다.
+- 23문항을 사람이 다시 채점한 것은 아니다. 기존 PASS 16 / PARTIAL 6 / FAIL 1 점수는 이 비교로 새로 주장하지 않는다.
 - 실행 방식: `prepare-docs-root.mjs`로 임시 루트를 만들고(원본 클론은 읽기만 함), `run-supplement.mjs --root <임시 루트>`로 `--offline` 실행. 실행 중 fetch는 없다.
 
 ## 문항별 결과
@@ -50,8 +53,9 @@
 ## 기존 23문항 참고 실행
 - 같은 잠금 루트, `run-eval.mjs --root <임시 루트> --offline`으로 1회 실행. 23문항 모두 exit 0, 결과 대상 레포는 모두 offline(로컬 잠금 기준).
 - 출력 해시: 문항별 stdout의 sha256을 `파일명 해시` 줄로 모아 다시 sha256 한 값 `4c00c864c86fdeff4150ed2e76896fb2a4ed4c7a52380b4173ebd46cf6c46772`.
+- 잠금 대조를 켠 재실행(`--lock-check`): 재지정 루트 문항이 조회한 레포 전체가 잠금 SHA와 같았다. resolver가 본 SHA는 `resolved-sha.json`에 남는다.
 - 이 값은 참고용이다. 수동 채점 점수는 새로 주장하지 않는다. 기존 PASS 16 / PARTIAL 6 / FAIL 1 점수는 이 실행으로 다시 확인하지 않았다.
-- 기존 기준점과 출력이 같은지는 원시 출력이 남아 있지 않아 확인하지 못했다(UNKNOWN).
+- 기존 기준점과의 출력 비교 결과는 위 "기준" 절에 적었다(보고 기준, 저장소 밖 원시 출력 사용).
 
 ## NOT_RUN
 - 없음(보충 세트 8문항 모두 실행해 판정함).

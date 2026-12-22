@@ -48,20 +48,38 @@ check('음성: id 중복과 빈 repos는 오류', () => {
 });
 
 check('음성: 잠금 불일치(resolver가 본 SHA가 다르면) 보고된다', () => {
-  const mism = checkCoverageAgainstLock(
+  const { mismatches, resolved } = checkCoverageAgainstLock(
     { repos: [{ id: 'x-docs', sha: SHA_A }] },
     { 'x-docs': { state: 'offline', manifest_sha: SHA_B } },
   );
-  assert.equal(mism.length, 1);
-  assert.equal(mism[0].id, 'x-docs');
+  assert.equal(mismatches.length, 1);
+  assert.equal(mismatches[0].id, 'x-docs');
+  assert.equal(resolved['x-docs'], SHA_B);
 });
 
 check('양성: 잠금과 같은 SHA(offline·stale_clone 포함)는 불일치 없음', () => {
-  assert.deepEqual(checkCoverageAgainstLock({ repos: [{ id: 'x-docs', sha: SHA_A }] }, { 'x-docs': { state: 'stale_clone', manifest_sha: SHA_A } }), []);
+  const { mismatches } = checkCoverageAgainstLock({ repos: [{ id: 'x-docs', sha: SHA_A }] }, { 'x-docs': { state: 'stale_clone', manifest_sha: SHA_A } });
+  assert.deepEqual(mismatches, []);
 });
 
-check('음성: coverage에 잠긴 레포가 없으면 불일치로 본다', () => {
-  assert.equal(checkCoverageAgainstLock({ repos: [{ id: 'x-docs', sha: SHA_A }] }, {}).length, 1);
+check('음성: 조회한 레포 중 일부가 unreachable이면 대조 불가로 불일치', () => {
+  const { mismatches } = checkCoverageAgainstLock(
+    { repos: [{ id: 'x-docs', sha: SHA_A }, { id: 'y-docs', sha: SHA_B }] },
+    { 'x-docs': { state: 'offline', manifest_sha: SHA_A }, 'y-docs': { state: 'unreachable', manifest_sha: null } },
+  );
+  assert.equal(mismatches.length, 1);
+  assert.equal(mismatches[0].id, 'y-docs');
+  assert.ok(mismatches[0].reason.includes('대조 불가'));
+});
+
+check('음성: 조회한 레포가 잠금 파일에 없으면 불일치', () => {
+  const { mismatches } = checkCoverageAgainstLock({ repos: [{ id: 'x-docs', sha: SHA_A }] }, { 'z-docs': { state: 'ok', manifest_sha: SHA_A } });
+  assert.equal(mismatches.length, 1);
+});
+
+check('음성: 조회 결과가 비어 있으면(검증된 레포 0개) 불일치로 본다', () => {
+  const { mismatches } = checkCoverageAgainstLock({ repos: [{ id: 'x-docs', sha: SHA_A }] }, {});
+  assert.equal(mismatches.length, 1);
 });
 
 check('SHA 없음 메시지는 레포 id와 SHA, 조치를 담는다', () => {
