@@ -3,7 +3,9 @@
 // 원칙:
 // - 결과는 병합 자격 없는 advisory 다(advisory:true, receipt_recorded:false). 검수 영수증(review-receipt)을 쓰지 않는다.
 // - 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL).
-// - API Key 는 환경 변수 ANTHROPIC_API_KEY 에서만 읽는다. 출력·결과·오류 어디에도 쓰지 않고 오류 원문도 싣지 않는다.
+// - 인증은 Workload Identity Federation(WIF)만 쓴다. GitHub OIDC 요청 토큰 → JWT → Anthropic 단기 access token 교환 → Bearer 로 Messages 호출. 장기 API Key 는 읽지도 쓰지도 않는다.
+// - 토큰 교환은 모든 가드(보호 경로·모델·입력)를 통과한 뒤에만 한다. 교환 재시도 0회, 토큰은 디스크에 쓰지 않는다.
+// - GitHub 요청 토큰, JWT, access token 은 결과·코멘트·stdout 어디에도 싣지 않는다(scrub).
 // - 호출은 1회, 재시도 0회. 추론 강도는 output_config.effort 로 medium 고정 요청하고, 관측 강도는 항상 null(UNKNOWN)이다.
 // - 비용 금액은 계산하지 않는다(가격표 검증 불가). 토큰만 기록한다.
 // 사용: node scripts/auto-review-ci.mjs --repo <owner/repo> --pr <N> --head <40자 SHA> --base <40자 SHA> [--out-json <경로>] [--out-md <경로>]
@@ -15,6 +17,9 @@ import { buildReviewRequest, classifyApiFailure, parseReviewResponse } from "./l
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
+export const OAUTH_URL = "https://api.anthropic.com/v1/oauth/token";
+export const OIDC_AUDIENCE = "https://api.anthropic.com";
+export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 // RPL-541: effort(output_config)는 문서 예제 버전 2026-10-21 에서 확인된 값이다. 이 버전은 temperature/top_p/top_k 를 제거했고 우리는 보내지 않는다.
 export const ANTHROPIC_VERSION = "2026-10-21";
 // 모델: 코드에 고정하지 않는다. 모델 선택은 비공개 정책과 Environment 변수 AI_REVIEW_MODEL 몫이다. 미설정·형식 오류면 호출하지 않는다(NOT_RUN).
@@ -29,6 +34,7 @@ const TIMEOUT_MS = 120000;
 const ADVISORY_HEADLINE = "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님";
 
 function defaultGit(args) {
+  // --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
   return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
@@ -49,22 +55,68 @@ function base(extra) {
     usage: { input_tokens: null, output_tokens: null },
     cost: "UNKNOWN",
     api_calls: 0,
+    exchange_failed: false,
     failure: null,
     ...extra,
   };
 }
 
-// 키 문자열이 결과에 섞였을 때를 대비한 마지막 방어선. 정상 경로에서는 키를 결과에 넣지 않는다.
-function scrub(result, key) {
-  if (typeof key !== "string" || key === "") return result;
-  const text = JSON.stringify(result);
-  return text.includes(key) ? JSON.parse(text.split(key).join("[REDACTED]")) : result;
+// 비밀값이 결과에 섞였을 때를 대비한 마지막 방어선. 정상 경로에서는 비밀값을 결과에 넣지 않는다.
+function scrub(result, secrets) {
+  const list = secrets.filter((s) => typeof s === "string" && s !== "");
+  if (list.length === 0) return result;
+  let text = JSON.stringify(result);
+  for (const s of list) text = text.split(s).join("[REDACTED]");
+  return JSON.parse(text);
 }
 
+// WIF 토큰 교환. 실패 사유에는 응답 본문·토큰을 넣지 않는다. 재시도 0회(호출은 최대 2회: OIDC 요청 1, 교환 1).
+export async function exchangeWifToken({ env, fetchImpl }) {
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  let jwt;
+  try {
+    const u = new URL(requestUrl);
+    u.searchParams.set("audience", OIDC_AUDIENCE);
+    const res = await fetchImpl(u.toString(), { method: "GET", headers: { authorization: `Bearer ${requestToken}` }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (!res.ok) return { ok: false, reason: `GitHub OIDC 토큰 요청 실패(상태 ${res.status})`, secrets: [requestToken] };
+    const body = await res.json();
+    if (!body || typeof body.value !== "string" || body.value === "") return { ok: false, reason: "GitHub OIDC 토큰 응답 형식 오류", secrets: [requestToken] };
+    jwt = body.value;
+  } catch {
+    return { ok: false, reason: "GitHub OIDC 토큰 요청 네트워크 오류", secrets: [requestToken] };
+  }
+  const secrets = [requestToken, jwt];
+  const payload = {
+    grant_type: JWT_BEARER_GRANT,
+    assertion: jwt,
+    federation_rule_id: env.ANTHROPIC_FEDERATION_RULE_ID,
+    organization_id: env.ANTHROPIC_ORGANIZATION_ID,
+  };
+  if (env.ANTHROPIC_SERVICE_ACCOUNT_ID) payload.service_account_id = env.ANTHROPIC_SERVICE_ACCOUNT_ID;
+  if (env.ANTHROPIC_WORKSPACE_ID) payload.workspace_id = env.ANTHROPIC_WORKSPACE_ID;
+  try {
+    const res = await fetchImpl(OAUTH_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": ANTHROPIC_VERSION },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) return { ok: false, reason: `토큰 교환 거절(상태 ${res.status})`, secrets };
+    const body = await res.json();
+    if (!body || typeof body.access_token !== "string" || body.access_token === "") return { ok: false, reason: "토큰 교환 응답 형식 오류", secrets };
+    return { ok: true, token: body.access_token, secrets: [...secrets, body.access_token] };
+  } catch {
+    return { ok: false, reason: "토큰 교환 네트워크 오류", secrets };
+  }
+}
+
+const WIF_VARS = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"];
+
 export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
-  const key = typeof env.ANTHROPIC_API_KEY === "string" ? env.ANTHROPIC_API_KEY : "";
+  let secrets = [];
   const ctx = { repo: isValidRepo(repo) ? repo : null, pr: Number.isInteger(pr) && pr > 0 ? pr : null, head_sha: FULL_SHA.test(headSha ?? "") ? headSha : null };
-  const out = (extra) => scrub(base({ ...ctx, ...extra }), key);
+  const out = (extra) => scrub(base({ ...ctx, ...extra }), secrets);
 
   if (!ctx.repo || !ctx.pr || !ctx.head_sha || !FULL_SHA.test(baseSha ?? "")) {
     return out({ status: "BLOCKED", reason: "입력 확인 불가(저장소·PR 번호·고정 HEAD·base SHA 형식 오류)" });
@@ -72,8 +124,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
 
   let files;
   try {
-    const names = git(["diff", "--name-only", "--no-renames", "-z", `${baseSha}...${headSha}`]).split("\0").filter((s) => s !== "");
-    files = names.map((path) => ({ path, patch: git(["diff", "--no-renames", `${baseSha}...${headSha}`, "--", path]) }));
+    const names = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", `${baseSha}...${headSha}`]).split("\0").filter((s) => s !== "");
+    files = names.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", `${baseSha}...${headSha}`, "--", path]) }));
   } catch {
     return out({ status: "BLOCKED", reason: "git 으로 변경 파일·patch 를 얻지 못함(판정 불가)" });
   }
@@ -92,13 +144,20 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort: EFFORT_REQUESTED, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
-  if (key === "") return out({ status: "NOT_RUN", reason: "키 없음(ANTHROPIC_API_KEY 미설정)" });
+  const missing = WIF_VARS.filter((k) => typeof env[k] !== "string" || env[k].trim() === "");
+  if (missing.length > 0) return out({ status: "NOT_RUN", reason: `WIF 설정 없음(${missing.join(", ")})` });
+  secrets = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+
+  // 토큰 교환은 가드를 모두 통과한 뒤에만 한다. 실패하면 Messages 호출 0회, NOT_RUN, 프로세스는 실패 종료.
+  const ex = await exchangeWifToken({ env, fetchImpl });
+  secrets = ex.secrets;
+  if (!ex.ok) return out({ status: "NOT_RUN", reason: `WIF 인증 실패: ${ex.reason}`, exchange_failed: true });
 
   let res;
   try {
     res = await fetchImpl(API_URL, {
       method: "POST",
-      headers: { "x-api-key": key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${ex.token}`, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json" },
       body: JSON.stringify(built.request),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -139,8 +198,9 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   });
 }
 
-// ERROR 만 종료 코드 1(코멘트 step 은 if: always() 라 그래도 실행된다). NOT_RUN·BLOCKED 는 정상 종료다.
-export const exitCodeFor = (result) => (result?.status === "ERROR" ? 1 : 0);
+// ERROR 와 WIF 교환 실패만 종료 코드 1(코멘트 step 은 if: always() 라 그래도 실행된다). 교환 실패는 NOT_RUN 이어도 초록으로 숨기지 않는다.
+// 설정 없음·모델 미설정·가드 차단은 정상 종료다.
+export const exitCodeFor = (result) => (result?.status === "ERROR" || result?.exchange_failed === true ? 1 : 0);
 
 const show = (v) => (v === null || v === undefined ? "UNKNOWN" : String(v));
 
