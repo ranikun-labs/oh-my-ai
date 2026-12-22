@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "name": "knowledge-resolve-supplement-v1",
+  "created_at": "2026-12-22",
+  "purpose": "기존 23문항(eval-set.json)이 거의 다루지 않는 두 유형을 따로 잰다: (a) 본문·머리말 제약에만 답이 있는 질문, (b) 결정 근거·발효 시점을 찾는 질문. 음성 문항은 관련 없는 문서가 섞이는지 본다. 기존 23문항 점수와 합치지 않는다.",
+  "scoring_rule_ref": "evals/knowledge-resolve/eval-supplement-lib.mjs (PASS/PARTIAL/FAIL/NOT_RUN 규칙, README.md와 같은 내용)",
+  "expectation_rules": {
+    "when_written": "기대값은 실행 전에 docs 레포 파일(머리말·본문)을 읽어 정했다. resolver 출력을 보고 맞추지 않았다.",
+    "source_snapshot": "docs-lock.json의 SHA (harness-foundation-docs 5d5b351, shared-ai-architecture 2b4a38c, carelog-architecture 787da9e, finance-harness-architecture a0b1d4a)",
+    "status_rules": "effective·partial·draft_hidden 판정은 ADR-0009 §3.4 규칙(README 참고)을 따른다. 기대 eligibility는 결과 객체의 eligibility 필드와 대조한다.",
+    "public_repo_guard": "문항 설명에는 문서 id·기술 주제만 쓴다. 비공개 docs 본문은 인용하지 않는다."
+  },
+  "questions": [
+    {
+      "id": "S01",
+      "type": "body_only",
+      "question": "로컬 기본 실행에서 내부 Job을 메시지 브로커 없이 돌리는가?",
+      "topic": "JPA 워커 로컬 기본값 브로커",
+      "args": ["--repos", "harness-foundation-docs"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/ADR-0023-sqs-messaging-and-environment-isolation.md", "section": "머리말 constraints 항목 'Local 기본값은 Broker 없음; 내부 Job은 Spring Boot Application Worker + JPA' (검색 필드 id·경로·제목·범위·헤딩 밖)"}],
+      "expect": {"include": [{"repo": "harness-foundation-docs", "id": "ADR-0023", "eligibility": "effective"}], "exclude": []}
+    },
+    {
+      "id": "S02",
+      "type": "body_only",
+      "question": "물리 PostgreSQL을 공유하면 데이터 소유권도 공유되는가?",
+      "topic": "물리 공유 데이터 소유권 분리",
+      "args": ["--repos", "harness-foundation-docs"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/ADR-0020-shared-platform-postgresql-schema-ownership.md", "section": "머리말 constraints 'Physical PostgreSQL 공유는 Data Ownership 공유를 의미하지 않는다' (검색 필드 밖)"}],
+      "expect": {"include": [{"repo": "harness-foundation-docs", "id": "ADR-0020", "eligibility": "effective"}], "exclude": []}
+    },
+    {
+      "id": "S03",
+      "type": "rationale",
+      "question": "ADR-0023의 SQS 목표 승인은 언제부터 효력이 생기는가?",
+      "topic": "승인 발효 병합 시점",
+      "args": ["--repos", "harness-foundation-docs"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/ADR-0023-sqs-messaging-and-environment-isolation.md", "section": "머리말 approved_at·effective_from 및 본문 상단 '관측된 공식 발효' 문단(main 병합 시점 기록)"}],
+      "expect": {"include": [{"repo": "harness-foundation-docs", "id": "ADR-0023", "eligibility": "effective"}], "exclude": []}
+    },
+    {
+      "id": "S04",
+      "type": "rationale",
+      "question": "내부 서비스 호출을 외부 Gateway 경유로 할 수 있는가?",
+      "topic": "내부 호출 게이트웨이 경유",
+      "args": ["--repos", "harness-foundation-docs"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/ADR-0015-platform-communication-messaging-scaling.md", "section": "머리말 constraints '내부 서비스 호출은 외부 Gateway를 경유하지 않는다'; superseded_by ADR-0017·ADR-0023 + remaining_valid_scope 있음 → partial(ADR-0009 §3.4 규칙 14)"}],
+      "expect": {"include": [{"repo": "harness-foundation-docs", "id": "ADR-0015", "eligibility": "partial"}], "exclude": []}
+    },
+    {
+      "id": "S05",
+      "type": "body_only",
+      "question": "의사결정 로그 기록은 기존 항목을 고치지 않고 추가만 하는가?",
+      "topic": "의사결정 로그 추가만 기록 규칙",
+      "args": ["--repos", "shared-ai-architecture"],
+      "evidence": [{"repo": "shared-ai-architecture", "path": "docs/adr/ADR-0008-docs-repo-orchestration.md", "section": "본문 구조 표의 decisions/ 행 '… 추가만' (표 본문, 검색 필드 밖)"}],
+      "expect": {"include": [{"repo": "shared-ai-architecture", "id": "ADR-0008", "eligibility": "effective"}], "exclude": []}
+    },
+    {
+      "id": "S06",
+      "type": "negative_noise",
+      "question": "GraphQL 페이지네이션 스키마 설계 기준이 있는가? (문서 없음이 정답)",
+      "topic": "schema pagination graphql",
+      "args": ["--repos", "harness-foundation-docs,shared-ai-architecture"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/ADR-0020-shared-platform-postgresql-schema-ownership.md", "section": "제목에 'Schema'가 있어 키워드만 맞는 관련 없는 문서. GraphQL·페이지네이션 내용은 어느 레포에도 없다"}],
+      "expect": {"include": [], "exclude": [{"repo": "harness-foundation-docs", "id": "ADR-0020"}], "expect_empty": true}
+    },
+    {
+      "id": "S07",
+      "type": "negative_absent",
+      "question": "모바일 푸시 알림 발송 큐 정책 문서가 있는가? (문서 없음이 정답)",
+      "topic": "모바일 푸시 알림 발송 큐",
+      "args": ["--repos", "harness-foundation-docs,shared-ai-architecture"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/adr/", "section": "푸시 알림 발송 정책 문서는 없다. ADR-0023(큐 제품 선택)과 ADR-0015(메시징 기준)는 주제가 다르다"}],
+      "expect": {"include": [], "exclude": [{"repo": "harness-foundation-docs", "id": "ADR-0023"}, {"repo": "harness-foundation-docs", "id": "ADR-0015"}, {"repo": "shared-ai-architecture", "id": "ADR-0008"}], "expect_empty": true}
+    },
+    {
+      "id": "S08",
+      "type": "negative_draft",
+      "question": "decision-log(draft)가 기본 조회 결과에 섞이는가?",
+      "topic": "decision-log",
+      "args": ["--repos", "harness-foundation-docs"],
+      "evidence": [{"repo": "harness-foundation-docs", "path": "docs/decisions/decision-log.md", "section": "머리말 status: draft. 규칙 6에 따라 기본 조회에서 결과가 아니라 제외 목록(draft_hidden)에 있어야 한다"}],
+      "expect": {"include": [{"repo": "harness-foundation-docs", "id": "decision-log", "where": "excluded", "reason": "draft_hidden"}], "exclude": [{"repo": "harness-foundation-docs", "id": "decision-log"}]}
+    }
+  ]
+}
