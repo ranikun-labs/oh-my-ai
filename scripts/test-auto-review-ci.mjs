@@ -214,22 +214,80 @@ await t("교환 네트워크 오류면 Messages 0회, NOT_RUN, 실패 종료, �
   assert.ok(!JSON.stringify(r).includes(JWT));
 });
 
-await t("교환 응답 형식 오류(access_token 없음)면 Messages 0회, 실패 종료", async () => {
-  const h = harness(okResponse(["src/foo.mjs"]));
-  const orig = h.run;
-  // access_token 이 없는 응답을 흉내 낸다.
-  const calls = [];
-  const fetchImpl = async (url, init) => {
-    calls.push(String(url));
-    if (String(url).startsWith(TOKEN_REQ_URL)) return jsonOk({ value: JWT });
-    if (String(url) === OAUTH_URL) return jsonOk({ token_type: "bearer" });
-    return okResponse(["src/foo.mjs"]);
+// 응답 세 경로(OIDC·교환·Messages)를 각각 지정하는 가짜 fetch. 호출 URL 목록을 기록한다.
+function customFetch({ oidc, oauth, messages = okResponse(["src/foo.mjs"]) }) {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    if (String(url).startsWith(TOKEN_REQ_URL)) {
+      if (oidc instanceof Error) throw oidc;
+      return oidc;
+    }
+    if (String(url) === OAUTH_URL) {
+      if (oauth instanceof Error) throw oauth;
+      return oauth;
+    }
+    return messages;
   };
-  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl, git: fakeGit(["src/foo.mjs"]) });
-  assert.equal(calls.filter((u) => u === API_URL).length, 0);
+  return { urls, fetchImpl, messagesCalls: () => urls.filter((u) => u === API_URL).length };
+}
+const runWith = (fetchImpl, paths = ["src/foo.mjs"]) =>
+  runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl, git: fakeGit(paths) });
+
+await t("교환 응답에 access_token 이 없으면 Messages 0회, 실패 종료", async () => {
+  const f = customFetch({ oidc: jsonOk({ value: JWT }), oauth: jsonOk({ token_type: "bearer" }) });
+  const r = await runWith(f.fetchImpl);
+  assert.equal(f.messagesCalls(), 0);
+  assert.equal(f.urls.filter((u) => u === OAUTH_URL).length, 1);
+  assert.equal(r.status, "NOT_RUN");
   assert.equal(r.exchange_failed, true);
   assert.equal(exitCodeFor(r), 1);
-  assert.ok(orig);
+});
+
+await t("입력 상한 초과면 OIDC·교환·Messages 모두 0회, 기존 계약대로 BLOCKED 정상 종료", async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    return okResponse(["src/foo.mjs"]);
+  };
+  const huge = "+" + "x".repeat(250000);
+  const git = (args) => (args.includes("--name-only") ? "src/foo.mjs\0" : huge);
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl, git });
+  assert.equal(urls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /입력 바이트 상한 초과/);
+  assert.equal(exitCodeFor(r), 0);
+});
+
+await t("OIDC 요청 네트워크 예외면 교환·Messages 0회, NOT_RUN, 실패 종료", async () => {
+  const f = customFetch({ oidc: new Error(`boom ${REQ_TOKEN}`), oauth: jsonOk({ access_token: ACCESS }) });
+  const r = await runWith(f.fetchImpl);
+  assert.equal(f.urls.filter((u) => u === OAUTH_URL).length, 0);
+  assert.equal(f.messagesCalls(), 0);
+  assert.equal(r.status, "NOT_RUN");
+  assert.equal(r.exchange_failed, true);
+  assert.equal(exitCodeFor(r), 1);
+  assert.ok(!JSON.stringify(r).includes(REQ_TOKEN));
+});
+
+await t("OIDC 응답에 value 가 없으면 교환·Messages 0회, NOT_RUN, 실패 종료", async () => {
+  const f = customFetch({ oidc: jsonOk({ count: 1 }), oauth: jsonOk({ access_token: ACCESS }) });
+  const r = await runWith(f.fetchImpl);
+  assert.equal(f.urls.filter((u) => u === OAUTH_URL).length, 0);
+  assert.equal(f.messagesCalls(), 0);
+  assert.equal(r.status, "NOT_RUN");
+  assert.equal(r.exchange_failed, true);
+  assert.equal(exitCodeFor(r), 1);
+});
+
+await t("교환 응답이 JSON 이 아니면 Messages 0회, NOT_RUN, 실패 종료", async () => {
+  const notJson = { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } };
+  const f = customFetch({ oidc: jsonOk({ value: JWT }), oauth: notJson });
+  const r = await runWith(f.fetchImpl);
+  assert.equal(f.messagesCalls(), 0);
+  assert.equal(r.status, "NOT_RUN");
+  assert.equal(r.exchange_failed, true);
+  assert.equal(exitCodeFor(r), 1);
 });
 
 await t("OIDC 토큰 요청 실패면 교환·Messages 0회, 실패 종료, 재시도 0회", async () => {
@@ -388,6 +446,10 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.ok(!/claude-[a-z0-9]+-[0-9]/.test(yml), "워크플로에 구체 모델 ID 금지");
   assert.match(code, /cancel-in-progress: false/);
   assert.match(code, /node-version: 22/);
+  // 외부 action 은 커밋 SHA(40자)로 고정하고 뒤에 버전 주석을 단다. 태그(@v4)·짧은 SHA 는 금지.
+  const uses = code.split("\n").filter((l) => /^\s*-?\s*uses:/.test(l));
+  assert.ok(uses.length >= 2, "uses 줄 확인 불가");
+  for (const l of uses) assert.match(l, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, l);
   // 장기 API Key 는 워크플로 어디에도 없다. secret 참조는 0회다.
   assert.equal((code.match(/secrets\./g) ?? []).length, 0);
   assert.ok(!code.includes("ANTHROPIC_API_KEY"));
