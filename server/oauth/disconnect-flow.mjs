@@ -12,7 +12,7 @@
 //   - accountId·clientId·disconnectKey는 consume 응답(ALL_NEW)에서만 가져온다. 요청 본문의 값은 쓰지 않는다.
 //   - 그 accountId가 허용 목록에 없으면 해제 서비스를 부르지 않고 503이다(RPL-447). 해제 기록·동의 마커·Grant는 바뀌지 않는다.
 //   - 응답은 {status, disconnectId}만 낸다.
-import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import {
   BIND_COOKIE_NAME, bindCookieHeader, bindingHash, clearBindCookieHeader, isWellFormedBindCookie,
   matchesStoredBindSecret, newBindSecret, storedBindSecretHash,
@@ -72,6 +72,8 @@ export function createDisconnectStart({ clientId, clientIds, client, commands, t
           bindSecretHash: storedBindSecretHash(secret),
           createdAt: at,
           expiresAt: at + DISCONNECT_INTERACTION_TTL_SECONDS,
+          // 물리 삭제용이다. 만료 판정은 expiresAt만 쓴다(RPL-619: ttl이 없어 끝난 시작 기록이 계속 쌓였다).
+          ttl: at + DISCONNECT_INTERACTION_TTL_SECONDS + DEFAULT_CLOCK_SKEW_SECONDS,
         },
         ConditionExpression: "attribute_not_exists(#pk)",
         ExpressionAttributeNames: { "#pk": "pk" },

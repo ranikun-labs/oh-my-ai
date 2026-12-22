@@ -21,7 +21,7 @@ import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
-import { createBacklinkEnumerator } from "./backlink-proof.mjs";
+import { createBacklinkEnumerator, createLostConsentGrantLister } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
@@ -225,7 +225,7 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete });
+    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete, grantTable: cfg.tokenTable });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     // R9-M02: 같은 시계 판독기를 쓴다. 판독이 synced가 아니면 백링크·Grant 쓰기를 하지 않는다.
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
@@ -301,6 +301,7 @@ export async function assembleOAuthLambda(env, deps) {
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
       enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
+      listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
       revokeGrant: (grantId, scope) => adapterFor("Grant").revokeGrantRecord(grantId, scope),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.

@@ -105,6 +105,94 @@ export function pkFor(model, id) {
   return HASHED_MODELS.has(model) ? `${model}#${sha256Hex(id)}` : `${model}#${id}`;
 }
 
+/**
+ * 발급 이력 키(RPL-619). Grant와 같은 테이블에 (계정, 클라이언트)마다 하나를 둔다.
+ * 동의 기록이 사라져도 "Grant를 발급한 적이 있다"는 사실이 남는다. 해제는 이 항목이 없을 때만 연결 이력이 없다고 본다.
+ */
+export function grantHistoryKey(accountId, clientId) {
+  for (const v of [accountId, clientId]) {
+    if (typeof v !== "string" || v === "" || v.includes("#")) throw new Error("발급 이력 키에는 '#'이 없는 accountId와 clientId가 필요하다");
+  }
+  return `GrantHistory#${accountId}#${clientId}`;
+}
+
+const isPlainMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Set) && !(v instanceof Map);
+
+/**
+ * 발급 이력의 형식을 확인한다(계약 §10.2.a, DEC-183). grants는 grantId → 그 Grant의 ttl, version은 쓸 때마다 바뀌는 무작위 값이다.
+ * 어긋나거나 목록이 비었으면 null이다. 호출자는 "권한 없음"으로 읽지 않고 쓰기를 멈춘다(fail-closed).
+ */
+export function parseGrantHistory(item) {
+  if (!isPlainMap(item) || !Number.isFinite(item.ttl) || typeof item.version !== "string" || item.version === "" || !isPlainMap(item.grants)) return null;
+  const entries = Object.entries(item.grants);
+  if (entries.length === 0 || !entries.every(([id, ttl]) => id !== "" && Number.isFinite(ttl))) return null;
+  return { grants: new Map(entries), version: item.version, ttl: item.ttl };
+}
+
+// 운영자가 원인을 구분하게 고정 코드만 남긴다. 식별자·목록·오류 원문은 넣지 않는다.
+export function logGrantHistory(event) {
+  try { console.log(JSON.stringify({ level: "error", event })); } catch { /* 기록 실패가 응답을 바꾸지 않는다 */ }
+}
+
+/** 취소된 트랜잭션의 분류. 어느 경우든 아무것도 쓰이지 않았다. */
+export function cancellationOf(err) {
+  const codes = err?.name === "TransactionCanceledException" ? (err.CancellationReasons ?? []).map((r) => r?.Code) : [];
+  return {
+    conditionFailedAt: codes.flatMap((c, i) => (c === "ConditionalCheckFailed" ? [i] : [])),
+    // 다른 트랜잭션과 겹치기만 했다. 다시 읽어 다시 보낼 수 있다.
+    onlyConflict: codes.includes("TransactionConflict") && codes.every((c) => c === undefined || c === "None" || c === "TransactionConflict"),
+    // 항목 크기 한도(400KB) 초과. 다시 보내도 풀리지 않는다.
+    tooLarge: codes.includes("ItemSizeLimitExceeded")
+      || (codes.includes("ValidationError") && (err.CancellationReasons ?? []).some((r) => /item size/i.test(r?.Message ?? "")))
+      || (err?.name === "ValidationException" && /item size/i.test(err?.message ?? "")),
+  };
+}
+
+/** 짧은 무작위 대기(ms). 겹친 요청이 같은 시점에 다시 부딪히지 않게 한다. */
+export const conflictDelay = (attempt, random = Math.random) => Math.floor(random() * Math.min(GRANT_ISSUE_CAP_MS, GRANT_ISSUE_BASE_MS * 2 ** attempt));
+
+/**
+ * 발급 이력을 읽는다(ConsistentRead). history는 이력이 없으면 undefined다.
+ * condition은 "읽은 상태가 쓰는 순간에도 같다"는 조건이다. 같은 초의 발급은 ttl이 같을 수 있으므로 version만 비교한다.
+ * 읽지 못하거나 형식이 틀리면 StorageUnavailableError를 던진다.
+ */
+export async function readGrantHistory({ client, commands, tableName, accountId, clientId }) {
+  const Key = { pk: grantHistoryKey(accountId, clientId) };
+  let item;
+  try {
+    item = (await client.send(new commands.GetCommand({ TableName: tableName, Key, ConsistentRead: true })))?.Item;
+  } catch (err) {
+    throw new StorageUnavailableError(err);
+  }
+  if (item === undefined) {
+    return { history: undefined, condition: { TableName: tableName, Key, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } };
+  }
+  const history = parseGrantHistory(item);
+  if (history === null) {
+    logGrantHistory("oauth_grant_history_invalid");
+    throw new StorageUnavailableError(new Error("발급 이력을 읽을 수 없다"));
+  }
+  return { history, condition: { TableName: tableName, Key, ConditionExpression: "#ver = :ver", ExpressionAttributeNames: { "#ver": "version" }, ExpressionAttributeValues: { ":ver": history.version } } };
+}
+
+/** 새 Grant를 더한 이력 쓰기. 만료가 확실히 지난 항목(now > 값 + O-2)만 뺀다. 개수·크기·폐기 여부로는 빼지 않는다. ttl은 줄지 않는다. */
+function grantHistoryUpdate({ history, condition }, { accountId, clientId, grantId, ttl, now }) {
+  const grants = new Map([...(history?.grants ?? [])].filter(([, until]) => !(now > until + DEFAULT_CLOCK_SKEW_SECONDS)));
+  grants.set(grantId, Math.max(ttl, history?.grants.get(grantId) ?? ttl));
+  return { Update: {
+    ...condition,
+    UpdateExpression: "SET #m = :m, #acc = :acc, #cli = :cli, #gr = :gr, #ver = :nv, #ttl = :ttl",
+    ExpressionAttributeNames: { ...condition.ExpressionAttributeNames, "#m": "model", "#acc": "accountId", "#cli": "clientId", "#gr": "grants", "#ver": "version", "#ttl": "ttl" },
+    ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ":m": "GrantHistory", ":acc": accountId, ":cli": clientId,
+      ":gr": Object.fromEntries(grants), ":nv": crypto.randomBytes(16).toString("base64url"), ":ttl": Math.max(ttl, history?.ttl ?? ttl) },
+  } };
+}
+
+// 같은 계정·클라이언트의 동시 발급은 같은 이력 항목에서 만난다. 조건 실패·충돌로 취소된 쓰기는 아무것도 남기지 않으므로 다시 읽어 다시 보낸다.
+const GRANT_ISSUE_ATTEMPTS = 10;
+const GRANT_ISSUE_BASE_MS = 20;
+const GRANT_ISSUE_CAP_MS = 320;
+
 // oidc-provider의 InvalidGrant를 상속한다. 던지면 HTTP 400 invalid_grant로 응답한다.
 export class ConsumeConflictError extends errors.InvalidGrant {
   constructor() {
@@ -150,6 +238,8 @@ export function revokeScopeOf(scope) {
   const out = { accountId: scope.accountId, clientId: scope.clientId, disconnectedAt: scope.disconnectedAt };
   if (scope.disconnectId !== undefined) out.disconnectId = scope.disconnectId;
   if (scope.disconnectKey !== undefined) out.disconnectKey = scope.disconnectKey;
+  // 동의 시각이 없는 옛 Grant를 폐기할 때만 켠다(RPL-619, 계약 §17.2.c). 재시도 표식에도 남아 예약 재시도가 같은 조건으로 폐기한다. 없으면 기존 조건 그대로다.
+  if (scope.includeUndated === true) out.includeUndated = true;
   return out;
 }
 
@@ -207,7 +297,8 @@ export function revokeUpdateInput(tableName, grantId, scope) {
   if (scope) {
     names["#aid"] = "accountId"; names["#cid"] = "clientId"; names["#ca"] = "consentedAt";
     values[":acc"] = scope.accountId; values[":cli"] = scope.clientId; values[":d"] = scope.disconnectedAt;
-    condition += " AND #aid = :acc AND #cid = :cli AND #ca <= :d";
+    // includeUndated: 동의 시각이 없는 옛 Grant도 해제 대상으로 본다(계약 §17.2.c).
+    condition += ` AND #aid = :acc AND #cid = :cli AND ${scope.includeUndated === true ? "(attribute_not_exists(#ca) OR #ca <= :d)" : "#ca <= :d"}`;
   }
   return { TableName: tableName, Key: { pk: grantPk(grantId) }, UpdateExpression: "SET #rv = :t", ConditionExpression: condition, ExpressionAttributeNames: names, ExpressionAttributeValues: values };
 }
@@ -424,11 +515,20 @@ class DynamoAdapter {
       if (this.grantBacklink) {
         // 백링크(AuthTx 예약·동의 버전 확인)와 Grant 쓰기를 한 트랜잭션으로 묶는다(R8 MAJOR).
         // 쓰기 직전에 예약이 만료되거나 해제되면 백링크와 Grant 쓰기가 함께 취소된다. Grant만 남는 중간 상태가 없다.
-        try {
-          await this.grantBacklink({ accountId: payload?.accountId, clientId: payload?.clientId, grantId: id, expected: grantConsentScope.getStore(), extraItems: [{ Put: putSpec }] });
-        } catch (err) {
-          if (err?.code === "GRANT_PUT_REJECTED") throw rejected();
-          throw err;
+        // 발급 이력도 같은 트랜잭션에 넣는다(RPL-619). 이력을 읽지 못하거나 Grant의 ttl을 정할 수 없으면 Grant도 쓰지 않는다.
+        if (!Number.isFinite(item.ttl)) throw new errors.InvalidGrant({ detail: "만료를 정할 수 없는 grant는 발급하지 않는다" });
+        const { accountId, clientId } = payload;
+        for (let attempt = 1; ; attempt += 1) {
+          const seen = await readGrantHistory({ client: this.client, commands: this.c, tableName: this.tableName, accountId, clientId });
+          try {
+            await this.grantBacklink({ accountId, clientId, grantId: id, expected: grantConsentScope.getStore(),
+              extraItems: [{ Put: putSpec }], historyItem: grantHistoryUpdate(seen, { accountId, clientId, grantId: id, ttl: item.ttl, now: this.now() }) });
+            break;
+          } catch (err) {
+            if (err?.code === "GRANT_PUT_REJECTED") throw rejected();
+            if (err?.retryGrantWrite !== true || attempt >= GRANT_ISSUE_ATTEMPTS) throw err;
+            await this.retry.sleep(conflictDelay(attempt, this.retry.random));
+          }
         }
       } else {
         try {
@@ -830,30 +930,37 @@ class DynamoAdapter {
       // 다른 요청이면 덮지 않는다. 범위를 넓히거나 기존 요청을 지우면 안 된다. 새 요청을 잃지 않도록 실패로 던진다(O472-02 (c)).
       const existing = (await this.send(new this.c.GetCommand({ TableName: this.tableName, Key: { pk: item.pk }, ConsistentRead: true })))?.Item;
       if (!sameRetryRequest(existing, item)) throw new RevokeRetryConflictError();
-      await this.setMarkerTtl(grantId, revoked);
+      // 같은 요청이라도 includeUndated가 새로 필요하면 표식에 더한다. 빠지면 예약 재시도가 시각 없는 Grant를 범위 밖으로 보고 표식을 지운다(RPL-619).
+      // 이미 켜진 표식은 끄지 않는다.
+      const addUndated = item.scope?.includeUndated === true && existing.scope.includeUndated !== true;
+      await this.setMarkerTtl(grantId, revoked, addUndated ? item.scope : null);
     }
   }
 
   // 이미 있는 표식의 TTL을 확정 상태에 맞춘다. 확정이면 7일 갱신, 아니면 제거한다. 표식은 발견 상태(retryPending)를 유지한다.
   // 표식이 그 사이 사라졌다면 무시한다.
-  async setMarkerTtl(grantId, confirmed) {
+  // scope를 주면 같은 해제 요청의 표식일 때만 범위를 함께 바꾼다. 그 사이 사라졌거나 다른 요청의 표식이면 충돌로 던진다(재시도를 잃지 않는다).
+  async setMarkerTtl(grantId, confirmed, scope = null) {
     const pk = revokeRetryPk(grantId);
     // 모든 표식 쓰기는 버전(ver)을 올린다. 예약 실행은 삭제 직전에 버전이 그대로인지 확인한다(M20-5).
     const bump = "#ver = if_not_exists(#ver, :z) + :one";
-    const expr = confirmed ? `SET #ttl = :ttl, #rp = :p, ${bump}` : `SET #rp = :p, ${bump} REMOVE #ttl`;
+    const sc = scope ? "#sc = :sc, " : "";
+    const expr = confirmed ? `SET ${sc}#ttl = :ttl, #rp = :p, ${bump}` : `SET ${sc}#rp = :p, ${bump} REMOVE #ttl`;
     const values = { ":p": REVOKE_RETRY_PENDING, ":z": 0, ":one": 1 };
     if (confirmed) values[":ttl"] = this.now() + REVOKE_RETRY_TTL_SECONDS;
+    if (scope) Object.assign(values, { ":sc": scope, ":di": scope.disconnectId, ":dk": scope.disconnectKey });
     try {
       await this.send(new this.c.UpdateCommand({
         TableName: this.tableName,
         Key: { pk },
         UpdateExpression: expr,
-        ConditionExpression: "attribute_exists(#pk)",
-        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver" },
+        ConditionExpression: scope ? "attribute_exists(#pk) AND #di = :di AND #dk = :dk" : "attribute_exists(#pk)",
+        ExpressionAttributeNames: { "#pk": "pk", "#ttl": "ttl", "#rp": "retryPending", "#ver": "ver", ...(scope ? { "#sc": "scope", "#di": "disconnectId", "#dk": "disconnectKey" } : {}) },
         ExpressionAttributeValues: values,
       }));
     } catch (err) {
       if (err?.name !== "ConditionalCheckFailedException") throw err;
+      if (scope) throw new RevokeRetryConflictError();
     }
   }
 

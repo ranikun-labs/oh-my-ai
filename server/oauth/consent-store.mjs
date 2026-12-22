@@ -25,7 +25,7 @@
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
 import { createHash, randomBytes } from "node:crypto";
-import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError, cancellationOf, conflictDelay, grantHistoryKey, logGrantHistory, readGrantHistory } from "./dynamo-adapter.mjs";
 
 // R6: 클라이언트 에폭. 그 클라이언트의 동의 기록·해제가 바뀔 때마다 1씩 늘린다. 키는 클라이언트 단위다(계정 식별자를 넣지 않는다).
 export const CLIENT_EPOCH_PREFIX = "ClientEpoch#";
@@ -81,7 +81,7 @@ export function withChangedAt(update, atMs, transactionId) {
 // 에폭만 오르고 Consent#가 옛 값인 중간 상태는 어떤 쓰기에도 남지 않는다. 고정·예약·발급은 같은 세대 안에서만 읽힌다.
 // 반환: {written:true} | {conflict:"epoch"|"consent"|"contention"}. 조건 실패 사유를 항목 순서(0=에폭, 1=동의)로 구분한다.
 // 그 밖의 실패(타임아웃 포함)는 StorageUnavailableError로 던진다. 호출자가 재조회로 적용 여부를 구분한다.
-async function writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend) {
+async function writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend, extraChecks = []) {
   const cur = await readClientEpochAt(client, commands, tableName, clientId);
   // R8 MINOR: 신선도는 에폭 조회 뒤, 쓰기 직전에 다시 본다(조회 도중 창을 넘긴 경우를 잡는다). 거부 사유를 돌려주면 쓰지 않는다.
   if (beforeSend) {
@@ -100,6 +100,7 @@ async function writeConsentGeneration(client, commands, tableName, clientId, con
         } },
         // 변경 표식의 시각은 보내기 직전에 읽는다(쓰기 시점이 기준이다. 만든 시점이 아니다). 함수로 넘긴 값만 여기서 푼다.
         { Update: { TableName: tableName, ...consentUpdate, ExpressionAttributeValues: resolveChangeStamp(consentUpdate.ExpressionAttributeValues) } },
+        ...extraChecks,
       ],
     }));
     return { written: true };
@@ -108,18 +109,20 @@ async function writeConsentGeneration(client, commands, tableName, clientId, con
     const codes = (err.CancellationReasons ?? []).map((r) => r?.Code);
     if (codes[0] === "ConditionalCheckFailed") return { conflict: "epoch" };
     if (codes[1] === "ConditionalCheckFailed") return { conflict: "consent" };
+    if (codes.slice(2).includes("ConditionalCheckFailed")) return { conflict: "extra" };
     if (codes.includes("TransactionConflict")) return { conflict: "contention" };
     throw new StorageUnavailableError(err);
   }
 }
 // 세대 전환을 최대 3회 시도한다. 에폭 경합·충돌은 다시 읽어 재시도하고, 동의 조건 실패는 호출자가 해석하도록 바로 돌려준다.
 // 재시도할 때마다(첫 시도 포함) ClientEpoch 읽기 뒤, TransactWrite 직전에 beforeSend()로 판정을 다시 한다(R8 MINOR, 계약 §10.2(f): 재시도는 새 판정 시각으로 한다). 거부 사유를 주면 쓰지 않고 멈춘다.
-async function writeConsentGenerationRetrying(client, commands, tableName, clientId, consentUpdate, beforeSend) {
+async function writeConsentGenerationRetrying(client, commands, tableName, clientId, consentUpdate, beforeSend, extraChecks = []) {
   let outcome;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     // 모든 시도(첫 시도 포함)가 쓰기 직전에 신선도를 다시 본다(R8 MINOR).
-    outcome = await writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend);
-    if (outcome.abort || outcome.written || outcome.conflict === "consent") return outcome;
+    outcome = await writeConsentGeneration(client, commands, tableName, clientId, consentUpdate, beforeSend, extraChecks);
+    // 추가 조건(발급 이력)의 실패는 같은 조건으로 다시 보내도 풀리지 않는다. 호출자가 다시 읽는다.
+    if (outcome.abort || outcome.written || outcome.conflict === "consent" || outcome.conflict === "extra") return outcome;
   }
   return outcome;
 }
@@ -156,7 +159,7 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
   // R9-M02: 실제 Grant 쓰기도 시계 판독을 거친다. 판독기가 없으면 만들지 않는다(fail-closed, 쓰기 경로를 조용히 열지 않는다).
   if (typeof syncState !== "function") throw new Error("백링크에는 시계 판독기(syncState)가 필요하다");
-  return async function grantBacklink({ accountId, clientId, grantId, expected, extraItems = [] }) {
+  return async function grantBacklink({ accountId, clientId, grantId, expected, extraItems = [], historyItem }) {
     if (typeof grantId !== "string" || grantId === "") throw new Error("grantId가 없다");
     const pk = consentKey(accountId, clientId); // 값이 없으면 던진다
     // 검증한 동의의 결합값(consentRef·consentedAt)이 없으면 쓰지 않는다(fail-closed). 이전 요청이 옛 동의로 Grant를 만드는 경쟁을 막는다.
@@ -193,6 +196,7 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
             ExpressionAttributeValues: { ":g": new Set([grantId]), ":lower": at - CONSENT_REUSE_WINDOW_SECONDS, ":boundRef": expected.consentRef, ":boundAt": expected.consentedAt, ":boundVersion": expected.version },
           } },
           ...extraItems,
+          ...(historyItem === undefined ? [] : [historyItem]),
         ],
       }));
       // 이 grant가 근거로 삼은 동의 시각. 조건으로 고정값과 같음을 확인했으므로 그 값을 그대로 돌려준다.
@@ -206,6 +210,13 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
         const grantErr = new Error("grant 쓰기 조건이 맞지 않아 발급을 막는다");
         grantErr.code = "GRANT_PUT_REJECTED";
         throw grantErr;
+      }
+      // 발급 이력(마지막 항목)의 조건만 실패했거나 다른 트랜잭션과 겹치기만 했으면 표시를 단다(RPL-619).
+      // 취소된 트랜잭션은 아무것도 쓰지 않았으므로, 호출자가 이력을 다시 읽어 제한된 횟수만 다시 보낸다.
+      if (historyItem !== undefined) {
+        const { conditionFailedAt, onlyConflict, tooLarge } = cancellationOf(err);
+        if (tooLarge) logGrantHistory("oauth_grant_history_too_large"); // 다시 보내지 않는다. 자리를 만들려고 목록을 줄이지도 않는다
+        if (conditionFailedAt[0] === 2 + extraItems.length || onlyConflict) throw Object.assign(new StorageUnavailableError(err), { retryGrantWrite: true });
       }
       if (conditional) throw new Error("동의 기록 또는 인가 트랜잭션이 유효하지 않아 grant를 연결할 수 없다");
       throw new StorageUnavailableError(err);
@@ -335,7 +346,30 @@ async function effectiveAttempts(client) {
   }
 }
 
-const chooseDisconnectBranch = (old, floor) => {
+/** 해제가 표시를 쓰는 순간 동의 기록이 없었다는 확인(RPL-619). 불리언 true만 유효하고, consentedAt이 생긴 뒤에는 판정에 쓰지 않는다. */
+export const CONSENT_ABSENT_FIELD = "consentAbsentAtDisconnect";
+/** 재동의는 같은 쓰기에서 부재 확인 기록을 지운다(DEC-183). 그 뒤의 해제는 Grant 목록으로만 판정한다. 완성된 SET 식 뒤에 붙인다. */
+export const clearConsentAbsence = (update) => ({
+  ...update,
+  UpdateExpression: `${update.UpdateExpression} REMOVE #ab`,
+  ExpressionAttributeNames: { ...update.ExpressionAttributeNames, "#ab": CONSENT_ABSENT_FIELD },
+});
+
+/**
+ * 새 동의 행에 이전 Grant 목록을 이어 붙인다(RPL-619, 계약 §10.2.a "목록 이어받기"). 이후 해제가 이전 권한까지 폐기하게 한다.
+ * 목록은 해제 대상을 찾는 데만 쓴다. 완성된 SET 식의 끝에 붙이므로 REMOVE를 붙이기 전에 부른다. 이력이 없으면 그대로 둔다.
+ */
+export const withCarriedGrants = (update, history) => (history === undefined ? update : {
+  ...update,
+  UpdateExpression: `${update.UpdateExpression}, #gs = :gs`,
+  ExpressionAttributeNames: { ...update.ExpressionAttributeNames, "#gs": "grantIds" },
+  ExpressionAttributeValues: { ...update.ExpressionAttributeValues, ":gs": new Set(history.grants.keys()) },
+});
+
+const RECORD_RETRY = Symbol("record-retry");
+
+const chooseDisconnectBranch = (old, floor, canConfirmAbsence) => {
+  if (old === undefined && canConfirmAbsence) return "h3Absent";
   if (typeof old?.ttl !== "number") return "h3";
   return old.ttl >= floor ? "h1" : "h2";
 };
@@ -369,7 +403,7 @@ export function createFamilyCompletion({ enumerate, confirmRevoked }) {
 
 // 주입 클라이언트 요구사항(계약 (f) W 정의): Consent 쓰기는 SDK 자동 재시도를 끄고(maxAttempts 1) 1회만 보낸다.
 // 실제 클라이언트 생성 옵션은 연결 PR이 maxAttempts: 1로 만든다. 미설정·1이 아닌 숫자는 생성 시 거부하고, 함수(Provider)·retryStrategy는 첫 쓰기 전 await로 판독해 1이 아니거나 판독 불가면 거부한다(fail-closed). 실제 SDK v3 provider 값의 판독은 UNKNOWN이며 연결 PR에서 실측한다.
-export function createConsentStore({ client, commands, tableName, now = defaultNow, nowMs = () => Date.now(), syncState, familyComplete }) {
+export function createConsentStore({ client, commands, tableName, now = defaultNow, nowMs = () => Date.now(), syncState, familyComplete, grantTable }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (familyComplete !== undefined && typeof familyComplete !== "function") throw new Error("폐기 완료 확인 주입이 함수가 아니다");
   // 생성 시점에 숫자로 노출된 값은 바로 검사한다. 미설정·숫자 아님·1이 아니면 거부한다(fail-closed).
@@ -417,7 +451,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
     TableName: tableName, Key: { pk }, ConsistentRead: true,
   })))?.Item;
 
-  return {
+  const api = {
     /**
      * 새 명시 동의를 기록한다. 신선도(f3)는 쓰기 전에 먼저 확인하고, 판정과 기록은 UpdateItem 1회로 한다.
      * 쓰기 결과가 조건 실패이거나 타임아웃·오류면 ConsistentRead로 다시 읽어 구분한다(계약 §10.2 (i)).
@@ -429,7 +463,18 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * S6(Q-447-1): 해제 마커가 있으면 `familyComplete`가 참일 때만 쓴다. 아니면 "처리 중"(disconnect_in_progress)이나 상태 불명(disconnect_state_unknown)으로 거부한다. 확인한 마커 값은 쓰기 조건에 함께 넣는다.
      * @returns {Promise<{written: true, idempotent: boolean} | {written: false, reason: "stale" | "write_unknown" | "read_failed" | "clock_unknown" | "clock_reversed" | "client_unverified" | "disconnect_in_progress" | "disconnect_state_unknown"}>}
      */
-    async record({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef, transactionId }) {
+    async record(input) {
+      // 새 행을 만들 때 발급 이력이나 동의 행이 읽은 뒤에 바뀌면 둘 다 다시 읽어 제한된 횟수만 다시 한다(RPL-619).
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const r = await api.recordOnce(input);
+        if (r !== RECORD_RETRY) return r;
+        await new Promise((resolve) => setTimeout(resolve, conflictDelay(attempt)));
+      }
+      return { written: false, reason: "contention" };
+    },
+
+    /** record()의 한 번 시도. 직접 부르지 않는다. */
+    async recordOnce({ accountId, clientId, resource, scope = DEFAULT_SCOPE, consentedAt, consentRef, transactionId }) {
       try { await verifyClient(); } catch { return { written: false, reason: "client_unverified" }; }
       if (!isNumber(consentedAt)) throw new Error("consentedAt은 숫자여야 한다");
       if (typeof consentRef !== "string" || consentRef === "") throw new Error("consentRef가 없다");
@@ -446,6 +491,15 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         seen = await readItem(pk);
       } catch {
         return { written: false, reason: "read_failed" };
+      }
+      // 행을 새로 만들 때만 발급 이력을 본다. 이력 테이블은 운영 조립이 항상 넘긴다(시험용 저장소에는 없을 수 있다).
+      let issued;
+      if (seen === undefined && typeof grantTable === "string" && grantTable !== "") {
+        try {
+          issued = await readGrantHistory({ client, commands, tableName: grantTable, accountId, clientId });
+        } catch {
+          return { written: false, reason: "read_failed" };
+        }
       }
       const seenDc = seen?.disconnectedAt;
       if (seenDc !== undefined) {
@@ -470,16 +524,16 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       };
       let outcome;
       try {
-        outcome = await writeConsentGenerationRetrying(client, commands, tableName, clientId, withChangedAt({
+        outcome = await writeConsentGenerationRetrying(client, commands, tableName, clientId, clearConsentAbsence(withCarriedGrants(withChangedAt({
           Key: { pk },
           UpdateExpression: "SET #ca = :new, #ttl = :ttl, #aid = :acc, #cid = :cli, #res = :res, #scp = :scp, #cr = :ref, #bt = :true, #vt = :vt",
-          ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}`,
-          ExpressionAttributeNames: { "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
+          ConditionExpression: `(attribute_not_exists(#ca) OR #ca < :new) AND (attribute_not_exists(#dc) OR #dc < :new) AND ${dcCondition}${issued ? " AND attribute_not_exists(#pk)" : ""}`,
+          ExpressionAttributeNames: { ...(issued ? { "#pk": "pk" } : {}), "#ca": "consentedAt", "#ttl": "ttl", "#aid": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#dc": "disconnectedAt", "#cr": "consentRef", "#bt": "backlinkTracked", "#vt": "consentVersion" },
           ExpressionAttributeValues: { ":new": consentedAt, ":ttl": consentTtl(consentedAt), ":acc": accountId, ":cli": clientId, ":res": resource, ":scp": scope, ":ref": consentRef, ":true": true, ":vt": vt, ...(seenDc === undefined ? {} : { ":seenDc": seenDc }) },
-        }, nowMs, transactionId), recheckFreshness);
+        }, nowMs, transactionId), issued?.history)), recheckFreshness, issued ? [{ ConditionCheck: issued.condition }] : []);
       } catch (err) {
+        if (cancellationOf(err?.cause ?? err).tooLarge) logGrantHistory("oauth_grant_history_too_large");
         // 결과 불명(타임아웃 등)은 재조회로 적용 여부를 본다. 세대 전환은 한 트랜잭션이라 동의가 적용됐으면 에폭도 함께 올랐다.
-        void err;
         let item;
         try {
           item = await readItem(pk);
@@ -491,6 +545,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       }
       if (outcome.abort) return { written: false, reason: outcome.abort };
       if (outcome.written) return { written: true, idempotent: false };
+      if (outcome.conflict === "extra" || (issued && outcome.conflict === "contention")) return RECORD_RETRY;
       if (outcome.conflict === "consent") {
         // 동의 조건 실패: 같은 시도가 이미 적용됐는지 재조회한다. 아니면 실제 실패(stale)다.
         let item;
@@ -500,6 +555,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
           return { written: false, reason: "read_failed" };
         }
         if (appliedBy(item, { consentRef, consentedAt })) return { written: true, idempotent: true };
+        if (issued) return RECORD_RETRY; // 행이 없다고 읽은 뒤에 생겼다
         return { written: false, reason: "stale" };
       }
       return { written: false, reason: "epoch_failed" };
@@ -509,6 +565,8 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
      * 연결 해제의 마커 단계(계약 (h), Owner 2026-12-14).
      * 마커 = 해제 시각 + O-2(단조 증가). ttl = max(기존 ttl, 해제 + 80초 + W_max), 기록이 없으면 tombstone ttl = 해제 + 8h+90d+10s.
      * DynamoDB에는 max가 없으므로 세 분기(h1 마커만 / h2 마커와 ttl 하한 / h3 tombstone) 중 하나를 쓴다(에폭 증가와 한 TransactWrite).
+     * h3 가운데 기록 자체가 없는 경우(h3Absent)는 동의 기록과 발급 이력의 부재를 같은 쓰기의 조건으로 확인하고 그 사실을 함께 남긴다(RPL-619).
+     * 발급 이력이 있으면 동의 기록만 사라진 것이므로 확인 기록 없이 h3로 쓴다. 그 해제는 완료가 아니고 재동의도 거부된다.
      * 쓰기 전에 읽은 기존 항목으로 분기를 고르고, 조건 실패 때는 다시 읽어 다시 고른다. 안전한 재시도 상한은 3회이며, 경합으로 3회 안에 끝나지 않으면 unsettled로 실패한다. 확인되지 않은 기존 항목으로는 성공을 돌려주지 않는다(unverified_old_item).
      * 마커 조건 자체가 실패하면 멱등 성공이다(markerWritten:false, ttl은 건드리지 않는다).
      * 이 반환값은 마커 단계 결과다. 해제 성공 전체가 아니다. Family 폐기는 호출자 책임이다.
@@ -540,8 +598,11 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         h1: { set: "SET #dc = :d, #did = :id", cond: `${M} AND attribute_exists(#ttl) AND #ttl >= :floor`, names: ["#dc", "#did", "#ttl"], values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
         h2: { set: "SET #dc = :d, #did = :id, #ttl = :floor", cond: `${M} AND attribute_exists(#ttl) AND #ttl < :floor`, names: ["#dc", "#did", "#ttl"], values: { ":d": marker, ":floor": floor, ":id": disconnectId } },
         h3: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :false", cond: `${M} AND attribute_not_exists(#ttl)`, names: ["#dc", "#did", "#ttl", "#bt"], values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":false": false } },
+        // 연결 해제 뒤 재연결 문제(RPL-619): 기록 부재를 읽은 것만으로는 부족하다. 조건식이 쓰는 순간의 동의 기록과 발급 이력의 부재를 확인할 때만 표시를 남긴다.
+        //   동의가 먼저 저장되면 조건이 실패하고, 다시 읽어 다른 분기를 고른다. 표시 없는 h3 묘비의 뜻은 바뀌지 않는다.
+        h3Absent: { set: "SET #dc = :d, #did = :id, #ttl = :tomb, #bt = :false, #ab = :true", cond: "attribute_not_exists(#pk)", names: ["#pk", "#dc", "#did", "#ttl", "#bt", "#ab"], values: { ":d": marker, ":tomb": tomb, ":id": disconnectId, ":false": false, ":true": true } },
       };
-      const ALL_DISCONNECT_NAMES = { "#dc": "disconnectedAt", "#did": "disconnectId", "#ttl": "ttl", "#bt": "backlinkTracked", "#vt": "consentVersion" };
+      const ALL_DISCONNECT_NAMES = { "#pk": "pk", "#ab": CONSENT_ABSENT_FIELD, "#dc": "disconnectedAt", "#did": "disconnectId", "#ttl": "ttl", "#bt": "backlinkTracked", "#vt": "consentVersion" };
       // R6: 해제도 동의 버전 토큰을 바꾼다(고정된 버전과 달라져 발급이 실패하게 한다). 에폭은 쓰기 전에 올린다.
       const vt = newConsentVersion();
       for (const p of Object.values(plans)) {
@@ -551,19 +612,27 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       }
       // 세대 전환(RPL-448 R7 MAJOR-01): 에폭 증가와 마커 쓰기를 한 트랜잭션으로 한다. 분기는 쓰기 전에 현재 기록을 읽어 고른다.
       // 트랜잭션은 ALL_OLD를 주지 않으므로, 동의 조건이 실패하면 다시 읽고 다시 판정한다(최대 3회).
+      // 발급 이력 테이블을 모르면 부재를 확인할 수 없다. 확인 기록을 남기지 않는다(fail-closed).
+      let canConfirmAbsence = typeof grantTable === "string" && grantTable !== "";
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         const old = normalizeOldItem(await readItem(pk));
         if (!old.ok) return { markerOk: false, markerWritten: false, reason: "unverified_old_item" };
         if (!markerPasses(old.item, marker)) return { markerOk: true, markerWritten: false }; // 같거나 더 늦은 마커(확인된 값): 멱등 성공
-        const plan = plans[chooseDisconnectBranch(old.item, floor)];
+        const branch = chooseDisconnectBranch(old.item, floor, canConfirmAbsence);
+        const plan = plans[branch];
+        const checks = branch !== "h3Absent" ? [] : [{ ConditionCheck: {
+          TableName: grantTable, Key: { pk: grantHistoryKey(accountId, clientId) },
+          ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" },
+        } }];
         const outcome = await writeConsentGeneration(client, commands, tableName, clientId, withChangedAt({
           Key: { pk },
           UpdateExpression: plan.set,
           ConditionExpression: plan.cond,
           ExpressionAttributeNames: Object.fromEntries(plan.names.map((n) => [n, ALL_DISCONNECT_NAMES[n]])),
           ExpressionAttributeValues: plan.values,
-        }, nowMs));
+        }, nowMs), undefined, checks);
         if (outcome.written) return { markerOk: true, markerWritten: true };
+        if (outcome.conflict === "extra") canConfirmAbsence = false; // 발급 이력이 있다
       }
       return { markerOk: false, markerWritten: false, reason: "unsettled" };
     },
@@ -774,6 +843,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       };
     },
   };
+  return api;
 }
 
 // 재조회 결과가 이번 시도의 적용 상태인지 본다(계약 §10.2 (i)). 해제 마커가 없거나 consentedAt보다 이르면 적용된 것이다.

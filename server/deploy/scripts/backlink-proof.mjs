@@ -38,7 +38,10 @@ export function createReadOnlyClient({ client, commands, grantTable, consentTabl
     seen,
     async send(cmd) {
       const scan = cmd instanceof commands.ScanCommand && cmd.input?.TableName === grantTable;
-      const get = cmd instanceof commands.GetCommand && cmd.input?.TableName === consentTable;
+      const pk = cmd.input?.Key?.pk;
+      const isHistory = typeof pk === "string" && pk.startsWith("GrantHistory#");
+      // 토큰 테이블의 Get은 발급 이력만 허용한다(RPL-619). 토큰·Grant 항목을 하나씩 읽지 않는다.
+      const get = cmd instanceof commands.GetCommand && (isHistory ? cmd.input.TableName === grantTable : cmd.input?.TableName === consentTable);
       try {
         if (!scan && !get) throw Object.assign(new Error("읽기 전용 명령이 아니다"), { name: "ReadOnlyViolation" });
         const out = await client.send(cmd);
@@ -103,7 +106,7 @@ export async function main(argv, env, { loadSdk = defaultLoadReadSdk, sourceSha 
   const invalid = ["OAUTH_TOKEN_TABLE", "OAUTH_CONSENT_TABLE"].filter((name) => !DEV_TABLE.test(env[name]));
   if (invalid.length > 0) return notRun("not_dev_table_name", { env: invalid });
   if (!run) {
-    return notRun("plan_only", { plan: ["OAUTH_TOKEN_TABLE: Scan(ConsistentRead)", "OAUTH_CONSENT_TABLE: GetItem(ConsistentRead)"], next: "실제로 읽으려면 --run" });
+    return notRun("plan_only", { plan: ["OAUTH_TOKEN_TABLE: Scan(ConsistentRead), GetItem(ConsistentRead, 발급 이력만)", "OAUTH_CONSENT_TABLE: GetItem(ConsistentRead)"], next: "실제로 읽으려면 --run" });
   }
   const loadFailed = (err) => notRun("dependency_load_failed", { errorName: safeErrorName(err) });
   let modules;

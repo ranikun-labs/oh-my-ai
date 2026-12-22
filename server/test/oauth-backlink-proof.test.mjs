@@ -20,7 +20,8 @@ const CONSENT_TABLE = "test-consent-table";
 const ACC = "test-only-account";
 const CLI = "test-only-client";
 
-const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", accountId, clientId, consentedAt }); // 실제 발급처럼 최상위 grantId가 없다(식별자는 pk)
+const GRANT_TTL = 9_000_000_000; // 실제 발급은 Grant에 ttl을 쓴다(RPL-619 점검이 이력과 비교한다)
+const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", accountId, clientId, consentedAt, ttl: GRANT_TTL }); // 실제 발급처럼 최상위 grantId가 없다(식별자는 pk)
 const consent = (accountId, clientId, ids) => ({ pk: consentKey(accountId, clientId), accountId, clientId, consentedAt: 1, grantIds: new Set(ids) });
 
 /** 가짜 저장소. Scan은 pageSize씩 나눠 주고 LastEvaluatedKey를 돌려준다. */
@@ -38,6 +39,11 @@ function fakeStore({ grants = [], consents = [], failScan = false, failConsentGe
       }
       if (cmd instanceof GetCommand) {
         const pk = cmd.input.Key.pk;
+        // 실제 발급은 Grant와 함께 발급 이력을 쓴다(RPL-619).
+        if (pk.startsWith("GrantHistory#")) {
+          const mine = grants.filter((g) => pk === `GrantHistory#${g.accountId}#${g.clientId}`);
+          return { Item: mine.length > 0 ? { pk, version: "v", ttl: GRANT_TTL, grants: Object.fromEntries(mine.map((g) => [g.pk.slice("Grant#".length), GRANT_TTL])) } : undefined };
+        }
         if (pk.startsWith("Consent#")) {
           if (failConsentGet) throw new Error("boom");
           return { Item: structuredClone(consentMap.get(pk)) };
@@ -127,10 +133,17 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
     assert.deepEqual(r, { complete: true, grants: [] });
   });
 
-  test("근거 동의 시각(consentedAt)이 없는 grant가 있으면 완료가 아니다(발급 시각으로 대신하지 않는다)", async () => {
+  test("근거 동의 시각(consentedAt)이 없는 grant는 표시를 달아 폐기 대상으로 넘긴다(발급 시각으로 대신하지 않는다)", async () => {
     const noTime = { pk: pkFor("Grant", "g1"), model: "Grant", accountId: ACC, clientId: CLI, issuedAt: 900 };
-    const r = await enumerator(fakeStore({ grants: [noTime], consents: [consent(ACC, CLI, ["g1"])] }))({ accountId: ACC, clientId: CLI });
-    assert.deepEqual(r, { complete: false, reason: "grant_time_unknown" });
+    const r = await enumerator(fakeStore({ grants: [noTime, grant("g2")], consents: [consent(ACC, CLI, ["g1", "g2"])] }))({ accountId: ACC, clientId: CLI });
+    assert.deepEqual(r, { complete: true, grants: [{ grantId: "g1", undated: true }, { grantId: "g2", consentedAt: 100 }] });
+  });
+
+  test("근거 동의 시각의 형식이 틀린 grant가 있으면 완료가 아니다", async () => {
+    for (const bad of ["100", null, Number.NaN]) {
+      const r = await enumerator(fakeStore({ grants: [grant("g1", ACC, CLI, bad)], consents: [consent(ACC, CLI, ["g1"])] }))({ accountId: ACC, clientId: CLI });
+      assert.deepEqual(r, { complete: false, reason: "grant_time_unknown" }, String(bad));
+    }
   });
 
   test("읽기 실패는 완료가 아니다", async () => {
