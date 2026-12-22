@@ -19,7 +19,7 @@ const REPOS = [
   { id: "docs-b", remote: "https://github.com/acme/docs-b", branch: "main" },
 ];
 const ALLOWED = REPOS.map(r => r.id);
-// 공개 허용 목록(RPL-357 공개 베타). 테스트 기본 환경은 두 레포를 허용한다. 허용 목록 자체는 knowledge-public-allowlist.test.mjs가 검사한다.
+// 공개 허용 목록(RPL-357 공개 베타). 테스트 기본 환경은 두 레포를 허용한다. 허용 목록 자체는 beta-knowledge-public-allowlist.test.mjs가 검사한다.
 const ALLOW_ENV = { OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST: "acme/docs-a,acme/docs-b" };
 const ADR = "---\nid: ADR-0001\nstatus: accepted\n---\n# ADR-0001 retriever 결정\n";
 const DRAFT = "---\nid: SPEC-1\nstatus: draft\n---\n# SPEC-1 retriever 명세\n";
