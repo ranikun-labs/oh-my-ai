@@ -6,6 +6,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { manifestCheckFromSnapshot, planInitFromSnapshot } from "../../../scripts/lib/knowledge-init-plan.mjs";
 import { planToResponse, validateInitInput } from "../../../scripts/lib/knowledge-init-contract.mjs";
+import { MANIFEST_FILE, buildManifestFromSource, serializeManifest } from "../../../scripts/lib/knowledge-core.mjs";
 import { schemaErrors } from "./json-schema-lite.mjs";
 
 export const TOOL_NAME = "knowledge_init";
@@ -22,6 +23,17 @@ export function loadInitContract() {
 export function outputErrors(output) {
   const contract = loadInitContract();
   return schemaErrors(output, contract.output, contract, "output");
+}
+
+/**
+ * N1: 목록 파일(knowledge-manifest.json)을 생성본과 문자열로 비교한다(knowledge-core의 judgeSnapshot과 같은 기준).
+ * 반환: missing | unchecked(구조 오류라 비교 안 함) | same | differs. 본문·문서 목록 밖의 변경은 보지 않는다.
+ */
+export function manifestFileState(source, structureErrors) {
+  if (!source.exists(MANIFEST_FILE)) return "missing";
+  if (structureErrors.length > 0) return "unchecked";
+  const built = buildManifestFromSource(source);
+  return serializeManifest(built.manifest) === source.readFile(MANIFEST_FILE) ? "same" : "differs";
 }
 
 /**
@@ -44,7 +56,8 @@ export async function runKnowledgeInitDryRun(args, { allowedRepoIds, loadSnapsho
   try {
     const plan = planInitFromSnapshot(loaded.snapshot);
     // 구조 검사는 계획 오류가 없을 때만 한다. 계획 오류가 있으면 planToResponse가 structure_error로 낸다.
-    const manifest = plan.errors.length === 0 ? manifestCheckFromSnapshot(loaded.snapshot) : null;
+    const checked = plan.errors.length === 0 ? manifestCheckFromSnapshot(loaded.snapshot) : null;
+    const manifest = checked && { ...checked, file: manifestFileState(loaded.snapshot.source, checked.errors) };
     response = planToResponse(plan, {
       repo: args.repo,
       sourceKind: loaded.source_kind ?? "git",

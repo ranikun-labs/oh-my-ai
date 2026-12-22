@@ -6,8 +6,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { runKnowledgeInitDryRun, loadInitContract, outputErrors } from "../src/tools/knowledge-init.mjs";
+import { runKnowledgeInitDryRun, loadInitContract, manifestFileState, outputErrors } from "../src/tools/knowledge-init.mjs";
 import { schemaErrors } from "../src/tools/json-schema-lite.mjs";
+import { MANIFEST_FILE, buildManifestFromSource, serializeManifest } from "../../scripts/lib/knowledge-core.mjs";
 
 const SHA = "3f9a1c2b4d5e6f708192a3b4c5d6e7f8091a2b3c";
 const ALLOWED = ["shared-ai-architecture", "docs-two"];
@@ -104,6 +105,45 @@ test("F1 회귀: 매니페스트 중복 id가 있으면 structure_error, verifie
   assert.equal(out.response.coverage.verified, false);
   assert.equal(out.response.coverage.manifest_sha, null);
   assert.ok(out.response.errors.length > 0, "구조 오류가 응답 errors에 나와야 한다");
+});
+
+// N1: verified는 목록 파일을 생성본과 비교한 결과까지 본 경우에만 true다.
+test("N1 drift: 목록 파일이 생성본과 같으면 ok·verified true, 다르면 drift·verified false, 없으면 manifest_missing", async () => {
+  const files = { "README.md": README_OK, "docs/adr/ADR-0001.md": fm("ADR-0001") };
+  const generated = serializeManifest(buildManifestFromSource(memorySnapshot({ dirs: ["docs/adr"], files }).source).manifest);
+
+  const same = await runKnowledgeInitDryRun({ repo: "docs-two" }, {
+    allowedRepoIds: ALLOWED,
+    loadSnapshot: loaderFor(memorySnapshot({ dirs: ["docs/adr"], files: { ...files, [MANIFEST_FILE]: generated } })),
+  });
+  assert.equal(same.ok, true, JSON.stringify(same));
+  assert.equal(same.response.coverage.state, "ok");
+  assert.equal(same.response.coverage.verified, true);
+
+  const stale = await runKnowledgeInitDryRun({ repo: "docs-two" }, {
+    allowedRepoIds: ALLOWED,
+    loadSnapshot: loaderFor(memorySnapshot({ dirs: ["docs/adr"], files: { ...files, [MANIFEST_FILE]: "{}\n" } })),
+  });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.response.coverage.state, "drift");
+  assert.equal(stale.response.coverage.verified, false, "원본과 다른 목록을 검증 성공으로 보면 안 된다");
+  assert.deepEqual(outputErrors(stale.response), []);
+
+  const missing = await runKnowledgeInitDryRun({ repo: "docs-two" }, {
+    allowedRepoIds: ALLOWED,
+    loadSnapshot: loaderFor(memorySnapshot({ dirs: ["docs/adr"], files })),
+  });
+  assert.equal(missing.response.coverage.state, "manifest_missing");
+  assert.equal(missing.response.coverage.verified, false);
+});
+
+test("N1: manifestFileState는 없음·구조 오류(비교 안 함)·같음·다름을 구분한다", () => {
+  const files = { "README.md": README_OK, "docs/adr/ADR-0001.md": fm("ADR-0001") };
+  const source = memorySnapshot({ dirs: ["docs/adr"], files }).source;
+  assert.equal(manifestFileState(source, []), "missing");
+  const withFile = memorySnapshot({ dirs: ["docs/adr"], files: { ...files, [MANIFEST_FILE]: "x" } }).source;
+  assert.equal(manifestFileState(withFile, ["duplicate id"]), "unchecked");
+  assert.equal(manifestFileState(withFile, []), "differs");
 });
 
 test("입력 거부: base·ref 같은 추가 입력과 허용 목록 밖 repo는 원천을 읽기 전에 거부된다", async () => {
