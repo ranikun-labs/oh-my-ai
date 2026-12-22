@@ -748,9 +748,9 @@ fi
 **로컬 설치·업데이트·점검·되돌리기 (단계별)**
 
 - 설치: `./setup.sh --install-shared`와 `./setup.sh --install-core`가 둘 다 필요하다. `./install`은 두 단계를 함께 실행한다.
-  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, `work-start`를 연결한다.
-  - `--install-core`: Core Skill 링크만 만든다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
-- 업데이트: `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). `make update`는 `--install-shared`까지만 하므로 새 Core Skill은 `./setup.sh --install-core`로 연결한다.
+  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, `work-start` 등과 Claude Core Skill까지 연결한다.
+  - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. Codex Core Skill은 이 단계에서만 전부 연결된다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
+- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). `make update`는 `--install-shared`까지만 하므로 Codex의 새 Core Skill은 `./setup.sh --install-core`로 연결한다.
 - 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. Codex 쪽 링크 누락 검출은 시험하지 않았다.
 - 되돌리기: 업데이트 전에 `git rev-parse HEAD` 값을 적고 `~/.claude/settings.json`·`~/.codex/hooks.json`을 백업한다.
   - 코드를 이전 커밋으로 돌려도 새 버전이 추가한 훅 등록과 새 링크는 남는다. 백업 복원과 새 링크 삭제를 직접 해야 한다. 제거(uninstall) 명령은 없다.
