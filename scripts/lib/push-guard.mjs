@@ -13,7 +13,7 @@
 // 공용 파서는 #244 jira-tracking-guard.mjs의 export만 쓴다(그 파일은 수정하지 않는다: RPL-371과 충돌 방지).
 
 import { spawnSync } from "node:child_process";
-import { commandEvents, parseShellCommands } from "./jira-tracking-guard.mjs";
+import { commandEvents, denyEitherReading, parseShellCommands } from "./jira-tracking-guard.mjs";
 
 // RPL-264: dev 는 기본 통합 브랜치이므로 직접 push 를 막는다(PR 병합만). main 은 승격 브랜치다. master 는 호환 경로로 계속 보호한다.
 export const PROTECTED_BRANCHES = new Set(["master", "main", "dev"]);
@@ -41,7 +41,7 @@ const base = (t) => String(t).split("/").pop();
 const isAssignment = (t) => /^[A-Za-z_][A-Za-z0-9_]*=/u.test(t);
 // 붙여 쓴 리다이렉션(`master>/dev/null`)을 떼어낸다 (검수 1차 MINOR 3).
 // bash는 단어 전체가 숫자일 때만 fd 번호로 읽으므로 `feat/x2>/dev/null`의 `2`는 브랜치 이름이다 (검수 2차 MINOR 4).
-const stripRedirect = (t) => (/^(?:[0-9]*|\{[^{}]*\})[<>]/u.test(t) ? "" : String(t).replace(/[<>].*$/u, ""));
+const stripRedirect = (t) => (/^[0-9]*[<>]/u.test(t) ? "" : String(t).replace(/[<>].*$/u, ""));
 // 단독 리다이렉션 연산자(`>`, `2>`, `>>`, `<`)는 다음 단어(파일)를 함께 소비한다 (검수 2차 MINOR 3).
 const isBareRedirect = (t) => /^[0-9]*(>>?|<|>\|)$/u.test(t);
 const GIT_REPO_ENV = /^(GIT_DIR|GIT_WORK_TREE)=/u;
@@ -142,7 +142,7 @@ export function analyzePush(args) {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
     if (isBareRedirect(a)) { i += 1; continue; }
-    if (a === "--") { positional.push(...args.slice(i + 1).filter((x) => !isBareRedirect(x)).map(stripRedirect).filter(Boolean)); break; }
+    if (a === "--") { positional.push(...args.slice(i + 1).filter((x) => !isBareRedirect(x))); break; }
     if (a === "--force" || a === "-f") flags.force = true;
     else if (a.startsWith("--force-with-lease") || a === "--force-if-includes") flags.lease = true;
     else if (a === "--delete" || a === "-d") flags.del = true;
@@ -175,10 +175,13 @@ function currentBranch(cwd) {
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
-// 반환: null(통과) 또는 deny 출력.
-export function evaluatePushGuard(event, { resolveBranch = currentBranch } = {}) {
+// 반환: null(통과) 또는 deny 출력. RPL-392: 해석이 갈리는 출력 연결은 두 해석 중 하나라도 거부면 거부한다.
+export function evaluatePushGuard(event, options = {}) {
   if (event?.tool_name !== "Bash") return null;
-  const command = String(event?.tool_input?.command ?? "");
+  return denyEitherReading(String(event?.tool_input?.command ?? ""), (command) => evaluateReading(command, event, options));
+}
+
+function evaluateReading(command, event, { resolveBranch = currentBranch }) {
   const cwd = event?.cwd || process.cwd();
   const looksRisky = /\bgit\b[\s\S]*\bpush\b|\bgh\b[\s\S]*\bmerge\b/u.test(command);
   if (!looksRisky) return null;
