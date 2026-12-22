@@ -173,15 +173,17 @@
   - index에 assume-unchanged나 skip-worktree 표시가 있는 파일은 git이 변경을 알려 주지 않는다. 그래서 실행 전 상태(시각·inode·크기)를 적어 두고 실행 뒤 비교한다. 달라졌으면 변경으로 보고, 범위 안이어도 커밋하지 않는다(`WRITER_COMMIT_FAILED`). 그대로면 영향이 없으므로 sparse checkout은 계속 쓸 수 있다.
   - 실행 전부터 그런 파일에 있던 사용자의 변경은 알리지 않는다.
   - `core.trustctime=false`를 쓰는 환경에서 git-lfs 파일의 ctime만 바뀌면 실행 전 검사에 걸리고, 일반 `git status`로는 풀리지 않는다. `git -c core.trustctime=true -c core.checkStat=default status`를 한 번 실행한다.
-  - `core.fileMode=false`인 저장소에서 실행 권한만 바꾼 변경은 여전히 보이지 않는다.
-- **저장소 안에서 온 명령 설정 (RPL-623)**: git 설정이 worktree 안 파일을 include하면 Writer가 그 파일에 적은 명령이 Main 권한으로 실행될 수 있다. 그래서 git이 읽는 설정의 출처를 Codex 실행 전과 종료 직후, 원격 확인보다 먼저 검사한다.
-  - 이 저장소의 linked worktree 안 파일에서 온 설정 중 명령을 실행하거나 명령을 쓰는 원격 주소로 이어질 수 있는 것이 있으면 `WRITER_CONFIG_UNTRUSTED`로 막는다. 실행 전이면 `BLOCKED`이고 Codex를 띄우지 않는다. 종료 뒤면 `INDETERMINATE`이고 커밋하지 않는다. 설정 이름만 `configBlocked`에 최대 50개 적고 값은 적지 않는다.
-  - 대상: `core.sshCommand`·`core.gitProxy`·`core.askPass`·`core.alternateRefsCommand`, `credential` helper, `remote`의 `uploadpack`·`receivepack`·`vcs`, http(s)·ssh·git 주소가 아닌 `remote` url과 `url` insteadOf, 옵션이나 주소로 읽힐 수 있는 remote 이름, `protocol`, `gpg` 프로그램, 설정형 hook, 그리고 worktree 밖 파일을 가리키는 include.
-  - worktree 밖에서 온 설정(`.git/config`, 전역, 시스템, 주 checkout의 파일)은 사용자의 것으로 보고 그대로 쓴다. worktree 안 파일이어도 별칭 같은 다른 설정은 막지 않는다. 설정을 읽지 못하면 `WRITER_GUARD_UNAVAILABLE`(실행 전) 또는 `WRITER_REMOTE_UNVERIFIED`(종료 뒤)다.
-  - 풀려면 그 명령 설정을 `.git/config`나 전역 설정으로 옮긴다. 앞선 Writer 실행이 남긴 것이면 먼저 내용을 확인한다.
+  - 일부 파일 속성 변화는 구성에 따라 보이지 않을 수 있다(후속에서 다룬다).
+- **저장소 안에서 온 git 설정 (RPL-623)**: git 설정이 worktree 안 파일을 include하면 Writer가 그 파일로 Main의 git 동작을 바꿀 수 있다. 그래서 설정의 출처를 Codex 실행 전과 종료 직후, 변경 조회와 원격 확인보다 먼저 검사한다.
+  - 이 저장소의 linked worktree 안에서 온 설정은 허용 목록에 있는 것만 통과한다. 그 밖의 설정이 하나라도 있으면 `WRITER_CONFIG_UNTRUSTED`로 막는다. 실행 전이면 `BLOCKED`이고 Codex를 띄우지 않는다. 종료 뒤면 `INDETERMINATE`이고 커밋하지 않는다.
+  - 허용 목록: `alias`(`credential-`·`remote-`로 시작하는 이름 제외), `color`, `core.quotePath`, `filter`의 `clean`·`smudge`·`process`·`required`(실행기가 filter를 모두 끈다), 그리고 같은 worktree 안 파일을 가리키는 include. `user`나 `url` 설정은 커밋 작성자나 원격 확인 결과를 바꾸므로 허용하지 않는다.
+  - 설정 파일 경로에 링크가 있으면 한 단계씩 따라간다. 도중에 한 번이라도 worktree 안을 거치면 worktree에서 온 것으로 본다.
+  - `configBlocked`에는 설정 이름만 최대 50개 적는다. 주소나 경로가 들어갈 수 있는 가운데 부분은 `credential.*.helper`처럼 가린다.
+  - worktree 밖에서 온 설정(`.git/config`, 전역, 시스템, 주 checkout의 파일)은 사용자의 것으로 보고 그대로 쓴다. 단, trace2 기록은 실행기의 git 호출에서 항상 끈다. 설정을 읽지 못하면 `WRITER_GUARD_UNAVAILABLE`(실행 전) 또는 `WRITER_REMOTE_UNVERIFIED`(종료 뒤)다. 설정 파일이 깨져 다른 git 호출이 먼저 실패하면 그 단계의 코드로 거부한다.
+  - 풀려면 그 설정을 `.git/config`나 전역 설정으로 옮긴다. 앞선 Writer 실행이 남긴 것이면 먼저 내용을 확인한다.
 - **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
 - **잔여 위험 (추적 디렉터리 안의 `.git`)**: Codex가 추적 중인 디렉터리 안에 `.git`을 만들어도 드러나지 않고 성공으로 끝날 수 있다. 이 실행은 그 안에서 명령을 실행하지 않지만, 나중에 사람이 그 디렉터리에서 git을 쓰면 심어진 설정이 실행될 수 있다.
-- **잔여 위험 (clean filter)**: 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다. 파일 시스템의 시각 단위 안에서 checkout 직후 같은 크기로 바뀐 filter 대상 파일은 실행 전 검사가 구별하지 못할 수 있다. 명령 설정 검사(RPL-623)는 알려진 설정 이름의 목록이므로, git이 새로 추가하는 명령 설정은 목록에 넣어야 막힌다.
+- **잔여 위험 (clean filter)**: 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다. 파일 시스템의 시각 단위 안에서 checkout 직후 같은 크기로 바뀐 filter 대상 파일은 실행 전 검사가 구별하지 못할 수 있다.
 
 단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K18).
 - K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
@@ -198,7 +200,7 @@
 - K15 앞선 실행이 남긴 속성·드라이버 스크립트·include 설정·중첩 저장소 설정으로 filter가 실행되지 않는다(`writerCommit` 켬·끔, 첫 실행과 다음 실행).
 - K16 깨끗한 git-lfs worktree는 막히지 않고, 사용자의 미커밋 변경과 범위 밖 변경은 계속 막힌다.
 - K17 느슨한 git 설정(저장소·전역·환경변수)이나 index 표시가 있어도 범위 밖 변경은 `WRITER_SCOPE_VIOLATION`이다.
-- K18 worktree 안 설정 파일의 명령은 첫 실행과 다음 실행 모두에서 실행되지 않고, 사용자가 직접 둔 명령 설정은 계속 동작한다.
+- K18 worktree에서 온 설정은 허용 목록 밖이면 첫 실행과 다음 실행 모두에서 거부되고, 사용자가 직접 둔 설정은 계속 동작한다.
 
 ## 재사용 계약
 

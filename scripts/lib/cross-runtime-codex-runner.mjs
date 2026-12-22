@@ -336,9 +336,12 @@ const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
 
 // Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
+// Trace2 is switched off by environment, which wins over trace2.* settings. Git opens the trace file named there before
+// it does anything else, so no check of the settings could come first.
 function defaultGit(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    timeout: 60000, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    timeout: 60000, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0",
+      GIT_TRACE2: "0", GIT_TRACE2_PERF: "0", GIT_TRACE2_EVENT: "0" } });
 }
 
 // Advertised refs of every configured remote. Read-only. A remote that cannot be read throws.
@@ -347,49 +350,66 @@ function remoteState(git, cwd) {
     .map(name => `${name}\n${git(cwd, ["ls-remote", "--refs", name])}`).join("\0");
 }
 
-// Settings that can make git run a command, or reach a remote in a way that does, during the calls Main makes here.
-// Filters, hooks and fsmonitor are switched off separately. Section and variable names arrive in lower case.
-const commandSettings = [/^core\.(sshcommand|gitproxy|askpass|alternaterefscommand)$/, /^credential\.([^]*\.)?helper$/,
-  /^remote\.[^]*\.(uploadpack|receivepack|vcs)$/, /^protocol\./, /^gpg\.([^]*\.)?(program|defaultkeycommand)$/,
-  /^hook\.[^]*\.command$/, /^uploadpack\.packobjectshook$/, /^gc\.recentobjectshook$/];
-const plainTransport = /^(?:(?:https?|ssh|git):\/\/|[\w.-]+@[\w.-]+:(?!:))/i;
-function canRunCommand(key, value) {
-  if (commandSettings.some(pattern => pattern.test(key))) return true;
-  const rewrite = /^url\.([^]*)\.insteadof$/.exec(key);
-  if (rewrite) return !plainTransport.test(rewrite[1]);
-  // The name itself is passed to git, which could read it as an option or as an address.
-  const remote = /^remote\.([^]*)\.([^.]*)$/.exec(key);
-  return remote !== null && (!/^[\w.][\w.\/-]*$/.test(remote[1]) || (remote[2] === "url" && !plainTransport.test(value)));
+// The only settings accepted from a file that a Writer can edit. None of them changes what the calls here list, commit
+// or read from a remote. Everything else is refused, so a setting this list does not know cannot slip through.
+// Filters: every driver is switched off by name and a filtered file is never committed (see filterDrivers).
+// Aliases: git also looks one up for a credential or remote helper that is not installed, so those names are left out.
+const harmlessSettings = [/^alias\.(?!credential-|remote-)[^.]+$/, /^color\./, /^core\.quotepath$/,
+  /^filter\.[^]*\.(clean|smudge|process|required)$/];
+
+// The root directory below which `file` can be changed, or undefined. The path is followed one step at a time, as the
+// system does, because a link anywhere on the way can sit inside a root while both ends are outside.
+function rootOnTheWay(fs, roots, file) {
+  const parts = text => text.split(path.sep === "\\" ? /[\\/]/ : "/").filter(part => part !== "" && part !== ".");
+  const idOf = stat => `${stat.dev}:${stat.ino}`;
+  let at = path.parse(file).root, links = 0;
+  const rest = parts(file.slice(at.length));
+  while (rest.length > 0) {
+    const part = rest.shift();
+    if (part === "..") { at = path.dirname(at); continue; }
+    const root = roots.get(idOf(fs.lstatSync(at, { bigint: true })));
+    if (root !== undefined) return root;
+    const next = path.join(at, part);
+    if (!fs.lstatSync(next).isSymbolicLink()) { at = next; continue; }
+    if (++links > 40) throw new Error("too many symbolic links");
+    const target = fs.readlinkSync(next);
+    if (path.isAbsolute(target)) at = path.parse(target).root;
+    rest.unshift(...parts(path.isAbsolute(target) ? target.slice(at.length) : target));
+  }
+  return undefined;
 }
 
-// Such settings that come from a file inside a linked worktree of this repository, where a Writer can edit: git config
-// can include a file from there. Settings from anywhere else (.git/config, user, system) are the user's own.
-// A file in a worktree may include another one only inside the same worktree, because only that one is judged too.
-function worktreeCommandSettings(git, fs, cwd) {
-  const real = file => {
-    try { return fs.realpathSync.native(file); } catch (error) { if (error?.code === "ENOENT") return path.resolve(file); throw error; }
-  };
+// Settings that are not on the list above and come from a file inside a linked worktree of this repository, where a
+// Writer can edit: git config can include a file from there. Settings from anywhere else (.git/config, user, system)
+// are the user's own. A file in a worktree may include another one only inside the same worktree, because only that
+// one is judged too. Returns names with the middle part masked: it can hold an address with a token, or a path.
+function untrustedSettings(git, fs, cwd) {
   const linked = git(cwd, ["worktree", "list", "--porcelain"]).split("\n").filter(line => line.startsWith("worktree "))
     .slice(1).map(line => line.slice("worktree ".length));
-  const roots = [...new Set([cwd, ...linked].flatMap(dir => [path.resolve(dir), real(dir)]))];
+  const roots = new Map();
+  for (const dir of [cwd, ...linked]) {
+    let real;
+    try { real = fs.realpathSync.native(dir); } catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    const stat = fs.statSync(real, { bigint: true });
+    roots.set(`${stat.dev}:${stat.ino}`, real);
+  }
   const inside = (root, file) => { const rel = path.relative(root, file); return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
-  const rootOf = file => roots.find(root => inside(root, path.resolve(file)) || inside(root, real(file)));
   const fields = git(cwd, ["config", "--list", "--show-origin", "--includes", "-z"]).split("\0");
   if (fields.length % 2 !== 1) throw new Error("unexpected config listing");
   const origins = new Map(), found = [];
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const origin = fields[i], entry = fields[i + 1], cut = entry.indexOf("\n");
     const key = cut < 0 ? entry : entry.slice(0, cut), value = cut < 0 ? "" : entry.slice(cut + 1);
-    const include = /^(?:include|includeif\.[^]*)\.path$/.test(key);
-    if (origin === "command line:" || (!include && !canRunCommand(key, value))) continue;
+    if (origin === "command line:" || harmlessSettings.some(pattern => pattern.test(key))) continue;
     // Any origin that cannot be placed is refused, never taken for the user's own.
-    const file = origin.startsWith("file:") && !inexact(origin) ? path.resolve(cwd, origin.slice("file:".length)) : null;
-    if (file !== null && !origins.has(file)) origins.set(file, rootOf(file));
+    const name = origin.startsWith("file:") && !inexact(origin) ? origin.slice("file:".length) : null;
+    const file = name === null || path.isAbsolute(name) ? name : `${cwd}${path.sep}${name}`; // not joined: ".." must stay
+    if (file !== null && !origins.has(file)) origins.set(file, rootOnTheWay(fs, roots, file));
     const root = file === null ? null : origins.get(file);
     if (root === undefined) continue;
-    if (include && root !== null && !value.startsWith("~") && !value.startsWith("%(") &&
-        inside(root, path.resolve(path.dirname(file), value))) continue;
-    found.push(key);
+    if (/^(?:include|includeif\.[^]*)\.path$/.test(key) && root !== null && !value.startsWith("~") &&
+        !value.startsWith("%(") && inside(root, path.resolve(fs.realpathSync.native(path.dirname(file)), value))) continue;
+    found.push(key.replace(/\.[^]*\./, ".*."));
   }
   return [...new Set(found)];
 }
@@ -896,12 +916,12 @@ async function runCodexWriterCore(input, deps = {}) {
       return nested.length > 0
         ? { ...blocked("WRITER_NESTED_REPOSITORY"), nestedRepositories: nested.slice(0, 50) } : null;
     };
-    // Before the first read of file content: in a partial clone that read can already contact a remote. Only setting
-    // names are reported, a value can hold a secret.
-    let commandConfig;
-    try { commandConfig = worktreeCommandSettings(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
-    if (commandConfig.length > 0) {
-      return { ...blocked("WRITER_CONFIG_UNTRUSTED"), configBlocked: commandConfig.slice(0, 50) };
+    // Before the first read of file content: in a partial clone that read can already contact a remote. Only masked
+    // setting names are reported, a value can hold a secret.
+    let untrustedConfig;
+    try { untrustedConfig = untrustedSettings(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    if (untrustedConfig.length > 0) {
+      return { ...blocked("WRITER_CONFIG_UNTRUSTED"), configBlocked: untrustedConfig.slice(0, 50) };
     }
     const nestedAtEntry = nestedRefusal();
     if (nestedAtEntry) return nestedAtEntry;
@@ -963,11 +983,11 @@ async function runCodexWriterCore(input, deps = {}) {
     const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
     if (report.processTreeUnconfirmed) return outcome;
 
-    // Codex may have edited a config file that git includes. Nothing below may run with a command from there.
-    try { commandConfig = worktreeCommandSettings(git, fs, worktree); } catch { commandConfig = null; }
-    if (commandConfig === null || commandConfig.length > 0) {
+    // Codex may have edited a config file that git includes. Nothing below may run with a setting from there.
+    try { untrustedConfig = untrustedSettings(git, fs, worktree); } catch { untrustedConfig = null; }
+    if (untrustedConfig === null || untrustedConfig.length > 0) {
       return { ...outcome, status: "INDETERMINATE", priorCode: outcome.code ?? null, retryAllowed: false,
-        ...(commandConfig ? { code: "WRITER_CONFIG_UNTRUSTED", configBlocked: commandConfig.slice(0, 50) }
+        ...(untrustedConfig ? { code: "WRITER_CONFIG_UNTRUSTED", configBlocked: untrustedConfig.slice(0, 50) }
           : { code: "WRITER_REMOTE_UNVERIFIED" }) };
     }
 
