@@ -1506,7 +1506,7 @@ try {
   // K18 (RPL-623): a command named by a config file inside a worktree never runs under Main.
   const uploadPack = script => `[remote "origin"]\n\tuploadpack = ${script}\n`;
   const packScript = (c, marker) => fs.writeFileSync(c.script, `#!/bin/sh\necho run >> '${marker}'\nexec git-upload-pack "$@"\n`, { mode: 0o755 });
-  const shared = "[core]\n\tquotepath = true\n[alias]\n\tst = status\n[url \"https://example.invalid/\"]\n\tinsteadOf = ex:\n";
+  const shared = "[core]\n\tquotepath = true\n[alias]\n\tst = status\n[color]\n\tui = always\n";
   const includeShared = { configure: includeFile, setup: wt => writeIn(wt, "src/shared.gitconfig", shared) };
   await test("K18 a command that Codex adds to an included file runs neither in this run nor in the next", async () => {
     for (const commit of [true, false]) {
@@ -1520,7 +1520,7 @@ try {
       assert.deepEqual([during, c.executions()], [0, 0], "executions in the first and in the next run");
       assert.equal(first.status, "INDETERMINATE", JSON.stringify(first));
       assert.equal(first.code, "WRITER_CONFIG_UNTRUSTED");
-      assert.deepEqual(first.configBlocked, ["remote.origin.uploadpack"]);
+      assert.deepEqual(first.configBlocked, ["remote.*.uploadpack"]);
       assert.equal(second.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(second));
       assert.equal(c.f.calls.length, calls, "the next run must not start Codex");
       assert.deepEqual(lockFiles(c.f), []);
@@ -1531,25 +1531,29 @@ try {
     const cases = {
       "core.sshcommand": "[core]\n\tsshCommand = ./x\n",
       "credential.helper": "[credential]\n\thelper = !./x\n",
-      "credential.https://example.invalid.helper": "[credential \"https://example.invalid\"]\n\thelper = !./x\n",
-      "url.ext::./x .insteadof": "[url \"ext::./x \"]\n\tinsteadOf = https://\n",
-      "remote.other.url": "[remote \"other\"]\n\turl = ext::./x\n",
-      "remote.--upload-pack=./x.fetch": "[remote \"--upload-pack=./x\"]\n\tfetch = x\n",
-      "gpg.ssh.program": "[gpg \"ssh\"]\n\tprogram = ./x\n",
+      "credential.*.helper": "[credential \"https://user:SECRET@example.invalid/a.b\"]\n\thelper = !./x\n",
+      "url.*.insteadof": "[url \"ext::./x \"]\n\tinsteadOf = https://\n",
+      "remote.*.url": "[remote \"other\"]\n\turl = ext::./x\n",
+      "remote.*.fetch": "[remote \"--upload-pack=./x\"]\n\tfetch = x\n",
+      "gpg.*.program": "[gpg \"ssh\"]\n\tprogram = ./x\n",
       "include.path": `[include]\n\tpath = ${outside}\n`,
+      "includeif.*.path": `[includeIf "gitdir:/SECRET/"]\n\tpath = ${outside}\n`,
+      "user.name": "[user]\n\tname = someone else\n",
+      "alias.credential-x": "[alias]\n\tcredential-x = !./x\n",
     };
     for (const [key, text] of Object.entries(cases)) {
       const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", shared + text) });
       const result = await run(c.f);
       assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${key}: ${JSON.stringify(result)}`);
       assert.deepEqual(result.configBlocked, [key]);
+      assert.ok(!JSON.stringify(result).includes("SECRET"), key);
       assert.equal(c.f.calls.length, 0, key);
     }
     const nested = residualCase(true, { ...includeShared, setup: wt => {
       writeIn(wt, "src/shared.gitconfig", "[include]\n\tpath = more.gitconfig\n");
       writeIn(wt, "src/more.gitconfig", uploadPack("./x"));
     } });
-    assert.deepEqual((await run(nested.f)).configBlocked, ["remote.origin.uploadpack"]);
+    assert.deepEqual((await run(nested.f)).configBlocked, ["remote.*.uploadpack"]);
     // A symlink outside the worktree and another linked worktree lead to files that a Writer can edit as well.
     const linked = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", uploadPack("./x")),
       configure: repo => { const link = path.join(repo.dir, "link.gitconfig");
@@ -1562,6 +1566,86 @@ try {
       git(repo.main, "config", "include.path", path.join(second, "src", "shared.gitconfig"));
     } });
     assert.equal((await run(other.f)).code, "WRITER_CONFIG_UNTRUSTED");
+  });
+  await test("K18 a path that passes through a worktree link counts as coming from the worktree", async () => {
+    const relink = (link, target) => { fs.rmSync(link, { recursive: true }); fs.symlinkSync(target, link); };
+    const evilDir = (repo, script) => {
+      const dir = fs.mkdtempSync(path.join(repo, "evil-"));
+      fs.writeFileSync(path.join(dir, "shared.gitconfig"), uploadPack(script));
+      return dir;
+    };
+    const cases = { // what the user's config includes, and the link that Codex puts in its place
+      file: ["src/conf/shared.gitconfig", (wt, dir) => relink(path.join(wt, "src/conf/shared.gitconfig"), path.join(dir, "shared.gitconfig"))],
+      directory: ["src/conf/shared.gitconfig", (wt, dir) => relink(path.join(wt, "src/conf"), dir)],
+      "directory followed by ..": ["src/conf/../shared.gitconfig", (wt, dir) => {
+        fs.mkdirSync(path.join(dir, "sub")); relink(path.join(wt, "src/conf"), path.join(dir, "sub")); }],
+    };
+    for (const [name, [file, edit]] of Object.entries(cases)) {
+      for (const outer of [false, true]) { // directly, or through a link of the user that is outside the worktree
+        const c = residualCase(false, {
+          setup: wt => { writeIn(wt, "src/conf/shared.gitconfig", shared); writeIn(wt, "src/shared.gitconfig", shared); },
+          configure: repo => {
+            const link = path.join(repo.dir, "user-link"), target = `${repo.wt}/${file}`;
+            if (outer) fs.symlinkSync(target, link);
+            git(repo.main, "config", "include.path", outer ? link : target);
+          },
+          edit: (wt, script) => edit(wt, evilDir(path.dirname(wt), script)) });
+        packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+        const result = await run(c.f);
+        assert.equal(c.executions(), 0, `${name}, outer ${outer}: ${JSON.stringify(result)}`);
+        assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${name}, outer ${outer}: ${JSON.stringify(result)}`);
+      }
+    }
+    const loop = residualCase(false, { ...includeShared, edit: wt => relink(path.join(wt, "src/shared.gitconfig"), "shared.gitconfig") });
+    const looped = await run(loop.f);
+    assert.equal(looped.status, "INDETERMINATE", JSON.stringify(looped));
+  });
+  const add = (wt, text) => writeIn(wt, "src/shared.gitconfig", shared + text);
+  const cases = {
+    "core.excludesfile": wt => { writeIn(wt, "src/ignore", "/docs/new.md\n"); add(wt, `[core]\n\texcludesFile = ${wt}/src/ignore\n`);
+      writeIn(wt, "docs/new.md", "x\n"); },
+    "core.ignorecase": wt => { add(wt, "[core]\n\tignoreCase = true\n"); writeIn(wt, "docs/README.md", "x\n"); },
+    "core.filemode": wt => { add(wt, "[core]\n\tfileMode = false\n"); fs.chmodSync(path.join(wt, "docs/readme.md"), 0o755); },
+    "http.cookiefile": wt => add(wt, "[http]\n\tcookieFile = ./x\n"),
+  };
+  for (const [key, edit] of Object.entries(cases)) {
+    await test("K18 a setting that Codex adds cannot hide a change or name a file to write: " + key, async () => {
+      const result = await run(residualCase(true, { ...includeShared, edit }).f);
+      assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${key}: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.configBlocked, [key]);
+    });
+  }
+  await test("K18 trace2 settings never write a file, not even before the settings are checked", async () => {
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    try {
+      for (const target of ["normalTarget", "perfTarget", "eventTarget"]) {
+        const victim = path.join(root, `victim-${++seq}`);
+        fs.writeFileSync(victim, "user data\n");
+        const trace = `[trace2]\n\t${target} = ${victim}\n`;
+        const c = residualCase(false, { setup: wt => writeIn(wt, "src/shared.gitconfig", shared),
+          edit: wt => writeIn(wt, "src/shared.gitconfig", shared + trace) });
+        process.env.GIT_CONFIG_GLOBAL = path.join(c.f.repo.dir, "global.gitconfig");
+        fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, `[include]\n\tpath = ${c.f.repo.wt}/src/shared.gitconfig\n`);
+        const results = [await run(c.f), await run(c.f)];
+        assert.equal(fs.readFileSync(victim, "utf8"), "user data\n", target);
+        for (const result of results) assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(result));
+        // The setting itself works: without the runner's environment git does write there.
+        git(c.f.repo.main, "rev-parse", "HEAD");
+        assert.notEqual(fs.readFileSync(victim, "utf8"), "user data\n", target);
+      }
+    } finally { if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved; }
+  });
+  await test("K18 accepted settings do not change what is found", async () => {
+    const accepted = shared + "[color]\n\tdiff = always\n[color \"diff\"]\n\tnew = red\n[core]\n\tquotepath = false\n[alias]\n\tdiff = version\n";
+    for (const file of ["src/a.txt", "docs/readme.md", "docs/\u00e9.md"]) {
+      const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", accepted),
+        edit: wt => writeIn(wt, file, "codex\n") });
+      const result = await run(c.f);
+      if (file.startsWith("src/")) {
+        assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+        assert.equal(git(c.f.repo.main, "-c", "color.ui=never", "show", "--format=", "--name-only", result.writer.commit), file);
+      } else assert.deepEqual([result.code, result.outOfScope], ["WRITER_SCOPE_VIOLATION", [file]], JSON.stringify(result));
+    }
   });
   await test("K18 command settings of the user keep working, and so does a harmless included file", async () => {
     const places = {
@@ -1582,7 +1666,7 @@ try {
       const c = residualCase(true, { ...includeShared, edit: wt => writeIn(wt, "src/a.txt", "writer\n") });
       packScript(c, path.join(c.f.repo.dir, "residual.marker"));
       try {
-        place(c, `${uploadPack(c.script)}[credential]\n\thelper = !./x\n[core]\n\tsshCommand = ssh -v\n`);
+        place(c, `${uploadPack(c.script)}[credential]\n\thelper = !./x\n[core]\n\tsshCommand = ssh -v\n\tfileMode = true\n[http]\n\tcookieFile = ./none\n[user]\n\tname = the user\n`);
         const result = await run(c.f);
         assert.equal(result.status, "SUCCEEDED", `${name}: ${JSON.stringify(result)}`);
         assert.equal(c.executions(), 2, `${name}: the user's own command runs before and after Codex`);
