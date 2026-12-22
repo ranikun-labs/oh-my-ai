@@ -92,12 +92,12 @@ This file is generated from the shared oh-my-ai instruction source.
     - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
-    - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
+    - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 기본 통합 브랜치이고 master도 목록에 남아 있어 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
     - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
     - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
-    - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
+    - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 dev)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: 목록 전체는 Jira RPL-316, 2026-12-07 Owner 결정. PROD DB 마이그레이션 항목과 PROD 판정 기준은 Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, `owner_confirm_exceptions`에 등록된 advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 아래 "코드가 지키는 보호 목록"에 걸린 파일(예: `scripts/test-git-rules-contract.mjs`, 병합·승인 가드와 훅)은 이 예외에서 제외하며 Owner 확인 대상이다.
@@ -246,9 +246,9 @@ Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저�
 - PR 병합은 단계별로 다르다.
   - 작업 브랜치 → dev (통합 브랜치): **rebase merge**(커밋 단위 이력 보존)로 한다.
   - dev → main 승격: **merge commit**으로 한다. 검수·적용 기록에 남은 SHA를 보존하기 위해 이 단계에서는 rebase하지 않는다. main 직접 push는 금지하고 PR로만 반영한다.
-  - 현재 oh-my-ai는 master만 사용하므로 지금은 rebase 규칙만 적용한다.
+  - 현재 oh-my-ai의 기본 통합 브랜치는 dev이므로 작업 브랜치 → dev 병합에 rebase 규칙을 적용한다. master도 통합 브랜치 목록에 남아 있어 같은 rebase 규칙을 따른다.
   - 공식 릴리즈 시 master가 dev가 되고 새 main이 만들어진다. 그 시점부터 승격 규칙이 적용된다.
-- 최신화는 master(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
+- 최신화는 dev(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
 - 순서는 수정 → 커밋 정리 → push → CI → 검수 요청이다. 검수 결과는 검수 대상 HEAD SHA에 고정한다. 검수 후 rebase·amend 등 어떤 재작성이든 SHA가 바뀌면 재검수한다. 내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다. 같은 공유 파일을 고치는 PR은 동시에 1개만 열고, 완료는 merge 또는 사유를 남긴 닫기로 본다.
 - 보호 대상 규칙 파일(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트)을 바꾼 PR은 병합 직전에 Owner 승인을 다시 확인한다. 병합 실행자는 Owner별 최신 확정 리뷰로 승인을 재평가해 통과할 때만 병합한다. 승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다.
   - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(master)에서 가져온 신뢰된 평가기를 실행한다.
