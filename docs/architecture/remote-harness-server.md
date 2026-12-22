@@ -833,7 +833,7 @@ UNKNOWN 합계: 15개.
 
 - 기본 브랜치 변경은 완료(GitHub 기본 브랜치 dev, 2026-12-22 API 확인). ruleset 조정은 확인하지 않았다(미확인). 저장소 설정은 Owner가 바꾸며 AI는 바꾸지 않는다.
 - 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다. (NOT_RUN: 이 PR에서 열린 PR base는 확인하지 않았다)
-- 설치·업데이트 기준을 바꾼다. 외부 사용자 기준은 main 승격 뒤에만 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`(확인: 현재 값 `"master"`, 미완료)와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`, 미완료).
+- 설치·업데이트 기준을 바꾼다. 외부 사용자 기준은 main 승격 뒤에만 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`(확인: 현재 값 `"master"`, 미완료)와 `update` 기본 ref(RPL-612 완료: 현재 브랜치 upstream이 `origin/dev`·`origin/main`·`origin/master`이고 이름이 같을 때 그 ref를 쓰고, 그 밖에는 `origin/master`를 쓴다. 기준 브랜치가 원격에서 삭제됐으면 옛 로컬 기록으로 비교하지 않고 확인 불가로 끝낸다. 외부 사용자 기본값 전환은 main 승격 뒤의 미완료 항목이다), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`, 미완료).
 - 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
 - 검수 신뢰 기준: `scripts/lib/merge-boundary.mjs`의 `BASE_REF`는 현재 `origin/dev`다(확인 완료, 전환 완료 표시 불필요). 값을 바꾸는 것은 보호 파일 변경이므로 Owner 확인 후 바꾼다.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.

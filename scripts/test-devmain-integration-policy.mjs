@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // RPL-264 (#428 이어서): dev 통합 브랜치 판정을 한 정책 소스로 맞추는 테스트.
-// - 통합 브랜치 목록: 신뢰 기준(origin/dev) 정책의 integration_branches. 읽기 실패 시 master 만(fail-closed).
+// - 통합 브랜치 목록: 신뢰 기준(origin/dev) 정책의 integration_branches. 정책을 못 읽거나 깨졌으면 비상 기준 dev 만(fail-closed, RPL-612).
 // - main(승격)은 어떤 설정으로도 통합 브랜치가 아니다.
 // RPL-401: 검수 영수증 판정은 제거됐다. 병합 경계(verifyMergeBoundary)만 본다.
 // 네트워크·실제 원격에 닿지 않는다. 정책은 작업 트리 파일(trust=file) 또는 신뢰 기준 읽기 실패 경로만 쓴다.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import path from "node:path";
@@ -15,6 +16,7 @@ import {
   FAILSAFE_INTEGRATION_BASES,
   FALLBACK_INTEGRATION_BASES,
   OWNER_CONFIRM_BASE_MESSAGE,
+  REVIEW_REQUIRED_MESSAGE,
   loadBranchPolicy,
   loadDeltaPolicy,
   verifyMergeBoundary,
@@ -28,11 +30,12 @@ const SHA = "e".repeat(40);
 const stateHome = mkdtempSync(join(tmpdir(), "rpl264-policy-"));
 
 // 통합 브랜치 판정: 검수 모드 advisory(기본)에서 병합 경계만 본다. 일반 경로 파일이라 Owner 확인 경로는 없다.
-const verifyAt = (base, branchPolicy) => {
+// listComments 는 주입한다(기본값은 GitHub 호출). 기본 빈 목록이면 검수 기록이 없다.
+const verifyAt = (base, branchPolicy, listComments = () => []) => {
   const baseSha = "4".repeat(40);
   const facts = { headSha: SHA, baseRef: base, baseSha, files: ["docs/context/x.md"], prAuthor: "ai-writer" };
   return verifyMergeBoundary({
-    repo: REPO, pr: PR, sha: SHA, base, baseSha, branchPolicy, facts,
+    repo: REPO, pr: PR, sha: SHA, base, baseSha, branchPolicy, facts, listComments,
     policy: loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "file" }),
   });
 };
@@ -77,6 +80,37 @@ t("RPL-612 정책 로드 실패(신뢰 기준 읽기 실패): dev 대상은 허�
   assert.equal(baseRefused(master), true, "비상 기준은 master 를 더 이상 열지 않는다");
   const main = verifyAt("main", bp);
   assert.equal(baseRefused(main), true, "main 은 비상 기준에서도 통합 브랜치가 아니다");
+});
+
+t("RPL-612 비상 기준에서 dev 는 기준 통과 후 검수 기록 부재로 최종 거부된다(기준만 열었지 병합을 열지 않음)", () => {
+  const bp = brokenTrustPolicy();
+  const r = verifyAt("dev", bp, () => []);
+  assert.equal(r.ok, false);
+  assert.equal(baseRefused(r), false, "기준은 통과해야 한다");
+  assert.ok(r.message.includes(REVIEW_REQUIRED_MESSAGE), `검수 기록 거부여야 한다: ${r.message}`);
+  // 같은 HEAD 의 검수 기록이 있으면 dev 대상은 통과한다.
+  const ok = verifyAt("dev", bp, () => [{ body: `Review: MERGE_READY\nHEAD: ${SHA}\nWriter: ai-writer\nReviewer: ai-reviewer` }]);
+  assert.equal(ok.ok, true, ok.message);
+});
+
+t("RPL-612 실제로 깨진 정책을 신뢰 기준에서 읽으면 비상 표로 간다(읽기 실패 경로가 아니라 파싱 실패 경로)", () => {
+  const repo = mkdtempSync(join(stateHome, "broken-"));
+  const git = (...a) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { encoding: "utf8" }).trim();
+  git("init", "-q");
+  mkdirSync(join(repo, "config"), { recursive: true });
+  writeFileSync(join(repo, "config", "review-policy.json"), "{ 깨진 JSON");
+  git("add", "-A");
+  git("commit", "-q", "-m", "broken policy");
+  const sha = git("rev-parse", "HEAD");
+  const bp = loadBranchPolicy(join(repo, "config", "review-policy.json"), {
+    trust: "base-ref",
+    snapshot: { top: repo, rel: "config/review-policy.json", sha },
+  });
+  assert.ok(bp.warnings.some((w) => w.includes("JSON")), `파싱 실패 경고가 있어야 한다: ${bp.warnings.join(" | ")}`);
+  assert.equal(bp.sources.integration, "failsafe");
+  assert.deepEqual(bp.integration.repos[REPO], ["dev"]);
+  assert.equal(baseRefused(verifyAt("master", bp)), true);
+  assert.equal(baseRefused(verifyAt("dev", bp)), false);
 });
 
 t("RPL-612 정책 경고가 있는 비상 기준: dev 만 열고 master·main 은 거부한다", () => {
