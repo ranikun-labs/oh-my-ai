@@ -1,5 +1,5 @@
 {
-  "description": "Governance v1.4 §8.3 일반 RPL Task 경로 offline fixture. 테스트가 observed_at과 request_id를 실행 시점에 채우고, 시나리오별로 값을 바꾼다. 실제 Jira 값이 아니다. base_task_83은 priority·assignee·labels가 Create 화면에 있는 변형이고, observed_task_fields는 2026-12-22에 관측한 RPL 작업(10010) 형태(셋 다 화면에 없음, 값은 가짜)다.",
+  "description": "Governance v1.4 §8.3 일반 RPL Task 경로 offline fixture. 테스트가 observed_at과 request_id를 실행 시점에 채우고, 시나리오별로 값을 바꾼다. 실제 Jira 값이 아니다. base_task_83은 priority·assignee·labels가 Create 화면에 있는 변형이고, observed_task_fields는 2026-12-22에 관측한 RPL 작업(10010) 형태(셋 다 화면에 없음, 값은 가짜)다. 필수 여부와 기본값 유무는 읽기 전용 조회 요약에서 옮겼고, 원시 응답에 hasDefaultValue 키가 실제로 있는지는 확인하지 않은 가정이다.",
   "base_metadata": {
     "project": "RPL",
     "product": "Dev Harness",

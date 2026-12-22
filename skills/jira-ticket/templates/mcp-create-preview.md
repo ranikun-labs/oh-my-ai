@@ -24,7 +24,7 @@
 - Priority:
 - Technical Labels:
 - Issue Type (name and ID):
-- Required Create Fields (`create_fields`: field ID, option ID, value):
+- Product and Component options (§8.3 only: field ID, option ID, value):
 - Not on Create Screen (will not be sent):
 
 All Target values except Technical Labels are minimum Create input,

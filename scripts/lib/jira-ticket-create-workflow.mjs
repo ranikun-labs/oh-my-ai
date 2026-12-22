@@ -121,33 +121,17 @@ function missingCreateMetadata(contract, metadata) {
 const LEGACY_METADATA_MAX_AGE_MS = 60 * 60 * 1000;
 // 이 경로가 실제 값을 실어 보내는 Create 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
 const LEGACY_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels"]);
-// RPL-569: Legacy(묶음 포함)에서 사용자가 명시해 보낼 수 있는 필수 필드와 스키마 종류. 이 밖의 필드는 받지 않는다.
-const LEGACY_INPUT_FIELDS = new Map([["customfield_10108", "option"], ["customfield_10109", "option"], ["customfield_10015", "date"]]);
-
-/** 명시 입력은 실제 화면에서 "필수·기본값 없음"인 필드에만 허용한다. 선택 Target 필드를 G3 활성화 없이 쓰는 우회로가 되지 않게 한다. */
-function legacyCreateFieldsError(input, fields) {
-  if (input == null) return null;
-  if (typeof input !== "object" || Array.isArray(input)) return "create_fields는 필드 ID별 객체여야 한다 — 차단";
-  for (const [id, value] of Object.entries(input)) {
-    const type = LEGACY_INPUT_FIELDS.get(id), field = Object.hasOwn(fields, id) ? fields[id] : null;
-    if (!type) return `create_fields 입력(${id})은 이 경로가 지원하지 않는 필드 — 차단`;
-    if (field?.required !== true || field.hasDefaultValue !== false || field.defaultValue != null)
-      return `create_fields 입력(${id})이 실제 Metadata에서 필수·기본값 없음 필드가 아니다 — 차단`;
-    if (field.schema?.type !== type) return `create_fields 입력(${id})의 스키마 종류가 ${type}이 아니다 — 차단`;
-    if (type === "option" ? !task83OptionPicked(field, value) || Object.keys(value).length !== 2 : !validSupplementalValue(id, value))
-      return `create_fields 입력(${id})의 ${type === "option" ? "옵션 ID/값이 실제 허용 목록과 불일치" : "날짜 형식 오류(YYYY-MM-DD)"} — 차단`;
-  }
-  return null;
-}
-
-function legacyCreateFields(input) {
-  return Object.fromEntries(Object.entries(input)
-    .map(([id, value]) => [id, LEGACY_INPUT_FIELDS.get(id) === "option" ? { id: value.id } : value]));
+// RPL-569: Product·Component는 재조회·등록 계약이 있는 경로만 보낸다. Legacy·묶음은 값을 받지 않고 맞는 경로를 안내한다.
+const TARGET_ONLY_REQUIRED = new Set(["customfield_10108", "customfield_10109"]);
+function targetRouteGuide(issueType) {
+  return TARGET_ISSUE_TYPES.get(issueType) === "10010" ? "Task는 §8.3 경로(metadata.task_83)로 만든다" : "유형별 활성화 필요(Owner 결정)";
 }
 
 export function liveCreateMetadataError(metadata, now = Date.now()) {
-  // Epic은 E.1 Target 전용이다. 묶음도 이 검사를 거치므로 create_fields로 우회할 수 없다.
+  // Epic은 E.1 Target 전용이다. 묶음도 이 검사를 거친다.
   if (isEpicIssueType(metadata?.issue_type)) return "Epic은 E.1 Target 경로로만 만든다 — Legacy·묶음 Create 차단";
+  if (metadata?.create_fields != null)
+    return `create_fields 입력은 Legacy·묶음에서 지원하지 않는다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
   const live = metadata?.create_metadata;
   if (!live || typeof live !== "object" || Array.isArray(live)) return "실제 Jira Create Metadata 증거 없음 — Search·Create 전 차단";
   if (live.source !== "live_jira_create_metadata") return "Create Metadata 출처가 실제 Jira 조회(live_jira_create_metadata)가 아님";
@@ -165,16 +149,13 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
   for (const id of ["summary", "project", "issuetype"]) {
     if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
   }
-  const inputProblem = legacyCreateFieldsError(metadata.create_fields, fields);
-  if (inputProblem) return inputProblem;
   for (const [id, field] of Object.entries(fields)) {
     if (field?.required !== true || LEGACY_COVERED_REQUIRED.has(id)) continue;
-    if (metadata.create_fields != null && Object.hasOwn(metadata.create_fields, id)) continue; // 위에서 값까지 검증했다
     if (typeof field.hasDefaultValue !== "boolean")
       return `필수 필드(${id})의 기본값 정보(hasDefaultValue)가 없거나 boolean이 아니다 — 추측하지 않고 차단`;
-    // hasDefaultValue===false(기본값 없음)인데 명시 입력이 없으면 추측하지 않고 차단하고 필드명을 알린다.
-    if (field.hasDefaultValue === false && LEGACY_INPUT_FIELDS.has(id))
-      return `필수 필드(${id})는 기본값이 없다 — metadata.create_fields에 값을 명시해야 한다, 차단`;
+    // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
+    if (field.hasDefaultValue === false && TARGET_ONLY_REQUIRED.has(id))
+      return `필수 필드(${id})는 Legacy·묶음으로 보낼 수 없다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
     if (field.hasDefaultValue === false)
       return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
     if (emptyDeclaredDefault(field))
@@ -320,6 +301,9 @@ export function task83MetadataError(metadata, now = Date.now()) {
   if (!s || typeof s !== "object") return "Product·Component 선택 없음";
   if (!task83OptionPicked(product, s.product) || !task83OptionPicked(component, s.component))
     return "Product·Component 옵션 ID/값이 실제 Metadata와 불일치";
+  // 설명란·중복 검색에 쓰는 Product와 저장될 옵션이 다르면 다른 제품으로 읽힌다. 대소문자·공백·-·_ 차이만 허용한다.
+  const productKey = v => normalizedText(v).toLowerCase().replace(/[\s_-]+/g, "");
+  if (productKey(metadata.product) !== productKey(s.product.value)) return "표시용 Product와 선택한 Product 옵션이 다르다 — 차단";
   const concerns = Array.isArray(s.concerns) ? s.concerns : null;
   if (!concerns || concerns.length > 3) return "Concern은 0~3개 배열이어야 한다";
   if (concerns.length && (!concern || !concerns.every(v => task83OptionPicked(concern, v))))
@@ -601,8 +585,6 @@ function previewPayload(state, search) {
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
     ...(offScreenFields(state.metadata).length ? { fields_not_on_create_screen: offScreenFields(state.metadata) } : {}),
-    // RPL-569: Legacy 명시 필수 필드(필드 ID·옵션 ID·값)도 Preview·승인 해시에 묶는다.
-    ...(state.metadata.create_fields != null && !state.target_mode && !state.task83_mode ? { create_fields: state.metadata.create_fields } : {}),
     // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
     ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
     duplicate_search: search,
@@ -739,6 +721,7 @@ export function buildJiraTicketCreateRequest(snapshot) {
   const metadata = snapshot.target_create?.create_metadata;
   const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
     && metadata?.issue_type_id === "10010" && metadata.fields != null;
+  const approvedTypeId = snapshot.target_create ? null : (snapshot.task_83 ?? snapshot).create_metadata?.issue_type_id;
   const offScreen = snapshot.fields_not_on_create_screen ?? [];
   const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
     .filter(field => !(field === "priority" && snapshot.priority_on_create_screen === false))
@@ -753,7 +736,8 @@ export function buildJiraTicketCreateRequest(snapshot) {
     ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
     ...(snapshot.task_83 ? { fields: task83CreateFields(snapshot.task_83) } : {}),
-    ...(snapshot.create_fields ? { issue_type_id: snapshot.create_metadata.issue_type_id, fields: legacyCreateFields(snapshot.create_fields) } : {}),
+    // RPL-569: 승인된 메타데이터의 유형 ID를 함께 보내 이름만으로 유형을 찾지 않게 한다. G3 Target은 어댑터가 자체 binding을 쓴다.
+    ...(approvedTypeId ? { issue_type_id: approvedTypeId } : {}),
   };
 }
 
@@ -832,7 +816,7 @@ export function beginJiraTicketCreateWorkflow(input) {
     }
   }
   if (state.metadata?.create_fields != null && (state.target_mode || state.task83_mode)) return terminal(state, {
-    approval_status: "blocked", allowed_next_step: "create_fields는 Legacy 전용 입력이다. G3 Target·§8.3은 각자의 selection을 쓴다",
+    approval_status: "blocked", allowed_next_step: "create_fields 입력은 지원하지 않는다. G3 Target·§8.3은 각자의 selection을 쓴다",
   });
   const missing = missingCreateMetadata(state.contract, state.metadata);
   if (missing.length) return terminal(state, {
