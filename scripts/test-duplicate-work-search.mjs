@@ -21,7 +21,8 @@ const runner = ({ prs = [], log = "", remote = SHA, origin = `https://github.com
   if (line.includes("ls-remote")) return remote === null ? null : `${remote}\trefs/heads/dev`;
   if (line.includes("rev-parse --is-shallow")) return shallow;
   if (line.includes("rev-parse")) return SHA;
-  if (line.includes("log")) return log;
+  // 실제 git 처럼 대소문자 무시 옵션이 없으면 소문자 키 커밋을 돌려주지 않는다.
+  if (line.includes("log")) return args.includes("--regexp-ignore-case") ? log : log.split("\n").filter((l) => l.includes("RPL-215")).join("\n");
   throw new Error(`unexpected command: ${cmd} ${line}`);
 };
 const report = (opts, branch = "feat/RPL-215-mine") =>
@@ -42,7 +43,8 @@ const report = (opts, branch = "feat/RPL-215-mine") =>
   for (const n of [228, 229, 233]) assert.match(text, new RegExp(`경고.*#${n} `), `#${n} must be warned`);
   for (const n of [230, 231, 232]) assert.doesNotMatch(text, new RegExp(`경고.*#${n} `), `#${n} must not be warned`);
   assert.match(text, /참고.*#232 /, "body-only mention is a note");
-  assert.doesNotMatch(text, /#231 /, "own PR is left out");
+  assert.match(text, /^현재 브랜치의 PR #231\(제외\)$/mu, "own PR is left out, but said so");
+  assert.doesNotMatch(report(), /현재 브랜치의 PR/);
   assert.match(text, /목적 확인.*#230 /, "other open PRs are listed for a human purpose check");
 }
 
@@ -51,6 +53,7 @@ const report = (opts, branch = "feat/RPL-215-mine") =>
   const text = report({ log: "abc1234\tfeat: RPL-215 done\ndef5678\tfix: RPL-2150 other" });
   assert.match(text, /경고.*abc1234/);
   assert.doesNotMatch(text, /def5678/);
+  assert.match(report({ log: "fed4321\tfix: rpl-215 lower" }), /경고.*fed4321/, "lowercase key in a commit title");
 }
 
 // 3. 모두 읽었고 없을 때만 "없음"이다.

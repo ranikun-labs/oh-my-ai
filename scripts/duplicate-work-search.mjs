@@ -29,10 +29,10 @@ function searchPulls({ hasKey, repo, branch, run }) {
   } catch {
     return { unknown: "GitHub 응답을 읽을 수 없음" };
   }
-  const result = { same: [], mentioned: [], others: [] };
+  const result = { own: [], same: [], mentioned: [], others: [] };
   for (const p of pulls) {
-    if (branch && p.head === branch && p.headRepo === repo) continue; // 현재 브랜치 자신의 PR
-    if (hasKey(p.title) || hasKey(p.head)) result.same.push(p);
+    if (branch && p.head === branch && p.headRepo === repo) result.own.push(p); // 중복은 아니지만 이미 열려 있음을 알린다
+    else if (hasKey(p.title) || hasKey(p.head)) result.same.push(p);
     else if (hasKey(p.body)) result.mentioned.push(p);
     else result.others.push(p);
   }
@@ -50,7 +50,7 @@ function searchCommits({ key, hasKey, repo, base, run }) {
   if (run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${base}`]) !== remote) {
     return { unknown: `로컬 origin/${base} 이(가) 최신이 아님. git fetch origin 후 다시 실행` };
   }
-  const out = run("git", ["log", remote, "--fixed-strings", `--grep=${key}`, "--format=%h%x09%s"]);
+  const out = run("git", ["log", remote, "--fixed-strings", "--regexp-ignore-case", `--grep=${key}`, "--format=%h%x09%s"]);
   if (out === null) return { unknown: "커밋 조회 실패" };
   // 제목에 키가 있는 커밋만 센다. 본문 언급은 다른 작업의 참조인 경우가 많다.
   const same = lines(out).filter((l) => hasKey(l.slice(l.indexOf("\t") + 1)));
@@ -71,6 +71,7 @@ export function formatReport({ key, base, pulls, commits }) {
   if (pulls.unknown) out.push(`열린 PR: 확인 못 함 — ${pulls.unknown}`);
   else {
     if (!pulls.same.length) out.push("열린 PR: 같은 키 없음");
+    for (const p of pulls.own) out.push(`현재 브랜치의 PR #${p.number}(제외)`);
     for (const p of pulls.same) out.push(`경고(중복 가능): ${key} 열린 PR ${show(p)}`);
     for (const p of pulls.mentioned) out.push(`참고(본문에서만 언급): ${show(p)}`);
     for (const p of pulls.others) out.push(`목적 확인(키 다름): ${show(p)}`);
