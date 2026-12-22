@@ -1965,6 +1965,55 @@ check_missing_core_source_is_reported() {
   echo "passed: a Core skill without a source is reported by install summary, doctor and session notice"
 }
 
+# RPL-205: 같은 이름의 사용자 Skill에 SKILL.md 가 있어도 세션 안내가 doctor 와 같은 기준으로 충돌을 알려야 한다.
+check_session_notice_reports_name_conflict() {
+  local clone home_dir other_home output manifest
+
+  clone="$(clone_fixture_repo notice-conflict)"
+  home_dir="$TEMP_ROOT/notice-conflict/home"
+  mkdir -p "$home_dir/.claude/skills/f1" "$home_dir/.agents/skills/senior"
+  printf 'user skill\n' >"$home_dir/.claude/skills/f1/SKILL.md"
+  printf 'user codex skill\n' >"$home_dir/.agents/skills/senior/SKILL.md"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed in notice conflict fixture"
+  manifest="$(link_manifest "$home_dir")"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Claude ~/.claude/skills 1개(f1)" "$output"
+  require_fixed "Codex ~/.agents/skills 1개(senior)" "$output"
+  require_fixed "setup.sh --doctor" "$output"
+  require_not_fixed "setup.sh --install-shared" "$output"
+  [ "$(cat "$home_dir/.claude/skills/f1/SKILL.md")" = "user skill" ] || fail "session notice changed the user skill"
+  [ "$(cat "$home_dir/.agents/skills/senior/SKILL.md")" = "user codex skill" ] || fail "session notice changed the user Codex skill"
+  [ "$(link_manifest "$home_dir")" = "$manifest" ] || fail "session notice changed links"
+
+  # 같은 원본을 가리키는 상대 링크는 충돌이 아니다.
+  rm -r -- "$home_dir/.claude/skills/f1" "$home_dir/.agents/skills/senior"
+  ln -s "../../../repo/skills/f1" "$home_dir/.claude/skills/f1"
+  ln -s "$clone/skills/senior" "$home_dir/.agents/skills/senior"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "notice reported a relative link to the same source: $output"
+
+  # 다른 체크아웃을 가리키는 링크는 doctor 와 같이 이 저장소 원본이 아닌 것으로 본다.
+  mkdir -p "$TEMP_ROOT/notice-conflict/other-repo/skills"
+  cp -R "$clone/skills/f1" "$TEMP_ROOT/notice-conflict/other-repo/skills/f1"
+  rm -f -- "$home_dir/.claude/skills/f1"
+  ln -s "$TEMP_ROOT/notice-conflict/other-repo/skills/f1" "$home_dir/.claude/skills/f1"
+  require_fixed "f1: conflict" "$(run_setup "$clone" "$home_dir" --doctor 2>&1)"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "이 저장소 원본이 아닌 같은 이름의 항목이 있습니다: Claude ~/.claude/skills 1개(f1)" "$output"
+
+  # 루트 전체가 저장소 skills 를 가리키는 옛 설치와 Codex 를 쓰지 않는 환경에는 충돌 안내를 내지 않는다.
+  other_home="$TEMP_ROOT/notice-conflict/legacy-home"
+  mkdir -p "$other_home/.claude" "$other_home/.agents"
+  ln -s "$clone/skills" "$other_home/.claude/skills"
+  output="$(core_skill_notice "$clone" "$other_home" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice shown for a legacy directory link without Codex: $output"
+  ln -s "$clone/skills" "$other_home/.agents/skills"
+  output="$(core_skill_notice "$clone" "$other_home" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice shown for a legacy Codex directory link: $output"
+
+  echo "passed: session notice reports same-name conflicts like doctor and keeps user files"
+}
+
 check_install_core_links_knowledge_resolve() {
   local clone home_dir
 
@@ -2020,6 +2069,7 @@ run_isolated_check check_codex_policy_gap_is_not_missing
 run_isolated_check check_core_skill_notice_runtimes
 run_isolated_check check_doctor_flags_missing_core_skill
 run_isolated_check check_missing_core_source_is_reported
+run_isolated_check check_session_notice_reports_name_conflict
 run_isolated_check check_install_core_links_knowledge_resolve
 run_isolated_check check_install_core_adds_only_missing_knowledge_resolve
 

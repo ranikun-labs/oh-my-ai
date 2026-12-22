@@ -30,18 +30,42 @@ function entryExists(p) {
   }
 }
 
-// 런타임별 결과. missing = 링크가 없어 설치하면 생긴다. blocked = 같은 이름의 항목(끊어진 링크 등)이 막고 있어 설치로는 안 풀린다.
+// setup.sh 의 same_link_target 과 같은 기준: 심링크이고, 대상의 상위 폴더를 실제 경로로 풀었을 때 원본과 같아야 한다.
+function realParent(p) {
+  return path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+}
+
+function linksToSource(dest, source) {
+  try {
+    const target = fs.readlinkSync(dest); // 심링크가 아니면 예외
+    return realParent(path.isAbsolute(target) ? target : `${path.dirname(dest)}/${target}`) === realParent(source);
+  } catch {
+    return false;
+  }
+}
+
+// skills 루트 전체가 이 저장소의 skills/ 를 가리키는 옛 설치. doctor 처럼 Skill별 충돌은 따지지 않는다.
+function isLegacyDirLink(root, repoRoot) {
+  try {
+    return fs.lstatSync(root).isSymbolicLink() && fs.realpathSync(root) === fs.realpathSync(path.join(repoRoot, "skills"));
+  } catch {
+    return false;
+  }
+}
+
+// 런타임별 결과. missing = 링크가 없어 설치하면 생긴다. blocked = 그 자리의 항목(사용자 폴더, 끊어진 링크 등)이 이 저장소 원본이 아니어서 설치로는 안 풀린다(doctor 의 conflict·dangling·stale-source).
 // Codex 를 쓰지 않는 환경(~/.codex 와 ~/.agents/skills 가 둘 다 없음)은 Codex 를 보지 않는다.
 // Codex 정책 공백으로 설치기가 일부러 뺀 Skill 은 누락이 아니다.
 export function coreSkillExposure({ repoRoot = DEFAULT_REPO_ROOT, ...options } = {}) {
   const dirs = runtimeDirs(options);
   const skills = coreIdsOf(discoverSkills(repoRoot)).filter((c) => c.present).map((c) => c.skill);
   const inspect = (label, root, wanted) => {
-    const unreachable = wanted.map((s) => s.name).filter((id) => !fs.existsSync(path.join(root, id, "SKILL.md")));
+    const legacy = isLegacyDirLink(root, repoRoot);
+    const notLinked = legacy ? [] : wanted.filter((s) => !linksToSource(path.join(root, s.name), s.dir)).map((s) => s.name);
     return {
       label,
-      missing: unreachable.filter((id) => !entryExists(path.join(root, id))),
-      blocked: unreachable.filter((id) => entryExists(path.join(root, id))),
+      missing: notLinked.filter((id) => !entryExists(path.join(root, id))),
+      blocked: notLinked.filter((id) => entryExists(path.join(root, id))),
     };
   };
   const result = [inspect("Claude ~/.claude/skills", path.join(dirs.claude, "skills"), skills)];
@@ -73,7 +97,7 @@ export function coreSkillNotice(options = {}) {
     const parts = [];
     if (noSource.length > 0) parts.push(`oh-my-ai 체크아웃에 Core Skill 원본이 없습니다: ${noSource.length}개(${noSource.slice(0, 4).join(", ")}${noSource.length > 4 ? " …" : ""}). 그 저장소에서 git status -- skills 로 확인하고 직접 되돌리세요(자동 복구 없음).`);
     if (missing) parts.push(`Core Skill이 없습니다: ${missing}. setup.sh --install-shared 를 실행하세요.`);
-    if (blocked) parts.push(`같은 이름의 기존 항목이 Core Skill을 막고 있습니다: ${blocked}. setup.sh --doctor 로 확인하고 직접 정리하세요(자동으로 덮어쓰지 않음).`);
+    if (blocked) parts.push(`Core Skill 자리에 이 저장소 원본이 아닌 같은 이름의 항목이 있습니다: ${blocked}. setup.sh --doctor 로 확인하고 직접 정리하세요(자동으로 덮어쓰지 않음).`);
     return parts.length > 0 ? `[oh-my-ai] ${parts.join(" ")}` : "";
   } catch {
     return "";
