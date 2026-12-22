@@ -1420,6 +1420,89 @@ try {
       }
     });
   }
+  // K17 (RPL-622): a change that keeps size and mtime is found whatever the git settings or index flags say.
+  const editKeepingTimes = file => {
+    const { atime, mtime } = fs.statSync(file);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").toUpperCase());
+    fs.utimesSync(file, atime, mtime);
+  };
+  const quietEdit = (file, commit = false) => residualCase(commit, { edit: wt => editKeepingTimes(path.join(wt, file)) });
+  // Old file times and an index that recorded them, from an earlier second than the edit: git has no other reason to
+  // read the content again.
+  const settle = async (c, ...flags) => {
+    for (const file of ["src/a.txt", "docs/readme.md"]) fs.utimesSync(path.join(c.f.repo.wt, file), 1000, 1000);
+    git(c.f.repo.wt, "status", "--short");
+    for (const flag of flags) git(c.f.repo.wt, "update-index", flag, "src/a.txt", "docs/readme.md");
+    await new Promise(resolve => setTimeout(resolve, 1100));
+  };
+  const relaxed = { "core.trustctime": "false", "core.checkStat": "minimal" };
+  await test("K17 relaxed stat settings do not hide an out-of-scope change, wherever they are set", async () => {
+    const globalFile = path.join(root, "relaxed.gitconfig");
+    fs.writeFileSync(globalFile, "[core]\n\ttrustctime = false\n\tcheckStat = minimal\n");
+    const places = {
+      repository: [relaxed, {}],
+      global: [{}, { GIT_CONFIG_GLOBAL: globalFile }],
+      environment: [{}, { GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.trustctime", GIT_CONFIG_VALUE_0: "false",
+        GIT_CONFIG_KEY_1: "core.checkStat", GIT_CONFIG_VALUE_1: "minimal" }],
+      parameters: [{}, { GIT_CONFIG_PARAMETERS: "'core.trustctime'='false' 'core.checkstat'='minimal'" }],
+    };
+    for (const [name, [config, extra]] of Object.entries(places)) {
+      const c = quietEdit("docs/readme.md");
+      for (const [key, value] of Object.entries(config)) git(c.f.repo.main, "config", key, value);
+      await settle(c);
+      const saved = Object.fromEntries(Object.keys(extra).map(key => [key, process.env[key]]));
+      Object.assign(process.env, extra);
+      try {
+        const result = await run(c.f);
+        assert.equal(result.code, "WRITER_SCOPE_VIOLATION", `${name}: ${JSON.stringify(result)}`);
+        assert.deepEqual(result.outOfScope, ["docs/readme.md"], name);
+        assert.equal((await run(c.f)).code, "WRITER_WORKTREE_DIRTY", name);
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+      }
+    }
+  });
+  await test("K17 relaxed stat settings: an in-scope change is committed", async () => {
+    const c = quietEdit("src/a.txt", true);
+    for (const [key, value] of Object.entries({ ...relaxed, "core.ignoreStat": "true" })) git(c.f.repo.main, "config", key, value);
+    await settle(c);
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", "HEAD^", "HEAD"), "src/a.txt");
+    assert.equal(git(c.f.repo.wt, "show", "HEAD:src/a.txt"), "A");
+  });
+  await test("K17 index flags do not hide a change, and unchanged flagged files do not block a run", async () => {
+    for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+      const outside = quietEdit("docs/readme.md");
+      await settle(outside, flag);
+      const violation = await run(outside.f);
+      assert.equal(violation.code, "WRITER_SCOPE_VIOLATION", `${flag}: ${JSON.stringify(violation)}`);
+      const inside = quietEdit("src/a.txt", true);
+      await settle(inside, flag);
+      const head = headOf(inside.f);
+      const refused = await run(inside.f);
+      assert.equal(refused.code, "WRITER_COMMIT_FAILED", `${flag}: ${JSON.stringify(refused)}`);
+      assert.equal(headOf(inside.f), head, flag);
+      assert.equal(git(inside.f.repo.wt, "diff", "--cached", "--name-only"), "", flag);
+      const untouched = residualCase(true, { edit: wt => writeIn(wt, "src/new.txt", "new\n") });
+      await settle(untouched, flag);
+      assert.equal((await run(untouched.f)).status, "SUCCEEDED", flag);
+      assert.equal(git(untouched.f.repo.wt, "diff", "--name-only", "HEAD^", "HEAD"), "src/new.txt", flag);
+    }
+  });
+  await test("K17 a sparse checkout still commits, a file created outside of it is caught", async () => {
+    for (const file of ["src/new.txt", "docs/readme.md"]) {
+      const c = residualCase(true, { edit: wt => writeIn(wt, file, "codex\n") });
+      git(c.f.repo.wt, "sparse-checkout", "set", "src");
+      git(c.f.repo.wt, "config", "sparse.expectFilesOutsideOfPatterns", "true");
+      assert.equal(fs.existsSync(path.join(c.f.repo.wt, "docs", "readme.md")), false);
+      const result = await run(c.f);
+      assert.equal(result.code ?? result.status, file.startsWith("src/") ? "SUCCEEDED" : "WRITER_SCOPE_VIOLATION",
+        JSON.stringify(result));
+    }
+  });
   // Real git-lfs, configured in the repository only. A skipped case is reported and not counted as passed.
   let skipped = 0;
   if (spawnSync("git-lfs", ["version"]).status !== 0) {
