@@ -6,8 +6,8 @@
 
 Model, effort, and mode choices must be changeable by the Owner without editing public skills. Public source carries **no model names and no personal preferences**. The Owner keeps a private, approved policy file. This module validates it, decides ALLOW or DENY for one requested selection, picks a role default deterministically, and manages the active file through diff / apply / rollback.
 
-- `scripts/lib/model-policy.mjs`: `validateModelPolicy`, `resolveModelSelection`, `selectDefault`, `loadExecutionPolicy`, `describeActivePolicy`, `readPolicyFile`, `diffPolicies`, `applyPolicy`, `rollbackPolicy`.
-- `scripts/model-policy.mjs`: `status | validate | check | diff | apply | rollback` CLI.
+- `scripts/lib/model-policy.mjs`: `validateModelPolicy`, `resolveModelSelection`, `selectDefault`, `resolveDefaultSelection`, `loadExecutionPolicy`, `describeActivePolicy`, `readPolicyFile`, `diffPolicies`, `applyPolicy`, `rollbackPolicy`.
+- `scripts/model-policy.mjs`: `status | validate | check | default | diff | apply | rollback` CLI (also `ohmyai models <command>`).
 - `scripts/lib/agent-manifest-guard.mjs`: optional gate in `preflightDispatch`, and `compareEffective`. For research the gate is mandatory (RPL-482) and runs after the read-only authority conditions in `agent-manifest-guard.md`. A policy pass alone never dispatches research.
 - Not in scope: evaluation data loading, runtime queries, automatic fallback, cost enforcement, dispatch, AI-based selection.
 
@@ -31,7 +31,7 @@ Two lookups, chosen by purpose:
 | Purpose | Path used |
 | --- | --- |
 | `validate`, `diff`, `check` (dry) | `OH_MY_AI_MODEL_POLICY` if set, else the default location. Dry only. |
-| Execution (guard via `modelPolicyEnv` or `loadExecutionPolicy`), `status`, `apply`, `rollback` | The **default location** `${XDG_CONFIG_HOME}/oh-my-ai/model-policy.json` when `XDG_CONFIG_HOME` is an absolute path, else `~/.config/oh-my-ai/model-policy.json`. The override is honored **only** if that default file is a valid `status: ACTIVE` policy that sets `"allow_path_override": true` (the same opt-in idea as the git-identity approach; that reference is not in this repository, so the rule is implemented as written here). |
+| Execution (guard via `modelPolicyEnv` or `loadExecutionPolicy`), `status`, `default`, `apply`, `rollback` | The **default location** `${XDG_CONFIG_HOME}/oh-my-ai/model-policy.json` when `XDG_CONFIG_HOME` is an absolute path, else `~/.config/oh-my-ai/model-policy.json`. The override is honored **only** if that default file is a valid `status: ACTIVE` policy that sets `"allow_path_override": true` (the same opt-in idea as the git-identity approach; that reference is not in this repository, so the rule is implemented as written here). |
 
 Consequence: pointing `OH_MY_AI_MODEL_POLICY` at a draft cannot unlock execution. Pointing it at an ACTIVE file also does nothing unless the default active file opts in (FX-MP-017, FX-MP-018).
 
@@ -68,6 +68,7 @@ Top-level keys are strict: unknown keys are `POLICY_INVALID`.
 | `roles` | yes | Object: role name -> `{ "allowed": [tuple...], "default": [rule...] }`. Missing role = nothing allowed, no default. |
 | `cost_limits` | no | Free-form object: task type -> `{ ..., requires_approval: bool }`. **Advisory, not enforced** (see below). |
 | `substitutions` | no | Array of `{from, to}` tuple pairs. The only permitted fallbacks. |
+| `temporary_overrides` | no | Array of time-boxed role defaults. See "Temporary overrides". |
 | `evaluation_ref` | no | `null` or an opaque string pointing at evaluation data. Never loaded, never read by the resolver. |
 
 The former top-level `default` key is removed. Role defaults now live in `roles[role].default`.
@@ -109,7 +110,7 @@ The former top-level `default` key is removed. Role defaults now live in `roles[
 - `default`: rules keyed by `runtime` (any string, or `*`) and `risk` (`low | medium | high | *`). Each `runtime|risk` pair is unique per role.
 - Validation rejects a default that is not in `allowed`, or that points at an option that is OFF. A default must be executable under the policy itself.
 
-Selection (`selectDefault({ policy, role, runtime, risk })`, no AI call):
+Selection (`selectDefault({ policy, role, runtime, risk, now? })`, no AI call). An active temporary override is checked first (see "Temporary overrides"); otherwise:
 
 1. The key must be a concrete runtime and `risk` in `low|medium|high`. Otherwise `NO_DEFAULT`.
 2. Matching rules are those where `runtime` equals the key or is `*`, and `risk` equals the key or is `*`.
@@ -120,6 +121,37 @@ Selection (`selectDefault({ policy, role, runtime, risk })`, no AI call):
 ### Tuple
 
 `{ "provider": "...", "model": "...", "effort": "low|medium|high|xhigh|max", "mode": "standard|fast" }`. The provider/model must exist in `models`.
+
+## Temporary overrides
+
+`temporary_overrides` (optional, RPL-142) changes a role default for a fixed period. When the period ends, the permanent default applies again by itself.
+
+```json
+"temporary_overrides": [
+  { "id": "example-window-1", "role": "writer", "runtime": "example-runtime", "risk": "*",
+    "provider": "example", "model": "example-large", "effort": "high", "mode": "fast",
+    "starts_at": "2026-01-05T09:00:00+09:00", "ends_at": "2026-01-12T09:00:00+09:00",
+    "reason": "short reason", "approval_ref": "EXAMPLE-123" }
+]
+```
+
+- **Window.** `[starts_at, ends_at)`: the start instant is active, the end instant is already expired. The comparison happens at each selection, so expiry needs no write, reinstall or scheduler. It depends on the machine clock.
+- **Effect.** An active entry that matches role, runtime and risk wins over `roles[role].default`. It changes a default only. It grants nothing: `allowed`, the ON/OFF switches and `resolveModelSelection` are unchanged, and the override tuple must already be allowed for the role.
+- **Output.** `selectDefault` returns `applied_override: {id, starts_at, ends_at}` or `null`. When one applies, `reasons` names its id and end, so the MCP tool shows it without a schema change. An unusable `now` applies no override.
+
+All keys are required and no other key is accepted. Any of these makes the whole policy `POLICY_INVALID`:
+
+- a duplicate `id`, or an `id` outside `[A-Za-z0-9._-]+`; an empty `reason` or `approval_ref`;
+- `role: reviewer` (review strength is never time-boxed), or a role that is not in `roles`;
+- a missing `runtime` or `*`; a `risk` other than `low | medium | high | *`;
+- a timestamp that is not a real ISO-8601 instant with `Z` or an explicit offset, or `starts_at >= ends_at`;
+- a tuple that is unknown, not in `roles[role].allowed`, or OFF;
+- two entries with the same role and runtime whose risks and windows both overlap (`*` overlaps every risk; back-to-back windows do not overlap);
+- no permanent `roles[role].default` rule for a risk the entry covers, because there would be nothing to return to.
+
+`diff` shows entries as `temporary_overrides[<id>]` `ADDED`/`REMOVED`/`CHANGED`. `status` lists them with `state` `scheduled`, `active` or `expired`; it leaves out `reason` and `approval_ref`, which stay in the private file.
+
+**Rollout order.** A version of this module without the key rejects the file (unknown top-level key). Update the harness first, then approve a policy that uses the key.
 
 ## Validation and runtime support
 
@@ -175,12 +207,32 @@ Nothing is substituted automatically. A denied request stays denied. A substitut
 | `status` | Shows the execution policy (path, via, status, approval fields, enabled models with family/version, roles). Output fields below. |
 | `validate [FILE] [--runtime-capabilities F]` | Structural validation of FILE (or the dry path). Drafts are VALID. With F, enforces the runtime rule. |
 | `check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F]` | Dry resolve against the dry path. Drafts give `POLICY_NOT_APPROVED`. |
-| `diff CANDIDATE` | Reads the dry-path active file and reports changes: `ON`/`OFF` for model enablement, effort and mode flags; `ADDED`/`REMOVED`/`CHANGED` for allowed tuples, role defaults, substitutions, cost_limits, and `review_grades` entries (`review_grades.<grade>[provider/model@effort]`). A removed reviewer shows as `REMOVED`, so weakening a gate list is visible. Works for drafts. |
+| `default --role R --runtime RT (--risk low\|medium\|high \| --grade low\|standard\|high\|gate\|expert) [--at ISO]` | What to request right now, from the execution location. See "What to request: `default`". |
+| `diff CANDIDATE` | Reads the dry-path active file and reports changes: `ON`/`OFF` for model enablement, effort and mode flags; `ADDED`/`REMOVED`/`CHANGED` for allowed tuples, role defaults, substitutions, cost_limits, temporary overrides, and `review_grades` entries (`review_grades.<grade>[provider/model@effort]`). A removed reviewer shows as `REMOVED`, so weakening a gate list is visible. Works for drafts. |
 | `apply CANDIDATE` | Only a candidate with `status: ACTIVE` and approval fields. Its `previous_version` must equal the current active `policy_version` (or be `null` if none). **Requires an interactive TTY on stdin**: otherwise `DENY APPLY_REQUIRES_TTY` before anything is read or written. The operator then types the candidate's `policy_version` to confirm (anything else: `DENY APPLY_NOT_CONFIRMED`, nothing written). Steps after confirmation: copy the current active to `model-policy.<active version>.json` (refused if that archive differs), then replace the active file atomically with mode `0600`. Manual only. |
 | `trust-source --repo-url URL --branch B` | Registers the trusted policy source (`policy-source.json`). **TTY gate**: needs an interactive terminal; the operator types `<remote_url>@<branch>`. Refused on a conflict with the env source. See "Non-interactive approved install". |
 | `trusted-source --policy-repo DIR [--field NAME]` | Checks the trusted source and that `origin` matches it, without fetching. Prints the branch with `--field branch`. |
 | `install-approved --policy-repo DIR --file REL_PATH` | Non-interactive install of the approved file from the trusted branch's remote-tracking ref. No TTY gate: every check must pass, or it is `DENY` with a specific code and nothing is written. No ref or remote flag exists. See "Non-interactive approved install". |
 | `rollback` | Manual only. Swaps the active file with the archived copy named by `previous_version`; the copy must be ACTIVE. Refuses with no change if anything is missing or invalid. **Same TTY gate as `apply`**: non-TTY stdin gives `DENY ROLLBACK_REQUIRES_TTY` before anything is read or written. On a TTY the operator types the target (`previous_version`) to confirm; anything else gives `DENY ROLLBACK_NOT_CONFIRMED` and nothing is written. |
+
+### What to request: `default`
+
+Run this right before a delegation or a review, and pass the printed selection on unchanged:
+
+```sh
+ohmyai models default --role writer --runtime claude --risk medium
+ohmyai models default --role reviewer --runtime codex --grade high
+```
+
+From a checkout without the installed command: `node scripts/model-policy.mjs default ...`.
+
+- It reads the execution location, like `status`. `OH_MY_AI_MODEL_POLICY` alone does not redirect it.
+- `--risk` uses `selectDefault`, including an active temporary override. `--grade` is only for `--role reviewer` and takes the first `review_grades` tuple of the runtime's provider (`claude` -> `anthropic`, `codex` -> `openai`) with mode `standard`; none gives `DENY NO_DEFAULT`. Exactly one of the two is required. `--grade` with another role is a usage error (exit 2).
+- The pick then passes `resolveModelSelection` with the installed runtime capabilities. ALLOW exits 0, DENY exits 1 with the code. An invalid capabilities file gives `RUNTIME_CAPABILITIES_INVALID`.
+- Output: `status`, `code`, `reasons`, `policy_version`, `role`, `runtime`, `risk` or `grade`, `requested` (`provider`, `model`, `family`, `version`, `effort`, `mode`), `effective`, `applied_override`, `evaluated_at`.
+- `effective` is always `UNKNOWN`: nothing has run yet. Report the real model only from runtime evidence.
+- DENY never picks another model. `approved_substitutes` lists the exact `substitutions` pairs of the requested tuple that would be allowed for that role. They are candidates only; using one is a separate explicit decision.
+- `--at ISO` evaluates another instant (offset required) and marks the output `dry_run: true`.
 
 The resolver never reads evaluation data, and nothing calls `apply` or `rollback` automatically.
 
@@ -246,10 +298,12 @@ There is no flag for a ref or a remote. `install-approved --approved-ref ...` is
 | 5 | `POLICY_INVALID` | The file fails the existing validator (for example ACTIVE without `approved_by`, or `approved_at` that does not parse). |
 | 6 | `POLICY_NOT_APPROVED` | `status` is not `ACTIVE`. |
 | 7 | `ALREADY_INSTALLED` (ALLOW) | The active file is already byte-identical to the approved file. This is a no-op, so repeated session starts are safe. |
-| 8 | `POLICY_INVALID` | `previous_version` rule, same as `apply`: it must equal the active `policy_version` (or be `null` when no active exists), and the same version with different content is refused. |
+| 8 | `POLICY_INVALID` | `previous_version` rule, same as `apply`: it must equal the active `policy_version`, and the same version with different content is refused. **Difference from `apply` (RPL-142):** when no active policy exists, a non-null `previous_version` is accepted, because a fresh container never had the earlier version. `apply` still requires `null` there. |
 | 9 | `INSTALLED` (ALLOW) | The active version is archived to `model-policy.<previous>.json` (same as `apply`), then the file is replaced atomically at mode `0600`. |
 
-Steps 8 and 9 use the same write path as `apply` (`replaceActivePolicy` in `scripts/lib/model-policy.mjs`). Only the gate differs: `apply` requires a TTY and a typed confirmation; `install-approved` has no prompt.
+After such a first install there is no archived copy, so `status` shows `previous_copy_available: false` and `rollback` is refused with `POLICY_MISSING`. To go back, approve a new policy version in the policy repo.
+
+Steps 8 and 9 use the same write path as `apply` (`replaceActivePolicy` in `scripts/lib/model-policy.mjs`). The gate and the no-active rule in step 8 differ: `apply` requires a TTY and a typed confirmation; `install-approved` has no prompt.
 
 **Output and source record:** the JSON result carries `source` with `remote` (always `origin`), `remote_url` (the normalized trusted slug, never a credentialed URL), `ref` (`refs/remotes/origin/<branch>`), `commit` (the full SHA of the approved commit), `file`, and `kind` (`env` or `file`). It also carries `approved_by` (the value declared in the file). Like `apply`, this is printed in the command result and is not stored in a separate audit file. The installed file itself is the approved blob.
 
@@ -341,6 +395,8 @@ Tests: FX-MP-054 to FX-MP-070 in `scripts/test-model-policy.mjs` (FX-MP-068 stri
 
 Run these in order. Each step has an owner check; do not skip ahead.
 
+The one place to change is the registry in the private policy repo: `models`, `roles` and `review_grades` in the policy file, plus the runtime capabilities file on the same commit. No public source, skill or instruction needs an edit for a new model.
+
 1. **평가 추가**: record the new model in the evaluation material (outside the policy). Set `evaluation_ref` only as an opaque pointer when you draft. The resolver ignores it.
 2. **비교**: compare the candidate against the current models on the same real tasks. Note quality, latency, and cost per task. Evaluation output is not a permission.
 3. **스윗스팟**: pick the effort and mode (standard or fast) that gives the best result for the lowest cost on each role. Keep xhigh and max OFF unless they clearly win.
@@ -399,4 +455,4 @@ Same-grade substitution: another provider's tuple listed at the same grade is no
 
 ## Verification
 
-`make test-model-policy` runs `scripts/test-model-policy.mjs` (83 fixtures; FX-MP-032..043 cover non-interactive approved install, see above. Earlier: 44 fixtures: draft rejection, review_grades diff removal/addition (FX-MP-031), env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.
+`make test-model-policy` runs `scripts/test-model-policy.mjs` (FX-MP-071 onwards cover temporary overrides, `default` and the first install; FX-MP-032..043 cover non-interactive approved install, see above. Earlier: 44 fixtures: draft rejection, review_grades diff removal/addition (FX-MP-031), env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.

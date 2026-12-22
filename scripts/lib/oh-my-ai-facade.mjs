@@ -36,6 +36,7 @@ const MODEL_SUBCOMMANDS = Object.freeze({
   validate: { mutating: false, needsFile: false },
   diff: { mutating: false, needsFile: true },
   check: { mutating: false, needsFile: false },
+  default: { mutating: false, needsFile: false },
   apply: { mutating: true, needsFile: true },
   rollback: { mutating: true, needsFile: false },
 });
@@ -1618,7 +1619,7 @@ function cmdHelp({ out }) {
   out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
-  out("  models status|validate|diff|check|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
+  out("  models status|validate|diff|check|default|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
   out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
   out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--include-draft] [--no-partial] [--types ...] [--offline] [--root <dir>] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)");

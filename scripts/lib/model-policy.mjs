@@ -32,12 +32,19 @@ export const DECISION_CODES = Object.freeze([
 const TOP_KEYS = [
   "schema_version", "policy_version", "previous_version", "status", "approved_by", "approved_at",
   "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades",
+  "temporary_overrides",
 ];
 const REQUIRED_TOP_KEYS = ["schema_version", "policy_version", "previous_version", "status", "models", "roles"];
 const MODEL_KEYS = ["provider", "family", "version", "id", "enabled", "efforts", "modes"];
 const ROLE_KEYS = ["allowed", "default"];
 const DEFAULT_KEYS = ["runtime", "risk", "provider", "model", "effort", "mode"];
 const TUPLE_KEYS = ["provider", "model", "effort", "mode"];
+// RPL-142: time-boxed role defaults. Every key is required.
+const OVERRIDE_KEYS = ["id", "role", "runtime", "risk", ...TUPLE_KEYS, "starts_at", "ends_at", "reason", "approval_ref"];
+export const REVIEWER_ROLE = "reviewer";
+// Reviewer provider per runtime, used only to pick a review_grades tuple (selectReviewer).
+const REVIEW_PROVIDER_BY_RUNTIME = Object.freeze({ claude: "anthropic", codex: "openai" });
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 // RPL-395: 검수 등급별 허용 검수자(review_grades). 높은 등급부터 확인해야 가장 높은 등급을 찾는다.
 export const REVIEW_GRADES = Object.freeze(["low", "standard", "high", "gate", "expert"]);
 const REVIEW_GRADES_DESC = Object.freeze([...REVIEW_GRADES].reverse());
@@ -114,6 +121,81 @@ function reviewGradeErrors(grades, policy) {
   }
   return errors;
 }
+
+/** Epoch ms of an ISO-8601 instant that names its offset (Z or +hh:mm). NaN for anything else, including 02-30. */
+export function parseInstant(value) {
+  const m = typeof value === "string" ? ISO_INSTANT.exec(value) : null;
+  if (!m) return NaN;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return NaN;
+  return Date.parse(value);
+}
+
+const risksOf = risk => (risk === WILDCARD ? RISK_LEVELS : [risk]);
+const ruleCovers = (rule, runtime, risk) => isRecord(rule) && (rule.runtime === WILDCARD || rule.runtime === runtime)
+  && (rule.risk === WILDCARD || rule.risk === risk);
+
+// RPL-142 temporary_overrides. An override may only pick among tuples the role already allows, never for the reviewer
+// role, and only where a permanent default exists to return to at expiry.
+function temporaryOverrideErrors(overrides, policy, modelKeys) {
+  if (!Array.isArray(overrides)) return ["temporary_overrides must be an array"];
+  const errors = [];
+  const ids = new Set();
+  const placed = [];
+  overrides.forEach((o, i) => {
+    const where = `temporary_overrides[${i}]`;
+    if (!isRecord(o)) { errors.push(where + " must be an object"); return; }
+    for (const key of Object.keys(o)) if (!OVERRIDE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
+    for (const key of ["role", "reason", "approval_ref"]) if (!present(o[key])) errors.push(`${where}.${key} missing`);
+    if (!present(o.id) || !VERSION.test(o.id)) errors.push(where + ".id missing or not [A-Za-z0-9._-]+");
+    else if (ids.has(o.id)) errors.push(`${where} duplicates id ${o.id}`);
+    else ids.add(o.id);
+
+    const runtimeOk = present(o.runtime) && o.runtime !== WILDCARD;
+    if (!runtimeOk) errors.push(where + ".runtime must be a concrete runtime");
+    const riskOk = [...RISK_LEVELS, WILDCARD].includes(o.risk);
+    if (!riskOk) errors.push(where + ".risk must be low/medium/high/*");
+    const start = parseInstant(o.starts_at);
+    const end = parseInstant(o.ends_at);
+    if (Number.isNaN(start)) errors.push(where + ".starts_at must be ISO-8601 with Z or an explicit offset");
+    if (Number.isNaN(end)) errors.push(where + ".ends_at must be ISO-8601 with Z or an explicit offset");
+    if (start >= end) errors.push(where + ".starts_at must be before ends_at");
+
+    const tuple = { provider: o.provider, model: o.model, effort: o.effort, mode: o.mode };
+    const tErrors = tupleErrors(tuple, where, modelKeys);
+    errors.push(...tErrors);
+    const entry = isRecord(policy.roles) && hasOwn(policy.roles, o.role) && isRecord(policy.roles[o.role]) ? policy.roles[o.role] : null;
+    if (o.role === REVIEWER_ROLE) errors.push(`${where}.role reviewer cannot be overridden (review strength is never time-boxed)`);
+    else if (present(o.role) && entry === null) errors.push(`${where}.role ${o.role} is not defined in roles`);
+    if (entry !== null && tErrors.length === 0) {
+      if (!list(entry.allowed).some(item => sameTuple(item, tuple))) errors.push(`${where} is not listed in roles.${o.role}.allowed`);
+      const model = list(policy.models).find(m => isRecord(m) && m.provider === tuple.provider && m.id === tuple.model);
+      if (model && !selectionOn(model, tuple)) errors.push(where + " selects an option that is OFF");
+    }
+    if (entry !== null && runtimeOk && riskOk) {
+      const bare = risksOf(o.risk).filter(risk => !list(entry.default).some(rule => ruleCovers(rule, o.runtime, risk)));
+      if (bare.length > 0) errors.push(`${where} has no permanent default to return to for risk ${bare.join("/")}`);
+    }
+    if (!present(o.role) || !runtimeOk || !riskOk || !(start < end)) return;
+    for (const p of placed) {
+      const sameSlot = p.role === o.role && p.runtime === o.runtime && risksOf(p.risk).some(risk => risksOf(o.risk).includes(risk));
+      if (sameSlot && start < p.end && p.start < end) errors.push(`${where} overlaps ${p.where} (same role, runtime, risk and time)`);
+    }
+    placed.push({ where, role: o.role, runtime: o.runtime, risk: o.risk, start, end });
+  });
+  return errors;
+}
+
+/** scheduled / active / expired at `now` (ms). The window is [starts_at, ends_at): the end instant is expired. */
+function overrideState(override, now) {
+  if (Number.isNaN(now)) return "unknown";
+  if (now < parseInstant(override.starts_at)) return "scheduled";
+  return now < parseInstant(override.ends_at) ? "active" : "expired";
+}
+
+// ms or Date -> ms. Anything else is NaN, which never activates an override.
+const toMs = now => (now instanceof Date ? now.getTime() : (typeof now === "number" ? now : NaN));
 
 /**
  * Structural validation of a parsed policy object. Returns { valid, errors }.
@@ -225,6 +307,9 @@ export function validateModelPolicy(policy, options = {}) {
   }
   if (hasOwn(policy, "review_grades") && policy.review_grades !== undefined) {
     errors.push(...reviewGradeErrors(policy.review_grades, policy));
+  }
+  if (hasOwn(policy, "temporary_overrides") && policy.temporary_overrides !== undefined) {
+    errors.push(...temporaryOverrideErrors(policy.temporary_overrides, policy, modelKeys));
   }
   if (options.runtimeCapabilities !== undefined && Array.isArray(policy.models)) {
     errors.push(...runtimeSupportErrors(policy.models, options.runtimeCapabilities));
@@ -343,23 +428,45 @@ export function resolveModelSelection({ policy, role, requested, runtimeCapabili
   return { ...alt, substituted_for: requested };
 }
 
+// Missing, invalid or non-ACTIVE policy -> DENY decision, else null.
+function executablePolicyError(policy) {
+  if (policy === undefined || policy === null) return decision("DENY", "POLICY_MISSING", ["no model policy supplied"]);
+  const checked = validateModelPolicy(policy);
+  if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
+  if (policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`policy status ${policy.status} is not ACTIVE`]);
+  return null;
+}
+
 /**
  * Deterministic role default. No AI call. Rules: roles[role].default entries keyed by
  * runtime and risk ("*" = wildcard). Most specific wins: an exact runtime outranks an
  * exact risk; no match returns NO_DEFAULT (block, never a fallback). The returned
  * selection still has to pass resolveModelSelection (runtime support is checked there).
+ * RPL-142: a temporary_overrides entry active at `now` (ms or Date) wins over the permanent rules and is
+ * reported in applied_override and reasons. Expiry is this comparison only: nothing is written or scheduled.
  */
-export function selectDefault({ policy, role, runtime, risk } = {}) {
-  if (policy === undefined || policy === null) return decision("DENY", "POLICY_MISSING", ["no model policy supplied"]);
-  const checked = validateModelPolicy(policy);
-  if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
-  if (policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`policy status ${policy.status} is not ACTIVE`]);
+export function selectDefault({ policy, role, runtime, risk, now = Date.now() } = {}) {
+  const blocked = executablePolicyError(policy);
+  if (blocked) return blocked;
   if (!present(runtime) || runtime === WILDCARD || !RISK_LEVELS.includes(risk)) {
     return decision("DENY", "NO_DEFAULT", ["selection key needs a concrete runtime and risk low|medium|high"]);
   }
+  const at = toMs(now);
+  const override = list(policy.temporary_overrides).find(o => o.role === role && ruleCovers(o, runtime, risk)
+    && overrideState(o, at) === "active");
+  if (override) {
+    return decision("SELECTED", "DEFAULT_SELECTED", [`temporary override ${override.id} applies until ${override.ends_at}`], {
+      role,
+      runtime,
+      risk,
+      policy_version: policy.policy_version,
+      rule: { runtime: override.runtime, risk: override.risk },
+      selection: { provider: override.provider, model: override.model, effort: override.effort, mode: override.mode },
+      applied_override: { id: override.id, starts_at: override.starts_at, ends_at: override.ends_at },
+    });
+  }
   const rules = hasOwn(policy.roles, role) && isRecord(policy.roles[role]) ? list(policy.roles[role].default) : [];
-  const matches = rules.filter(rule => (rule.runtime === WILDCARD || rule.runtime === runtime)
-    && (rule.risk === WILDCARD || rule.risk === risk));
+  const matches = rules.filter(rule => ruleCovers(rule, runtime, risk));
   if (matches.length === 0) return decision("DENY", "NO_DEFAULT", [`no default for role ${role} runtime ${runtime} risk ${risk} (blocked, not substituted)`]);
   const rank = rule => (rule.runtime === runtime ? 2 : 0) * 10 + (rule.risk === risk ? 1 : 0);
   const best = [...matches].sort((a, b) => rank(b) - rank(a))[0];
@@ -370,6 +477,7 @@ export function selectDefault({ policy, role, runtime, risk } = {}) {
     policy_version: policy.policy_version,
     rule: { runtime: best.runtime, risk: best.risk },
     selection: { provider: best.provider, model: best.model, effort: best.effort, mode: best.mode },
+    applied_override: null,
   });
 }
 
@@ -395,6 +503,55 @@ export function reviewerDefaults(policy, grade) {
   const grades = isRecord(policy) && isRecord(policy.review_grades) ? policy.review_grades : {};
   const list = Array.isArray(grades[grade]) ? grades[grade] : [];
   return list.map(t => ({ provider: t.provider, model: t.model, effort: t.effort }));
+}
+
+// First review_grades tuple of the runtime's own provider. A review tuple carries no mode, so it is standard.
+function selectReviewer(policy, runtime, grade) {
+  const provider = hasOwn(REVIEW_PROVIDER_BY_RUNTIME, runtime) ? REVIEW_PROVIDER_BY_RUNTIME[runtime] : null;
+  const first = provider === null ? undefined : reviewerDefaults(policy, grade).find(t => t.provider === provider);
+  if (!first) return decision("DENY", "NO_DEFAULT", [`no review_grades entry for grade ${grade} runtime ${runtime} (blocked, not substituted)`]);
+  return decision("SELECTED", "DEFAULT_SELECTED", [], { selection: { ...first, mode: "standard" }, applied_override: null });
+}
+
+/**
+ * What to request for one delegation or review (RPL-142, CLI `default`): pick the default, then pass it through
+ * resolveModelSelection with the runtime capabilities. Exactly one of risk / grade; grade is for the reviewer role.
+ * A DENY never switches models: approved_substitutes only lists exact substitutions pairs that would be ALLOWed.
+ * `effective` is always UNKNOWN because nothing has run yet.
+ */
+export function resolveDefaultSelection({ policy, runtimeCapabilities, role, runtime, risk, grade, now = Date.now() } = {}) {
+  if (grade !== undefined && (role !== REVIEWER_ROLE || risk !== undefined || !REVIEW_GRADES.includes(grade))) {
+    throw new TypeError("grade needs the reviewer role, a known grade and no risk");
+  }
+  const checkedAt = toMs(now);
+  const base = {
+    policy_version: isRecord(policy) ? policy.policy_version ?? null : null,
+    role,
+    runtime,
+    ...(grade === undefined ? { risk } : { grade }),
+    requested: null,
+    effective: { model: "UNKNOWN", effort: "UNKNOWN", mode: "UNKNOWN" },
+    applied_override: null,
+    evaluated_at: Number.isNaN(checkedAt) ? null : new Date(checkedAt).toISOString(),
+  };
+  const finish = (status, code, reasons, extra = {}) => ({ status, code, reasons, ...base, ...extra });
+  const picked = executablePolicyError(policy)
+    ?? (grade === undefined ? selectDefault({ policy, role, runtime, risk, now }) : selectReviewer(policy, runtime, grade));
+  if (picked.status !== "SELECTED") return finish("DENY", picked.code, picked.reasons, { approved_substitutes: [] });
+
+  const { selection } = picked;
+  const model = findModel(policy, selection.provider, selection.model);
+  const chosen = {
+    requested: { provider: selection.provider, model: selection.model, family: model.family, version: model.version, effort: selection.effort, mode: selection.mode },
+    applied_override: picked.applied_override,
+  };
+  const allows = requested => resolveModelSelection({ policy, role, requested, runtimeCapabilities });
+  const verdict = allows(selection);
+  if (verdict.status === "ALLOW") return finish("ALLOW", "ALLOW", picked.reasons, chosen);
+  const substitutes = list(policy.substitutions)
+    .filter(pair => sameTuple(pair.from, selection) && allows(pair.to).status === "ALLOW")
+    .map(pair => ({ ...pair.to }));
+  return finish("DENY", verdict.code, [...picked.reasons, ...verdict.reasons], { ...chosen, approved_substitutes: substitutes });
 }
 
 // ---------- paths ----------
@@ -509,7 +666,7 @@ export function maskApprover(value) {
   return `${String(value).slice(0, 1)}***`;
 }
 
-export function describeActivePolicy(env = process.env, { showApprover = false } = {}) {
+export function describeActivePolicy(env = process.env, { showApprover = false, now = Date.now() } = {}) {
   const loaded = loadExecutionPolicy(env);
   const summary = { path: loaded.path, via: loaded.via, status: loaded.status, errors: loaded.errors, advisory: ["cost_limits"] };
   const file = loaded.policy ?? (loaded.status === "POLICY_NOT_APPROVED" ? readPolicyFile(loaded.path).policy : null);
@@ -538,6 +695,11 @@ export function describeActivePolicy(env = process.env, { showApprover = false }
       modes: Object.keys(m.modes ?? {}).filter(k => m.modes[k] === true),
     })),
     roles: Object.keys(policy.roles),
+    // reason and approval_ref stay in the private file; status output can end up in logs.
+    temporary_overrides: list(policy.temporary_overrides).map(o => ({
+      id: o.id, state: overrideState(o, toMs(now)), role: o.role, runtime: o.runtime, risk: o.risk,
+      provider: o.provider, model: o.model, effort: o.effort, mode: o.mode, starts_at: o.starts_at, ends_at: o.ends_at,
+    })),
   };
 }
 
@@ -565,6 +727,9 @@ function flattenPolicy(policy) {
   // RPL-395: 검수 등급 허용 목록. 항목이 빠지면 REMOVED, 새로 생기면 ADDED 로 보인다(약화를 diff 에서 숨기지 않는다).
   for (const [grade, entries] of Object.entries(isRecord(policy.review_grades) ? policy.review_grades : {})) {
     for (const t of list(entries)) out.set(`review_grades.${grade}[${t.provider}/${t.model}@${t.effort}]`, "ALLOWED");
+  }
+  for (const o of list(policy.temporary_overrides)) {
+    out.set(`temporary_overrides[${o.id}]`, `${o.role}|${o.runtime}|${o.risk} -> ${tupleKey(o)} from ${o.starts_at} until ${o.ends_at} (${o.reason}; ${o.approval_ref})`);
   }
   for (const [task, limit] of Object.entries(policy.cost_limits ?? {})) out.set(`cost_limits[${task}]`, JSON.stringify(limit));
   return out;
@@ -651,8 +816,10 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
  * the candidate (VALID, ACTIVE) and passed its own gate. Checks the previous_version chain against
  * the active file, asks confirm(summary) (decline -> declineCode, nothing written), archives the
  * active copy, then replaces the active file atomically (0600). Target = execution location.
+ * allowMissingPrevious (install-approved only, RPL-142): with NO active file, a non-null previous_version is
+ * accepted, because a fresh container never had the earlier version. Rollback then has no archived copy.
  */
-function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode, companion = null }) {
+function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode, companion = null, allowMissingPrevious = false }) {
   const target = resolveExecutionPolicyPath(env).path;
   const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
   let active = null;
@@ -665,7 +832,7 @@ function replaceActivePolicy(env, { candidateText, candidate, confirm, successCo
     if (candidate.previous_version !== active.policy.policy_version) {
       return decision("DENY", "POLICY_INVALID", ["candidate previous_version must equal the active policy_version"]);
     }
-  } else if (candidate.previous_version !== null) {
+  } else if (candidate.previous_version !== null && !allowMissingPrevious) {
     return decision("DENY", "POLICY_INVALID", ["no active policy: candidate previous_version must be null"]);
   }
   let archivePath = null;
@@ -1113,6 +1280,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
     successCode: "INSTALLED",
     declineCode: "APPLY_NOT_CONFIRMED",
     companion: { path: capsPath, bytes: capsBytes },
+    allowMissingPrevious: true,
   });
   if (outcome.status !== "ALLOW") return { ...outcome, source, approved_by: policy.approved_by };
   return withCaps({ code: outcome.code, body: outcome });
