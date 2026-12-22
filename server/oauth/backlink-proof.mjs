@@ -12,14 +12,31 @@
 //
 // 증명 도구(createBacklinkProof): 활성화 전 점검이다. 토큰 테이블의 Grant 항목을 ConsistentRead Scan으로 끝까지 읽고,
 //   각 grantId가 자기 (accountId, clientId) 동의 기록의 grantIds에 있는지 ConsistentRead로 확인한다.
-//   그 (accountId, clientId)의 발급 이력이 있고 ttl이 Grant ttl보다 이르지 않은지도 본다(RPL-619). 어긋나면 누락이다.
+//   그 (accountId, clientId)의 발급 이력이 있고 ttl이 Grant ttl보다 이르지 않은지도 본다(RPL-619). 아직 유효할 수 있는 Grant는 이력의 목록에도 있어야 한다.
+//   어긋나면 누락이다.
 //   결과는 PASS(누락 0건)·FAIL(누락 1건 이상 또는 읽기 실패)이다. 누락 grantId는 해시로만 출력한다(원문 ID 미출력).
 //
 // [활성화 게이트] 이 점검 결과가 PASS로 기록돼 있어야만 OAUTH_DISCONNECT_ENABLED=true로 켠다.
 //   코드는 기록 여부를 읽지 않는다. 기록 확인은 Owner 활성화 게이트의 절차다(P1–P4와 함께 차단 조건).
 //   기본값은 꺼짐이다.
 import { CONSENT_ABSENT_FIELD, consentKey, grantIdsOf } from "./consent-store.mjs";
-import { grantHistoryKey, pkFor, sha256Hex } from "./dynamo-adapter.mjs";
+import { DEFAULT_CLOCK_SKEW_SECONDS, grantHistoryKey, parseGrantHistory, pkFor, readGrantHistory, sha256Hex } from "./dynamo-adapter.mjs";
+
+/**
+ * 동의 기록 없이 발급 이력만 있을 때 쓴 해제 표시(RPL-619, 계약 §10.2.a "이력만 있을 때의 해제")의 폐기 대상 목록.
+ * 열거기와 따로 둔다. 이 목록은 폐기할 대상을 찾는 데만 쓰고, 완료 판정이나 재동의 허용의 근거로 쓰지 않는다.
+ * 대상은 consentedAt·Grant 목록·부재 확인 기록이 모두 없는 해제 표시다. 이력은 표시를 확인한 뒤에 읽는다(뒤에 읽어야 빠지는 새 Grant가 없다).
+ * @returns {(args: {accountId: string, clientId: string}) => Promise<string[]>} 대상이 아니면 빈 배열. 읽지 못하거나 형식이 틀리면 던진다.
+ */
+export function createLostConsentGrantLister({ client, commands, grantTable, consentTable }) {
+  return async function listLostConsentGrants({ accountId, clientId }) {
+    const marker = (await client.send(new commands.GetCommand({ TableName: consentTable, Key: { pk: consentKey(accountId, clientId) }, ConsistentRead: true })))?.Item;
+    if (!Number.isFinite(marker?.disconnectedAt)) return [];
+    if (["consentedAt", "grantIds", CONSENT_ABSENT_FIELD].some((k) => marker[k] !== undefined)) return [];
+    const { history } = await readGrantHistory({ client, commands, tableName: grantTable, accountId, clientId });
+    return history === undefined ? [] : [...history.grants.keys()];
+  };
+}
 
 /**
  * 연결 해제용 열거기. createFamilyRevoke의 enumerate 자리에 넣는다.
@@ -71,9 +88,16 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
 
 const GRANT_PREFIX = pkFor("Grant", "");
 
-/** 발급 이력이 이 Grant보다 먼저 사라지지 않는가. 어느 한쪽이라도 ttl을 읽을 수 없으면 아니다. */
-const historyCovers = (history, grant) => history !== null
-  && Number.isFinite(history.ttl) && Number.isFinite(grant.ttl) && history.ttl >= grant.ttl;
+/**
+ * 발급 이력이 이 Grant보다 먼저 사라지지 않고, 아직 유효할 수 있는 Grant면 목록에도 있는가. 읽을 수 없는 값이 있으면 아니다.
+ * 만료가 확실히 지난 Grant(now > ttl + O-2)는 발급 때 목록에서 정리되므로 목록 확인에서만 뺀다.
+ */
+const historyCovers = (item, grantId, grant, now) => {
+  const history = parseGrantHistory(item);
+  if (history === null || !Number.isFinite(grant.ttl) || history.ttl < grant.ttl) return false;
+  if (now > grant.ttl + DEFAULT_CLOCK_SKEW_SECONDS) return true;
+  return history.grants.has(grantId) && history.grants.get(grantId) >= grant.ttl;
+};
 
 /**
  * 저장된 Grant 항목에서 식별자와 동의 키를 읽는다. 읽을 수 없으면 null이다.
@@ -97,7 +121,7 @@ export function readGrant(item) {
  * 활성화 전 증명 점검(읽기 전용).
  * @returns {() => Promise<{verdict: "PASS"|"FAIL", scanned: number, missingCount: number, missingHashes: string[], reason?: string}>}
  */
-export function createBacklinkProof({ client, commands, grantTable, consentTable }) {
+export function createBacklinkProof({ client, commands, grantTable, consentTable, now = () => Math.floor(Date.now() / 1000) }) {
   if (!client || typeof client.send !== "function") throw new Error("증명 점검 클라이언트 주입이 없다");
   return async function runBacklinkProof() {
     const missing = [];
@@ -148,7 +172,7 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
         const rec = consentCache.get(key);
         // 기록 부재·형식 오류(null)는 누락으로 센다. 증명은 확정된 목록에서만 통과한다.
         const ids = rec ? grantIdsOf(rec) : null;
-        if (ids === null || !ids.includes(grantId) || !historyCovers(historyCache.get(key), item)) missing.push(sha256Hex(grantId));
+        if (ids === null || !ids.includes(grantId) || !historyCovers(historyCache.get(key), grantId, item, now())) missing.push(sha256Hex(grantId));
       }
       startKey = out?.LastEvaluatedKey;
     } while (startKey);

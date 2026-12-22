@@ -693,6 +693,34 @@ describe("RPL-447 · 연결 해제는 허용 계정만 처리한다", () => {
     assert.equal(JSON.parse(r.body).status, "completed");
   });
 
+  test("동의 기록이 사라진 뒤 바로 해제하면 미완료로 답하지만 이전 access·refresh는 거부된다", async () => {
+    const c = await connected(allowHash(ACCOUNT));
+    const table = c.ddb.dump().find((row) => String(row.item?.pk ?? "").startsWith("Consent#")).table;
+    await c.ddb.client.send(new commands.DeleteCommand({ TableName: table, Key: { pk: rowsOf(c.ddb, "Consent#")[0].pk } }));
+    const r = await c.disconnect();
+    assert.notEqual(JSON.parse(r.body).status, "completed", r.body);
+    assert.equal((await c.service.verifyAccess(c.issued.body.access_token)).ok, false);
+    const refreshed = await form(c.handler, "/token", { grant_type: "refresh_token", refresh_token: c.issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+    assert.notEqual(refreshed.status, 200);
+    await assert.rejects(c.connect("ref-allow-2"), "재동의는 거부된다");
+    assert.equal(rowsOf(c.ddb, "Consent#")[0].consentedAt, undefined);
+  });
+
+  test("동의 기록이 사라진 뒤 다시 연결하고 해제하면 이전 access·refresh도 거부된다", async () => {
+    const c = await connected(allowHash(ACCOUNT));
+    const table = c.ddb.dump().find((row) => String(row.item?.pk ?? "").startsWith("Consent#")).table;
+    await c.ddb.client.send(new commands.DeleteCommand({ TableName: table, Key: { pk: rowsOf(c.ddb, "Consent#")[0].pk } }));
+    const second = await c.connect("ref-allow-2");
+    assert.equal(second.status, 200, "다시 연결된다");
+    const r = await c.disconnect();
+    assert.equal(JSON.parse(r.body).status, "completed", r.body);
+    for (const issued of [c.issued, second]) {
+      assert.equal((await c.service.verifyAccess(issued.body.access_token)).ok, false);
+      const refreshed = await form(c.handler, "/token", { grant_type: "refresh_token", refresh_token: issued.body.refresh_token, client_id: CLIENT_ID, resource: RESOURCE });
+      assert.notEqual(refreshed.status, 200);
+    }
+  });
+
   test("목록 밖 계정은 503이고 해제 기록·동의·Grant를 쓰지 않으며, 기존 연결과 새 연결이 모두 된다", async () => {
     const c = await connected(OTHER);
     const before = guarded(c.ddb);

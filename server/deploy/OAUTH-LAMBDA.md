@@ -84,7 +84,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `RefreshToken#` | 토큰 | Get, Put, Update(소비 표시·폐기 의도), Delete(조건부) | 예(회전: 이전 RT Update + 새 RT Put) | `:513`(회전 TransactWrite), `:602`(`consume` Update), `:636`·`:693`·`:748`(조건부 Delete), `:708`·`:723`(폐기 상태 Update) |
 | `AuthorizationCode#` | 토큰 | Get, Put, Update(소비), Delete | 예(발급 `issueCodeGuarded`) | `:477`(발급 TransactWrite: 코드 Put + 다른 항목 ConditionCheck), `:602`(소비 Update), `:650`(Delete) |
 | `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs:146-155`(`createGrantBacklink`, Grant Put은 `extraItems`), `dynamo-adapter.mjs:477`·`:513`(ConditionCheck), `:776`·`:1102`(`revokeGrantRecord` Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시(`:621-625`)라 `Grant#`에 Delete는 없다 |
-| `GrantHistory#` | 토큰 | Update, ConditionCheck | 예(Grant 발급에서 Update 또는 ConditionCheck, 연결 해제에서 부재 ConditionCheck) | `dynamo-adapter.mjs` `grantHistoryItem`, `consent-store.mjs` `disconnect`(RPL-619). Delete는 없다. **연결 해제가 꺼져 있어도 발급에 필요하다. 이 버전을 배포하기 전에 권한을 넣는다. 빠지면 새 연결이 실패한다** |
+| `GrantHistory#` | 토큰 | Get, Update, ConditionCheck | 예(Grant 발급에서 Update, 새 동의와 연결 해제에서 ConditionCheck) | `dynamo-adapter.mjs` `readGrantHistory`(Get)·`grantHistoryUpdate`, `backlink-proof.mjs` `createLostConsentGrantLister`(Get), `consent-store.mjs` `record`·`disconnect`, `handoff-step2.mjs`(RPL-619). Delete는 없다. **연결 해제가 꺼져 있어도 발급에 필요하다. 이 버전을 배포하기 전에 권한을 넣는다. 빠지면 새 연결이 실패한다** |
 | `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `:821`(Put), `:831`(Get), `:847`(Update), `:1119`(드레인 Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
 | `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `:376`(ConditionCheck), `:505`(`rawGet`), `:678`(Put, `:684` TransactWrite) |
 | `Session#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | oidc-provider 내부 모델. `Session.findByUid` → 어댑터 `findByUid`(`dynamo-adapter.mjs:906-908`) → `uid-index` Query(§B-2, 필수). 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete `:650`). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
@@ -333,11 +333,12 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   5. 한 번의 시험이 끝나면 끈다. 실패하거나 결과가 불명확해도 끈다. 이 시험의 성공은 일반 공개 조건의 PASS가 아니다.
 - 발급 이력을 쓰는 버전의 배포와 켜기 순서 (RPL-619, 계약 §10.2.a "발급 이력"):
   1. 먼저 Lambda 역할에 `GrantHistory#*` 권한을 넣는다(§3 A-1). 연결 해제가 꺼져 있어도 필요하다.
-  2. 새 버전은 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
+  2. 새 버전은 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다. Grant 목록(`grants`)까지 담고 새 동의가 그 목록을 이어받는 버전만 배포한다. 목록 없는 이력이 있으면 그 계정은 새로 연결할 수 없다. **커밋 `895a7d47`과 `6f5e7392`는 단독으로 배포하지 않는다**(목록 없는 이력을 쓴다).
   3. 옛 버전이 요청을 더는 받지 않고 진행 중이던 요청도 끝난 뒤에 백링크 점검을 새로 돌린다. 그 전의 PASS는 쓰지 않는다.
   4. 점검이 PASS여야 켤 수 있다. 발급 이력이 없는 Grant가 하나라도 있으면 FAIL이다. 이력을 나중에 채우는 작업은 별도 승인이 필요하다.
   5. 계약이 main에 병합되기 전의 시험은 **실제로 연결된 시험 계정으로만** 한다. 연결 이력이 없는 계정의 해제 완료 판정은 그 전에 쓰지 않는다. 코드는 이를 막지 않으므로 절차로 지킨다.
-  6. 발급 이력을 쓰지 않는 버전으로 되돌리기 전에 연결 해제를 먼저 끈다. 다시 켜려면 이력을 쓰는 버전을 배포하고 3번부터 다시 한다.
+  6. 로그 코드: `oauth_grant_history_invalid`는 이력을 읽을 수 없어 그 계정의 연결을 막았다는 뜻이고, `oauth_grant_history_too_large`는 목록이 저장소 항목 크기 한도를 넘었다는 뜻이다. 식별자는 남기지 않는다.
+  7. 발급 이력의 목록이나 이어받기를 모르는 버전으로 되돌리기 전에 연결 해제를 먼저 끈다. 다시 켜려면 둘 다 하는 버전을 배포하고 3번부터 다시 한다.
 - **이전 버전으로 되돌리기 전에는 반드시 먼저 끈다.** 허용 계정 판정이 없는 버전은 목록을 적용하지 않는다. 순서는 아래 "이전 버전으로 되돌리기"를 따른다.
 - 백링크 점검 실행 (운영자, DEV 테이블 읽기 전용, 먼저 `server/`에서 `npm ci`):
 
@@ -360,7 +361,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   - 입력한 값은 빼지 않는다. 입력한 주소·재동의 주소가 서버 검사에서 틀리면 중단한다.
   - 예외 (끌 수 없음, 중단): ChatGPT 클라이언트 ID가 깨진 경우. 스크립트는 이 값을 뺄 수 없다. 올바른 값을 주거나 함수 설정을 직접 고친다.
   - 예외 (끌 수 없음, 중단): 환경 조회 실패(`Environment.Error`, 읽기 오류). 값을 알 수 없어 추측하지 않는다.
-- 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전. 발급 이력을 쓰지 않는 SHA도 같은 순서다):
+- 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전. 발급 이력의 목록이나 이어받기를 모르는 SHA도 같은 순서다):
   1. 현재 버전에서 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
   2. 배포가 끝났고 로그가 `켜짐 → 꺼짐`(이미 꺼져 있었으면 `꺼짐 → 꺼짐`)인지, `/disconnect/start`가 503인지 확인한다.
   3. 확인한 뒤에만 이전 SHA를 배포한다. 1번이나 2번이 실패하면 되돌리기를 진행하지 않는다.

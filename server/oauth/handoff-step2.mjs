@@ -11,8 +11,10 @@
 //     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence } from "./consent-store.mjs";
-import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence, withCarriedGrants } from "./consent-store.mjs";
+import { cancellationOf, conflictDelay, logGrantHistory, pkFor, readGrantHistory, StorageUnavailableError } from "./dynamo-adapter.mjs";
+
+const STATE_CHANGED = Symbol("state-changed");
 
 export class Step2RejectedError extends Error {
   constructor() {
@@ -43,7 +45,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
     return out?.Item;
   }
 
-  return {
+  const api = {
     /**
      * @param {object} p
      * @param {string|undefined} p.cookieUid _interaction 쿠키의 uid(없으면 undefined)
@@ -58,7 +60,19 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
      * @param {number} p.now OAuth 서버 시계(epoch 초)
      * @returns {Promise<{ok: true, accountId: string, consentRef: string, consentedAt: number, consentVersion: string, renewed: boolean}>}
      */
-    async commit({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, now }) {
+    async commit(input) {
+      // 새 동의 행을 만들 때 발급 이력이나 동의 행이 읽은 뒤에 바뀌었거나, 다른 트랜잭션과 겹치기만 했으면 제한된 횟수만 다시 한다(RPL-619).
+      // 매번 전부 다시 읽고 시계도 다시 읽는다(신선도 70초, 에폭, 인가 거래 만료). 인가 거래·interaction 조건 실패는 다시 하지 않고 거부한다.
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const r = await api.commitOnce(attempt === 1 ? input : { ...input, now: clock() });
+        if (r !== STATE_CHANGED) return r;
+        await new Promise((resolve) => setTimeout(resolve, conflictDelay(attempt)));
+      }
+      throw new StorageUnavailableError(new Error("발급 이력이 계속 바뀐다"));
+    },
+
+    /** commit()의 한 번 시도. 직접 부르지 않는다. */
+    async commitOnce({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, now }) {
       // 쿠키 없음·uid 불일치: 저장소를 건드리지 않는다.
       if (typeof cookieUid !== "string" || cookieUid === "" || cookieUid !== interactionUid) throw new Step2RejectedError();
       if (!isStr(interactionUid) || !isStr(accountId) || !isStr(clientId) || !isStr(consentRef) || !isStr(resource) || !isStr(scope)
@@ -93,6 +107,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       const pinned = typeof tx.boundVersion === "string";
       let bound;
       let renewed = false;
+      let newRow = []; // 새 동의 행을 만들 때의 동의·이력 조건 위치
 
       // 동의 쓰기 조건(계약 §10.2 (f)·(f1)·(f2)·(f3), 동의 유효성 (k)). 행이 있거나 없거나 모두 같은 조건을 쓴다.
       // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 이 판정과 쓰기 직전 JS 재검사(TransactWrite 직전)로 본다. 조건식으로는 쓰지 않는다(값끼리 비교).
@@ -117,17 +132,21 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         } });
       } else if (!consent) {
         // (b) 행 부재: 새 128비트 세대, 핸드오프 nonce 해시(consentRef), 핸드오프 consentedAt으로 만든다.
+        // 발급 이력이 있으면 이전 Grant가 남았을 수 있다. 그 목록을 새 동의가 이어받는다(RPL-619). Grant와 이력은 stateTable에 있다.
+        const issued = await readGrantHistory({ client, commands, tableName: stateTable, accountId, clientId });
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
         // DEC-141: Consent 기록에는 PutItem을 주지 않는다. 행 부재 조건부 UpdateItem으로 만든다(같은 조건·같은 항목 집합).
-        ops.push({ Update: {
+        ops.push({ Update: withCarriedGrants({
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
           UpdateExpression: "SET #acc = :acc, #cid = :cid, #res = :res, #scp = :scp, #cr = :cr, #ca = :ca, #vt = :vt, #ttl = :ttl, #bt = :true, #chg = :now, #cby = :tx",
           ConditionExpression: "attribute_not_exists(#pk)",
           ExpressionAttributeNames: { "#pk": "pk", "#acc": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#ttl": "ttl", "#bt": "backlinkTracked", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
           ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": scope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
-        } });
+        }, issued.history) });
+        ops.push({ ConditionCheck: issued.condition });
+        newRow = [ops.length - 2, ops.length - 1];
       } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
         && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)) {
         // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
@@ -222,10 +241,17 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
       } catch (err) {
+        const { conditionFailedAt, onlyConflict, tooLarge } = cancellationOf(err);
+        if (onlyConflict || (conditionFailedAt.length > 0 && conditionFailedAt.every((i) => newRow.includes(i)))) return STATE_CHANGED;
+        if (tooLarge) {
+          logGrantHistory("oauth_grant_history_too_large");
+          throw new StorageUnavailableError(err);
+        }
         if (err?.name === "TransactionCanceledException" || err?.name === "ConditionalCheckFailedException") throw new Step2RejectedError();
         throw new StorageUnavailableError(err);
       }
       return { ok: true, accountId, consentRef: bound.consentRef, consentedAt: bound.consentedAt, consentVersion: bound.consentVersion, renewed };
     },
   };
+  return api;
 }

@@ -21,7 +21,7 @@ import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
-import { createBacklinkEnumerator } from "./backlink-proof.mjs";
+import { createBacklinkEnumerator, createLostConsentGrantLister } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
@@ -301,6 +301,7 @@ export async function assembleOAuthLambda(env, deps) {
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
       enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
+      listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
       revokeGrant: (grantId, scope) => adapterFor("Grant").revokeGrantRecord(grantId, scope),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.

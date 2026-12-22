@@ -40,7 +40,10 @@ function fakeStore({ grants = [], consents = [], failScan = false, failConsentGe
       if (cmd instanceof GetCommand) {
         const pk = cmd.input.Key.pk;
         // 실제 발급은 Grant와 함께 발급 이력을 쓴다(RPL-619).
-        if (pk.startsWith("GrantHistory#")) return { Item: grants.some((g) => pk === `GrantHistory#${g.accountId}#${g.clientId}`) ? { pk, ttl: GRANT_TTL } : undefined };
+        if (pk.startsWith("GrantHistory#")) {
+          const mine = grants.filter((g) => pk === `GrantHistory#${g.accountId}#${g.clientId}`);
+          return { Item: mine.length > 0 ? { pk, version: "v", ttl: GRANT_TTL, grants: Object.fromEntries(mine.map((g) => [g.pk.slice("Grant#".length), GRANT_TTL])) } : undefined };
+        }
         if (pk.startsWith("Consent#")) {
           if (failConsentGet) throw new Error("boom");
           return { Item: structuredClone(consentMap.get(pk)) };
