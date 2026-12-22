@@ -307,7 +307,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(토큰 테이블과 같은 값, 동의 기록·인가 트랜잭션). 공용으로 둘지 별도 테이블로 분리할지는 **운영 세션·Owner 결정**이다. 두 경우의 IAM은 §3 A-2 참조 |
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
-| `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 기능 스위치 `OAUTH_DISCONNECT_ENABLED`는 이 스크립트가 넣지 않는다 (꺼짐 유지) |
+| `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 기능 스위치 `OAUTH_DISCONNECT_ENABLED`는 정확히 `true`일 때만 넣는다(비우면 꺼짐 유지, `TRUE`·`1` 등은 쓰기 전 중단). `true`면 위 두 값이 모두 필요하다 |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
