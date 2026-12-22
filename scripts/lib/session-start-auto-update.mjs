@@ -36,6 +36,8 @@ const SKIP_NOTICE_BUDGET_MS = 1000;
 const DEFAULT_BRANCH_NAMES = ["main", "master", "dev"];
 const LOCK_STALE_MS = 30 * 60 * 1000;
 const RUNNING_STALE_MS = 30 * 60 * 1000;
+// 같은 SHA 에서 설치가 이만큼 실패하면(최초 1회 + 바로 재시도 1회) 그 뒤 재시도는 6시간 제한을 따른다.
+const MAX_IMMEDIATE_FAILURES = 2;
 const CI_ENV_NAMES = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"];
 const IN_PROGRESS_GIT_PATHS = [
   "MERGE_HEAD",
@@ -84,13 +86,9 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   const stampPath = path.join(stateDir, STAMP_FILE);
   const state = readState(stateDir);
   const last = readStamp(stampPath);
-  if (last !== null) {
-    const elapsed = now - last;
-    if (elapsed >= 0 && elapsed < AUTO_UPDATE_THROTTLE_MS) {
-      // 설치가 아직 확정되지 않았으면(실패·불명확·중단) 6시간 제한과 무관하게 재시도 경로로 간다.
-      if (!installNeeded(state, now)) return statusNote(state);
-    }
-  }
+  const throttled = last !== null && now - last >= 0 && now - last < AUTO_UPDATE_THROTTLE_MS;
+  // 설치가 아직 확정되지 않았으면(실패·불명확·중단) 6시간 제한과 무관하게 재시도 경로로 간다. 반복 실패는 아래에서 따로 막는다.
+  if (throttled && !installNeeded(state, now)) return statusNote(state);
 
   const target = resolveRepo(home, env, timeoutMs, canonicalOrigin);
   if (!target) return NONE;
@@ -99,6 +97,12 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   const detached = branch === "" && eligibleDetached(repo, env, timeoutMs);
   if (!branch && !detached) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
   if (!branch && !detached) return NONE;
+
+  // 사용자가 풀어야 하는 충돌처럼 같은 SHA 에서 계속 실패하는 설치를 세션마다 되풀이하지 않는다(RPL-481). 실패는 계속 알린다.
+  if (detached && throttled && state?.install_status === "failed" && failedAttempts(state) >= MAX_IMMEDIATE_FAILURES) {
+    const pinned = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
+    return pinned.ok && pinned.stdout === state.checkout_sha ? statusNote(state) : NONE;
+  }
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
@@ -169,7 +173,7 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
       ? `oh-my-ai updated ${before.stdout.slice(0, 7)}→${current.slice(0, 7)}`
       : `oh-my-ai 설치 재시도 (${current.slice(0, 7)})`;
     if (!outcome.started) {
-      return { applied: moved, message: `${head}; 설치 시작 실패(failed), 최신 안전장치 미적용 — 다음 세션에 재시도 (log: ${logPath}); session not blocked` };
+      return { applied: moved, message: `${head}; 설치 시작 실패(failed), 최신 안전장치 미적용 — 이후 세션에 재시도 (log: ${logPath}); session not blocked` };
     }
     return { applied: moved, message: `${head}; ${outcome.note} (설치 진행 중, 최신 안전장치 적용 미확정; log: ${logPath}); session not blocked` };
   } finally {
@@ -268,6 +272,7 @@ function startInstall({ repo, env, steps, logPath, stateDir, sha, previous, runI
     exit_code: null,
     log_path: logPath,
     runtime_loaded: "unknown",
+    failed_attempts: previous.checkout_sha === sha ? failedAttempts(previous) : 0,
   };
   if (!writeState(stateDir, running)) return { started: false, note: "" };
   let outcome = null;
@@ -277,7 +282,7 @@ function startInstall({ repo, env, steps, logPath, stateDir, sha, previous, runI
     outcome = null;
   }
   const started = Boolean(outcome && outcome.started);
-  if (!started) writeState(stateDir, { ...running, install_status: "failed", finished_at: iso(now), exit_code: null });
+  if (!started) writeState(stateDir, { ...running, install_status: "failed", failed_attempts: running.failed_attempts + 1, finished_at: iso(now), exit_code: null });
   return { started, note: started ? outcome.note : "" };
 }
 
@@ -303,6 +308,7 @@ export function finishInstall({ env = process.env, sha, exitCode, verified = tru
       installed_sha: ok ? sha : state.installed_sha,
       finished_at: iso(now),
       exit_code: exitCode,
+      failed_attempts: status === "failed" ? failedAttempts(state) + 1 : ok ? 0 : failedAttempts(state),
     });
     releaseLock(stateDir);
     return written && ok;
@@ -389,12 +395,19 @@ function installNeeded(state, now) {
   return !(state.install_status === "succeeded" && state.installed_sha === state.checkout_sha);
 }
 
+// 이 checkout_sha 에서 확정된 설치 실패 횟수. 횟수 필드가 없던 옛 상태 파일의 failed 는 1회로 본다.
+function failedAttempts(state) {
+  if (!state) return 0;
+  if (Number.isInteger(state.failed_attempts) && state.failed_attempts >= 0) return state.failed_attempts;
+  return state.install_status === "failed" ? 1 : 0;
+}
+
 function statusNote(state) {
   if (!state || (state.install_status === "succeeded" && state.installed_sha === state.checkout_sha)) return NONE;
   const label = state.install_status === "running"
     ? "설치 진행 중, 최신 안전장치 적용 미확정"
     : state.install_status === "failed"
-      ? "설치 실패, 최신 안전장치 미적용"
+      ? `설치 실패, 최신 안전장치 미적용 — 로그에서 원인을 해결하면 마지막 시도 6시간 뒤 다시 설치한다 (log: ${state.log_path})`
       : "설치 상태 불명확, 최신 안전장치 적용 미확정";
   return note(`oh-my-ai ${label}`);
 }
