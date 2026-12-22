@@ -264,40 +264,81 @@ function reserveTask83Request(requestId) {
   }
 }
 
-// RPL-225 standing scope(정본 §8.3 확장 개정). 판정은 순수 함수다. 실제 승인 객체는 Search 단계의 판정이 합성하고,
-// 호출자가 승인 객체에 authority를 직접 넣는 것은 applyJiraPreviewApproval에서 거부한다.
+// RPL-225 standing scope(정본 §8.3 확장 개정). 판정은 순수 함수다. 자동 승인 객체는 Search 단계 판정만 합성한다.
 export const APPROVAL_LEVELS = new Set(["careful", "report", "delegate"]);
-// 실행 환경이 주는 값만 신뢰한다. 없거나 알 수 없는 값은 careful(건별 승인)로 취급한다.
+// 알 수 없는 값은 careful(건별 승인)이다. 실제 레벨 해석(설정과 입력의 더 엄격한 쪽)은 진입점이 한다.
 export function normalizeApprovalLevel(value) {
   return APPROVAL_LEVELS.has(value) ? value : "careful";
 }
-function standingAuthorityValid(authority) {
-  return Boolean(authority) && typeof authority === "object" && !Array.isArray(authority)
-    && authority.kind === "standing_scope" && normalizedText(authority.authority_ref) !== "" && normalizedText(authority.scope) !== "";
+const STANDING_REF = /^(DEC-\d+|RPL-\d+ comment \d+|RPL-\d+#comment-\d+)$/;
+const STANDING_REQUIRED = ["requester", "scope", "revocation"];
+
+// 구조화된 근거의 형식·필수 항목·철회 방법만 확인한다. 실제로 Owner가 지시했는지(진위)는 코드가 확인하지 못한다.
+export function standingAuthorityError(authority, task83 = {}) {
+  if (!authority || typeof authority !== "object" || Array.isArray(authority)) return "standing_scope 근거 없음";
+  if (authority.kind !== "standing_scope") return "근거 kind가 standing_scope가 아님";
+  for (const key of STANDING_REQUIRED) {
+    if (typeof authority[key] !== "string" || authority[key].trim() === "") return `근거 필수 항목 없음: ${key}`;
+  }
+  if (authority.project !== "RPL" || authority.issue_type !== "Task" || authority.action !== "create") {
+    return "근거 범위는 RPL·Task·create만 허용";
+  }
+  if (typeof authority.authority_ref !== "string" || !STANDING_REF.test(authority.authority_ref)) {
+    return "근거 authority_ref 형식 불량(DEC 번호 또는 Jira 코멘트 ID)";
+  }
+  if (task83.authority_kind !== "standing_scope" || task83.authority_ref !== authority.authority_ref) {
+    return "§8.3 authority_kind·authority_ref가 근거와 다름";
+  }
+  return null;
 }
 
 /**
  * 건별 승인을 생략해도 되는지 판정한다. eligible이 아니면 기존 Preview → 건별 승인 경로를 그대로 쓴다.
  * requestIdAvailable은 "예약 가능(아직 미사용)"이다. 실제 예약은 승인 단계에서 원자적으로 한다(판정만으로 ID를 소모하지 않는다).
+ * searchFlow는 "fresh"(시작 성공 뒤 처음 받은 검색 결과)일 때만 자동 승인을 허용한다.
+ * revalidationProblem은 승인 직전 시작 단계 전체 재검증 결과(문제 문자열 또는 null)다.
  */
 export function standingScopeDecision({
-  issueType, issueTypeId, authority, approvalLevel, effective, duplicateVerdict, metadataValid, requestIdAvailable, now = Date.now(),
+  issueType, issueTypeId, authority, approvalLevel, effective, duplicateVerdict, metadataValid, requestIdAvailable,
+  targetMode = false, subIssue = false, task83AuthorityKind, task83AuthorityRef, writeRestricted = false,
+  searchFlow = "stale", revalidationProblem = null, now = Date.now(),
 } = {}) {
   const no = (reason) => ({ eligible: false, reason });
+  if (targetMode) return no("G3 Target 모드에는 standing scope를 적용하지 않는다 — 건별 승인");
   if (issueType !== "Task") {
     // Bug: 정본 확장의 발효 증거를 받을 입력 수단이 없어 항상 거부한다. Sub-task·Epic 등은 스키마 미구현이다.
     if (issueType === "Bug") return no("Bug는 정본 확장 발효 증거가 없어 standing scope 대상이 아니다 — 건별 승인");
     return no("Task 외 유형은 standing scope 스키마 미구현 — 건별 승인");
   }
+  if (subIssue === true) return no("하위 작업(sub_issue) 스키마는 정본 미발효 — 건별 승인");
   if (issueTypeId !== "10010") return no("Task 유형 ID(10010) 불일치 — 건별 승인");
   if (!APPROVAL_LEVELS.has(approvalLevel) || approvalLevel === "careful") return no("승인 레벨이 careful이거나 알 수 없음 — 건별 승인");
   const effectiveProblem = task83EffectiveError(effective, now);
   if (effectiveProblem) return no(effectiveProblem + " — 건별 승인");
-  if (!standingAuthorityValid(authority)) return no("standing_scope 근거(kind·authority_ref·scope) 없음 또는 빈 값 — 건별 승인");
+  const authorityProblem = standingAuthorityError(authority, { authority_kind: task83AuthorityKind, authority_ref: task83AuthorityRef });
+  if (authorityProblem) return no(authorityProblem + " — 건별 승인");
+  if (writeRestricted === true) return no("현재 요청의 쓰기 제한(READ-ONLY 등)이 상시 범위보다 우선 — 건별 승인");
   if (duplicateVerdict !== "none") return no(`중복 판정 ${String(duplicateVerdict)} — Create 0, 사람이 결정`);
   if (metadataValid !== true) return no("메타데이터 검증 실패 — 건별 승인");
   if (requestIdAvailable !== true) return no("요청 ID 사용 불가(이미 예약·사용) — 건별 승인");
-  return { eligible: true, reason: "Task·§8.3 발효 확인·standing_scope 근거·중복 없음·메타데이터 통과" };
+  if (searchFlow !== "fresh") return no("시작 성공 뒤 첫 검색 결과가 아니다(재검색·이미 판정된 state) — 건별 승인");
+  if (revalidationProblem) return no(`시작 단계 재검증 실패(${revalidationProblem}) — 건별 승인`);
+  return { eligible: true, reason: "Task·§8.3 발효 확인·구조화된 standing_scope 근거·중복 없음·메타데이터·시작 단계 재검증 통과" };
+}
+
+// 승인 직전 시작 단계 전체 검증. 시작 성공 표지는 state 안에 있어 변조를 못 막으므로 자동 승인 전에 다시 본다.
+function startRevalidationError(state) {
+  const m = state.metadata ?? {};
+  if (!hasValidContract(state.contract)) return "계약 14필드 검증 실패";
+  if (missingCreateMetadata(state.contract, m).length) return "필수 Metadata 누락";
+  if (m.project !== "RPL") return "Project가 RPL이 아님";
+  if (m.parent != null && !(typeof m.parent === "string" && /^RPL-[0-9]+$/.test(m.parent))) return "상위 이슈 키 형식 오류";
+  if (isSubIssue(m) && m.parent == null) return "하위 작업 상위 키 없음";
+  for (const capability of ["jira.search", "jira.create", "jira.read"]) {
+    if (!hasCapability(state, capability)) return "Capability 없음: " + capability;
+  }
+  if (!validSiteOrigin(state.runtime_evidence?.jira_site_origin)) return "Site Origin 검증 실패";
+  return null;
 }
 
 function task83RequestIdAvailable(requestId) {
@@ -709,6 +750,7 @@ export function beginJiraTicketCreateWorkflow(input) {
     allowed_next_step: "Connect Jira MCP/Plugin or review the Ticket Contract manually",
   });
   state.report.search_attempted = true;
+  state.search_expected = true;
   return { state, report: state.report, required_action: { type: "jira.search_required", request: searchRequest(state.contract, state.metadata) } };
 }
 
@@ -726,6 +768,9 @@ export function applyJiraSearchResult(state, search) {
       allowed_next_step: "Target metadata changed after Search: " + problem,
     });
   }
+  // 시작 성공 뒤 첫 검색 결과만 자동 승인 판정에 쓴다. 이후 결과(재검색·similar 뒤 재주입)는 자격을 잃는다.
+  const firstSearchAfterStart = state.search_expected === true && state.search_consumed !== true;
+  state.search_consumed = true;
   if (search?.tool_call_count !== 1) return terminal(state, {
     search_result: "unclear", duplicate_status: "unknown", allowed_next_step: "Resolve Jira search evidence before creating an Issue",
   });
@@ -773,8 +818,13 @@ export function applyJiraSearchResult(state, search) {
     effective: state.metadata.task_83?.effective, duplicateVerdict: search.status,
     metadataValid: state.task83_mode === true && task83MetadataError(state.metadata) === null,
     requestIdAvailable: state.task83_mode === true && task83RequestIdAvailable(state.metadata.task_83?.request_id),
+    targetMode: state.target_mode === true, subIssue: state.metadata.sub_issue === true,
+    task83AuthorityKind: state.metadata.task_83?.authority_kind, task83AuthorityRef: state.metadata.task_83?.authority_ref,
+    writeRestricted: state.metadata.write_restricted === true || state.metadata.read_only === true || state.write_restricted === true || state.authority?.write_restricted === true,
+    searchFlow: firstSearchAfterStart ? "fresh" : "stale",
+    revalidationProblem: startRevalidationError(state),
   });
-  state.report.preview_evidence.push(`Approval route: ${decision.eligible && !state.target_mode ? "standing_scope" : "per_preview"} — ${decision.reason}`);
+  state.report.preview_evidence.push(`Approval route: ${decision.eligible ? "standing_scope" : "per_preview"} — ${decision.reason}`);
   if (decision.eligible && !state.target_mode) {
     // 합성 승인은 건별 승인과 같은 검사(Preview 해시·소비 원장·요청 ID 예약·Metadata 재확인)를 모두 거친다.
     state.report.approval_source = "standing_scope";
