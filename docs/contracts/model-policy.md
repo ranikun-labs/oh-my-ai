@@ -229,9 +229,10 @@ From a checkout without the installed command: `node scripts/model-policy.mjs de
 - It reads the execution location, like `status`. `OH_MY_AI_MODEL_POLICY` alone does not redirect it.
 - `--risk` uses `selectDefault`, including an active temporary override. `--grade` is only for `--role reviewer` and takes the first `review_grades` tuple of the runtime's provider (`claude` -> `anthropic`, `codex` -> `openai`) with mode `standard`; none gives `DENY NO_DEFAULT`. Exactly one of the two is required. `--grade` with another role is a usage error (exit 2).
 - The pick then passes `resolveModelSelection` with the installed runtime capabilities. ALLOW exits 0, DENY exits 1 with the code. An invalid capabilities file gives `RUNTIME_CAPABILITIES_INVALID`.
-- Output: `status`, `code`, `reasons`, `policy_version`, `role`, `runtime`, `risk` or `grade`, `requested` (`provider`, `model`, `family`, `version`, `effort`, `mode`), `effective`, `applied_override`, `evaluated_at`.
+- Output: `status`, `code`, `reasons`, `policy_version`, `role`, `runtime`, `risk` or `grade`, `requested` (`provider`, `model`, `family`, `version`, `effort`, `mode`), `effective`, `applied_override`, `evaluated_at`, and the approval fields of `status` (`installed_commit`, `installed_file`, `approved_sha`, `approval_drift`, `approval_warning`). The approval fields are information only and never change the selection.
 - `effective` is always `UNKNOWN`: nothing has run yet. Report the real model only from runtime evidence.
 - DENY never picks another model. `approved_substitutes` lists the exact `substitutions` pairs of the requested tuple that would be allowed for that role. They are candidates only; using one is a separate explicit decision.
+- **No policy to follow.** With no installed policy (`POLICY_MISSING`), or a role the policy does not define (`NO_DEFAULT`, reason `role <name> is not defined in the policy`), work continues on the runtime default and the model is recorded as `UNKNOWN`. The command still exits 1. Paths that require a policy (guard, Codex runner) refuse as before, and any other DENY means no substitution.
 - `--at ISO` evaluates another instant (offset required) and marks the output `dry_run: true`.
 
 The resolver never reads evaluation data, and nothing calls `apply` or `rollback` automatically.
@@ -246,7 +247,9 @@ The resolver never reads evaluation data, and nothing calls `apply` or `rollback
 | `policy_status` | The file's own `status`: `ACTIVE`, or `DRAFT*`. Present when the file is readable and valid. |
 | `approved_by` | Owner identity, **masked by default** as first character + `***` (e.g. `o***`). Full value only with `describeActivePolicy(env, { showApprover: true })` or `model-policy.mjs status --show-approver`. `null` when absent (always `null` for drafts). |
 | `approved_at` | ISO-8601 approval timestamp from the file, or `null` when absent. |
-| `installed_commit` | Approved commit the installed policy came from, or `UNKNOWN`. See "Approved commit SHA". |
+| `installed_commit`, `installed_file` | Approved commit and repo file the installed policy came from, or `UNKNOWN`. See "Approved commit SHA". |
+| `approved_sha` | The SHA the Owner approves in this environment, or `UNKNOWN` when missing or unusable. |
+| `approval_drift` | `true` when both commits are known and differ, `false` when equal, `null` otherwise. `true` adds `approval_warning`. |
 
 - `ACTIVE` file: `status: VALID`, `policy_status: ACTIVE`, `approved_by` masked (unless `--show-approver`), `approved_at` filled, plus the policy summary (`policy_version`, `enabled_models`, `roles`, ...).
 - `DRAFT*` file: `status: POLICY_NOT_APPROVED`, `policy_status: DRAFT*`, both approval fields `null`. No policy body (models, roles, `evaluation_ref`) is printed.
@@ -322,7 +325,11 @@ Developing a policy and putting it into effect are separate steps. A new commit 
 
 **Owner step per policy release:** after the change is merged to the trusted branch, set the approved SHA to that commit in the Cloud environment settings. Until then a new container has no policy, so the guard denies execution (`POLICY_MISSING`).
 
-**Which sessions change.** New sessions pick the new version up. A running session keeps the environment it started with, so it keeps the policy it has. `status` tells them apart: `policy_version`, and `installed_commit`, the approved commit the installed policy came from. `installed_commit` is `UNKNOWN` when there is no record or when the active file changed by another path (`apply`, `rollback`, a manual edit). It is stored in `policy-install.json` next to the policy, for display only; no decision reads it.
+**Name one policy file per release.** Approval binds the commit, not a file. If the approved commit carries several ACTIVE policy files, the file choice in "Cloud setup" decides which one is installed. In a release that supersedes a file, retire the older one (delete it or make it not `ACTIVE`), or name the file with `AI_INSTRUCTIONS_POLICY_FILE`. `installed_file` shows which one was used.
+
+**Which sessions change.** New sessions pick the new version up. A running session keeps the environment it started with, so it keeps the policy it has. `status` tells them apart: `policy_version`, and `installed_commit`, the approved commit the installed policy came from. `installed_commit` is `UNKNOWN` when there is no record or when the active file changed by another path (`apply`, `rollback`, a manual edit). It is stored with the file path in `policy-install.json` next to the policy, for display only; no decision reads it.
+
+**Exception: a skipped version.** An environment that already has a policy installs only the direct next version (`previous_version` rule). If it missed a release, every later one is refused with `POLICY_INVALID` and the old policy keeps answering. `status` and `default` then show `approval_drift: true` with a warning. Recover with a fresh container, which has no installed policy, or approve the intermediate release first and then the newest one. The rule is not relaxed and nothing is repaired automatically.
 
 **Limit.** A process that can change the session's environment or write the config directory can also set this value. It stops an unapproved commit from being installed by the normal path; it is not a boundary against such a process.
 
@@ -365,7 +372,7 @@ OH_MY_AI_POLICY_TRUSTED_SOURCE="git.example.invalid/acme/policy@dev"
 OH_MY_AI_POLICY_APPROVED_SHA="<full commit SHA approved by the Owner>"
 ```
 
-Tests: FX-MP-032 to FX-MP-053 and FX-MP-079 to FX-MP-092 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config). The origin URL in fixtures is a fake hosted URL rewritten to a local bare repo with `url.<path>.insteadOf`.
+Tests: FX-MP-032 to FX-MP-053 and FX-MP-079 to FX-MP-094 in `scripts/test-model-policy.mjs` (fixture git repos in temp dirs; no real `$HOME` or XDG config). The origin URL in fixtures is a fake hosted URL rewritten to a local bare repo with `url.<path>.insteadOf`.
 
 ## Runtime capabilities source (RPL-395)
 

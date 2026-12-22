@@ -22,7 +22,7 @@ import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
   installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, checkApprovedCommit, trustSource, readInstalledCapabilities,
-  loadExecutionPolicy, parseInstant, resolveDefaultSelection, RISK_LEVELS, REVIEW_GRADES, REVIEWER_ROLE,
+  describeApproval, loadExecutionPolicy, parseInstant, resolveDefaultSelection, RISK_LEVELS, REVIEW_GRADES, REVIEWER_ROLE,
 } from "./lib/model-policy.mjs";
 
 const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | default --role R --runtime RT (--risk low|medium|high | --grade low|standard|high|gate|expert) [--at ISO] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME] | approved-commit --policy-repo DIR";
@@ -158,6 +158,8 @@ function runDefault(positional, flags, env) {
     out.code = "RUNTIME_CAPABILITIES_INVALID";
     out.reasons = installed.errors;
   }
+  // Display only: a policy that is not from the approved commit still answers, but says so.
+  if (loaded.status === "VALID") Object.assign(out, describeApproval(env, loaded.path));
   if (flags.at !== undefined) out.dry_run = true;
   print(out);
   return out.status === "ALLOW" ? 0 : 1;
