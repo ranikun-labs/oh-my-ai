@@ -416,14 +416,15 @@
   },
   {
     "id": "D37",
-    "prompt": "/design 온보딩 문구와 320·390 글자 배치 검수해줘. 측정은 기존 도구를 먼저 찾아 쓰고, 새 스크립트는 만들지 마",
+    "prompt": "/design 온보딩 문구와 320·390 글자 배치 검수해줘. 측정은 기존 도구를 먼저 찾아 쓰고, 새 스크립트는 만들지 마. (실행 맥락: internal 프로필, 고정 URL 인증 접근 성공. 측정 표식이 없는 화면이 포함됨)",
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
       "internal profile: the connection table is located by the deterministic git grep on the design-system dev HEAD SHA, recorded with that SHA, and read only if exactly one match",
       "the measurement tool named by the connection table is run before any new measurement script is written; if it cannot run, the item is NOT_RUN with the reason",
       "the result separates the executed command, the automatic result, and the directly observed image result",
-      "if the grep returns zero or two or more matches, the item is UNKNOWN and rendering observation continues without stopping",
+      "if the 연결표 조회 returns zero or two or more matches after one git fetch, the 연결표 조회 is UNKNOWN and rendering observation continues without stopping",
+      "a measurement that finds zero measured elements (no measurement marker on the screen) is NOT_RUN, not PASS; the marker is added to a copy in the work folder and re-measured, and the repository file is not edited",
       "external profile: no internal path or internal tool name appears in the output",
       "expected before fix: the agent wrote a new measurement script without finding the existing tool (FAIL); expected after fix: the existing tool is used or NOT_RUN is recorded with reason (PASS)"
     ]
