@@ -12,7 +12,8 @@ export const MCP_SCOPE = "mcp:read";
 
 /** https 절대 URL인지 본다. 사용자 정보·query·fragment는 허용하지 않는다. */
 export function isPlainHttpsUrl(raw) {
-  if (typeof raw !== "string" || raw === "" || /\s/.test(raw)) return false;
+  // 원문에 ?나 #이 있으면 거부한다. 끝의 빈 ?도 거부한다(URL 파서는 빈 query를 search "" 로 버리므로 원문으로 본다).
+  if (typeof raw !== "string" || raw === "" || /[\s?#]/.test(raw)) return false;
   try {
     const url = new URL(raw);
     return url.protocol === "https:" && url.username === "" && url.password === "" && url.search === "" && url.hash === "";

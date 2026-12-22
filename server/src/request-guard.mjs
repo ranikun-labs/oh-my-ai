@@ -10,7 +10,7 @@
 //
 // 상태: 한도 카운터와 실패 카운터는 createRequestGuard가 만든 클로저에 든다. 요청마다 새로 만들면 한도가 무의미하다.
 import crypto from "node:crypto";
-import { PRM_PATHS } from "./protected-resource.mjs";
+import { PRM_PATHS } from "../oauth/protected-resource.mjs";
 
 export const MCP_PATH = "/mcp";
 export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
