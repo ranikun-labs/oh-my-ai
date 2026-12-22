@@ -204,17 +204,16 @@ function skipReasons(repo, env, timeoutMs, state) {
   const deadline = Date.now() + Math.min(timeoutMs, SKIP_NOTICE_BUDGET_MS);
   const run = (args) => git(repo, args, env, Math.max(1, deadline - Date.now()));
 
-  // 브랜치·upstream·작업 트리 상태를 한 번에 읽는다.
-  const status = run(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]);
-  if (!status.ok) return [];
-  const lines = status.stdout.split("\n");
-  const header = (name) => lines.find((line) => line.startsWith(`# branch.${name} `))?.slice(`# branch.${name} `.length);
-  const branch = header("head");
   const reasons = [];
 
-  if (branch === "(detached)") {
-    // 사람이 고정한 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
-    if (!state || state.checkout_sha !== header("oid")) return [];
+  // 알릴 대상인지 먼저 가리고, 대상일 때만 작업 트리를 읽는다.
+  const head = run(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const branch = head.ok ? head.stdout : "";
+  if (!branch) {
+    // 1 = detached. 사람이 고정한 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
+    if (head.status !== 1 || !state) return [];
+    const oid = run(["rev-parse", "HEAD"]);
+    if (!oid.ok || state.checkout_sha !== oid.stdout) return [];
   } else {
     const originHead = run(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
     if (originHead.ok) {
@@ -222,19 +221,27 @@ function skipReasons(repo, env, timeoutMs, state) {
     } else {
       // 1 = origin/HEAD 없음. 시간 초과 등 다른 실패는 원인을 단정하지 않는다.
       if (originHead.status !== 1 || !DEFAULT_BRANCH_NAMES.includes(branch)) return [];
-      reasons.push({ id: "origin-head", text: "원격 기본 브랜치 정보 없음(git remote set-head origin -a 실행)" });
+      reasons.push({ id: "origin-head", text: "원격 기본 브랜치 정보 없음(git remote set-head origin -a 실행 후 현재 브랜치가 그 기본 브랜치인지 확인)" });
     }
-    // branch.ab 는 추적 ref 가 실제로 있을 때만 나온다.
-    if (header("upstream") !== `origin/${branch}` || header("ab") === undefined) {
-      reasons.push({ id: "upstream", text: "추적 브랜치가 원격의 같은 브랜치가 아님(git branch -u 로 지정)" });
-    }
+  }
+
+  // 안내만을 위한 조회이므로 index 를 새로 쓰지 않고, 저장소 설정의 fsmonitor 도 쓰지 않는다.
+  const status = run(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"]);
+  if (!status.ok) return [];
+  const lines = status.stdout.split("\n");
+  const header = (name) => lines.find((line) => line.startsWith(`# branch.${name} `))?.slice(`# branch.${name} `.length);
+  // branch.ab 는 추적 ref 가 실제로 있을 때만 나온다.
+  if (branch && (header("upstream") !== `origin/${branch}` || header("ab") === undefined)) {
+    // 그대로 복사해 실행할 명령이므로 셸이 해석할 문자가 든 이름은 넣지 않는다.
+    const name = /^[\w./-]+$/.test(branch) ? branch : "<현재 브랜치>";
+    reasons.push({ id: "upstream", text: `추적 브랜치가 원격의 같은 브랜치가 아님(git branch -u origin/${name} 실행)` });
   }
 
   const entries = lines.filter((line) => line && !line.startsWith("# "));
   const untracked = entries.filter((line) => line.startsWith("? ")).length;
   const changed = entries.length - untracked;
-  if (untracked > 0) reasons.push({ id: "untracked", text: `추적 안 된 항목 ${untracked}개(확인 후 커밋하거나 다른 곳으로 옮기기)` });
-  if (changed > 0) reasons.push({ id: "changed", text: `커밋 안 된 변경 ${changed}개(확인 후 커밋하거나 되돌리기)` });
+  if (untracked > 0) reasons.push({ id: "untracked", text: `추적 안 된 항목 ${untracked}개(확인 후 저장소 밖으로 옮기기)` });
+  if (changed > 0) reasons.push({ id: "changed", text: `커밋 안 된 변경 ${changed}개(확인 후 필요한 내용을 저장소 밖에 보관하고 되돌리기)` });
 
   const gitPaths = run(["rev-parse", ...IN_PROGRESS_GIT_PATHS.flatMap((name) => ["--git-path", name])]);
   if (gitPaths.ok && gitPaths.stdout.split("\n").some((gitPath) => fs.existsSync(path.resolve(repo, gitPath)))) {
