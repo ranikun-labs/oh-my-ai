@@ -12,7 +12,7 @@
 
 import { execFileSync } from "node:child_process";
 import { tokenizeShellWords } from "./gh-api-read-allow.mjs";
-import { isPromotionBranchName, loadActiveBranchPolicy } from "./merge-boundary.mjs";
+import { DEFAULT_POLICY_PATH, budgetTimeout, isOwnerConfirmPath, isPromotionBranchName, loadActiveBranchPolicy, loadDeltaPolicy } from "./merge-boundary.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const FETCH_TIMEOUT_MS = 4000;
@@ -45,7 +45,17 @@ export function classifyRebaseMerge(command) {
 export function fetchPullWithGh(pr) {
   const out = execFileSync("gh", ["api", `repos/${REPO}/pulls/${pr}`], {
     encoding: "utf8",
-    timeout: FETCH_TIMEOUT_MS,
+    killSignal: "SIGKILL", timeout: budgetTimeout(FETCH_TIMEOUT_MS),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return JSON.parse(out);
+}
+
+// RPL-533 #644 1d: PR 파일 목록(한 페이지, 100개 미만이어야 끝까지 읽은 것으로 본다). 실패하면 throw.
+export function fetchFilesWithGh(pr) {
+  const out = execFileSync("gh", ["api", `repos/${REPO}/pulls/${pr}/files?per_page=100`], {
+    encoding: "utf8",
+    killSignal: "SIGKILL", timeout: budgetTimeout(FETCH_TIMEOUT_MS),
     stdio: ["ignore", "pipe", "ignore"],
   });
   return JSON.parse(out);
@@ -66,7 +76,7 @@ export function rebaseAutoBases({ loader = loadActiveBranchPolicy } = {}) {
   return list.filter((b) => b === "master" || !isPromotionBranchName(b));
 }
 // 허용이면 { pr, sha }, 아니면 null. fetchPull은 테스트에서 주입한다.
-export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integrationBases } = {}) {
+export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integrationBases, fetchFiles = fetchFilesWithGh, loadPolicy = () => loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref" }) } = {}) {
   const parsed = classifyRebaseMerge(command);
   if (!parsed) return null;
   let pull;
@@ -79,6 +89,23 @@ export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integr
   if (pull.head?.sha !== parsed.sha) return null; // 검수한 HEAD와 현재 PR head가 다르면 거부
   const bases = integrationBases ?? rebaseAutoBases();
   if (!bases.includes(pull.base?.ref)) return null; // RPL-264: 통합 브랜치만. main(승격)은 정책과 무관하게 제외된다(rebaseAutoBases).
+  // RPL-533 #644 1d: 보호 경로(Owner 확인 대상, 이름 변경 전 경로 포함)가 하나라도 있거나 파일 목록을 끝까지 못 읽으면
+  // 자동 허용하지 않는다(무출력). 확인 창과 병합 가드의 판정을 그대로 쓰므로 목록을 따로 만들지 않는다.
+  let files;
+  let delta;
+  try {
+    files = fetchFiles(parsed.pr);
+    delta = loadPolicy().delta;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(files) || files.length === 0 || files.length >= 100) return null;
+  for (const f of files) {
+    if (typeof f?.filename !== "string" || f.filename === "") return null;
+    for (const name of [f.filename, f.previous_filename].filter((v) => typeof v === "string" && v !== "")) {
+      if (isOwnerConfirmPath(name, { delta })) return null;
+    }
+  }
   return parsed;
 }
 

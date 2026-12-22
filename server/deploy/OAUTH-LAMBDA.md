@@ -92,7 +92,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `DisconnectInteraction#` | 토큰 | Put, Get, Delete | 아니오 | `disconnect-flow.mjs:62`(Put), `:115`(Get), `:145`(Delete) |
 | `DisconnectOp#` | 토큰 | Put(조건부), Get, Update | 아니오 | `disconnect.mjs:131`(Put), `:142`(Get), `:153`(Update). `dynamo-adapter.mjs:183`은 접두사 상수(폐기 표식의 `disconnectKey` 검사) |
 | `LoginOnce#` | (폐기, DEC-168) | 없음 | 아니오 | 런타임 미사용. 권한을 주지 않는다. E22 |
-| `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:113`(Get) |
+| `Consent#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:197`·`:374`(Get), `:60-70`·`:604-608`·`:667-670`(TransactWrite), `:705`(ConditionCheck). 토큰 테이블 코드 발급 트랜잭션에서 `issueGuard`가 ConditionCheck(`assemble.mjs` `issueGuard`). `backlink-proof.mjs:32`·`:127`(Get) |
 | `AuthTx#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:547`(`markAuthorizationStart` Update), `:636`(`closeAuthorizationTransaction` Update), `:604-608`·`:667-670`(TransactWrite), `:148`(백링크 ConditionCheck), `handoff-step2.mjs:194`(Update) |
 | `ClientEpoch#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs:44`(Get), `:60-70`(TransactWrite Update), `:606`(ConditionCheck), `assemble.mjs` `issueGuard`(토큰 테이블 트랜잭션의 ConditionCheck) |
 
@@ -147,7 +147,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | 분리(다른 테이블) | `AccessToken#`, `RefreshToken#`, `AuthorizationCode#`, `Grant#`, `RevokeRetry#`, `RevokedChain#`, `Session#`, `Interaction#`, `LoginInteraction#`, `DisconnectInteraction#`, `DisconnectOp#` | `Consent#`, `AuthTx#`, `ClientEpoch#` (`GetItem`, `UpdateItem`, `ConditionCheckItem`, `TransactWriteItems`) | 토큰 테이블 트랜잭션이 동의 테이블 항목을 `ConditionCheck`하므로(`issueGuard`), 토큰 테이블을 쓰는 이 Lambda 역할에 **동의 테이블의 `ConditionCheckItem`도** 필요하다. 로그인 step2도 두 테이블에 쓴다. 코드는 동의 테이블에 `Put`·`Delete`를 보내지 않는다(`consent-store.mjs`, `handoff-step2.mjs`, `backlink-proof.mjs`의 명령 종류 검색으로 확인) |
 
 - 분리 때의 실제 동작은 이 저장소의 시험이나 배포로 확인하지 않았다. 코드가 두 테이블 이름을 따로 받는다는 점(`grantTable`/`consentTable`, `stateTable`/`consentTable` 인자)만 확인했다 (**UNKNOWN**: 분리 시험 NOT_RUN).
-- `createBacklinkProof`(`backlink-proof.mjs:69`)는 토큰 테이블 `Scan`(`:86`)과 동의 테이블 `GetItem`을 쓴다. 이 HEAD에서 운영 코드의 호출처는 없다(활성화 전 점검 도구, `assemble.mjs:292` 주석). 이 점검을 돌리는 주체의 권한은 Lambda 실행 역할이 아니며, 이 문서는 그 정책을 정하지 않는다.
+- `createBacklinkProof`(`backlink-proof.mjs:89`)는 토큰 테이블 `Scan`(`:106`)과 동의 테이블 `GetItem`을 쓴다. Lambda 코드는 이 함수를 호출하지 않는다. 호출처는 운영자가 로컬에서 돌리는 `server/deploy/scripts/backlink-proof.mjs` 하나이며, 이 파일은 Lambda 패키지에 들어가지 않는다. 돌리는 주체에게는 토큰 테이블 `dynamodb:Scan`과 동의 테이블 `dynamodb:GetItem`만 필요하다(쓰기 권한 없음). 이 권한은 Lambda 실행 역할에 넣지 않는다. 누구에게 어떻게 줄지는 이 문서가 정하지 않는다.
 
 ### B. `oauth-state` 인덱스 질의 (좁힐 수 없음)
 
@@ -227,7 +227,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### E. 현재 허용하지 않는 것
 
-- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs:86`)만 쓴다. 이 도구는 이 HEAD의 운영 코드에서 호출되지 않는다(§3 A-2).
+- `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs:106`)만 쓴다. 운영자 명령 `server/deploy/scripts/backlink-proof.mjs`로만 돌리고 Lambda에서는 호출되지 않는다(§3 A-2). 실행 역할에 `Scan`은 계속 넣지 않는다.
 - `RevokeRetry#*`의 `Query` (`revoke-retry-index` GSI): 없다. 드레인 연결 때 추가 (E18).
 - `ssm:*`, `kms:*`: 이번 초안에 없다. 키 연결 PR에서 추가 (F).
 - `iam:*`, `lambda:*`: 없다.
@@ -304,19 +304,77 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_RESOURCE_ID` | `runtime-verifier.mjs:34`, `:37` (https 형식) | 스크립트가 필수로 받는다 |
 | `OAUTH_ISSUER` | `assemble.mjs` (RPL-448) | 필수. 기본 `https://oauth.devai.ranikunlabs.com` |
 | `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자. 형식은 `^[A-Za-z0-9_-]{1,64}$`(G3 로그인 쿼리 형식과 같다, 배포 스크립트가 검사) |
-| `OAUTH_CHATGPT_CLIENT_ID` | `assemble.mjs` (RPL-605), `oauth-lambda-deploy.sh` | 선택. ChatGPT 전용 공개 클라이언트(`devai-chatgpt`)의 식별자. 배포 스크립트가 받는다(값이 있을 때만 함수 환경에 넣고, 없으면 넣지 않는다. 배포는 함수 환경을 통째로 쓰므로 스크립트가 받지 않으면 다음 배포에 지워진다). 형식은 `^[A-Za-z0-9_-]{1,64}$`이고 `OAUTH_CLIENT_ID`와 같으면 중단한다. 콜백은 `https://chatgpt.com/connector_platform_oauth_redirect` 하나만 허용한다. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed) |
+| `OAUTH_CHATGPT_CLIENT_ID` | `assemble.mjs` (RPL-605), `oauth-lambda-deploy.sh` | 선택. ChatGPT 전용 공개 클라이언트(`devai-chatgpt`)의 식별자. 배포 스크립트가 받는다. 주지 않으면 함수에 있던 값을 유지하고, 함수에도 없으면 넣지 않는다(배포는 함수 환경을 통째로 쓰므로, 받지 않으면 다음 배포에 지워진다). 형식은 `^[A-Za-z0-9_-]{1,64}$`이고 `OAUTH_CLIENT_ID`와 같으면 중단한다. 콜백은 `https://chatgpt.com/connector_platform_oauth_redirect` 하나만 허용한다. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed) |
 | `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(토큰 테이블과 같은 값, 동의 기록·인가 트랜잭션). 공용으로 둘지 별도 테이블로 분리할지는 **운영 세션·Owner 결정**이다. 두 경우의 IAM은 §3 A-2 참조 |
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
-| `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 기능 스위치 `OAUTH_DISCONNECT_ENABLED`는 이 스크립트가 넣지 않는다 (꺼짐 유지) |
+| `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 주지 않으면 함수에 있던 값을 유지한다. 쓰기 전에 서버와 같은 검사(`readOAuthEnv`)로 확인한다 |
+| `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개와 아래 허용 계정을 같은 명령에 함께 준다. 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM` 확인 표시가 필요하다(아래 "연결 해제 켜기 전 조건"). `false`면 스위치를 빼고, 주소는 모양이 맞을 때만 남긴다(없거나 깨졌거나 한쪽뿐이면 넣지 않는다). 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
+| `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES` | `assemble.mjs`, `disconnect-allowlist.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택. 연결 해제를 처리할 계정. 계정 해시의 쉼표 목록 또는 단독 `all`. 스위치가 `true`여도 이 값이 없거나, 비었거나, 형식이 틀리거나, `all`과 해시가 섞이면 연결 해제 세 경로만 503이다(로그인·토큰은 그대로). 주지 않으면 함수에 있던 값을 유지한다. 값을 바꾸면 확인 표시가 필요하다(아래 "연결 해제 허용 계정") |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
+| `OAUTH_RECONSENT_URL` | `assemble.mjs` (D2), `consent-flow.mjs` | 선택. 재동의 주소(https). 주지 않으면 함수에 있던 값을 유지한다. 서버 검사(`readOAuthEnv`)에 어긋나면 쓰기 전에 중단한다. 스크립트 모양 검사는 영문·숫자·`. _ / -`만 허용하므로 query·fragment가 필요하면 후속으로 넓힌다 |
 
 **ChatGPT 연결 배포 순서 (RPL-605)**
 1. 선행 조건: Identity 동의 클라이언트 표에 `devai-chatgpt`를 등록한다. platform-services 설정 `platform.identity.dev-ai.consent-clients[n].client-id / name / scopes-cap`(DevAiConsentClients.java)이며, 목록이 비어 있으면 동의가 fail-closed로 닫힌다. 이 저장소에서는 바꾸지 않는다.
-2. 그다음 `OAUTH_CHATGPT_CLIENT_ID=devai-chatgpt`를 넣고 배포한다. 순서가 거꾸로면 동의 기록이 생기지 않아 연결이 끝나지 않을 수 있다.
+2. 그다음 `OAUTH_CHATGPT_CLIENT_ID=devai-chatgpt`를 넣고 배포한다. 순서가 거꾸로면 동의 기록이 생기지 않아 연결이 끝나지 않을 수 있다. 한 번 넣은 뒤의 배포는 이 값을 생략해도 함수에 있던 값이 유지된다.
 3. 기존 ChatGPT 연결은 `devai-claude` 이름의 grant로 남아 있다. 해제 또는 재연결로 정리한다.
+
+**연결 해제 켜기 전 조건 (꺼짐→켜짐, RPL-447 3차)**
+- 켜기 조건의 원문은 harness-foundation-docs의 `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §10.2.a(P1–P4)에 있다. 이 문서는 현재 상태값을 복사하지 않는다. 원문을 본다.
+- 조건: 네 조건이 모두 닫히고, 백링크 점검(`createBacklinkProof`) PASS 기록과 Owner 승인이 있어야 켠다. 일반 공개 조건은 이 변경으로 달라지지 않는다. 서버 게이트 주석은 `server/oauth/assemble.mjs`의 연결 해제 "활성화 게이트"와 `server/oauth/backlink-proof.mjs`에 있다.
+- 격리된 시험 예외(DEC-181, Owner 결정 2026-12-22): 이 예외를 담은 계약 변경(harness-foundation-docs PR 151, §10.2.a·§10.2.b)이 **그 저장소의 dev에 병합된 때부터**, DEV의 지정 시험 계정에만 효력이 있다. 병합 전에는 위 조건이 그대로 적용된다. 일반 계정과 PROD에는 적용하지 않는다. 서버 측 격리 검증(아래 2·3번)은 필수다. 조건 원문은 계약을 따르고, 여기에는 실행 순서만 적는다.
+  1. DEV에서만, 허용 목록에 시험 계정만 넣고 한다. `all`은 이 예외로 쓸 수 없다.
+  2. 켜기 전: 배포할 SHA와 같은 커밋에서 목록 밖 거부와 쓰기 0건(해제 기록·동의·Grant) 자동 시험이 통과했는지, 배포 로그의 `범위: 허용 계정 N개`가 시험 계정 수와 같은지 확인한다. 격리를 확인할 수 없으면 켜지 않는다.
+  3. 켠 직후, 시험 계정을 해제하기 전에: 목록 밖 시험용 계정 1개가 거부되는지 로그 코드 `disconnect_account_not_allowed`와 쓰기 0건으로 확인한다. 실패하면 바로 끈다.
+  4. 시험 대상은 **커밋 SHA + 허용 목록 설정** 조합으로 식별해 점검 기록에 남긴다. 둘 중 하나라도 바뀌면 다른 대상이므로 2번부터 다시 확인하고, 이전 결과와 합치지 않는다. 목록 값은 비공개 기록에만 남긴다.
+  5. 한 번의 시험이 끝나면 끈다. 실패하거나 결과가 불명확해도 끈다. 이 시험의 성공은 일반 공개 조건의 PASS가 아니다.
+- **이전 버전으로 되돌리기 전에는 반드시 먼저 끈다.** 허용 계정 판정이 없는 버전은 목록을 적용하지 않는다. 순서는 아래 "이전 버전으로 되돌리기"를 따른다.
+- 백링크 점검 실행 (운영자, DEV 테이블 읽기 전용, 먼저 `server/`에서 `npm ci`):
+
+  ```text
+  AWS_REGION=<리전> OAUTH_TOKEN_TABLE=<dev-...> OAUTH_CONSENT_TABLE=<dev-...> node server/deploy/scripts/backlink-proof.mjs [--run]
+  ```
+
+  - `--run`이 없으면 계획만 출력하고 네트워크를 호출하지 않는다. 테이블 이름은 배포된 함수에 넣은 값과 같아야 한다. 명령은 이 일치와 AWS 계정을 확인하지 않는다.
+  - 종료 코드: 0 PASS, 1 FAIL(미연결 있음), 2 확인 불가(UNKNOWN: 읽기 실패·해석 불가·0건), 3 실행 안 함(계획만·입력 오류·의존성 없음). 0건은 `no_grants`로 표시하며 PASS가 아니다.
+  - 출력(판정·개수·시각·소스 SHA)을 점검 기록으로 남긴다. PASS가 기능을 켜지 않는다. 활성화는 Owner 승인이다.
+  - PASS는 점검 시각 기준 백링크 누락 0건만 뜻하며 P1–P4 충족이 아니다.
+  - 운영자는 배포 함수의 테이블 설정과 대조했다는 확인을 점검 기록과 함께 비공개 기록으로 남긴다. 테이블 이름과 계정 정보는 공개 저장소·PR에 적지 않는다.
+- 스크립트는 켜기를 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`가 있을 때만 진행한다. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
+- 스크립트는 점검 기록과 Owner 승인을 검사하지 않는다. 확인 표시가 있어도 사실과 다를 수 있으니 켜기 전에 원문과 기록을 먼저 확인한다.
+- 확인 표시가 필요한 경우: 꺼짐(또는 새 함수)→켜짐, 주소가 없던 켜진 함수에 주소를 새로 주는 경우, 허용 계정을 바꾸는 경우(`all` 전환 포함, 스위치가 꺼져 있어도 같다). 허용 계정이 `all`이면 문구가 `all-accounts-p1-p4-closed-owner-approved`로 다르다. 시험용 문구로는 `all`이 통과하지 않고, 반대도 같다. 이미 켜져 있고 주소와 허용 계정도 유효한 함수를 이어받는 재배포에는 필요 없다.
+- 끄기 (예외가 있다):
+  - 허용 계정: 끌 때 유효한 값은 남기고, 함수에서 이어받은 깨진 값은 명시 `false`일 때만 뺀다. 입력 없는 재배포는 깨진 값이 있으면 중단한다.
+  - 항상 열려 있는 것: 명시 `OAUTH_DISCONNECT_ENABLED=false`로 끌 때, 함수에서 이어받은 연결 해제 주소(깨졌거나 한쪽만 있거나 서버가 거부하는 값)와 재동의 주소(깨진 값)는 넣지 않고 끈다. 로그에 알린다. 근거: 서버는 깨진 `OAUTH_ORIGIN`이 있으면 스위치와 상관없이 모든 요청을 403으로 막는다(`readOAuthEnv`·조립의 `originInvalid`).
+  - 입력 없는 재배포: 깨진 주소가 있으면 말없이 빼지 않고 중단한다. 해결 방법(명시 false, 또는 올바른 주소 입력)을 안내한다.
+  - 입력한 값은 빼지 않는다. 입력한 주소·재동의 주소가 서버 검사에서 틀리면 중단한다.
+  - 예외 (끌 수 없음, 중단): ChatGPT 클라이언트 ID가 깨진 경우. 스크립트는 이 값을 뺄 수 없다. 올바른 값을 주거나 함수 설정을 직접 고친다.
+  - 예외 (끌 수 없음, 중단): 환경 조회 실패(`Environment.Error`, 읽기 오류). 값을 알 수 없어 추측하지 않는다.
+- 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전):
+  1. 현재 버전에서 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
+  2. 배포가 끝났고 로그가 `켜짐 → 꺼짐`(이미 꺼져 있었으면 `꺼짐 → 꺼짐`)인지, `/disconnect/start`가 503인지 확인한다.
+  3. 확인한 뒤에만 이전 SHA를 배포한다. 1번이나 2번이 실패하면 되돌리기를 진행하지 않는다.
+  4. 이전 버전에서는 연결 해제를 켜지 않는다. 다시 켜려면 허용 계정 판정이 있는 버전을 먼저 배포한다.
+- 되돌리기(ChatGPT 클라이언트 ID·재동의 주소): 스크립트로는 지울 수 없다. 함수 환경은 통째로 바뀌므로, 나머지 키를 보존해 직접 고치거나(Owner 승인 후) 바꿀 값을 명시해 다시 배포한다.
+- 쓰기 직전 재확인: 이어받는 값은 첫 읽기 한 번으로 정하고, 설정 쓰기(`update-function`) 바로 앞에 같은 값을 다시 읽어 다르면 중단한다. 재확인과 설정 쓰기 사이에는 로그 그룹 확인·생성 호출이 한 번 있다. 그 사이에 바뀐 값은 이번 실행이 잡지 못한다(한계).
+
+**연결 해제 허용 계정 (RPL-447)**
+- 목적: 연결 해제를 시험할 때 일반 사용자의 연결에 영향이 없게 한다. 목록에 있는 계정만 해제하고, 나머지는 503 `DisconnectUnavailable`이다. 판정은 서버가 일회용 전달에서 얻은 계정으로 하며, 해제 기록·동의·Grant를 쓰기 전에 한다.
+- **이 설정은 활성화 승인이 아니다.** 스위치 기본값은 꺼짐이고 위 "켜기 전 조건"은 그대로다. `all`은 P1–P4가 모두 닫히고, 계약의 ④a·④b 조건을 충족하고, Owner가 따로 승인한 뒤에만 쓴다.
+- 값 만들기: `devai-disconnect-allow-v1:<계정 ID>`의 SHA-256, 소문자 16진수 64자. 여러 개면 공백 없이 쉼표로 잇는다. 계정 ID가 셸 기록에 남지 않게 입력으로 받는다.
+
+  ```text
+  read -rs ID && printf 'devai-disconnect-allow-v1:%s' "$ID" | sha256sum | cut -d' ' -f1; unset ID
+  ```
+
+- 배포 로그는 값 없이 `범위: 허용 계정 N개` 또는 `범위: 전체 계정`만 알린다.
+- 목록 밖 거부는 서버 로그에 `{"event":"disconnect_account_not_allowed"}` 한 줄로 남는다. 계정·해시는 남지 않는다. 저장소 장애도 같은 503이지만 이 코드는 없다.
+- 계정 ID와 해시는 공개 저장소·PR에 적지 않는다. 해시도 계정 ID를 아는 사람은 대조할 수 있다.
+- Lambda 환경변수는 전부 합쳐 4KB까지다. 목록은 시험 계정 몇 개만 넣는 용도다.
+- 알려진 한계: 목록 밖 사람도 시작과 화면은 열린다. 그때 시작 기록 한 줄이 남고, 본인의 60초짜리 일회용 전달이 소모된다. 연결 자체는 바뀌지 않는다.
+- 알려진 한계: 목록에서 계정을 빼도 이미 접수된 해제의 폐기 재시도는 끝까지 진행된다.
 
 - 값은 이 문서와 스크립트 출력에 넣지 않는다. 스크립트는 위 이름만 함수에 넣고, 값을 출력하지 않는다 (시험으로 확인).
 

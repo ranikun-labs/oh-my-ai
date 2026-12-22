@@ -15,7 +15,7 @@
 // 큰따옴표 안은 `$`·백틱·백슬래시가 확장되므로 거부한다.
 
 // 따옴표 밖에서 거부하는 문자: 연결자·치환·리디렉션·서브셸·줄바꿈·이스케이프·glob·브레이스·틸드·history.
-const BARE_DENY = new Set([";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\\", "*", "?", "[", "]", "{", "}", "~", "!"]);
+const BARE_DENY = new Set([";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\\", "*", "?", "[", "]", "{", "}", "~", "!", "#"]);
 
 const LONG_BOOL = new Set(["--paginate", "--slurp", "--include", "--silent", "--verbose"]);
 // --hostname 은 허용하지 않는다: 요청 대상 호스트를 바꿔 토큰이 외부로 나갈 수 있다 (RPL-309 F2).
@@ -43,6 +43,8 @@ export function tokenizeShellWords(command) {
   let quote = null;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
+    // 따옴표 안 줄바꿈은 셸에서 명령 경계가 될 수 있으므로 판정 불가로 본다(주석 뒤 따옴표가 다음 줄을 삼키는 우회 차단).
+    if (ch === "\n" || ch === "\r") return null;
     if (quote === "'") {
       if (ch === "'") quote = null;
       else cur += ch;

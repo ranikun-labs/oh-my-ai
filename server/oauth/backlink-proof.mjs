@@ -62,6 +62,26 @@ export function createBacklinkEnumerator({ client, commands, grantTable, consent
   };
 }
 
+const GRANT_PREFIX = pkFor("Grant", "");
+
+/**
+ * 저장된 Grant 항목에서 식별자와 동의 키를 읽는다. 읽을 수 없으면 null이다.
+ * 발급 코드(dynamo-adapter.mjs buildItem)는 Grant에 최상위 grantId를 두지 않는다. 식별자는 pk의 "Grant#" 뒤 값이다.
+ * 최상위 grantId가 있으면 pk와 같아야 한다. consentedAt이 유한한 숫자가 아니면 열거기가 grant_time_unknown으로 멈추므로 여기서도 읽을 수 없는 것으로 본다.
+ * @returns {{grantId: string, consentPk: string} | null}
+ */
+export function readGrant(item) {
+  if (typeof item?.pk !== "string" || !item.pk.startsWith(GRANT_PREFIX)) return null;
+  const grantId = item.pk.slice(GRANT_PREFIX.length);
+  if (grantId === "" || (item.grantId !== undefined && item.grantId !== grantId)) return null;
+  if (!Number.isFinite(item.consentedAt)) return null;
+  try {
+    return { grantId, consentPk: consentKey(item.accountId, item.clientId) };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 활성화 전 증명 점검(읽기 전용).
  * @returns {() => Promise<{verdict: "PASS"|"FAIL", scanned: number, missingCount: number, missingHashes: string[], reason?: string}>}
@@ -96,18 +116,12 @@ export function createBacklinkProof({ client, commands, grantTable, consentTable
       }
       for (const item of out?.Items ?? []) {
         scanned += 1;
-        const { grantId, accountId, clientId } = item ?? {};
-        if (typeof grantId !== "string" || typeof accountId !== "string" || typeof clientId !== "string") {
+        const read = readGrant(item);
+        if (read === null) {
           missing.push(sha256Hex(String(item?.pk ?? "")));
           continue;
         }
-        let key;
-        try {
-          key = consentKey(accountId, clientId);
-        } catch {
-          missing.push(sha256Hex(grantId));
-          continue;
-        }
+        const { grantId, consentPk: key } = read;
         if (!consentCache.has(key)) {
           try {
             const rec = (await client.send(new commands.GetCommand({ TableName: consentTable, Key: { pk: key }, ConsistentRead: true })))?.Item;

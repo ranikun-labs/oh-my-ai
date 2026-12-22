@@ -556,6 +556,108 @@ check("[RPL-534 요구 3] 출시 차단 보고는 반복 문구 없이 차단 �
   assert.match(plain, /반복 횟수: 1회/);
 });
 
+// RPL-534: 검수 지적 번호는 라운드마다 바뀌므로 원인 키로 쓰면 반복이 세어지지 않는다. 새 검수 기록에서만 거부한다.
+function recordSource(scope, source, key) {
+  return recordFailure(repository, { scope, source, invariantKey: key, strategy: "키 규칙" }, gateOptions);
+}
+
+check("[RPL-534 지적 번호 키] 검수 기록의 지적 번호 키는 저장하지 않고 안내와 함께 거부한다", () => {
+  const before = readRawLedger();
+  for (const key of ["finding:f-1", "finding:scope-gate", "f-01", "f_12", "f-123", "finding-3", "finding12",
+    "review:f-07", "oauth:f-07:callback", "f-07-callback", "review:major:m-01", "b-2", "n-3", "p-1"]) {
+    assert.throws(() => recordSource("RPL-534-FID1", "review", key),
+      error => error.code === "invariant_key_unstable" && /review:major:scope-gate/.test(error.message), key);
+  }
+  assert.equal(readRawLedger(), before, "거부한 기록은 장부를 바꾸지 않는다");
+});
+
+check("[RPL-534 지적 번호 키] 안정적인 검수 키와 검수가 아닌 source의 키는 그대로 기록한다", () => {
+  for (const key of ["review:major:scope-gate", "oauth:consent-binding", "f4:auto-continue", "utf-8", "pdf-1",
+    "n-1-query", "crypto:p-256", "findings-count", "auto-review:request:400", "rpl-534"]) {
+    assert.equal(recordSource("RPL-534-FID2", "review", key).recorded, true, key);
+  }
+  for (const source of ["writer", "ci"]) {
+    for (const key of ["finding:f-1", "f-1", "m-01"]) {
+      assert.equal(recordSource(`RPL-534-FID2-${source}`, source, key).recorded, true, `${source} ${key}`);
+    }
+  }
+  assert.equal(recordFailure(repository, { scope: "RPL-534-FID2", source: "review", strategy: "키 없음" }, gateOptions).status,
+    "UNKNOWN", "키 누락은 기존대로 UNKNOWN이다");
+});
+
+check("[RPL-534 지적 번호 키] 하이픈 없이 붙여 쓴 지적 번호도 검수 원인 키로 받지 않는다", () => {
+  const scope = "task:finding-id-compact";
+  const accepted = [];
+  for (const key of ["f07", "f7", "f123", "m01", "b2", "n1", "p1", "b64", "review:f07", "review:major:m01", "review:m1",
+    "auto-review:minor:n2", "oauth:f07:callback"]) {
+    try {
+      recordFailure(repository, { scope, source: "review", invariantKey: key, strategy: "수정" }, gateOptions);
+      accepted.push(key);
+    } catch (error) {
+      assert.equal(error.code, "invariant_key_unstable", key);
+    }
+  }
+  assert.deepEqual(accepted, []);
+  // 대문자는 키 형식 검사에서 먼저 거부된다.
+  assert.throws(() => recordFailure(repository, { scope, source: "review", invariantKey: "F7", strategy: "수정" }, gateOptions),
+    (error) => error.code === "invariant_key_invalid");
+});
+
+check("[RPL-534 지적 번호 키] 번호처럼 보여도 설명이 붙은 원인 이름은 그대로 기록한다", () => {
+  for (const [index, key] of ["p256-key-mismatch", "m1-mac-path", "b64-decode", "f16-overflow", "n1-query", "p256",
+    "crypto:p256", "crypto:b64", "latency:p99", "dtype:f16", "review:major:b64-decode", "review:f16-overflow"].entries()) {
+    const result = recordFailure(repository, { scope: `task:named-cause-${index}`, source: "review", invariantKey: key,
+      strategy: "수정" }, gateOptions);
+    assert.equal(result.warning ?? null, null, key);
+  }
+});
+
+check("[RPL-534 지적 번호 키] 출시 차단 표식은 지적 번호 키여도 저장하고 STOP하며 안정적인 키를 쓰라고 경고한다", () => {
+  const scope = "RPL-534-FID4";
+  const result = recordFailure(repository, { scope, source: "review", invariantKey: "finding:f-1", strategy: "출시 차단",
+    releaseBlocker: true }, gateOptions);
+  assert.deepEqual([result.status, result.code, result.recorded], ["STOP", "RELEASE_BLOCKER", true]);
+  assert.match(result.warning, /review:major:scope-gate/);
+  assert.equal(evaluateScopeFailures(repository, { scope }, gateOptions).code, "RELEASE_BLOCKER");
+  const stable = recordFailure(repository, { scope, source: "review", invariantKey: "review:major:scope-gate",
+    strategy: "출시 차단", releaseBlocker: true }, gateOptions);
+  assert.ok(!("warning" in stable), "안정적인 키에는 경고가 없다");
+});
+
+check("[RPL-534 지적 번호 키] CLI도 출시 차단은 저장·STOP·경고하고, 일반 검수 기록은 계속 거부한다", () => {
+  const scope = "RPL-534-FID5";
+  const args = ["record", "--scope", scope, "--source", "review", "--invariant-key", "f-07", "--strategy", "수정"];
+  const rejected = runCli(args);
+  assert.equal(rejected.status, 1, rejected.stdout);
+  assert.match(rejected.stderr, /invariant_key_unstable/);
+  assert.equal(readEvents().filter(event => event.scope === scope.toLowerCase()).length, 0);
+  const blocked = runCli([...args, "--release-blocker"]);
+  assert.equal(blocked.status, 2, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout, /판정: STOP \(RELEASE_BLOCKER\)/);
+  assert.match(blocked.stderr, /경고.*f-07.*review:major:scope-gate/);
+  const stored = readEvents().filter(event => event.scope === scope.toLowerCase());
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].release_blocker, true);
+});
+
+check("[RPL-534 지적 번호 키] 이미 저장된 지적 번호 기록은 손상으로 보지 않고 판정과 전략 변경이 그대로 된다", () => {
+  const scope = "rpl-534-fid3";
+  const original = readRawLedger() ?? JSON.stringify({ version: 1, events: [] });
+  const { events } = JSON.parse(original);
+  const old = [1, 2].map(number => ({ seq: events.length + number, ts: new Date().toISOString(), scope, kind: "failure",
+    invariant_key: "finding:f-1", source: "review", class: null, strategy: `옛 전략 ${number}`, head_sha: null }));
+  try {
+    publishUserLocalStateAtomically(ledgerLocation(), JSON.stringify({ version: 1, events: [...events, ...old] }));
+    assert.equal(evaluateFailure(repository, { scope, invariantKey: "finding:f-1" }, gateOptions).status, "STOP");
+    assert.equal(evaluateScopeFailures(repository, { scope }, gateOptions).status, "STOP");
+    assert.equal(recordApproachChange(repository, { scope, invariantKey: "finding:f-1", by: "owner", reason: "새 전략",
+      newStrategy: "새 접근", ref: "RPL-534" }, gateOptions).status, "RECORDED");
+    assert.equal(recordSource(scope, "review", "review:major:scope-gate").recorded, true, "옛 기록 뒤에도 새 기록이 된다");
+  } finally {
+    publishUserLocalStateAtomically(ledgerLocation(), original);
+  }
+});
+
 try {
   fs.mkdirSync(repository, { recursive: true });
   const init = spawnSync("git", ["init", "-q", repository], { encoding: "utf8" });

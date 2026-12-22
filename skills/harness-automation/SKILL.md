@@ -29,7 +29,7 @@ metadata:
 ## 구조화
 컨펌된 형태로 만든다. 스킬을 만들/고칠 땐 `writing-skills` 절차를 따른다. oh-my-ai 레포에 작성 후 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
 
-**스킬 변경 Eval 프로토콜 (러너 없음, RPL-385 후속):** 스킬 SKILL.md를 바꾸면 그 스킬의 `evals/evals.json` 케이스를 변경 전 base와 변경 후 HEAD에 같은 조건으로 각각 돌려 품질(함정 회피), 정확도(정답 일치), 비용(호출 수·관측 가능한 토큰)을 비교한다. 두 결과를 PR 검증 칸에 적는다. 실행하지 않은 쪽은 NOT_RUN으로 적고, 표본이 적으면 개선으로 단정하지 않는다.
+**스킬 변경 Eval 프로토콜 (러너 없음, RPL-385 후속):** 스킬 SKILL.md를 바꾸면 그 스킬의 `evals/evals.json` 케이스를 변경 전 base와 변경 후 HEAD에 같은 조건으로 각각 돌려 품질(함정 회피), 정확도(정답 일치), 비용(호출 수·관측 가능한 토큰)을 비교한다. 두 결과를 PR 검증 칸에 적는다. 본문 시험과 호출 시험의 구분, 보류 조건, NOT_RUN 표기는 `references/skill-change-criteria.md`를 따른다.
 
 **만든 직후 단일 원본 등록:** `SKILL.md` frontmatter에 날카로운 `description`, `metadata.source`, `metadata.summary`를 작성한다. 반드시 상시 발동해야 할 때만 `metadata.route`를 추가하고 `make instructions`를 실행한다. 라우팅 표와 `MINE.md`는 직접 편집하지 않는다.
 
@@ -39,7 +39,7 @@ metadata:
 - 티켓은 판단 후 제안만 한다. 불편 표현만으로 자동 생성하지 않는다.
 
 ## 수명 관리
-만든 도구는 **사용 추적**. 장기 미사용이면 정리 — 죽은 스킬/커맨드는 context 비용·혼란이라 음(-)의 가치.
+Skill을 개선·생성·분리·통합·보류·삭제할지는 `references/skill-change-criteria.md`로 판정한다. 사용 기록이나 크기만으로 지우지 않으며, 생성·통합·삭제와 책임 범위 변경은 Owner가 정한다. 커맨드·스크립트도 기록 0건만으로 정리하지 않는다.
 
 ## 자기 개선 (이 시스템 자체도 보완 대상)
 방법론이 빗나가면 그 자체를 toil 신호로 보고 고친다. 미스별 수정 위치:

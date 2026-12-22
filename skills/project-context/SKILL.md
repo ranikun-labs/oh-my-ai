@@ -138,7 +138,12 @@ branch: <현재 브랜치>
 
 ## CONTEXT CHECKPOINT
 
+> 이어받는 쪽: 현재 HEAD가 "검수·시험이 묶인 SHA"와 다르면 `git diff --stat <SHA>..HEAD`를 본다. 맥락 문서만 바뀌었으면 시험은 다시 돌리지 않고 그 사실을 적고, 아니면 다시 확인한다. 검수 결과는 새 HEAD의 것으로 옮겨 적지 않는다. 결정의 이유는 이미 읽을 수 있는 범위의 원문에서 확인한다(권한 요청·clone·전체 검색 금지, 비공개 원문을 공개 저장소에 옮기지 않음). 목록 조회가 막혀도 경로를 알면 파일 읽기를 한 번 시도하고, 안 되면 추측하지 말고 "이유 미확인"으로 적는다.
+
 - 마지막 확인 시점: <YYYY-MM-DD>
+- 관측한 HEAD: <전체 SHA> (<YYYY-MM-DDTHH:MM:SSZ>, 이 문서를 커밋하기 전. 사람이 보는 값이며 체크포인트 재사용 판정 근거로 넣지 않는다)
+- 검수·시험이 묶인 SHA: <검수·시험 이름과 결과> @ <전체 SHA> (안 했으면 NOT_RUN)
+- 하지 말 것: <바꾸거나 실행하면 안 되는 것 또는 없음>
 - 확인된 현재 상태: <완료·진행·미착수 상태>
 - 확인된 주요 결정: <결정 제목 + docs 레포 기록 링크> (원문·이유를 직접 쓰지 않는다)
 - 확인된 Risk·Blocker: <장기 보존할 위험 또는 없음>
@@ -172,15 +177,16 @@ branch: <현재 브랜치>
 3. `남은 태스크` 갱신
 4. `CONTEXT CHECKPOINT` 갱신:
    - 사용자가 확인한 현재 상태와 주요 결정
+   - 관측한 HEAD 전체 SHA와 시각, 검수·시험이 묶인 SHA, 하지 말 것. 예전 문서에 이 칸이나 "이어받는 쪽" 안내가 없으면 템플릿대로 추가한다
    - 장기 보존해야 하는 Risk·Blocker
    - Promotion Source
 5. docs 레포에 기록되지 않은 Owner 결정 목록을 사용자에게 보여준다(없으면 "없음"). 목록만 보여주고 결정 원문은 여기 적지 않는다(ADR-0008 §3.5).
 6. `last_updated` 갱신
 7. 사용자 확인 후 Durable Context로 저장
-8. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결:
+8. Durable Context 저장이 성공한 뒤에만 Guard 상태를 해결(`BASE_REF`는 그 저장소의 통합 브랜치로 바꾼다. 예시의 `dev`는 oh-my-ai 기준):
 
 ```bash
-BASE_REF=refs/remotes/origin/master
+BASE_REF=refs/remotes/origin/dev
 printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
   "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
   | oh-my-ai context-checkpoint resolve checkpointed \
@@ -199,7 +205,7 @@ Guard 상태를 unresolved로 유지한다.
 고정 Git 근거를 재사용하기 전 기존 체크포인트의 `base`, `head`, `tree` 전체 SHA를 담은 JSON을 다음 읽기 전용 사전 점검에 전달할 수 있다. `--base-ref`에는 현재 목적에 맞는 로컬 브랜치 또는 원격 추적 ref를 지정한다.
 
 ```bash
-oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref refs/remotes/origin/master --json
+oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref refs/remotes/origin/dev --json
 ```
 
 `LOCAL_SOURCE_MATCH`일 때만 `reuse_eligible: true`다. `NOT_REUSABLE`이면 `reuse_eligible: false`, `allow_handoff: false`, `hard_block: true`가 되어 Handoff가 막히고 해당 근거는 재사용하지 않는다. 재사용 판정(`handoff-preflight`)의 기준값은 마지막 해결 때 기록된 source다. 현재 Git 상태로 기준을 다시 만들지 않는다. `--evidence-stdin`은 호출자의 주장일 뿐이며 기록된 값과 같아야 한다(`evidence_mismatch`). 기록이 없으면 `checkpoint_source_not_recorded`로 재사용을 주장하지 않고 Handoff는 advisory로 유지된다. Source 기록은 `resolve checkpointed|no-update --evidence-stdin --base-ref <local-ref>`로 한다. 근거가 `NOT_REUSABLE`이면 상태 기록 전에 해결을 거부한다(`reason_code: source_evidence_not_reusable`). 근거 옵션을 생략한 해결은 source를 기록하지 않는다.

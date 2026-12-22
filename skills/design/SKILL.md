@@ -85,7 +85,7 @@ metadata:
 
 ### 1-B. internal 블록 (profile = internal일 때만)
 
-- 정본 저장소: `ranikun-labs/design-system`. 고정 SHA를 쓰지 않는다. 작업 시작 시 (a) 제품 기준 브랜치와 (b) design-system의 main/dev HEAD를 확인해 작업 기록에 전체 SHA로 남긴다.
+- 정본 저장소: `ranikun-labs/design-system`. 고정 SHA를 쓰지 않는다. 작업 시작 시 (a) 제품 기준 브랜치와 (b) design-system의 main HEAD를 확인해 작업 기록에 전체 SHA로 남긴다.
   - 원격 HEAD는 `git ls-remote`로 확인한다. 로컬 checkout은 §0 최종 조건을 통과한 뒤에만 쓰고(origin 값만으로 신뢰하지 않는다), `git -C <경로> rev-parse HEAD`로 SHA를 확인한다. 기록에는 경로, 로컬 HEAD SHA, 원격과 같은지(확인 가능할 때)를 남긴다. `knowledge-resolve`의 리졸버는 docs 레포 대상이라 design-system 정본 확인에 쓰지 않는다.
   - 인증 접근이 안 되면 §0에서 이미 `external`로 판정된다(오프라인 내부 사용자 포함). 이 블록은 internal 확정 후에만 적용한다. 원격 최신성을 확인하지 못하면 `UNKNOWN`으로 적는다.
   - 저장소 인증이 성공한 뒤에도 개별 파일 요청이 404이면 "없음"과 "권한 없음"을 구분할 수 없다. 해당 자산의 판정은 `UNKNOWN`으로 두고 추정하지 않는다.
@@ -104,8 +104,8 @@ metadata:
 
 - 적용 조건: §0 결과가 `internal`이고 §0 최종 조건(고정 URL 인증 접근)을 통과한 경우에만 쓴다. external이면 이 절을 읽지 않는다.
 - 경로는 design-system 저장소 기준 상대 경로다. 제안 폴더와 초안 자산은 이 Skill에 경로를 쓰지 않는다. 그 자산은 "design-system 저장소가 관리하는 규칙→실행 위치 연결표를 따른다(internal 전용)"로만 가리킨다.
-- 연결표 찾기(결정적): design-system 원격 dev HEAD 전체 SHA를 먼저 기록한다. 그 SHA가 로컬에 없으면 design-system 체크아웃에서 `git fetch origin dev`를 1회 실행하고 다시 찾는다. 찾는 명령은 `git -C <design-system 체크아웃> grep -lE '^# .*실행 위치 연결표' <dev HEAD SHA> -- '*.md'`다. 결과가 정확히 1개면 `git -C <design-system 체크아웃> show <dev HEAD SHA>:<경로>`로 읽는다(작업 트리 파일을 읽지 않는다). fetch 후에도 0개·2개 이상·명령 실패면 연결표 조회를 `UNKNOWN`으로 적고 멈추지 말고 렌더 관찰로 계속한다.
-- 연결표는 design-system dev의 제안 문서(비규범)다. 판정 정본이 아니라 실행 도구 안내로만 쓴다. 판정 기준은 `docs/rules/*.md`가 정한다.
+- 연결표 찾기(결정적): design-system 원격 main HEAD 전체 SHA를 먼저 기록한다. 그 SHA가 로컬에 없으면 design-system 체크아웃에서 `git fetch origin main`을 1회 실행하고 다시 찾는다. 찾는 명령은 `git -C <design-system 체크아웃> grep -lE '^# .*실행 위치 연결표' <main HEAD SHA> -- '*.md'`다. 결과가 정확히 1개면 `git -C <design-system 체크아웃> show <main HEAD SHA>:<경로>`로 읽는다(작업 트리 파일을 읽지 않는다). fetch 후에도 0개·2개 이상·명령 실패면 연결표 조회를 `UNKNOWN`으로 적고 멈추지 말고 렌더 관찰로 계속한다.
+- 연결표는 design-system main의 제안 문서(비규범)다. 판정 정본이 아니라 실행 도구 안내로만 쓴다. 판정 기준은 `docs/rules/*.md`가 정한다.
 
 | 단계 | 읽을 정본 | 실행 자산 | 남길 증거 |
 |------|------|------|------|
@@ -164,7 +164,7 @@ metadata:
 - **작업 크기**: 작은 변경(기존 화면의 문구·상태·재사용)과 새 화면을 구분한다. 작은 변경은 대안 기록, 버전 표기, 해시 기록을 최소한으로 줄인다. 필수 기록은 정본 경로, HEAD SHA, 판정 근거 세 가지다. 새 화면은 §3 전체 기록을 쓴다.
 - **상태 화면 데이터 정직성**: 상태 화면은 네 가지를 구분해 쓴다. (1) 실제 0건, (2) 조회 미연결·미실행, (3) 조회 중(로딩), (4) 오류. 조회가 없으면 빈 상태를 데이터 확인 결과처럼 그리지 않는다. 미연결이면 문구에 그 사실을 적거나 `UNKNOWN`으로 두고 데이터 원천을 요청자(internal은 Owner)에게 묻는다. 이 규칙은 internal과 external 모두 그대로 적용한다. 정적 시안의 가상 데이터는 "가상 데이터" 표기를 붙이고, "0건" 화면은 실제 0건을 확인한 근거가 있을 때만 쓴다.
 - **DS 버전 기록(internal 블록 적용 시에만)**: design-system 버전은 두 가지를 구분해 적는다.
-  - `원격 최신`: `git ls-remote`로 확인한 원격 main/dev HEAD 전체 SHA
+  - `원격 최신`: `git ls-remote`로 확인한 원격 main HEAD 전체 SHA
   - `승인 버전`: 제품 docs 결정 기록에 남은 태그 + 전체 SHA
   - 원격 최신이 바뀌어도 승인 버전을 자동으로 올리지 않는다. 승격은 Owner 결정 기록이 있을 때만 한다.
 - **근거 검사 스크립트(경고 전용)**: oh-my-ai 저장소의 `scripts/design-evidence-check.mjs`로 결과 파일 존재, sha256 일치, PASS 근거, DS 버전 구분 표기를 확인한다. `node scripts/design-evidence-check.mjs <산출물 디렉터리> <기록 파일>`. 경고만 내며 PASS 판정이나 독립 검수를 대체하지 않는다.

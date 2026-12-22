@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { isAmbiguousRemote } from "./lib/remote-redaction.mjs";
 import { sourceTimestampOrNull } from "./lib/source-observation-timestamp.mjs";
 
 process.umask(0o077);
@@ -28,6 +29,8 @@ function git(...args) {
 }
 
 function normalizeRemote(remote, root) {
+  // 인증정보의 끝이 모호한 주소는 조각이 기록에 남을 수 있어 해석하지 않는다(RPL-608).
+  if (isAmbiguousRemote(remote)) return root ? path.basename(root) : "no-git";
   let host = "";
   let pathname = "";
   const scp = remote.match(/^[^@]+@([^:]+):(.+)$/);
@@ -45,7 +48,7 @@ function normalizeRemote(remote, root) {
     }
   }
 
-  const parts = pathname.replace(/\.git$/, "").split("/").filter(Boolean);
+  const parts = pathname.replace(/[?#][\s\S]*$/, "").replace(/\.git$/, "").split("/").filter(Boolean);
   if (parts.length >= 2) {
     const repo = parts.slice(-2).join("/");
     return host ? `${host}/${repo}` : repo;

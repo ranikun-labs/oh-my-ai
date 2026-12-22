@@ -19,6 +19,8 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { redactGitError } from "./remote-redaction.mjs";
+import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
@@ -100,7 +102,7 @@ export function runFacade(command, args, ctx) {
 
 function git(repoRoot, args) {
   const r = spawnSync("git", ["-C", repoRoot, ...args], { encoding: "utf8" });
-  return { ok: r.status === 0, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
+  return { ok: r.status === 0, status: r.status, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
 }
 
 function readVersion(repoRoot) {
@@ -922,6 +924,79 @@ function safeHookLines(g) {
   return lines;
 }
 
+// doctor 는 바로 끝나야 하는 점검이라 resolve(120초)보다 짧게 기다린다.
+const DOCS_GIT_TIMEOUT_MS = 5000;
+
+// 받아 둔 폴더 하나가 resolve 가 읽을 수 있는 상태인지 로컬 git 으로만 본다. 순서와 주소 비교는 resolve(processRepo)와 같다.
+// 네트워크 명령은 부르지 않는다. 일부만 받은(partial) 클론이 조회 중 몰래 받지 않도록 lazy fetch 도 끈다.
+function docsRepoState(repo, root) {
+  const dir = path.join(root, repo.id);
+  if (!fs.existsSync(dir)) return { state: "missing" };
+  if (!fs.existsSync(path.join(dir, ".git"))) return { state: "notClone" };
+  const run = args => docsGit(dir, args, { GIT_NO_LAZY_FETCH: "1" }, DOCS_GIT_TIMEOUT_MS);
+  const unknown = r => r.error?.code === "ETIMEDOUT"
+    ? { state: "unknown", timedOut: true, reason: `git 이 ${DOCS_GIT_TIMEOUT_MS / 1000}초 안에 끝나지 않음` }
+    : ({ state: "unknown", reason: redactText(r.error?.message || r.stderr).split("\n").find(Boolean) || `git 종료 코드 ${r.status}` });
+  const top = run(["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0) return unknown(top);
+  if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(dir)) return { state: "notClone" };
+  const origin = run(["remote", "get-url", "origin"]);
+  if (origin.status === null) return unknown(origin);
+  const actual = origin.status === 0 ? origin.stdout.trim() : "";
+  if (!actual || normalizeRemote(actual) !== normalizeRemote(repo.remote)) return { state: "other", actual: actual ? sanitizeUrl(actual) : "없음" };
+  const ref = run(["rev-parse", "--verify", "--quiet", `origin/${repo.branch}^{commit}`]);
+  if (ref.status === null) return unknown(ref);
+  return { state: ref.status === 0 ? "connected" : "partial" };
+}
+
+// RPL-608: 설치가 정상이어도 docs 클론이 없으면 knowledge 조회는 0건이다.
+// 알리기만 한다. 받거나 지우지 않고, 문서 연결은 선택이라 종료 코드에도 넣지 않는다.
+function docsRootLines(env) {
+  try {
+    const { root, guide } = docsRootReport(env);
+    const config = env.OHMYAI_KNOWLEDGE_REPO_CONFIG;
+    const repos = loadRepoConfig(config ? path.resolve(config) : undefined).map(r => ({ ...r }));
+    // git 이 한 번 멈추면 나머지도 멈출 가능성이 커서 더 부르지 않는다(저장소 수만큼 기다리지 않게).
+    let hung = false;
+    for (const r of repos) {
+      Object.assign(r, hung ? { state: "unknown", reason: "앞 저장소에서 git 이 멈춰 확인하지 않음" } : docsRepoState(r, root));
+      hung ||= Boolean(r.timedOut);
+    }
+    const of = state => repos.filter(r => r.state === state);
+    const found = of("connected").length;
+    const state = found === 0 ? "연결 안 됨" : found < repos.length ? "일부만 연결됨" : "모두 연결됨";
+    const counts = [["연결됨", "connected"], ["다른 저장소", "other"], ["받다가 끊김", "partial"], ["없음", "missing"]].map(([label, key]) => `${label} ${of(key).length}`);
+    for (const [label, key] of [["git 클론 아님", "notClone"], ["확인 못 함", "unknown"]]) if (of(key).length) counts.push(`${label} ${of(key).length}`);
+    const lines = [
+      `  문서 저장소    ${state} (${found}/${repos.length}, 로컬만 확인. 최신 여부는 knowledge resolve 로 확인)`,
+      `  상태별         ${counts.join(" · ")}`,
+      `  찾는 위치      ${root}`,
+    ];
+    if (of("notClone").length) lines.push(`  WARN           폴더는 있으나 git 클론이 아님: ${of("notClone").map(r => r.id).join(", ")}`);
+    for (const r of of("unknown")) lines.push(`  WARN           확인 못 함: ${r.id} (${r.reason})`);
+    for (const r of of("other")) lines.push(`  WARN           다른 저장소: ${r.id} (기대: ${sanitizeUrl(r.remote)} / 실제: ${r.actual})`);
+    if (of("other").length) {
+      lines.push(
+        "    이 폴더의 문서는 조회에서 빠진다. 폴더에 필요한 자료가 있는지 먼저 직접 확인한다.",
+        "    주소만 잘못 적힌 것이면 origin 주소를 기대 주소로 고친다. 정말 다른 저장소면 폴더를 다른 곳으로 옮긴 뒤 doctor 를 다시 실행하면 받는 명령이 나온다.",
+        "    맞는 저장소가 다른 곳에 있으면 그 상위 디렉터리를 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.",
+      );
+    }
+    for (const r of of("partial")) lines.push(`  WARN           받다가 끊김: ${r.id} (origin/${r.branch} 없음)`);
+    if (of("partial").length) {
+      lines.push(
+        "    같은 위치에 다시 clone 하면 already exists 로 실패한다. 네트워크가 되는 곳에서 ohmyai knowledge resolve 를 --offline 없이 실행하면 이 폴더에 이어서 받는다.",
+        "    그래도 남으면 폴더에 필요한 자료가 있는지 직접 확인하고 다른 곳으로 옮긴 뒤 doctor 를 다시 실행한다.",
+      );
+    }
+    // doctor 는 --root 를 받지 않으므로 resolve 와 함께 쓰는 안내에서 그 부분만 뺀다.
+    if (guide) lines.push(...guide.replace("--root <dir> 또는 ", "").split("\n").map(l => `  ${l}`));
+    return lines;
+  } catch (e) {
+    return [`  WARN           확인하지 못했다: ${redactText(e.message)}`];
+  }
+}
+
 function cmdDoctor(repoRoot, env, args, { out, err }) {
   const strict = args.includes("--strict");
   if (args.some(a => a !== "--strict")) {
@@ -962,6 +1037,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
   for (const line of safeHookLines(guarantee)) out(line);
+  out("");
+  out("=== 지식 문서 연결 (설치됨 ≠ 문서에 닿음) ===");
+  for (const line of docsRootLines(env)) out(line);
   // strict: CLI가 ready가 아니면(absent·dangling·conflict·not-executable) 훅 래퍼가 무음 no-op 이므로 실패.
   // codex 가드 부재는 경고만(기존 정책 유지).
   const cliNotReady = !guarantee.cli.ready;
@@ -1180,9 +1258,12 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   const config = safeConfig(env);
   const policy = config.values?.["update.policy"] ?? "CHECK";
   const remote = ref.includes("/") ? ref.split("/")[0] : "origin";
+  // git 오류에는 주소가 섞여 나온다. 실행에 쓴 주소를 먼저 보고 원문을 낼지 정한다(RPL-608, 문서 조회와 같은 규칙).
+  const remoteUrl = git(repoRoot, ["remote", "get-url", remote]);
+  const reason = r => redactGitError(r.err, remoteUrl.ok ? remoteUrl.out : "", r.status) || "unknown error";
   const fetched = git(repoRoot, ["fetch", "--quiet", remote]);
   if (!fetched.ok) {
-    err(`fetch failed for remote "${remote}": ${fetched.err || "unknown error"} (no changes made)`);
+    err(`fetch failed for remote "${remote}": ${reason(fetched)} (no changes made)`);
     return 1;
   }
   // RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않도록
@@ -1192,7 +1273,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     const branch = ref.slice(remote.length + 1);
     const listed = git(repoRoot, ["ls-remote", "--heads", remote, `refs/heads/${branch}`]);
     if (!listed.ok) {
-      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${listed.err || "unknown error"} (no changes made)`);
+      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${reason(listed)} (no changes made)`);
       return 1;
     }
     const present = listed.out.split("\n").some(line => line.trim().endsWith(`\trefs/heads/${branch}`));
@@ -1261,7 +1342,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   if (state === "behind") {
     const ff = git(repoRoot, ["merge", "--ff-only", ref]);
     if (!ff.ok) {
-      err(`fast-forward failed: ${ff.err} (nothing applied)`);
+      err(`fast-forward failed: ${reason(ff)} (nothing applied)`);
       return 1;
     }
     out(`fast-forwarded to ${ref}`);
@@ -1541,6 +1622,7 @@ function cmdHelp({ out }) {
   out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
   out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--include-draft] [--no-partial] [--types ...] [--offline] [--root <dir>] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)");
+  out("  knowledge show <문서 id> [--repos a,b] [--types ...] [--offset N] [--include-draft] [--no-partial] [--offline] [--root <dir>] [--format json|text]   현재 판정된 문서 본문을 고정 커밋에서 읽는다. 긴 본문은 --offset 으로 이어 읽는다 (RPL-608)");
   out("  help                         이 도움말 (--help, -h 동일)");
   out("");
   out("내부 명령 (hook, context-checkpoint, work-start, jira-ticket, work-view)은 기존과 동일하게 동작합니다.");

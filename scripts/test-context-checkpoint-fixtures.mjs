@@ -155,6 +155,8 @@ try {
     env: fixtureEnv,
   });
   assert.equal(docRecord.availability, "available", JSON.stringify(docRecord));
+  // Recorded with only origin/master present; the documented example then uses oh-my-ai's integration branch (dev).
+  runGit(docRepo, ["update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/master"]);
   // The invocation documented in handoff-prompt must apply the source check, clean and dirty.
   const handoffSkill = fs.readFileSync(path.join(productRoot, "skills", "handoff-prompt", "SKILL.md"), "utf8");
   const documentedBlock = [...handoffSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
@@ -370,6 +372,12 @@ try {
     env: fixtureEnv,
     encoding: "utf8",
   });
+  // A repository with only origin/master follows the guidance by replacing BASE_REF.
+  const masterOnly = spawnSync("bash", ["-c", documentedCommand.replace("refs/remotes/origin/dev", "refs/remotes/origin/master")],
+    { cwd: recordedRepo, env: fixtureEnv, encoding: "utf8" });
+  assert.equal(masterOnly.status, 0, masterOnly.stdout + masterOnly.stderr);
+  assert.match(masterOnly.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/master"]);
   const recordedClean = runDocumentedIn(recordedRepo);
   assert.equal(recordedClean.status, 0, recordedClean.stdout + recordedClean.stderr);
   assert.match(recordedClean.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
@@ -379,6 +387,7 @@ try {
   assert.match(movedHead.stdout, /source_evidence: NOT_REUSABLE \(head_or_tree_changed\)/u);
   runGit(recordedRepo, ["reset", "-q", "--hard", "HEAD~1"]);
   runGit(recordedRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   const movedBase = runDocumentedIn(recordedRepo);
   assert.equal(movedBase.status, 1, movedBase.stdout);
   assert.match(movedBase.stdout, /source_evidence: NOT_REUSABLE \(base_changed\)/u);
@@ -411,6 +420,7 @@ try {
     "default recording procedure must record source evidence");
   const recordingRepo = makeRepository("project-context-recording");
   runGit(recordingRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordingRepo, ["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   runGit(recordingRepo, ["commit", "--allow-empty", "-qm", "checkpointed work"]);
   const recordingActivity = recordCheckpointActivity({
     cwd: recordingRepo,
@@ -967,6 +977,60 @@ try {
   }
   pass("FX-CCG-007 lock exhaustion remains fail-open and observable");
 
+  // 실제 시간 대신 잠금 대기가 요청한 만큼만 흐르는 가상 시계로 검증해 CI 부하에 흔들리지 않게 한다.
+  const lateReleaseEnv = {
+    ...fixtureEnv,
+    XDG_STATE_HOME: path.join(sandbox, "lock-late-release-state"),
+  };
+  const lockActivity = (cwd, sessionId, eventId, extra = {}) => recordCheckpointActivity({
+    cwd,
+    runtime: "claude",
+    sessionId,
+    eventId,
+    signalKind: "file_mutation",
+    env: lateReleaseEnv,
+    ...extra,
+  });
+  for (const holdMs of [200, 500]) {
+    const repo = makeRepository(`lock-late-release-${holdMs}`);
+    const seed = lockActivity(repo, "late-seed", "late-seed-event");
+    assert.equal(seed.availability, "available");
+    const heldLock = `${findStateFileForHash(lateReleaseEnv.XDG_STATE_HOME, seed.repository_hash)}.lock`;
+    fs.mkdirSync(heldLock, { mode: 0o700 });
+    let holder = null;
+    const { result: waiter } = withVirtualLockClock((elapsedMs) => {
+      if (holder || elapsedMs < holdMs) return;
+      // 보유자가 늦게 자기 쓰기를 끝내고 잠금을 푼다.
+      fs.rmdirSync(heldLock);
+      holder = lockActivity(repo, "late-holder", "late-holder-event");
+    }, () => lockActivity(repo, "late-waiter", "late-waiter-event"));
+    assert.equal(waiter.availability, "available", `${holdMs} ms: ${waiter.reason_code}`);
+    assert.equal(holder?.availability, "available");
+    const status = checkpointStatus({ cwd: repo, env: lateReleaseEnv });
+    assert.equal(status.unresolved_count, 3, "seed, holder, waiter must all be recorded");
+    assert.equal(fs.existsSync(heldLock), false);
+  }
+  pass("RPL-520 잠금이 200~500ms 늦게 풀려도 두 쓰기가 모두 기록됨");
+
+  // 풀리지 않는 잠금은 상한(1초), 남은 예산, 최소 대기(100ms) 순서로 정해진 시간 안에 포기한다.
+  for (const [gitBudgetMs, expectedWaitMs] of [[3000, 1000], [60000, 1000], [700, 700]]) {
+    const repo = makeRepository(`lock-bounded-${gitBudgetMs}`);
+    const seed = lockActivity(repo, "bounded-seed", "bounded-seed-event");
+    const heldLock = `${findStateFileForHash(lateReleaseEnv.XDG_STATE_HOME, seed.repository_hash)}.lock`;
+    fs.mkdirSync(heldLock, { mode: 0o700 });
+    const { result, elapsedMs } = withVirtualLockClock(
+      () => {},
+      () => lockActivity(repo, "bounded-waiter", "bounded-waiter-event", { gitBudgetMs }),
+    );
+    assert.equal(result.reason_code, "state_lock_failed");
+    assert.equal(result.manual_checkpoint_required, true);
+    assert.equal(elapsedMs, expectedWaitMs, `budget ${gitBudgetMs} ms`);
+    assert.equal(fs.existsSync(heldLock), true, "a lock held by someone else must not be removed");
+    fs.rmdirSync(heldLock);
+    assert.equal(checkpointStatus({ cwd: repo, env: lateReleaseEnv }).unresolved_count, 1);
+  }
+  pass("RPL-520 풀리지 않는 잠금은 상한과 남은 예산 안에서 포기하고 남의 잠금을 지우지 않음");
+
   const concurrentRepo = makeRepository("concurrent-events");
   const concurrentEnv = {
     ...fixtureEnv,
@@ -1336,6 +1400,27 @@ try {
     }
   }
   fs.rmSync(sandbox, { recursive: true, force: true });
+}
+
+// 동기 실행 구간에서만 Date.now와 Atomics.wait를 가상 시계로 바꾼다. 실제로 잠들지 않는다.
+function withVirtualLockClock(onWait, run) {
+  const realNow = Date.now;
+  const realWait = Atomics.wait;
+  const startedAt = realNow();
+  let elapsedMs = 0;
+  Date.now = () => startedAt + elapsedMs;
+  Atomics.wait = (_array, _index, _value, timeout) => {
+    elapsedMs += timeout;
+    onWait(elapsedMs);
+    return "timed-out";
+  };
+  try {
+    const result = run();
+    return { result, elapsedMs };
+  } finally {
+    Date.now = realNow;
+    Atomics.wait = realWait;
+  }
 }
 
 function makeRepository(name) {

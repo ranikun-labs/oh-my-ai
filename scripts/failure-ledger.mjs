@@ -18,7 +18,8 @@ const USAGE = `사용법:
   node scripts/failure-ledger.mjs evaluate --scope <scope> --invariant-key <key> [--pr <번호>] [--task <task>] [--impact "<영향>"] [--owner-decision-required <true|false>] [--cwd <dir>]
   node scripts/failure-ledger.mjs approach-change --scope <scope> --invariant-key <key> --by <담당> --reason "<사유>" --new-strategy "<새 전략>" --ref <근거 링크> [--cwd <dir>]
   node scripts/failure-ledger.mjs retry-check --scope <scope> --invariant-key <key> --candidate-head-sha <다음 시도 tree sha> [--cwd <dir>]
-  node scripts/failure-ledger.mjs clear --scope <scope> --by <담당> --reason "<사유>" [--cwd <dir>]`;
+  node scripts/failure-ledger.mjs clear --scope <scope> --by <담당> --reason "<사유>" [--cwd <dir>]
+  review 기록의 --invariant-key에는 지적 번호(finding:f-1, F-07 등)를 쓸 수 없습니다. 깨진 불변조건을 적으세요(예: review:major:scope-gate). --release-blocker 기록은 경고만 하고 저장합니다.`;
 
 const BOOLEAN_VALUES = new Set(["true", "false"]);
 // 값 없이 쓰는 표식 플래그. 주면 "true"로 저장한다.
@@ -96,6 +97,7 @@ function run(argv) {
         headSha: values["head-sha"],
         releaseBlocker: values["release-blocker"] === "true",
       });
+      if (result.warning) process.stderr.write(`경고: ${result.warning}\n`);
       return reportDecision(result, values);
     }
     case "evaluate": {

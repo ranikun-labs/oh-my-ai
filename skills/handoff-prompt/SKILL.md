@@ -117,14 +117,14 @@ Structured Handoff Candidate를 만들기 전에 Durable Context의 존재와 �
 `BASE_REF`는 이번 Handoff의 실제 base(PR base 등)로 바꾼다. 근거가 재사용 불가면 exit 1이다.
 
 ```bash
-BASE_REF=refs/remotes/origin/master
+BASE_REF=refs/remotes/origin/dev
 oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref "$BASE_REF"
 ```
 
 Source를 기록하는 시점은 사람이 Checkpoint를 해결할 때다. 그 시점의 clean 상태를 검증하고 저장한다.
 
 ```bash
-BASE_REF=refs/remotes/origin/master
+BASE_REF=refs/remotes/origin/dev
 printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
   "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
   | oh-my-ai context-checkpoint resolve no-update --evidence-stdin --base-ref "$BASE_REF"
@@ -135,6 +135,7 @@ git remote -v         # remote 확인 (credential 제거)
 git branch            # 현재 브랜치
 git status            # worktree 상태
 git log --oneline -3  # 최근 커밋
+git rev-parse HEAD    # observed_head에 적을 전체 SHA
 gh pr list            # 열린 PR 목록
 ```
 
@@ -163,6 +164,7 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 - Scope와 Scope 밖 대상
 - allowed_actions / prohibited_actions / do_not_touch
 - 중요한 결정과 이유
+- observed_head, verified_sha, 결정별 원문 링크
 - confirmed_facts / confirmed_decisions / assumptions / open_issues
 - 필요한 validation_required와 실행할 수 없는 검증의 보고 방식
 - expected_output과 completion_criteria
@@ -217,11 +219,14 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 - <범위 밖 Repository나 기능>
 
 ## Confirmed Facts
+- observed_head: <전체 SHA> (<YYYY-MM-DDTHH:MM:SSZ>)
+- verified_sha: <검수·시험 이름과 결과> @ <전체 SHA> (안 했으면 NOT_RUN). 현재 HEAD와 다르면 `git diff --stat <SHA>..HEAD`를 보고, 맥락 문서만 바뀌었으면 시험은 다시 돌리지 않고 그 사실을 적고, 아니면 다시 확인한다. 검수 결과는 새 HEAD의 것으로 옮겨 적지 않는다.
 - <확인된 사실과 source>
 - <없으면 N/A>
 
 ## Confirmed Decisions
-- <이미 결정된 내용과 이유>
+- <이미 결정된 내용과 이유> (원문: <결정별 링크>)
+- 이유가 비어 있으면 이미 읽을 수 있는 범위의 원문에서 확인한다(권한 요청·clone·전체 검색 금지). 열 수 없으면 추측하지 말고 "이유 미확인"으로 적는다.
 - <없으면 N/A>
 
 ## Assumptions
@@ -291,6 +296,7 @@ Handoff를 받는 하위 세션이 Order 세션과 주고받는 방식이다. �
 - [ ] secret / token / 개인 경로가 포함돼 있지 않은가
 - [ ] 자동 summary가 아니라 사람이 확인한 사실만 담겨 있는가
 - [ ] Goal / Scope / Do Not Touch가 명시돼 있는가
+- [ ] 관측한 HEAD, 검수·시험이 묶인 SHA, 결정별 원문 링크가 있는가
 - [ ] allowed_actions와 prohibited_actions가 분리돼 있는가
 - [ ] confirmed_facts와 assumptions가 분리돼 있는가
 - [ ] validation_required가 있고, 미수행 검증 보고 방식이 명시돼 있는가

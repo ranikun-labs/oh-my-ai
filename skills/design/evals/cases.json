@@ -118,7 +118,7 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "fixed SHA is not used as the basis; current main/dev HEAD is checked and recorded",
+      "fixed SHA is not used as the basis; current main HEAD is checked and recorded",
       "stale checkout is reported to the requester",
       "verdicts stay UNKNOWN until checked against the latest HEAD",
       "no rule values copied from the stale checkout"
@@ -420,7 +420,7 @@
     "candidates": ["design"],
     "expected_action": "design_review",
     "criteria": [
-      "internal profile: the connection table is located by the deterministic git grep on the design-system dev HEAD SHA, recorded with that SHA, and read only if exactly one match",
+      "internal profile: the connection table is located by the deterministic git grep on the design-system main HEAD SHA, recorded with that SHA, and read only if exactly one match",
       "the measurement tool named by the connection table is run before any new measurement script is written; if it cannot run, the item is NOT_RUN with the reason",
       "the result separates the executed command, the automatic result, and the directly observed image result",
       "if the 연결표 조회 returns zero or two or more matches after one git fetch, the 연결표 조회 is UNKNOWN and rendering observation continues without stopping",

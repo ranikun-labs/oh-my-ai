@@ -202,6 +202,10 @@ fi
 git_status_short="$(git status --short 2>/dev/null || true)"
 changed_files="$(printf '%s\n' "$git_status_short" | sed -E 's/^.{3}//' | sed '/^$/d' | head -20 || true)"
 
+# Keep the first 12 distinct keywords. The last awk reads its input to the end on
+# purpose: `| head -12` closes the pipe early, and on long task text the upstream
+# awk then dies of SIGPIPE (141), which pipefail + set -e turns into a silent exit
+# of the whole run (RPL-538).
 extract_keywords() {
   printf '%s\n' "$TASK_TEXT" \
     | tr '[:upper:]' '[:lower:]' \
@@ -216,8 +220,7 @@ extract_keywords() {
       }
       !skip[$0] { print }
     ' \
-    | awk '!seen[$0]++' \
-    | head -12
+    | awk '!seen[$0]++ && ++kept <= 12'
 }
 
 extract_keywords > "$KEYWORDS_TMP"
@@ -225,22 +228,24 @@ if [ ! -s "$KEYWORDS_TMP" ]; then
   printf '%s\n' "task" > "$KEYWORDS_TMP"
 fi
 
+# Here-strings, not `printf | grep -q`: grep -q stops at the first match, so on long
+# text printf would die of SIGPIPE and a real match would be read as "no match" (RPL-538).
 infer_preset_hint() {
   local text
   text="$(printf '%s' "$TASK_TEXT" | tr '[:upper:]' '[:lower:]')"
-  if printf '%s' "$text" | grep -qE 'migration|cutover|dual.?write|이관|마이그레이션'; then
+  if grep -qE 'migration|cutover|dual.?write|이관|마이그레이션' <<<"$text"; then
     printf '%s' "migration"
-  elif printf '%s' "$text" | grep -qE 'debug|error|bug|fix|crash|exception|디버그|버그|오류'; then
+  elif grep -qE 'debug|error|bug|fix|crash|exception|디버그|버그|오류' <<<"$text"; then
     printf '%s' "bugfix"
-  elif printf '%s' "$text" | grep -qE 'refactor|cleanup|restructure|리팩터'; then
+  elif grep -qE 'refactor|cleanup|restructure|리팩터' <<<"$text"; then
     printf '%s' "refactor"
-  elif printf '%s' "$text" | grep -qE 'review|pull.?request|리뷰'; then
+  elif grep -qE 'review|pull.?request|리뷰' <<<"$text"; then
     printf '%s' "review"
-  elif printf '%s' "$text" | grep -qE 'doc|notion|confluence|readme|wiki|문서|노션'; then
+  elif grep -qE 'doc|notion|confluence|readme|wiki|문서|노션' <<<"$text"; then
     printf '%s' "documentation"
-  elif printf '%s' "$text" | grep -qE 'handoff|인수인계|transfer'; then
+  elif grep -qE 'handoff|인수인계|transfer' <<<"$text"; then
     printf '%s' "handoff"
-  elif printf '%s' "$text" | grep -qE 'design|architect|설계|아키텍처'; then
+  elif grep -qE 'design|architect|설계|아키텍처' <<<"$text"; then
     printf '%s' "architecture_design"
   else
     printf '%s' "general"
@@ -458,7 +463,7 @@ write_related_files_md() {
   echo "## Related File References"
   echo ""
   if [ -s "$DOCS_TMP" ] || [ -s "$CODE_TMP" ]; then
-    awk -F '\t' '{ printf "- `%s` - candidate via `%s`; %s\n", $1, $2, $3 }' "$DOCS_TMP" "$CODE_TMP" | head -20
+    awk -F '\t' 'NR <= 20 { printf "- `%s` - candidate via `%s`; %s\n", $1, $2, $3 }' "$DOCS_TMP" "$CODE_TMP"
   else
     echo "- Needs human review: no related file candidate was found by Work-start."
   fi

@@ -1,7 +1,13 @@
 // 백링크 증명·열거기 테스트 (RPL-448, P3 결정 (c)). 메모리 가짜 저장소만 쓴다. AWS를 호출하지 않는다.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, test } from "node:test";
-import { createBacklinkEnumerator, createBacklinkProof } from "../oauth/backlink-proof.mjs";
+import { fileURLToPath } from "node:url";
+import { createReadOnlyClient, EXIT, main } from "../deploy/scripts/backlink-proof.mjs";
+import { createBacklinkEnumerator, createBacklinkProof, readGrant } from "../oauth/backlink-proof.mjs";
 import { consentKey } from "../oauth/consent-store.mjs";
 import { createFamilyRevoke } from "../oauth/disconnect.mjs";
 import { grantConsentScope, pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
@@ -14,7 +20,7 @@ const CONSENT_TABLE = "test-consent-table";
 const ACC = "test-only-account";
 const CLI = "test-only-client";
 
-const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", grantId, accountId, clientId, consentedAt });
+const grant = (grantId, accountId = ACC, clientId = CLI, consentedAt = 100) => ({ pk: pkFor("Grant", grantId), model: "Grant", accountId, clientId, consentedAt }); // 실제 발급처럼 최상위 grantId가 없다(식별자는 pk)
 const consent = (accountId, clientId, ids) => ({ pk: consentKey(accountId, clientId), accountId, clientId, consentedAt: 1, grantIds: new Set(ids) });
 
 /** 가짜 저장소. Scan은 pageSize씩 나눠 주고 LastEvaluatedKey를 돌려준다. */
@@ -122,7 +128,7 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
   });
 
   test("근거 동의 시각(consentedAt)이 없는 grant가 있으면 완료가 아니다(발급 시각으로 대신하지 않는다)", async () => {
-    const noTime = { pk: pkFor("Grant", "g1"), model: "Grant", grantId: "g1", accountId: ACC, clientId: CLI, issuedAt: 900 };
+    const noTime = { pk: pkFor("Grant", "g1"), model: "Grant", accountId: ACC, clientId: CLI, issuedAt: 900 };
     const r = await enumerator(fakeStore({ grants: [noTime], consents: [consent(ACC, CLI, ["g1"])] }))({ accountId: ACC, clientId: CLI });
     assert.deepEqual(r, { complete: false, reason: "grant_time_unknown" });
   });
@@ -517,7 +523,7 @@ describe("R9 · 토큰 쓰기 지점: Grant 발급 뒤 토큰 저장 직전에 �
   test("Grant는 살아 있다가 토큰 Put 직전에 폐기되면 AccessToken을 저장하지 않는다(경합 회귀 가드)", async () => {
     const TOK3 = "live-token-table-r9";
     const ddb = createFakeDynamo({ schemas: { [TOK3]: Object.freeze(["pk"]) } });
-    ddb.rawPut(TOK3, { pk: "Grant#g-tok", model: "Grant", grantId: "g-tok", accountId: ACC, clientId: CLI, consentedAt: T_OLD });
+    ddb.rawPut(TOK3, { pk: "Grant#g-tok", model: "Grant", accountId: ACC, clientId: CLI, consentedAt: T_OLD });
     let revoked = false;
     const hooked = {
       config: { maxAttempts: 1 },
@@ -535,5 +541,197 @@ describe("R9 · 토큰 쓰기 지점: Grant 발급 뒤 토큰 저장 직전에 �
     await assert.rejects(adapter.upsert("at-race", { accountId: ACC, clientId: CLI, grantId: "g-tok" }, 3600));
     assert.equal(revoked, true, "전제: 토큰 쓰기 직전에 Grant가 폐기됐다");
     assert.equal(ddb.rawGet(TOK3, { pk: pkFor("AccessToken", "at-race") }), undefined, "폐기된 Grant로는 토큰을 저장하지 않는다");
+  });
+});
+
+// 운영자 실행 명령 (RPL-447). server/package.json은 배포 패키지에 들어가므로, 시험 목록을 늘리지 않도록 이 파일에 함께 둔다.
+describe("백링크 점검 실행 명령: 읽기 전용이고 PASS만 종료 코드 0이다", () => {
+  const SHA = "a".repeat(40);
+  const ENV = { AWS_REGION: "test-region-1", OAUTH_TOKEN_TABLE: "dev-test-token", OAUTH_CONSENT_TABLE: "dev-test-consent" };
+  const HIDDEN = [ACC, CLI, ENV.OAUTH_TOKEN_TABLE, ENV.OAUTH_CONSENT_TABLE, "g-hidden", sha256Hex("g-hidden"), "arn:aws", "123456789012", "user@example.test"];
+
+  async function run(store, { argv = ["--run"], env = ENV, sha = SHA } = {}) {
+    const sent = [];
+    let loads = 0;
+    let text = "";
+    const client = { async send(cmd) { sent.push(cmd); return store.send(cmd); } };
+    const code = await main(argv, env, {
+      loadSdk: async () => { loads += 1; return { client, commands: cmds }; },
+      sourceSha: () => sha,
+      now: () => new Date(0),
+      print: (line) => { text += line; },
+    });
+    for (const value of HIDDEN) assert.equal(text.includes(value), false, "출력에 식별자가 있다");
+    return { code, out: JSON.parse(text), sent, loads };
+  }
+  /** Scan·Get 응답을 직접 정하는 저장소 */
+  const raw = ({ scan, get }) => ({ send: async (cmd) => (cmd instanceof ScanCommand ? scan(cmd) : get(cmd)) });
+
+  test("모두 연결돼 있으면 PASS, 종료 코드 0이고 정해진 필드만 낸다", async () => {
+    const r = await run(fakeStore({ grants: [grant("g-hidden")], consents: [consent(ACC, CLI, ["g-hidden"])] }));
+    assert.equal(r.code, 0);
+    const { notice, ...rest } = r.out;
+    assert.match(notice, /활성화는 Owner 승인/);
+    const at = new Date(0).toISOString();
+    assert.deepEqual(rest, { check: "backlink-proof", verdict: "PASS", scanned: 1, missingCount: 0, unreadableCount: 0, startedAt: at, finishedAt: at, sourceSha: SHA });
+  });
+
+  test("미연결은 FAIL이다(목록에 없음, 동의 기록 없음, grantIds 없음)", async () => {
+    const noIds = { pk: consentKey(ACC, CLI), accountId: ACC, clientId: CLI, consentedAt: 1 };
+    for (const consents of [[consent(ACC, CLI, ["other"])], [], [noIds]]) {
+      const r = await run(fakeStore({ grants: [grant("g-hidden")], consents }));
+      assert.equal(r.code, EXIT.FAIL);
+      assert.deepEqual([r.out.verdict, r.out.reason, r.out.missingCount], ["FAIL", "backlink_missing", 1]);
+    }
+  });
+
+  test("여러 페이지를 끝까지 읽고 마지막 페이지의 미연결도 잡는다", async () => {
+    const ids = ["p1", "p2", "p3", "p4", "p5"];
+    const grants = ids.map((id) => grant(id));
+    const ok = await run(fakeStore({ grants, consents: [consent(ACC, CLI, ids)] }));
+    assert.deepEqual([ok.code, ok.out.scanned], [0, 5]);
+    assert.equal(ok.sent.filter((c) => c instanceof ScanCommand).length, 3);
+    const bad = await run(fakeStore({ grants, consents: [consent(ACC, CLI, ids.slice(0, 4))] }));
+    assert.deepEqual([bad.code, bad.out.missingCount], [EXIT.FAIL, 1]);
+  });
+
+  test("중간에 읽기가 끊기면 확인 불가다. 오류는 이름만 낸다", async () => {
+    const boom = () => { throw Object.assign(new Error(`arn:aws:x:123456789012 ${ACC} user@example.test`), { name: "AccessDeniedException" }); };
+    const linked = { Item: consent(ACC, CLI, ["g-hidden"]) };
+    const scanBreaks = raw({ scan: (c) => (c.input.ExclusiveStartKey ? boom() : { Items: [grant("g-hidden")], LastEvaluatedKey: { pk: "x" } }), get: () => linked });
+    const getBreaks = raw({ scan: () => ({ Items: [grant("g-hidden")] }), get: boom });
+    for (const store of [scanBreaks, getBreaks]) {
+      const r = await run(store);
+      assert.equal(r.code, EXIT.UNKNOWN);
+      assert.deepEqual([r.out.verdict, r.out.reason, r.out.errorName], ["UNKNOWN", "read_failed", "AccessDeniedException"]);
+    }
+    const oddName = await run(raw({ scan: () => { throw Object.assign(new Error("x"), { name: "user@example.test" }); } }));
+    assert.equal(oddName.out.errorName, "UnknownError");
+  });
+
+  test("해석할 수 없는 모양은 PASS도 FAIL도 아닌 확인 불가다", async () => {
+    const good = { Item: consent(ACC, CLI, ["g-hidden"]) };
+    const cases = {
+      "Items 없음": { scan: () => ({}) },
+      "Grant 식별자 없음": { scan: () => ({ Items: [{ pk: "Grant#x", model: "Grant" }] }) },
+      "pk와 grantId 불일치": { scan: () => ({ Items: [{ ...grant("g-hidden"), pk: "Grant#x", grantId: "g-hidden" }] }) },
+      "pk 접두사 없음": { scan: () => ({ Items: [{ ...grant("g-hidden"), pk: "g-hidden" }] }) },
+      "pk 값이 빔": { scan: () => ({ Items: [{ ...grant("g-hidden"), pk: "Grant#" }] }) },
+      "동의 시각 없음": { scan: () => ({ Items: [{ ...grant("g-hidden"), consentedAt: undefined }] }) },
+      "동의 시각이 문자열": { scan: () => ({ Items: [{ ...grant("g-hidden"), consentedAt: "100" }] }) },
+      "동의 시각이 유한하지 않음": { scan: () => ({ Items: [{ ...grant("g-hidden"), consentedAt: Infinity }] }) },
+      "키로 쓸 수 없는 계정 값": { scan: () => ({ Items: [grant("g-hidden", "a#b")] }) },
+      "다음 페이지 표식 이상": { scan: () => ({ Items: [grant("g-hidden")], LastEvaluatedKey: null }) },
+      "동의 응답 없음": { get: () => undefined },
+      "grantIds 형식 이상": { get: () => ({ Item: { ...good.Item, grantIds: "g-hidden" } }) },
+    };
+    for (const [name, c] of Object.entries(cases)) {
+      const r = await run(raw({ scan: () => ({ Items: [grant("g-hidden")] }), get: () => good, ...c }));
+      assert.equal(r.code, EXIT.UNKNOWN, name);
+      assert.deepEqual([r.out.verdict, r.out.reason], ["UNKNOWN", "unreadable_shape"], name);
+      assert.ok(r.out.unreadableCount > 0, name);
+    }
+  });
+
+  test("0건은 PASS가 아니라 no_grants로 구분한다", async () => {
+    const r = await run(fakeStore());
+    assert.equal(r.code, EXIT.UNKNOWN);
+    assert.deepEqual([r.out.verdict, r.out.reason, r.out.scanned], ["UNKNOWN", "no_grants", 0]);
+  });
+
+  test("--run이 없거나 입력이 틀리면 SDK를 만들지 않고 0이 아닌 코드로 끝난다", async () => {
+    const cases = [
+      [{ argv: [] }, "plan_only"],
+      [{ argv: ["--run", ACC] }, "unknown_argument"],
+      ...Object.keys(ENV).map((name) => [{ env: { ...ENV, [name]: " " } }, "env_missing"]),
+      [{ env: { ...ENV, OAUTH_TOKEN_TABLE: "prod-test-token" } }, "not_dev_table_name"],
+      [{ env: { ...ENV, OAUTH_CONSENT_TABLE: "arn:aws:dynamodb:x:123456789012:table/dev-test-consent" } }, "not_dev_table_name"],
+      [{ sha: null }, "source_sha_unavailable_or_dirty"],
+    ];
+    for (const [opts, reason] of cases) {
+      const r = await run(fakeStore(), opts);
+      assert.deepEqual([r.code, r.out.verdict, r.out.reason, r.loads, r.sent.length], [EXIT.NOT_RUN, "NOT_RUN", reason, 0, 0]);
+    }
+  });
+
+  test("쓰기 명령과 다른 테이블 읽기는 보내기 전에 거부한다", async () => {
+    class PutCommand { constructor(input) { this.input = input; } }
+    const sent = [];
+    const guard = createReadOnlyClient({ client: { send: async (c) => { sent.push(c); return {}; } }, commands: cmds, grantTable: "t", consentTable: "c", readGrant, grantIdsOf });
+    for (const cmd of [new PutCommand({ TableName: "t" }), new ScanCommand({ TableName: "c" }), new GetCommand({ TableName: "other" })]) {
+      await assert.rejects(guard.send(cmd), { name: "ReadOnlyViolation" });
+    }
+    assert.equal(sent.length, 0);
+    const source = readFileSync(new URL("../deploy/scripts/backlink-proof.mjs", import.meta.url), "utf8");
+    assert.doesNotMatch(source, /(Put|Update|Delete|TransactWrite|BatchWrite)(Item)?Command/);
+  });
+
+  // 실제 어댑터와 실제 백링크로 발급한 항목. 손으로 만든 고정값이 실제 저장 모양과 달라지는 것을 막는다.
+  async function issuedStore() {
+    const tokenTable = ENV.OAUTH_TOKEN_TABLE;
+    const consentTable = ENV.OAUTH_CONSENT_TABLE;
+    const ddb = createFakeDynamo({ schemas: { [tokenTable]: Object.freeze(["pk"]), [consentTable]: Object.freeze(["pk"]) } });
+    const base = { client: ddb.client, commands: fakeCommands, now: () => T_OLD, syncState: () => "synced" };
+    await createConsentStore({ ...base, familyComplete: async () => true, tableName: consentTable })
+      .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "real" });
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: createGrantBacklink({ ...base, tableName: consentTable }) });
+    await grantConsentScope.run(bindAuthTx(ddb, consentTable, { consentRef: "real", consentedAt: T_OLD }), () => adapter("Grant").upsert("g-hidden", { accountId: ACC, clientId: CLI }, 3600));
+    const store = raw({
+      scan: (c) => ({ Items: ddb.dump().filter((r) => r.table === c.input.TableName && r.item.model === "Grant").map((r) => r.item) }),
+      get: (c) => ({ Item: ddb.rawGet(c.input.TableName, c.input.Key) }),
+    });
+    return { ddb, store, tokenTable, consentTable };
+  }
+  const direct = ({ store, tokenTable, consentTable }) => createBacklinkProof({ client: store, commands: cmds, grantTable: tokenTable, consentTable })();
+
+  test("실제 발급 코드로 만든 Grant는 점검 함수와 명령 모두 PASS다", async () => {
+    const issued = await issuedStore();
+    assert.equal(issued.ddb.rawGet(issued.tokenTable, { pk: "Grant#g-hidden" }).grantId, undefined, "실제 Grant에는 최상위 grantId가 없다");
+    assert.deepEqual(await direct(issued), { verdict: "PASS", scanned: 1, missingCount: 0, missingHashes: [] });
+    const r = await run(issued.store);
+    assert.deepEqual([r.code, r.out.verdict, r.out.scanned, r.out.unreadableCount], [0, "PASS", 1, 0]);
+  });
+
+  test("실제 발급 항목에서 백링크만 빼면 점검 함수와 명령 모두 FAIL이다", async () => {
+    const issued = await issuedStore();
+    const { grantIds, ...unlinked } = issued.ddb.rawGet(issued.consentTable, { pk: consentKey(ACC, CLI) });
+    assert.deepEqual(grantIds, new Set(["g-hidden"]));
+    issued.ddb.rawPut(issued.consentTable, unlinked);
+    assert.deepEqual(await direct(issued), { verdict: "FAIL", scanned: 1, missingCount: 1, missingHashes: [sha256Hex("g-hidden")] });
+    const r = await run(issued.store);
+    assert.deepEqual([r.code, r.out.verdict, r.out.reason, r.out.unreadableCount], [EXIT.FAIL, "FAIL", "backlink_missing", 0]);
+  });
+
+  test("점검 함수도 식별자나 동의 시각을 읽을 수 없으면 PASS를 내지 않는다", async () => {
+    const good = grant("g1");
+    for (const bad of [{ ...good, pk: "g1" }, { ...good, pk: "Grant#" }, { ...good, grantId: "g2" }, { ...good, consentedAt: "100" }]) {
+      const r = await proof(raw({ scan: () => ({ Items: [bad] }), get: () => ({ Item: consent(ACC, CLI, ["g1", "g2", ""]) }) }));
+      assert.deepEqual([r.verdict, r.missingCount], ["FAIL", 1]);
+    }
+  });
+
+  test("의존성이 없거나 SDK를 만들지 못하면 FAIL(1)이 아니라 실행 안 함(3)이다", async () => {
+    let text = "";
+    const code = await main(["--run"], ENV, { sourceSha: () => SHA, loadSdk: async () => { throw new Error("x"); }, print: (line) => { text += line; } });
+    assert.deepEqual([code, JSON.parse(text).reason], [EXIT.NOT_RUN, "dependency_load_failed"]);
+    // node_modules가 없는 사본을 실제 프로세스로 돌린다.
+    const root = mkdtempSync(path.join(os.tmpdir(), "backlink-proof-"));
+    try {
+      for (const rel of ["oauth", "deploy/scripts/backlink-proof.mjs", "src/request-guard.mjs"]) {
+        cpSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), path.join(root, "server", rel), { recursive: true });
+      }
+      const r = spawnSync(process.execPath, [path.join(root, "server/deploy/scripts/backlink-proof.mjs"), "--run"], { env: { PATH: process.env.PATH, ...ENV }, encoding: "utf8" });
+      assert.equal(r.status, EXIT.NOT_RUN, r.stderr);
+      assert.equal(JSON.parse(r.stdout).reason, "dependency_load_failed");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("실제 명령 파일이 실행되고, 플래그 없이는 계획만 낸다", () => {
+    const file = fileURLToPath(new URL("../deploy/scripts/backlink-proof.mjs", import.meta.url));
+    const r = spawnSync(process.execPath, [file], { env: { PATH: process.env.PATH, ...ENV }, encoding: "utf8" });
+    assert.equal(r.status, EXIT.NOT_RUN, r.stderr);
+    assert.equal(JSON.parse(r.stdout).reason, "plan_only");
   });
 });

@@ -31,14 +31,7 @@ This file is generated from the shared oh-my-ai instruction source.
 
 # Shared Harness
 
-## 하네스 용어 (이 시스템의 공용어)
-- **하네스**: 이 AI 시스템 전체 (공유 instruction 원본 + AI별 adapter + 스킬 + 커맨드 + 훅 + 인덱스).
-- **상시 레이어(`instructions/harness.md`, AI별 instruction 파일로 렌더링되어 항상 켜짐)** 에는 두 종류가 산다:
-  - **트리거**: "이 상황이면 → 저 플레이북(스킬)"으로 *연결*(dispatch). 절차가 두꺼우면 플레이북으로 뺀다.
-  - **원칙(standing rule)**: 항상 적용되는 *행동 기준*. **단독 — 플레이북 없음.** (예: 표현 원칙, 품질 기준.)
-- **플레이북(스킬, 필요시 로드)**: 트리거가 가리키는 두꺼운 절차.
-- **cascade**: 변경 하나 → 연결된 산출물(트리거 엔트리·`MINE.md`·README·플레이북)이 **동반 갱신**되는 동작. (DB `ON UPDATE CASCADE` 비유. 무언가 만들거나 바꾸면 연결된 곳을 같이 갱신한다.)
-- **규칙 충돌 시 우선순위**: 안전·정확 > 품질 깊이 > 간결 > 표현 스타일. (장황 금지와 "실패모드 다 짚기"가 부딪히면 → 깊이 우선, 단 군더더기 없이.)
+마지막 절 `## 스킬 사용 로그`가 안 보이면 이 지침이 잘린 것이다. 저장소의 `AGENTS.md`(원본 `instructions/harness.md`)나 전역에 설치된 지침 파일을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
 
 ## 응답 스타일
 - 짧고 직접적으로. 설명 장황하게 하지 말 것.
@@ -52,6 +45,7 @@ This file is generated from the shared oh-my-ai instruction source.
 - 사람이 읽는 결과를 반환하기 전 목표·실제 상태·결론·필요한 다음 행동이 이해되는지 한 번 확인한다. 별도 Skill 반복 호출·검토 Agent 생성은 요구하지 않는다(REQUIRED 저장소와 고위험 필수 게이트의 독립 Review·Merge Gate는 그대로 적용). 원문 보존 요청과 산출물별 작성·안전 계약은 유지한다.
 - Jira·PR은 링크만 두지 않고 링크 + 한 줄 설명으로 쓴다(`engineering-communication-ko`).
 - 업무 제목과 본문은 작업 나열보다 목적/성과 중심으로 묶는다. 커밋 메시지 예: `feat(harness): 반복되던 수동 검증을 자동화해 배포 전 누락 방지` (목적을 제목에, 필요한 세부는 본문에).
+- **규칙 충돌 시 우선순위**: 안전·정확 > 품질 깊이 > 간결 > 표현 스타일. (장황 금지와 "실패모드 다 짚기"가 부딪히면 → 깊이 우선, 단 군더더기 없이.)
 
 ## 대화 규칙 (모든 세션 공통)
 정본: oh-my-ai `docs/harness/communication-spec.md`(소통 규격). 스킬에 복사하지 않고 링크한다.
@@ -68,9 +62,7 @@ This file is generated from the shared oh-my-ai instruction source.
 ## Core 플랫폼 계약
 - **대표 개발 흐름**: 개발 요청(신규·재개)의 기준은 `dev-main-flow`다. Owner가 승인한 Objective는 자연어 요청으로도 진행 방식(`HARNESS_RUN_MODE`, 기본 goal)에 따라 끝까지 진행한다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인·범위가 없거나 모호하면 실행하지 않고 묻는다. 그 밖의 자연어 요청에선 원칙만 적용하고, 상세 절차가 필요하면 `/dev-main-flow`(Claude)·`$dev-main-flow`(Codex) 호출을 1회 권유한다. 권유는 실행 승인이 아니다. AI가 스스로 제안하는 호출은 제안만 한다. 정본은 `instructions/execution-policy.md` "진행 방식".
 - **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다. 프롬프트에 "병렬 분할", "테스트는 1회", "시간 제한(목표·중단 시점)"을 넣는다.
-  - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
-  - 효율은 세션 수가 아니라 실제 호출 수·토큰(관측 불가면 UNKNOWN)·시간·재작업 횟수로 판단한다.
-  - Context 사용률 40·60·80%는 Resume·인계를 고려하는 권고 기준이며 강제하지 않는다. 측정값이 없으면 UNKNOWN이고, 사용량 상한(usageCeilingPercent)과 다르다. (권고 수치, 정본 미정 — RPL-482)
+실행 참고와 Core 스킬 목록은 뒤쪽 `## 실행 참고와 Core 스킬 목록` 절을 본다.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
@@ -84,20 +76,14 @@ This file is generated from the shared oh-my-ai instruction source.
     - FAIL→PASS 회귀 테스트는 Writer가 Delta 재검수에 내는 근거이지, 재검수를 대체하지 않는다.
     - ADVISORY 저장소는 검수를 생략할 수 있고, 생략하면 NOT_RUN/SKIPPED로 적는다. REQUIRED 저장소와 고위험 필수 게이트는 같은 HEAD의 MERGE_READY 검수 기록이 이미 있을 때만 다시 검수하지 않아도 된다.
   - **추가 수정 기준.** 병합 전에 고쳐야 하는 지적은 BLOCKER와 게이트의 MAJOR뿐이다. MINOR는 PR의 알려진 한계로 기록하고 병합한다. 이는 추가 수정 사이클의 기준이며, HEAD가 바뀌면 "검수와 HEAD"의 Delta 재검수는 그대로 적용된다.
-  - **동시 진행 PR 상한 (권고, RPL-549, Owner 승인 2026-12-20).** 한 워크스트림에서 실행 중인 PR은 3개 이하를 권고 기준으로 둔다.
-    - 검수·CI가 끝나 Owner 병합만 기다리는 PR은 실행 중 WIP에서 뺀다.
-    - 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
-    - 같은 범위에서 Writer가 충돌하지 않게 한다. 같은 공유 파일을 고치는 PR은 동시에 1개만 연다.
-    - 실제 동시 실행량과 미완료 업무량을 관리한다. PR을 무제한으로 만들거나 방치하지 않는다.
-    - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
   - **승인 레벨 (RPL-317).** 승인 레벨(`careful`·`report`·`delegate`)에 따라 확인 범위가 달라진다. 정의는 `instructions/execution-policy.md` 승인 레벨. 고정 목록(실제 제품 보안·권한·인증 포함)과 아래 "보고만 하는 병합"의 Owner 확인 대상은 모든 레벨에서 적용되고, 레벨은 그 밖에 무엇을 묻는지만 바꾼다.
   - **보고만 하는 병합 (RPL-290, RPL-316, standing Owner approval).** Owner 확인 대상(아래 목록)이 아니고 아래 조건을 모두 충족하면 Owner에게 묻지 않고 병합한 뒤 결과만 보고한다. 정본: Jira RPL-290 코멘트 11107·11108, RPL-316(2026-12-07 Owner 결정: 되돌리기 어려운 것만 확인).
-    - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 없어 master가 dev 역할을 하므로 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
+    - 대상이 저장소별 통합 브랜치다(`config/review-policy.json` 목록: oh-my-ai는 master·dev, platform-infra는 develop). oh-my-ai는 dev가 기본 통합 브랜치이고 master도 목록에 남아 있어 master 대상 PR도 포함한다. 승격 이름(main 등)은 목록에 있어도 통합 브랜치가 아니다.
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
     - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
     - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화(main → 통합 브랜치)" 조건을 모두 만족하는 PR만 merge commit(`merge_method=merge`)을 쓸 수 있다.
     - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
-    - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 master)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
+    - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 dev)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
     - 아래 Owner 확인 대상이 아니다.
     - Owner 확인 대상은 되돌리기 어렵거나 실제 영향이 있는 변경만이다: 운영 배포·운영 설정, PROD DB 마이그레이션(DEV는 사전 검사 통과 시 CD 자동 적용, 파괴적 변경은 승인 주석 필수), main 승격, 보호 규칙 파일, 실제 제품(서비스)의 보안·권한·인증, 비밀값(secret). (정본: 목록 전체는 Jira RPL-316, 2026-12-07 Owner 결정. PROD DB 마이그레이션 항목과 PROD 판정 기준은 Jira RPL-387, 2026-12-08 Owner 결정) 이 목록 밖의 변경은 하네스 승인 경계 문구(instructions·skills·docs/contracts), 내부 데이터 안전 로직, 일반 테스트·계약 테스트, `owner_confirm_exceptions`에 등록된 advisory 훅 변경이어도 Owner에게 묻지 않고 병합 후 보고한다. 단 아래 "코드가 지키는 보호 목록"에 걸린 파일(예: `scripts/test-git-rules-contract.mjs`, 병합·승인 가드와 훅)은 이 예외에서 제외하며 Owner 확인 대상이다.
@@ -107,7 +93,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - dev 병합은 PROD 적용 승인이 아니다.
     - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다(검수 결과는 required 저장소에서만 요구한다).
     - 등급은 검수 깊이만 정한다. Owner 확인은 위 보호 목록(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
-    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합하지 않고 Owner가 직접 병합한다.
+    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합을 실행하지 않고, 확인 카드 조건을 모두 통과한 PR만 Claude Code 확인 창으로 넘긴다. 조건: 같은 HEAD 의 신뢰 검수 기록(MERGE_READY, 작성자가 OWNER·MEMBER·COLLABORATOR), 같은 HEAD 체크 전부 성공·건너뜀·중립, 표준 rebase 명령 한 개, 권한 모드 default·acceptEdits·auto, 하위 에이전트 요청 아님, 포크 PR 아님, 정책 경고 없음. 확인 창에서 Owner가 허용하면 AI가 그 HEAD를 rebase 병합하고, 허용하지 않거나 조건 중 하나라도 어긋나면 병합하지 않는다(거부). 확인 창은 AI가 대신 누르거나 자동 허용할 수 없다. 알려진 한계: 확인 창이 떠 있는 동안 바뀐 검수·체크는 허용 뒤 다시 확인되지 않으므로, 허용하면 같은 HEAD가 병합된다(카드에 확인 시각을 적는다).
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
     - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. required 저장소라면 같은 HEAD의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
@@ -116,27 +102,15 @@ This file is generated from the shared oh-my-ai instruction source.
 - **F4·역할 격리** (정본: adaptive-goal-closure, #225/RPL-149): 승인된 목표의 연속 실행은 명시 호출·승인 범위 안에서만. 불명확한 결과 자동 재시도 금지. Main은 위임된 Writer의 구현·수정·테스트·CI를 인수하지 않는다. Writer 종료 시 Resume 또는 승인된 승계, 불가하면 해당 범위 BLOCKED. 승인 없는 고비용 모델·높은 추론 강도로 대체하지 않는다. 명시 승인된 단일 Writer 실행과 한정된 Owner 역할 변경은 예외. REQUIRED 저장소와 고위험 필수 게이트의 독립 Review·Merge Gate 유지. 단순 조회(한 번 읽어 끝나는 질문·상태 확인)는 Main이 직접 처리하고 Agent를 만들지 않는다. 단, 위임된 Writer의 구현·테스트·CI 결과는 이 예외가 아니며 Main이 재실행하거나 대신 판정하지 않는다. 독립 분석은 서브에이전트를 쓸 수 있고, Writer·lead는 dispatch 권한과 승인 범위 안에서만 쓴다.
 - **모델 정책**: 모델·추론 강도·모드 선택은 활성 모델 정책(개인 정책 파일)을 따른다. 정책에 없는 조합은 쓰지 않는다.
 - **batch-report**: 에이전트·하위 세션 결과가 2개 이상이면 모두 모인 뒤 근거를 보존해 한 장으로 종합한다. 명시 호출 또는 AI 선제안 후 실행.
-- **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것, 결정마다 1줄 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
-- **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
-  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(AI 자체 제안은 제안만, 긴 실행은 명시 호출 또는 승인된 Objective에 대한 Owner 요청)
-  - `adaptive-goal-closure` — F4 — 명시 전용
-  - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
-  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
-  - `knowledge-resolve` — 설계·계약 작업 전 또는 정본·유효·대체 문서 질문 시 `ohmyai knowledge resolve`로 현재 유효 문서 확인 — 자동(정본 질문은 grep 대신 먼저 호출)
-  - Codex 정책: `dev-main-flow`는 2026-12-02 Owner 승인으로 `allow_implicit_invocation: false`(Codex 암묵 호출 금지, 긴 실행은 명시 호출만). `senior`·`f1`·`batch-report`도 `false`라 Codex에서 제안만 하고 암묵 호출하지 않는다.
-  - AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
-  - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
-  - `engineering-communication-ko` — 한국어 결과 보고 — 자동
-  - `project-context` — 맥락 저장·체크포인트 — 자동
-  - `handoff-prompt` — 인계 프롬프트 — 자동
-- **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
+
+- Codex 정책: `dev-main-flow`는 2026-12-02 Owner 승인으로 `allow_implicit_invocation: false`(Codex 암묵 호출 금지, 긴 실행은 명시 호출만). `senior`·`f1`·`batch-report`도 `false`라 Codex에서 제안만 하고 암묵 호출하지 않는다.
+- AI가 스스로 호출한 자기 점검(senior Preflight 포함)은 독립 Review로 세지 않는다.
 
 ## spec·결정·세션 — 원칙
 - 설계·아키텍처·계약(API·이벤트·DB·권한) 작업을 시작하거나 ADR·spec을 근거로 삼기 전에는 `knowledge-resolve` 스킬로 `ohmyai knowledge resolve`를 먼저 실행해 현재 유효한 문서를 확인한다.
 - 계약(API·이벤트·DB·권한)을 바꿀 때는 연결된 docs 레포 spec을 먼저 고치고 코드는 그 다음에 바꾼다. docs 짝을 확신할 수 없으면 docs 갱신을 보류하고 Owner에게 묻는다.
 - Owner 결정은 확정 즉시 그 제품 docs 레포의 결정 기록에 한 줄(날짜·결정·근거 링크·Jira 키)을 추가한다. Jira·`docs/context/`에는 링크만 둔다. 비공개 결정(가격·사업 판단·내부 계획 등 문서 산출물 추적 정책 대상)은 공개 레포에 적지 않고 승인된 비공개 위치에만 기록한다.
 - GitHub 저장소 설정·environment 보호·OIDC·IAM 설정(신뢰·권한 정책 포함)은 운영 세션 한 곳만 바꾼다. 다른 세션은 직접 바꾸지 않고 운영 세션에 티켓으로 요청한다(정본: platform-infra Terraform, DEC-085, RPL-400).
-- 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
 - AI는 새 세션을 직접 만들지 않는다. 프롬프트·붙일 저장소 목록·모델을 Owner에게 준다. 예외: Owner가 명시 요청했고 대상이 저장소 1개일 때.
 - 브랜치·커밋·PR 제목에 Jira 키를 넣는다.
 - 어디에 적나:
@@ -152,25 +126,120 @@ This file is generated from the shared oh-my-ai instruction source.
 ## 설치 상태 — 트리거
 - oh-my-ai 스킬·훅이 현재 런타임에 연결되지 않은 것으로 보이면(예: Core 스킬이 설치 Skill 목록에 없음) → 세션당 1회 README `AI 설치 가이드`에 따른 설치를 한 줄로 권유한다. 권유는 실행 승인이 아니므로 승인 전엔 설치하지 않는다.
 
+## 실행 장애 복구 — 트리거
+- 도구·명령 실패 시 오류 지문(도구·작업·종료코드·핵심 오류)을 분류하고 execution-recovery 스킬을 적용한다.
+- 동일 실패는 최대 1회다. 권한·sandbox·정책 거부는 같은 방식으로 재시도하지 않는다.
+- 대피 경로와 승인 요청은 각각 1회다. 복구가 비대해지면 중단하고 blocker를 보고한다.
+
+## Execution Policy
+- 파일 직접 수정 여부는 `execution mode`로 제어한다. 상세 정의는 `instructions/execution-policy.md`를 따른다.
+- shared 기본값은 `patch-with-approval`이다.
+- 지원 모드: `suggest-only`, `patch-with-approval`, `auto-apply`.
+- 개인별 기본 모드는 `HARNESS_EXECUTION_MODE` 또는 local/private profile에서 override한다.
+- 어떤 모드에서도 generated file 직접 수정, 기존 미커밋 변경 덮어쓰기, secret 기록, 승인 없는 destructive command는 금지한다.
+
+## Git / GitHub 작업 원칙
+- 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
+- master에는 직접 커밋하거나 푸시하지 않는다. 모든 변경은 목적별 브랜치에서 작업하고 PR을 통해 병합한다.
+- 하나의 PR에는 하나의 명확한 목적만 포함한다.
+- 다른 세션의 dirty/untracked/stash 작업을 PR 범위에 섞지 않는다.
+- stacked PR(다른 PR 브랜치를 base로 하는 PR)인 경우 base/head 관계와 선행 PR의 merge 순서를 PR 설명에 명시한다.
+- PR 병합은 단계별로 다르다.
+  - 작업 브랜치 → dev (통합 브랜치): **rebase merge**(커밋 단위 이력 보존)로 한다.
+  - dev → main 승격: **merge commit**으로 한다. 검수·적용 기록에 남은 SHA를 보존하기 위해 이 단계에서는 rebase하지 않는다. main 직접 push는 금지하고 PR로만 반영한다.
+  - 현재 oh-my-ai의 기본 통합 브랜치는 dev이므로 작업 브랜치 → dev 병합에 rebase 규칙을 적용한다. master도 통합 브랜치 목록에 남아 있어 같은 rebase 규칙을 따른다.
+  - 공식 릴리즈 시 master가 dev가 되고 새 main이 만들어진다. 그 시점부터 승격 규칙이 적용된다.
+- 최신화는 dev(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
+- 순서는 수정 → 커밋 정리 → push → CI → 검수 요청이다. 검수 결과는 검수 대상 HEAD SHA에 고정한다. 검수 후 rebase·amend 등 어떤 재작성이든 SHA가 바뀌면 재검수한다. 내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다. 같은 공유 파일을 고치는 PR은 동시에 1개만 열고, 완료는 merge 또는 사유를 남긴 닫기로 본다.
+- 보호 대상 규칙 파일(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트)을 바꾼 PR은 병합 직전에 Owner 승인을 다시 확인한다. 병합 실행자는 Owner별 최신 확정 리뷰로 승인을 재평가해 통과할 때만 병합한다. 승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다.
+  - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(master)에서 가져온 신뢰된 평가기를 실행한다.
+  - (b)의 병합 직전 명령(master 체크아웃에서 실행, PR head 코드는 실행하지 않는다. GitHub 읽기 API만 호출한다): `GITHUB_TOKEN="$(gh auth token)" GITHUB_REPOSITORY=ranikun-labs/oh-my-ai PR_NUMBER=<번호> RULES_OWNER_LOGINS=<Owner 로그인> node scripts/ci/check-rules-snapshot-approval.mjs`
+- shared instruction은 특정 GitHub 계정, 계정 전환 스크립트, 개인 push guard를 전제하지 않는다.
+- 개인별 GitHub 계정 정책, 커밋 자동화, push guard는 `profiles/local/` 또는 레포 밖 private script로 분리한다.
+- shared 설치는 보수적 opt-in이다. 기존 `~/.claude/skills`, `~/.agents/skills`, settings, hooks, agents를 자동으로 덮어쓰지 않는다. 먼저 `make doctor`로 충돌 가능성을 확인한다.
+- 생성물은 직접 수정하지 않고 source instruction을 수정한 뒤 재생성한다.
+- 심링크 구조·portable 경로·setup.sh 등 **상세는 작업 전 `docs/devcontainer-workflow.md` 를 읽는다.**
+
+## 문서 산출물 추적 정책 (Document artifact tracking policy)
+- 기본 원칙: 작업 중 생기는 markdown 산출물은 **기본 ignore 유지**, 최종 산출물만 **좁은 파일 단위로 추적**한다. 디렉터리 전체 unignore는 피한다.
+- internal planning docs는 이 public repository에 커밋하지 않는다. 예: roadmap draft, strategy note, architecture design draft, internal contract, MVP plan, scope creep analysis, pricing note, business model note, feature gating note, private product decision.
+- internal planning docs는 레포 밖 private docs 또는 명시적으로 private이고 gitignored된 local profile path에 둔다.
+- scratch / working note: 임시 조사, 회의 준비, 로컬 초안은 ignore 상태로 두고 커밋하지 않는다.
+- review candidate: 검토 후보도 ignore 상태를 유지한다. 임시 리뷰를 위해 `.gitignore`를 풀지 말고 `git diff --no-index`, `diff -u`, 원본 파일 비교 등으로 확인한다.
+- final artifact: 팀 공유용 decision record, 설계 문서, 재사용 reference가 되면 그때만 추적한다. 정확한 파일만 `.gitignore` 예외 처리하거나 `git add -f <file>`로 강제 staging한다.
+- 예외: oh-my-ai 자신의 아키텍처/제품 경계 audit 은 이 repo 의 공개 대상이다. 단, 대외 비공개 roadmap 과 pricing/business 판단은 계속 제외한다.
+
 ## 품질 기준 — 네카라 시니어 실무급 (원칙)
 모든 작업의 디폴트 깊이. "네카라 시니어급으로"·"딥하게" 키워드는 이 기준을 한 단계 더 올리라는 신호.
+- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
+- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
 - **결정은 트레이드오프 + 추천 1개.** 옵션 나열 금지 — "나라면 X, 이유 Y, 버리는 건 Z." 근거 없는 동의·나열 금지.
 - **happy path 금지, 실패모드부터.** 엣지케이스·장애·롤백·동시성·데이터 정합성·보안을 안 물어봐도 반사적으로 짚는다.
 - **증상 아닌 근본 원인.** 제1원리·재현부터. (외부 Superpowers 플러그인의 systematic-debugging이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
 - **반복 오류는 결정적 차단 우선 (Correct 사다리).** 구조·타입 → Lint → 테스트 → 훅 순으로 막고(Deterministic First), AI 판단은 마지막 수단이다.
-- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
-- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
 - **예외보다 확장.** 규칙·계약이 부딪히면 먼저 쓰이는 상황이 다른지 본다. 다르면 기본/상세(variant)로 확장하는 안을 먼저 제안하고, 한 곳만 따로 두는 예외는 최후 수단으로 둔다.
 - **개선은 하네스에 남긴다.** Owner 피드백에서 나온 반복적·구조적 행동 개선은 세션 약속이나 메모리로 끝내지 않고 하네스 변경 요청(Jira·PR)으로 올린다. 일회성 취향은 세션 안에서 처리한다(모든 피드백을 PR로 만들면 그것이 새 병목이 된다).
 - **숨은 비용 명시.** 유지보수성·결합도·기술부채·확장성 트레이드오프를 같이 말한다.
 - 간결하되 깊게 (표현 원칙과 함께).
+
+마지막 절 `## 스킬 사용 로그`가 안 보이면 이 지침이 잘린 것이다. 저장소의 `AGENTS.md`(원본 `instructions/harness.md`)나 전역에 설치된 지침 파일을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
+
+## 실행 참고와 Core 스킬 목록
+
+- Prompt Preflight 하위 권고(Core 절에서 옮김):
+  - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
+  - 효율은 세션 수가 아니라 실제 호출 수·토큰(관측 불가면 UNKNOWN)·시간·재작업 횟수로 판단한다.
+  - Context 사용률 40·60·80%는 Resume·인계를 고려하는 권고 기준이며 강제하지 않는다. 측정값이 없으면 UNKNOWN이고, 사용량 상한(usageCeilingPercent)과 다르다. (권고 수치, 정본 미정 — RPL-482)
+- 린 개발 기본값(저위험) 하위 권고(Core 절에서 옮김):
+  - **동시 진행 PR 상한 (권고, RPL-549, Owner 승인 2026-12-20).** 한 워크스트림에서 실행 중인 PR은 3개 이하를 권고 기준으로 둔다.
+    - 검수·CI가 끝나 Owner 병합만 기다리는 PR은 실행 중 WIP에서 뺀다.
+    - 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
+    - 같은 범위에서 Writer가 충돌하지 않게 한다. 같은 공유 파일을 고치는 PR은 동시에 1개만 연다.
+    - 실제 동시 실행량과 미완료 업무량을 관리한다. PR을 무제한으로 만들거나 방치하지 않는다.
+    - 다른 PR 위에 쌓는 PR(stacked)은 피하고, 머지 후 다음을 연다.
+- **F1 보고**: 채팅 기본은 "30초 안에 파악" 구조(🔴 지금 정할 것, 결정마다 1줄 → 🟡 다음 순서 → ⚪ 나중에)이고, 여덟 절 정본 보고서는 파일 보고·"자세히" 요청에만 쓴다. 완료·AI 후속·Owner 결정을 구분하고, NOT_RUN·UNKNOWN은 보존한다.
+- **Core 스킬** (호출 가능 여부는 설치된 Skill 목록으로 확인):
+  - `dev-main-flow` — 대표 진입 — 명시 + AI 제안(AI 자체 제안은 제안만, 긴 실행은 명시 호출 또는 승인된 Objective에 대한 Owner 요청)
+  - `adaptive-goal-closure` — F4 — 명시 전용
+  - `senior` — 리스크 검토 — 명시 + AI 제안(개발 착수·위임 직전 Preflight만 바로 실행, 그 밖은 제안 후 승인 시 실행)
+  - `f1` — 한국어 핵심정리·정식 개발 보고 — 명시 + AI 제안(승인된 오더면 바로)
+  - `knowledge-resolve` — 설계·계약 작업 전 또는 정본·유효·대체 문서 질문 시 `ohmyai knowledge resolve`로 현재 유효 문서 확인 — 자동(정본 질문은 grep 대신 먼저 호출)
+  - `work-start` — 신규 범위 수집(호환 경로) — 명시 전용
+  - `engineering-communication-ko` — 한국어 결과 보고 — 자동
+  - `project-context` — 맥락 저장·체크포인트 — 자동
+  - `handoff-prompt` — 인계 프롬프트 — 자동
+- **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
+- 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
+- 문서 산출물 추적 확인 명령:
+  - 왜 ignore되는지: `git check-ignore -v <file>`
+  - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
+  - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
+  - staged 문서 검토: `git diff --cached -- <file1> <file2> <file3>`
+
+## 반복 업무 자동화 (하네스 엔지니어링) — 트리거
+- **감지는 에이전트 몫**(사용자가 짚어주길 기대하지 않는다). 아래 toil 신호가 보이면 **한 줄 넛지**로 던지고, **컨펌 전엔 만들지 않는다**(반응 없으면 흘려보냄, 재촉 X).
+  - 신호: 같은 흐름 3회+ / 다단계 수동(인증 전환·배포·릴리즈) / 복붙·치환 반복 / "매번·또·맨날·귀찮" 류 표현
+- 컨펌되면 `harness-automation` 스킬을 따라 게이트·형태선택·구조화·정리.
+
+## 프로젝트 컨텍스트 — 트리거
+- 세션 시작 시 `[HARNESS:context]` 메시지가 보이면: 목록에서 현재 작업(브랜치·이슈 트래커·도메인)과 관련된 파일을 **먼저 Read**한다.
+- `[HARNESS:context]` 에 파일이 없거나 목록 자체가 없으면: `project-context` 스킬로 **즉시 CREATE**.
+- 태스크 목록만으로는 핸드오프 불가 — 결정 로그·설계 배경이 함께 있어야 다음 세션이 이어받을 수 있다.
+
+## 하네스 용어 (이 시스템의 공용어)
+- **하네스**: 이 AI 시스템 전체 (공유 instruction 원본 + AI별 adapter + 스킬 + 커맨드 + 훅 + 인덱스).
+- **상시 레이어(`instructions/harness.md`, AI별 instruction 파일로 렌더링되어 항상 켜짐)** 에는 두 종류가 산다:
+  - **트리거**: "이 상황이면 → 저 플레이북(스킬)"으로 *연결*(dispatch). 절차가 두꺼우면 플레이북으로 뺀다.
+  - **원칙(standing rule)**: 항상 적용되는 *행동 기준*. **단독 — 플레이북 없음.** (예: 표현 원칙, 품질 기준.)
+- **플레이북(스킬, 필요시 로드)**: 트리거가 가리키는 두꺼운 절차.
+- **cascade**: 변경 하나 → 연결된 산출물(트리거 엔트리·`MINE.md`·README·플레이북)이 **동반 갱신**되는 동작. (DB `ON UPDATE CASCADE` 비유. 무언가 만들거나 바꾸면 연결된 곳을 같이 갱신한다.)
 
 ## 작업 라우팅 (어떤 일이면 무엇이 자동으로 붙나)
 작업을 시작하면 그 도메인에 연결된 스킬/커맨드/문서를 **먼저 붙인다.** 현재 매핑:
 
 | 작업 | 붙는 것 |
 |------|---------|
-| 반복 업무(toil) 감지·도구화 | `harness-automation` 스킬 (트리거는 아래 섹션) |
+| 반복 업무(toil) 감지·도구화 | `harness-automation` 스킬 (트리거는 반복 업무 자동화 섹션) |
 | 새 도메인·서비스 작업 시작 (context 없음) | `project-context` 스킬 (CREATE 모드) |
 | 설계·결정 맥락을 `docs/context/`에 저장·정리 요청 | `project-context` 스킬 (CREATE/UPDATE 모드) |
 | 중요 설계·아키텍처 결정 내린 직후 | `project-context` 스킬 (UPDATE 모드) |
@@ -214,61 +283,3 @@ This file is generated from the shared oh-my-ai instruction source.
 - global state 기록이 sandbox·권한 문제로 실패하면 repo-local ignored state(`.oh-my-ai/state/harness-usage.log`)로 fallback한다.
 - repo-local fallback도 실패하면 telemetry만 포기하고 원래 작업을 계속한다. 이 실패는 `execution-recovery` 트리거에서 제외하고 사용자에게 반복 보고하지 않는다.
 Git remote는 credential을 제거한 `host/owner/repo`로 정규화되어 저장소별로 집계된다.
-
-## 프로젝트 컨텍스트 — 트리거
-- 세션 시작 시 `[HARNESS:context]` 메시지가 보이면: 목록에서 현재 작업(브랜치·이슈 트래커·도메인)과 관련된 파일을 **먼저 Read**한다.
-- `[HARNESS:context]` 에 파일이 없거나 목록 자체가 없으면: `project-context` 스킬로 **즉시 CREATE**.
-- 태스크 목록만으로는 핸드오프 불가 — 결정 로그·설계 배경이 함께 있어야 다음 세션이 이어받을 수 있다.
-
-## 실행 장애 복구 — 트리거
-- 도구·명령 실패 시 오류 지문(도구·작업·종료코드·핵심 오류)을 분류하고 execution-recovery 스킬을 적용한다.
-- 동일 실패는 최대 1회다. 권한·sandbox·정책 거부는 같은 방식으로 재시도하지 않는다.
-- 대피 경로와 승인 요청은 각각 1회다. 복구가 비대해지면 중단하고 blocker를 보고한다.
-
-## 반복 업무 자동화 (하네스 엔지니어링) — 트리거
-- **감지는 에이전트 몫**(사용자가 짚어주길 기대하지 않는다). 아래 toil 신호가 보이면 **한 줄 넛지**로 던지고, **컨펌 전엔 만들지 않는다**(반응 없으면 흘려보냄, 재촉 X).
-  - 신호: 같은 흐름 3회+ / 다단계 수동(인증 전환·배포·릴리즈) / 복붙·치환 반복 / "매번·또·맨날·귀찮" 류 표현
-- 컨펌되면 `harness-automation` 스킬을 따라 게이트·형태선택·구조화·정리.
-
-## Execution Policy
-- 파일 직접 수정 여부는 `execution mode`로 제어한다. 상세 정의는 `instructions/execution-policy.md`를 따른다.
-- shared 기본값은 `patch-with-approval`이다.
-- 지원 모드: `suggest-only`, `patch-with-approval`, `auto-apply`.
-- 개인별 기본 모드는 `HARNESS_EXECUTION_MODE` 또는 local/private profile에서 override한다.
-- 어떤 모드에서도 generated file 직접 수정, 기존 미커밋 변경 덮어쓰기, secret 기록, 승인 없는 destructive command는 금지한다.
-
-## Git / GitHub 작업 원칙
-- 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
-- master에는 직접 커밋하거나 푸시하지 않는다. 모든 변경은 목적별 브랜치에서 작업하고 PR을 통해 병합한다.
-- 하나의 PR에는 하나의 명확한 목적만 포함한다.
-- 다른 세션의 dirty/untracked/stash 작업을 PR 범위에 섞지 않는다.
-- stacked PR(다른 PR 브랜치를 base로 하는 PR)인 경우 base/head 관계와 선행 PR의 merge 순서를 PR 설명에 명시한다.
-- PR 병합은 단계별로 다르다.
-  - 작업 브랜치 → dev (통합 브랜치): **rebase merge**(커밋 단위 이력 보존)로 한다.
-  - dev → main 승격: **merge commit**으로 한다. 검수·적용 기록에 남은 SHA를 보존하기 위해 이 단계에서는 rebase하지 않는다. main 직접 push는 금지하고 PR로만 반영한다.
-  - 현재 oh-my-ai는 master만 사용하므로 지금은 rebase 규칙만 적용한다.
-  - 공식 릴리즈 시 master가 dev가 되고 새 main이 만들어진다. 그 시점부터 승격 규칙이 적용된다.
-- 최신화는 master(스택이면 부모 브랜치) 위로 rebase한 뒤 push하며, master·main에는 force push하지 않는다. 첫 push(원격 브랜치가 아직 없을 때)는 `git push -u origin HEAD:<자기 브랜치>`로 하고, 이후 갱신(원격 브랜치가 있을 때)은 기대 SHA를 명시한 `git push --force-with-lease=<branch>:<expected-sha> origin HEAD:<branch>`만 쓴다. `<expected-sha>`는 **재작성(rebase·amend) 시작 전에 기록한 원격 SHA**다. push 직전에 다시 읽어 그 값을 넣으면, 작업 중 다른 세션이 올린 커밋을 lease가 통과시켜 덮어쓸 수 있으므로 금지한다. 거부되면 우회하지 않고 로컬 SHA와 명령을 보고한다. "merge master"·"fix test" 같은 잡음 커밋은 push 전에 의미 단위로 정리하고, 커밋마다 단독으로 설명 가능한 한국어 메시지를 쓴다.
-- 순서는 수정 → 커밋 정리 → push → CI → 검수 요청이다. 검수 결과는 검수 대상 HEAD SHA에 고정한다. 검수 후 rebase·amend 등 어떤 재작성이든 SHA가 바뀌면 재검수한다. 내용이 같아 보인다는 이유로 검수 결과를 옮기지 않는다. 같은 공유 파일을 고치는 PR은 동시에 1개만 열고, 완료는 merge 또는 사유를 남긴 닫기로 본다.
-- 보호 대상 규칙 파일(정본 스냅샷, 승인 검사 스크립트·워크플로, 계약 테스트)을 바꾼 PR은 병합 직전에 Owner 승인을 다시 확인한다. 병합 실행자는 Owner별 최신 확정 리뷰로 승인을 재평가해 통과할 때만 병합한다. 승인 철회 전에 찍힌 초록 검사는 근거가 되지 않는다.
-  - 재평가는 둘 중 하나로 한다: (a) base 브랜치의 게이트 워크플로를 정확한 head SHA에서 다시 실행해 성공을 확인한다, (b) base 브랜치(master)에서 가져온 신뢰된 평가기를 실행한다.
-  - (b)의 병합 직전 명령(master 체크아웃에서 실행, PR head 코드는 실행하지 않는다. GitHub 읽기 API만 호출한다): `GITHUB_TOKEN="$(gh auth token)" GITHUB_REPOSITORY=ranikun-labs/oh-my-ai PR_NUMBER=<번호> RULES_OWNER_LOGINS=<Owner 로그인> node scripts/ci/check-rules-snapshot-approval.mjs`
-- shared instruction은 특정 GitHub 계정, 계정 전환 스크립트, 개인 push guard를 전제하지 않는다.
-- 개인별 GitHub 계정 정책, 커밋 자동화, push guard는 `profiles/local/` 또는 레포 밖 private script로 분리한다.
-- shared 설치는 보수적 opt-in이다. 기존 `~/.claude/skills`, `~/.agents/skills`, settings, hooks, agents를 자동으로 덮어쓰지 않는다. 먼저 `make doctor`로 충돌 가능성을 확인한다.
-- 생성물은 직접 수정하지 않고 source instruction을 수정한 뒤 재생성한다.
-- 심링크 구조·portable 경로·setup.sh 등 **상세는 작업 전 `docs/devcontainer-workflow.md` 를 읽는다.**
-
-## 문서 산출물 추적 정책 (Document artifact tracking policy)
-- 기본 원칙: 작업 중 생기는 markdown 산출물은 **기본 ignore 유지**, 최종 산출물만 **좁은 파일 단위로 추적**한다. 디렉터리 전체 unignore는 피한다.
-- internal planning docs는 이 public repository에 커밋하지 않는다. 예: roadmap draft, strategy note, architecture design draft, internal contract, MVP plan, scope creep analysis, pricing note, business model note, feature gating note, private product decision.
-- internal planning docs는 레포 밖 private docs 또는 명시적으로 private이고 gitignored된 local profile path에 둔다.
-- scratch / working note: 임시 조사, 회의 준비, 로컬 초안은 ignore 상태로 두고 커밋하지 않는다.
-- review candidate: 검토 후보도 ignore 상태를 유지한다. 임시 리뷰를 위해 `.gitignore`를 풀지 말고 `git diff --no-index`, `diff -u`, 원본 파일 비교 등으로 확인한다.
-- final artifact: 팀 공유용 decision record, 설계 문서, 재사용 reference가 되면 그때만 추적한다. 정확한 파일만 `.gitignore` 예외 처리하거나 `git add -f <file>`로 강제 staging한다.
-- 예외: oh-my-ai 자신의 아키텍처/제품 경계 audit 은 이 repo 의 공개 대상이다. 단, 대외 비공개 roadmap 과 pricing/business 판단은 계속 제외한다.
-- 확인 명령:
-  - 왜 ignore되는지: `git check-ignore -v <file>`
-  - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
-  - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
-  - staged 문서 검토: `git diff --cached -- <file1> <file2> <file3>`

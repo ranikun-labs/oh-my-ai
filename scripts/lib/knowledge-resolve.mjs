@@ -8,29 +8,32 @@
 // RPL-357 2단계: 판정은 knowledge-core.mjs(judgeSnapshot), 로컬 파일 읽기는 knowledge-local.mjs 가 맡는다.
 // 이 파일에는 git 으로 원격·커밋을 확인하고 임시 트리를 만드는 로컬 어댑터와 조회 CLI 만 남는다.
 import { spawnSync } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
+import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
+export { redactText, sanitizeUrl } from "./remote-redaction.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_CONFIG = path.resolve(here, "..", "..", "config", "knowledge-repos.json");
 // 기본 docs 루트 = oh-my-ai 레포 루트의 부모 디렉터리.
-const DEFAULT_ROOT = path.resolve(here, "..", "..", "..");
+export const DEFAULT_ROOT = path.resolve(here, "..", "..", "..");
 const NOTE = "결과 없음 ≠ 문서 없음. coverage.state가 ok가 아닌 레포 중 drift·structure_error·manifest_missing·unreachable·remote_mismatch는 결과에서 빠졌고, offline·stale_clone 레포 결과는 최신 원격과 대조되지 않았다(verified=false).";
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
-const DEFAULT_TYPES = ["spec", "adr", "decision"];
+export const DEFAULT_TYPES = ["spec", "adr", "decision"];
 
 export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--sort relevance] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
 
 class UsageError extends Error {}
 // 커밋 트리를 풀 임시 폴더를 만들지 못한 경우(읽기 전용 샌드박스 등). 일반 오류(1)·사용 오류(2)와 구분해 3으로 끝낸다.
-class TmpDirError extends Error {}
+export class TmpDirError extends Error {}
 export const EXIT_TMP_UNWRITABLE = 3;
 
 export function loadRepoConfig(file = REPO_CONFIG) {
@@ -42,6 +45,8 @@ export function loadRepoConfig(file = REPO_CONFIG) {
     if (seen.has(r.id)) throw new Error(`${file}: repo id 중복 ${r.id}`);
     if (typeof r.branch !== "string" || !BRANCH_RE.test(r.branch) || r.branch.includes("..")) throw new Error(`${file}: ${r.id} branch 값이 잘못됐다`);
     if (typeof r.remote !== "string" || !r.remote) throw new Error(`${file}: ${r.id} remote 값이 없다`);
+    // about(선택): 무엇이 들어 있는 저장소인지 한 줄. 받는 명령 옆에 주석으로 나가므로 줄바꿈을 막는다.
+    if (r.about !== undefined && (typeof r.about !== "string" || !r.about.trim() || /[\r\n]/.test(r.about))) throw new Error(`${file}: ${r.id} about 은 비어 있지 않은 한 줄이어야 한다`);
     seen.add(r.id);
   }
   return data.repos;
@@ -75,18 +80,25 @@ function parseArgs(args) {
   return o;
 }
 
-function git(cwd, args, env) {
+export function git(cwd, args, env, timeout = 120000) {
   const cleanEnv = { ...process.env };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete cleanEnv[k];
-  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 120000, env: { ...cleanEnv, ...env } });
+  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, env: { ...cleanEnv, ...env } });
 }
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
+// 줄을 자르기 전에 지운다. 먼저 자르면 줄바꿈이 든 비밀번호의 앞부분이 남는다.
+const gitError = (r, remote) => firstLine(redactGitError(r.stderr, remote, r.status));
+
+const AMBIGUOUS_KEY = randomBytes(32);
 
 // 원격 주소를 비교용으로 정규화한다. 프로토콜(https/ssh/git@)·끝 `.git`·`/`·대소문자·쿼리는 무시하고
 // host/path 만 본다. 사용자정보(토큰 포함)는 host 앞 부분이라 버려진다. 로컬 경로는 host 가 빈 값이다.
+// 인증정보의 끝이 모호한 주소는 host 를 확정할 수 없다. 글자가 똑같은 주소끼리만 같다고 보고,
+// 결과에는 주소 대신 실행마다 바뀌는 키로 만든 표식만 담는다(표식에서 비밀번호를 되짚을 수 없다).
 export function normalizeRemote(raw) {
   const s = String(raw ?? "").trim();
+  if (isAmbiguousRemote(s)) return `ambiguous:${createHmac("sha256", AMBIGUOUS_KEY).update(s).digest("hex")}`;
   let host = "";
   let p = s;
   const scheme = /^[a-z][a-z0-9+.-]*:\/\/(.*)$/i.exec(s);
@@ -102,41 +114,80 @@ export function normalizeRemote(raw) {
       p = scp[2];
     }
   }
-  p = p.replace(/[?#].*$/, "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "").replace(/^\/+/, "");
+  p = p.replace(/[?#][\s\S]*$/, "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/\/+$/, "").replace(/^\/+/, "");
   return `${host.toLowerCase()}/${p}`;
 }
 
-// 로그·경고에 남기기 전에 사용자정보(토큰·비밀번호)와 쿼리를 지운다.
-export function sanitizeUrl(raw) {
-  return String(raw ?? "").trim()
-    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1")
-    .replace(/[?#].*$/, "");
+// 셸 인용: 작은따옴표로 감싸고 안쪽 작은따옴표는 '\'' 로 이스케이프한다(공백·; 가 든 경로도 한 인자로 남는다).
+export function shellQuote(v) {
+  return `'${String(v).split("'").join("'\\''")}'`;
 }
 
-// git stderr 같은 자유 문장 안의 URL 에서 사용자정보와 쿼리를 지운다(문장 중간 URL 도 대상).
-export function redactText(raw) {
-  return String(raw ?? "")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/'"]*@/gi, "$1")
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s'"?#]*)[?#][^\s'"]*/gi, "$1");
+// 클론이 없는 레포가 있을 때 사람에게 보여 줄 다음 행동(RPL-608). 없으면 null.
+// CLI 는 스스로 받지 않는다(네트워크·디스크·권한을 사용자 모르게 쓰지 않는다). 주소는 자격 정보를 지우고 낸다.
+export function missingCloneGuide(missing, total, root) {
+  if (!missing.length) return null;
+  return [
+    `문서 저장소 클론 없음 (${missing.length}/${total}): ${missing.map(r => r.id).join(", ")}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다).`,
+    "  받는 명령(자동으로 받지 않는다. 사용자 확인 뒤 실행하고, 저장소 접근 권한이 필요하다):",
+    ...missing.flatMap(r => [
+      ...(r.about ? [`    # ${r.id} — ${r.about}`] : []),
+      isAmbiguousRemote(r.remote) || hasSshSecret(r.remote)
+        ? `    # ${r.id}: 주소 ${sanitizeUrl(r.remote)}. 저장소 설정의 remote 값에 인증 정보나 git 이 아닌 사용자 이름이 있어 받는 명령을 만들지 않는다.`
+        : `    git clone -- ${shellQuote(sanitizeUrl(r.remote))} ${shellQuote(path.join(root, r.id))}`,
+    ]),
+    `  지금 찾는 위치: ${root}. 이미 다른 곳에 있으면 그 상위 디렉터리를 --root <dir> 또는 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.`,
+  ].join("\n");
+}
+
+// show 가 받는 문서 id 모양. show 의 인자 검사와 아래 안내가 같은 규칙을 쓴다(셸 특수문자·공백이 없다).
+export const SHOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// 안내할 문서를 고르는 순서와, 유효가 아닐 때 안내에 밝힐 판정.
+const HINT_ORDER = [["effective", null], ["partial", "일부 범위만 유효"], ["uncertain", "효력 불확실"], ["draft", "초안"]];
+
+// 결과가 있을 때 본문을 여는 명령을 알린다(RPL-608). 조회만 하고 본문을 읽지 않은 채 답하는 일을 줄인다.
+// 유효 판정 문서를 먼저 고르고, 없으면 판정을 함께 밝힌다. 결과의 순서와 판정은 바꾸지 않는다. show 로 열 수 없는 결과면 null.
+// 이번 조회와 같은 저장소·초안·오프라인·위치 조건을 붙여 같은 문서가 열리게 한다. 원격 주소는 넣지 않는다.
+// rootGiven: --root 나 OHMYAI_DOCS_ROOT 로 위치를 정했는지. 기본 위치와 같아도 붙여야 환경 변수에 따라 다른 클론이 열리지 않는다.
+export function showHint(results, opts, root, rootGiven) {
+  const [top, note] = HINT_ORDER.map(([g, n]) => [results.find(r => r.eligibility === g), n]).find(([r]) => r) ?? [];
+  // 제어 문자가 든 위치는 한 줄 명령으로 안전하게 보여 줄 수 없다.
+  if (!top || !SHOW_ID_RE.test(top.id) || /\.md$/i.test(top.id) || /\p{Cc}/u.test(root)) return null;
+  const parts = ["ohmyai knowledge show", top.id, "--repos", top.repo];
+  if (opts.includeDraft) parts.push("--include-draft");
+  if (opts.offline) parts.push("--offline");
+  if (rootGiven) parts.push("--root", shellQuote(root));
+  parts.push("--format text");
+  return `본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). ${note ? `유효 판정 문서가 없어 첫 후보(${note})` : "유효 판정 첫 문서"}의 본문 읽기:\n  ${parts.join(" ")}`;
+}
+
+// doctor 용 읽기 전용 점검: 등록된 docs 레포가 찾는 위치에 받아져 있는지 파일 존재만 본다.
+// git·네트워크를 쓰지 않는다. 최신 여부·원격 일치는 resolve 가 판정한다.
+export function docsRootReport(env = process.env, cwd = process.cwd()) {
+  const repos = loadRepoConfig(env.OHMYAI_KNOWLEDGE_REPO_CONFIG ? path.resolve(cwd, env.OHMYAI_KNOWLEDGE_REPO_CONFIG) : REPO_CONFIG);
+  const root = path.resolve(cwd, env.OHMYAI_DOCS_ROOT ?? DEFAULT_ROOT);
+  const missing = repos.filter(r => !fs.existsSync(path.join(root, r.id)));
+  const notClone = repos.filter(r => !missing.includes(r) && !fs.existsSync(path.join(root, r.id, ".git"))).map(r => r.id);
+  return { root, total: repos.length, found: repos.length - missing.length - notClone.length, notClone, guide: missingCloneGuide(missing, repos.length, root) };
 }
 
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.
-function extractTree(clone, sha, tmp) {
+function extractTree(clone, sha, tmp, remote) {
   const idx = path.join(tmp, "..index");
   const env = { GIT_INDEX_FILE: idx };
   const rt = git(clone, ["read-tree", sha], env);
-  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${firstLine(rt.stderr)}` };
+  if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${gitError(rt, remote)}` };
   const co = git(clone, ["checkout-index", "-a", "-f", `--prefix=${tmp}${path.sep}`], env);
   fs.rmSync(idx, { force: true });
-  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${firstLine(co.stderr)}` };
+  if (co.status !== 0) return { ok: false, error: `checkout-index 실패: ${gitError(co, remote)}` };
   // buildManifest 가 git check-ignore 로 .gitignore 를 적용하도록 임시 트리를 git 레포로 만든다.
   const init = git(tmp, ["init", "-q"]);
-  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${firstLine(init.stderr)}` };
+  if (init.status !== 0) return { ok: false, error: `임시 트리 init 실패: ${gitError(init, remote)}` };
   return { ok: true };
 }
 
-// 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null }
-function processRepo(repo, root, opts, keys) {
+// 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null, missingClone?: true }
+export function processRepo(repo, root, opts, keys) {
   const clone = path.join(root, repo.id);
   const ref = `origin/${repo.branch}`;
   const warnings = [];
@@ -147,7 +198,7 @@ function processRepo(repo, root, opts, keys) {
     return { coverage, warnings, judged: null };
   };
 
-  if (!fs.existsSync(clone)) return stop("unreachable", `클론 없음: ${clone}`);
+  if (!fs.existsSync(clone)) return { ...stop("unreachable", `클론 없음: ${clone}`), missingClone: true };
   // 클론 경로의 최상위가 그 경로 자체인지 확인한다. 하위 디렉터리면 상위 레포의 origin 을 읽게 되므로 제외한다(fail-closed).
   const top = git(clone, ["rev-parse", "--show-toplevel"]);
   if (top.status !== 0) return stop("unreachable", `git 클론이 아님: ${clone}`);
@@ -169,7 +220,7 @@ function processRepo(repo, root, opts, keys) {
   if (!opts.offline) {
     const f = git(clone, ["fetch", "origin", repo.branch]);
     if (f.status === 0) coverage.fetched = true;
-    else fetchErr = redactText(firstLine(f.stderr)) || `exit ${f.status}`;
+    else fetchErr = gitError(f, actualRemote) || `exit ${f.status}`;
   }
   const sha = git(clone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (sha.status !== 0) return stop("unreachable", `${ref} 없음${fetchErr ? ` (fetch 실패: ${fetchErr})` : ""}`);
@@ -188,7 +239,7 @@ function processRepo(repo, root, opts, keys) {
     throw new TmpDirError(`임시 폴더를 만들 수 없어 조회하지 못했다 (${e.code ?? e.message}: ${os.tmpdir()}). 쓰기 가능한 TMPDIR 이 필요하다. 결과 없음이 아니다.`);
   }
   try {
-    const ex = extractTree(clone, coverage.manifest_sha, tmp);
+    const ex = extractTree(clone, coverage.manifest_sha, tmp, actualRemote);
     if (!ex.ok) return stop("unreachable", ex.error);
     // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
     const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });
@@ -203,7 +254,7 @@ function processRepo(repo, root, opts, keys) {
   }
 }
 
-function renderText(doc) {
+function renderText(doc, guide) {
   const lines = [];
   lines.push(`knowledge resolve${doc.query.topic ? ` (topic: ${doc.query.topic})` : ""}`);
   lines.push("coverage:");
@@ -211,6 +262,7 @@ function renderText(doc) {
     const sha = c.manifest_sha ? ` ${c.manifest_sha.slice(0, 7)}` : "";
     lines.push(`  ${id}: ${c.state}${sha}${c.fetched ? "" : " (fetch 안 함)"}`);
   }
+  if (guide) lines.push(guide);
   const group = (name, pred) => {
     const items = doc.results.filter(pred);
     lines.push(`${name} (${items.length}):`);
@@ -274,6 +326,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const warnings = [];
   const results = [];
   const excluded = [];
+  const missing = [];
   for (const repo of selected) {
     let r;
     try {
@@ -284,6 +337,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
       return EXIT_TMP_UNWRITABLE;
     }
     coverage[repo.id] = r.coverage;
+    if (r.missingClone) missing.push(repo);
     warnings.push(...r.warnings);
     if (r.judged) {
       // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
@@ -312,6 +366,12 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     warnings,
     note: NOTE,
   };
-  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc));
+  // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
+  const guide = missingCloneGuide(missing, selected.length, root);
+  // 본문 읽기 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
+  const hint = showHint(results, opts, root, opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined);
+  if (hint) err(hint);
+  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
+  if (guide && opts.format === "json") err(guide);
   return 0;
 }

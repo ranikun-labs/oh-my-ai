@@ -117,7 +117,8 @@ function gitTargetDir(words, cwd) {
 // 셸 문자열 안의 모든 단순 명령(단어 목록)을 재귀로 모은다. 해석 실패는 예외로 올린다.
 function collectCommands(script, depth = 0, out = []) {
   if (depth > MAX_DEPTH) throw new Error("nesting too deep");
-  const parsed = parseShellCommands(script);
+  // RPL-392: 출력 연결은 공용 파서가 뺀다. 여기서 단어만 보고 떼면 `--force>/dev/null`·`>| o --force`의 강제 push를 놓친다.
+  const parsed = parseShellCommands(script, { dropRedirects: true });
   for (const body of parsed.bodies) collectCommands(body, depth + 1, out);
   for (const raw of parsed.commands) {
     const words = stripWrappers(raw);

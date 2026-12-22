@@ -144,29 +144,49 @@
 
 배경: Codex `workspace-write` 샌드박스는 linked worktree 밖의 공통 git 디렉터리(`index.lock`, objects)에 쓰지 못해 Writer가 커밋을 만들지 못했다(`f4-auto-continue-wsl-runbook.md` 11.3). 그래서 Main이 A와 B 사이에 손으로 커밋했고, 무인 A→B가 막혔다. 이 단계는 `runCodexWriter`가 Codex 실행 뒤 Main 프로세스에서 변경을 커밋해 이 수작업을 없앤다. 샌드박스 안의 자식 프로세스는 여전히 커밋하지 않는다.
 
-- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 기존 동작은 바뀌지 않는다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
+- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 커밋하지 않는다. 아래 filter 끄기와 중첩 저장소 거부는 옵션과 관계없이 모든 Writer 실행에 적용한다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
 - **메시지**: `request.writerCommitMessage`, 기본값 `chore(writer): <taskId> 시도 <attemptId> 변경 반영`. 한 줄, 200자 이하, 빈 문자열 금지. 잘못되면 spawn 전에 `REQUEST_INVALID`.
 - **실행 조건**: 기존 검사를 모두 통과한 뒤에만 실행한다. 원격 ref 불변, scope 통과(변경 파일이 전부 `scope` 안), `processTreeUnconfirmed` 아님, `SUCCEEDED`, 미커밋 변경(tracked·staged·untracked)이 1개 이상. 변경이 없으면 커밋하지 않고 결과는 그대로 둔다.
-- **커밋 전 검사(add 이전)**: 아래를 모두 통과해야만 `git add`를 실행한다. 하나라도 실패하면 아무것도 stage·커밋하지 않는다.
+- **커밋 전 검사(add 이전)**: 아래를 모두 통과해야만 `git add`를 실행한다. 속성·filter·중첩 저장소 검사는 commit 직전에 한 번 더 한다. 하나라도 실패하면 아무것도 stage·커밋하지 않는다.
   - HEAD가 실행 후 HEAD(`postHead`)와 같다.
   - index가 HEAD와 같다(`git diff --cached` 비어 있음). 이미 stage된 변경(Writer가 stage했거나, 다른 곳에서 남긴 변경)이 있으면 실패한다. 이 검사가 없으면 `git commit`이 index 전체를 커밋해 검사하지 않은 변경이 들어간다.
-  - 변경 파일(worktree 기준, untracked 포함)이 전부 `scope` 안이고, `.gitattributes`가 아니다.
+  - 변경 파일(worktree 기준, untracked 포함)이 전부 `scope` 안이고, `.gitattributes`(대소문자 무시)가 아니다.
+  - 변경 파일의 모든 상위 디렉터리에 있는 `.gitattributes`가 Writer 실행 전 커밋에 있는 내용과 같다. ignore 규칙으로 숨긴 파일도 디렉터리를 직접 읽어 찾는다. 다르거나 추적되지 않으면 거부하고 `attributesBlocked`에 경로를 적는다.
+  - 변경 경로가 디렉터리(중첩 저장소)나 gitlink(mode 160000)가 아니다.
+  - 변경 파일에 clean·process 명령이 설정된 filter가 걸려 있지 않다(아래 clean filter 항목).
   - identity(`user.name`·`user.email`)가 설정되어 있다.
 - **커밋 방식**: 변경 파일 전체를 `git add -- <경로...>`로 한 번에 stage한다(`git add -A` 금지). `git add` 뒤 index의 경로 집합이 변경 파일 집합과 같고, 각 경로의 index 내용이 worktree와 같아야 한다(`git diff` 비어 있음, untracked 없음). 그다음 `git commit --no-verify -m <메시지>`를 실행한다. identity는 worktree의 `user.name`·`user.email`을 쓴다. push는 하지 않는다.
-- **훅·fsmonitor를 실행하지 않는 이유**: Writer가 만든 내용은 신뢰하지 않는 입력이다. Main identity로 레포 훅이나 fsmonitor 명령이 돌면 안 된다. 실측으로 `git add`는 `post-index-change` 훅과 `core.fsmonitor` 명령을 실행한다(git 2.43). 그래서 Writer 커밋 경로의 모든 git 호출(index 검사·add·commit·커밋 뒤 검사)에 `-c core.hooksPath=<빈 디렉터리> -c core.fsmonitor=false`를 준다. `--no-verify`는 pre-commit과 commit-msg만 건너뛰고 post-commit은 건너뛰지 않으므로 빈 `core.hooksPath`가 필요하다.
+- **훅·fsmonitor를 실행하지 않는 이유**: Writer가 만든 내용은 신뢰하지 않는 입력이다. Main identity로 레포 훅이나 fsmonitor 명령이 돌면 안 된다. 실측으로 `git add`는 `post-index-change` 훅과 `core.fsmonitor` 명령을 실행한다(git 2.43). 그래서 Main이 Writer 실행에서 부르는 모든 git 호출에 공통 함수 한 곳에서 `-c core.hooksPath=<빈 디렉터리> -c core.fsmonitor=false`를 준다. `--no-verify`는 pre-commit과 commit-msg만 건너뛰고 post-commit은 건너뛰지 않으므로 빈 `core.hooksPath`가 필요하다.
 - **커밋 뒤 재검증**: 새 HEAD의 부모가 `postHead`와 같아야 하고, 커밋된 경로 집합이 커밋 전 변경 집합과 같아야 하며(모두 scope 안), 커밋 뒤 worktree가 깨끗해야 한다. 통과하면 `outcome.writer.commit`에 새 SHA를, `outcome.writer.postHead`에 새 HEAD를 기록한다. 커밋 뒤 검사가 실패하면 커밋은 이미 만들어진 뒤이므로 `INDETERMINATE`로 닫힌다.
-- **실패**: 커밋 실패나 재검증 실패는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`, `retryAllowed: false`다. 성공으로 기록하지 않는다. `git add`가 일부만 stage한 채 실패했다면 그 worktree는 dirty라서 다음 실행이 `WRITER_WORKTREE_DIRTY`로 막힌다. 사람이 확인한 뒤 정리한다.
+- **실패**: 커밋 실패나 재검증 실패는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`, `retryAllowed: false`다. 성공으로 기록하지 않는다. `git add` 뒤 index에 Writer 변경만 있고 내용이 worktree와 같다고 확인한 다음 거부하면 index를 add 이전으로 되돌린다. 그 확인 전에 거부하거나, 그 뒤 다른 곳에서 index를 바꿨거나, `index.lock`이 있으면 되돌리지 않는다. 다른 사람이 stage한 변경을 지우지 않기 위해서다. 이때는 일부 파일이 stage된 채 남을 수 있다. 작업 파일은 어느 경우에도 바꾸지 않는다. Writer의 변경은 worktree에 남으므로 다음 실행은 `WRITER_WORKTREE_DIRTY`로 막히고, 사람이 확인한 뒤 정리한다.
 - **잠금**: 커밋은 `finally`의 잠금 해제 전에 끝난다. 잠금 해제 규칙은 바뀌지 않는다.
 - **한계**: worktree의 git 설정(예: `commit.gpgsign`)은 그대로 적용된다. 서명이 필요한 레포에서는 커밋이 실패하고 `WRITER_COMMIT_FAILED`로 닫힌다. 변경 파일이 아주 많으면 argv 길이 제한에 걸릴 수 있으며, 이 경우에도 `WRITER_COMMIT_FAILED`다. F4 `buildRequest`가 `writerCommit: true`를 설정하도록 바꾸는 일은 이 단계에 포함하지 않는다(후속).
-- **잔여 위험 (clean filter)**: `git add`는 `.gitattributes`가 가리키는 clean filter를 실행한다. 드라이버 정의는 Main의 git 설정에 있다. Writer가 새로 만든 `.gitattributes`는 거부하지만, HEAD에 이미 커밋된 `.gitattributes`의 filter(예: git-lfs)는 Main identity로 실행된다. git 2.43에는 `add --no-filters`가 없어서 이 경로는 막지 못했다. 이 위험은 수용한 잔여 위험이다.
-- **잔여 위험 (읽기 전용 git 호출)**: 커밋 전후의 `git diff`·`ls-files` 같은 조회도 fsmonitor 설정을 따른다. 다만 이 설정은 Main 레포 설정(공통 git dir)에 있어 Writer가 바꿀 수 없다.
+- **clean filter 거부 (RPL-238)**: `git add`는 속성이 가리키는 filter의 clean·process 명령을 Main 권한으로 실행한다. 그래서 커밋할 파일에 이런 filter가 걸려 있으면 `git add` 전에 `WRITER_COMMIT_FAILED`로 거부하고, 결과의 `filterBlocked`에 파일과 드라이버 이름을 최대 50개 적는다. 속성의 위치(루트·하위 디렉터리 `.gitattributes`, `info/attributes`, 사용자 전역 속성 파일)는 가리지 않는다.
+  - 명령이 없는 filter 이름, smudge만 있는 filter, 삭제된 파일, symlink는 막지 않는다. `required`가 켜졌는데 명령이 없으면 거부한다.
+  - `git diff` 같은 조회도 바뀐 파일을 비교할 때 filter를 실행한다. 그래서 모든 Writer 실행에서 Codex 실행 전후의 조회·add·commit에 filter를 끄는 `-c` 옵션을 준다. 끈 채로 원본이 커밋되지 않도록 commit 직전에 같은 검사를 한 번 더 한다.
+  - git-lfs 대상 파일을 바꾼 Writer 결과는 자동 커밋되지 않는다. 사람이 확인하고 커밋한다. 내용이 같아도 다시 저장한 파일은 바뀐 것으로 본다.
+  - 이름에 `=`가 들었거나 이름이 UTF-8이 아닌 filter 드라이버는 `-c`로 끌 수 없어 Codex 실행 전에 `WRITER_GUARD_UNAVAILABLE`로 막는다.
+- **실행 전 dirty 검사 (RPL-238)**: 이 검사도 filter를 실행하지 않는다. filter를 끄면 손대지 않은 git-lfs 파일도 변경으로 나올 수 있다. 그런 파일은 index가 기록한 시각(나노초)·inode·크기와 정확히 같을 때만 깨끗하다고 본다. 그 밖의 변경은 모두 `WRITER_WORKTREE_DIRTY`다.
+  - 내용은 같지만 시각이나 inode가 바뀐 filter 대상 파일(`touch`, 디렉터리 복사 등)도 막힌다. 사람이 직접 만든 상태가 맞는지 확인하고 `git status`를 한 번 실행하면 index가 갱신되어 풀린다. 이 명령은 filter를 사람 권한으로 실행하므로, 앞선 Writer 실행이 남긴 변경이 있으면 먼저 내용을 확인한다.
+- **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 모든 Writer 실행의 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 이 확인은 Codex를 띄우기 직전에 한 번 더 한다. 확인하다 오류가 나거나 gitlink 이름이 UTF-8이 아니면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 이 거부는 `writerCommit`을 끈 실행에도 적용한다. 초기화된 submodule이 있는 worktree에서는 Writer를 실행할 수 없으므로, submodule을 비운 별도 worktree를 쓴다.
+- **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
+- **잔여 위험 (추적 디렉터리 안의 `.git`)**: Codex가 추적 중인 디렉터리 안에 `.git`을 만들어도 드러나지 않고 성공으로 끝날 수 있다. 이 실행은 그 안에서 명령을 실행하지 않지만, 나중에 사람이 그 디렉터리에서 git을 쓰면 심어진 설정이 실행될 수 있다.
+- **잔여 위험 (clean filter)**: 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다. 파일 시스템의 시각 단위 안에서 checkout 직후 같은 크기로 바뀐 filter 대상 파일은 실행 전 검사가 구별하지 못할 수 있다. 끄는 것은 filter뿐이다. git 설정이 저장소 안 파일을 include하면 Writer가 그 파일에 적은 다른 명령 설정은 막지 못한다. 실측으로 `remote.origin.uploadpack`이 Codex 종료 뒤 원격 확인(`git ls-remote`)에서 Main 권한으로 1회 실행됐다.
 
-단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K7).
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K16).
 - K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
 - K2 staged 내용이 worktree와 다른 in-scope 파일은 `WRITER_COMMIT_FAILED`로 거부된다.
 - K3 `git add`·`commit`이 `post-index-change` 훅과 fsmonitor를 실행하지 않는다.
 - K4–K6 커밋 뒤 부모 불일치·경로 집합 불일치·커밋 뒤 dirty는 모두 `INDETERMINATE`, `WRITER_COMMIT_FAILED`다.
 - K7 Writer가 만든 `.gitattributes`는 add 이전에 거부된다.
+- K8 이미 있던 속성의 clean·process filter가 실행되지 않고, 거부하면 index가 시작 전과 같다.
+- K9 중첩 저장소 안의 filter가 실행되지 않고, 내용이 있는 gitlink는 Codex 실행 전에 거부되며, 초기화되지 않은 gitlink만 있으면 정상 커밋된다.
+- K10 Writer 경로의 어떤 git 호출도 fsmonitor를 실행하지 않는다.
+- K11 ignore로 숨긴 `.gitattributes`는 거부된다.
+- K12 `git add` 전후에 다른 곳에서 stage한 변경은 지워지지 않는다.
+- K13 이름이 UTF-8이 아닌 gitlink와 filter 드라이버는 Codex 실행 전에 거부된다.
+- K15 앞선 실행이 남긴 속성·드라이버 스크립트·include 설정·중첩 저장소 설정으로 filter가 실행되지 않는다(`writerCommit` 켬·끔, 첫 실행과 다음 실행).
+- K16 깨끗한 git-lfs worktree는 막히지 않고, 사용자의 미커밋 변경과 범위 밖 변경은 계속 막힌다.
 
 ## 재사용 계약
 
@@ -206,6 +226,8 @@
 - **이벤트 기록 후 중단**: 이벤트가 `RECEIVED`이고 Attempt가 `DISPATCHED`(COMPLETED 쓰기 전 중단)이면 `resume()`이 `RECOVERY_REQUIRED`로 멈춘다. runner 결과를 알 수 없으므로 자동으로 이어 가지 않는다.
 - **늦은 callback 거부**: `UNKNOWN` Attempt에 도착한 callback은 authoritative 결과로 인정하지 않고 `RECOVERY_REQUIRED`로 거부한다. 결과 유실 뒤 실제로 성공했는지는 사람이 확인해야 하며, 이를 callback으로 정하는 정책은 Owner 결정이 필요하다.
 - **재dispatch 기준**: `FAILED`/`BLOCKED` Attempt의 재dispatch는 checkpoint row의 sourceRevision이 바뀐 새 READY 관측이 있을 때만 허용한다. 같은 관측으로는 재시도하지 않는다. 이 규칙은 단위 테스트(test 5)로 확인했다. 재dispatch 판정의 sourceRevision은 **저장된 Checkpoint row**에서만 읽으며, 호출자가 넘긴 사본의 row sourceRevision은 무시한다 (위조 revision으로 재실행 불가, 테스트 V1).
+- **재관측 진입점 (RPL-240)**: 실패·차단된 업무를 다시 실행하려면 운영자가 `await engine.reobserve(taskId)`를 부른 뒤 기존 `dispatch()`를 따로 부른다. 입력은 `taskId`뿐이고, 주입된 `observeSource`의 전체 관측만 Checkpoint에 revision CAS로 저장한다. 실행하지 않고 Attempt도 바꾸지 않는다. `FAILED`/`BLOCKED`만 받으며 실행 중·완료·결과 불명 업무, 다른 업무의 실행·완료 저장이 끝나지 않은 경우, 장부 정지, 부분 관측, 이전과 같은 revision은 저장 없이 `STOPPED`다. READY가 아닌 새 관측은 오래된 READY가 실행되지 않도록 저장하되 `OBSERVED_NOT_READY`로 알린다. `REOBSERVED`는 실행 승인이 아니다. 순서 규칙, Owner 승인 gate, 반복 실패 정지는 `dispatch()`에서 그대로 적용되며, 승인 gate로 막힌 업무는 여전히 새 승인 revision이 있어야 한다. 한계: 호출자가 사람인지 확인하지 않으며, 실제 reader를 연결한 CLI는 없다. 메모리 revision만 쓰는 observer는 저장하지 못한 관측 뒤 다음 완료 처리에서 revision 충돌이 나므로 `readPriorRevision`에 저장된 revision을 연결해야 한다.
+  - 관측이 해당 업무 행에 반영되지 않으면(예: 승인 범위 밖 `sourceUri`) 저장 없이 `OBSERVATION_NOT_APPLIED`로 멈춘다.
 - **CLI completion 전달 누락**: `dispatch()`가 돌려준 CLI completion을 호출자가 `onCompletion()`에 넘기지 않으면 Attempt는 `DISPATCHED`로 남는다. 이 경우 `resume(completion)`으로 저장된 결과를 처리할 수 있고, runner는 다시 부르지 않는다.
 - 위 규칙의 단위 검증은 `scripts/test-f4-auto-continue.mjs`(fake runner/source, 실제 ledger 파일)로 한다. 실제 App Server 연동은 여전히 NOT_RUN이다.
 

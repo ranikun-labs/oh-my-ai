@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { branchNameVerdict, evaluatePostToolUse, evaluatePreToolUse, jiraPreToolUsePayload, jiraPostToolUseFields, guardedActions, isJiraCreateTool, isAtlassianExecuteWriteTool, PRE_TOOL_USE_MATCHER, CREATE_SESSION_TOOL, OPT_IN_MARKER, isJiraTrackingOptedIn, isRanikunRepoSlug, isEnforcedContext, slugFromRemoteUrl, findRplKeys } from "./lib/jira-tracking-guard.mjs";
+import { evaluatePushGuard } from "./lib/push-guard.mjs";
 
 // RPL-311: this process may run inside a cloud session (CLAUDE_CODE_REMOTE=true). Tests pick the mode through options.cloud,
 // and the CLI path below inherits this env, so clear it for determinism.
@@ -982,6 +983,56 @@ for (const [label, event, options, expected] of namePathCases) {
   const decision = evaluatePreToolUse(event, options);
   const actual = denied(decision) ? "deny" : decision?.systemMessage ? "warn" : "pass";
   if (actual !== expected) nameFailures.push(`${label}: expected ${expected}, got ${actual} ${JSON.stringify(decision)}`);
+}
+// RPL-392: an unquoted output redirection is not a push argument. [command, verdict of this guard]. Protected branches and --force
+// belong to push-guard, so those rows are checked with both guards ("either guard denies" is what the user gets).
+const redirectPush = "git push -u origin HEAD:feat/RPL-1-x";
+const redirectAllowed = [
+  // Refused before the fix.
+  ...["2>&1", "> /tmp/o", ">/tmp/o", ">> /tmp/o", ">| /tmp/o", "2>/dev/null", "&> /tmp/o", "&>> /tmp/o", ">/tmp/o 2>&1", "2>&1 | tail -3", "> '/tmp/a b'"].map(tail => `${redirectPush} ${tail}`),
+  `${redirectPush}>/tmp/o`,
+  "git push 2>&1 -u origin HEAD:feat/RPL-1-x",
+  "git push -u origin 2>/dev/null HEAD:feat/RPL-1-x",
+  `bash -c '${redirectPush} 2>&1'`,
+  // --force-with-lease on a work branch stays the allowed rewrite path.
+  ...["2>&1", ">| /tmp/o", "&> /tmp/o"].map(tail => `git push --force-with-lease=feat/RPL-1-x:${"a".repeat(40)} origin HEAD:feat/RPL-1-x ${tail}`),
+  `git push --force-with-lease=feat/RPL-1-x:${"a".repeat(40)}>/tmp/o origin HEAD:feat/RPL-1-x`,
+  // Passed before the fix only because the guard did not see a push at all; now it is seen and judged.
+  `2>&1 ${redirectPush}`, `> /tmp/o ${redirectPush}`, "git 2>&1 push -u origin HEAD:feat/RPL-1-x",
+];
+const redirectDenied = [
+  // Protected branches, keyless names, force, --no-verify.
+  "git push origin master 2>&1", "git push origin HEAD:main > x", "git push origin HEAD:dev &> x", "bash -c 'git push origin master 2>&1'",
+  "git push origin feat/x 2>&1", `${redirectPush} --force 2>&1`, "git push -f origin HEAD:feat/RPL-1-x > x",
+  "git push --no-verify origin HEAD:feat/RPL-1-x 2>&1", "2>&1 git push --no-verify origin HEAD:feat/RPL-1-x", "eval git push --no-verify origin feat/RPL-1-x '2>&1'",
+  // Force push with a redirection glued to an option or placed first: push-guard must see the option (it missed these before).
+  "git push origin HEAD:feat/RPL-1-x --force>/dev/null 2>&1", "git push >| o --force origin HEAD:feat/RPL-1-x", "git push origin>|o +HEAD:feat/RPL-1-x",
+  "git push >|o -f origin HEAD:feat/RPL-1-x", "git push --force&> o origin HEAD:feat/RPL-1-x", "git push -f>o origin HEAD:feat/RPL-1-x",
+  "git push origin +HEAD:feat/RPL-1-x>o", "2>&1 git push --force origin HEAD:feat/RPL-1-x", ">|o git push -f origin HEAD:feat/RPL-1-x", "git >|o push --force origin HEAD:feat/RPL-1-x",
+  "git push --mirror>o origin", "git push >|o --all origin", "git push >|o --delete origin master", "git push >|o origin :main",
+  // An unknown program with an expansion in the file name stays refused.
+  "$CMD > $F",
+  // A redirection before the subcommand used to hide the push (FAIL->PASS).
+  "> x git push origin master", "2>&1 git push origin HEAD:main", "git 2>&1 push origin master", "> x git push origin feat/x", "git 2>&1 push origin feat/x",
+  // Quoted or escaped `>` is part of the name.
+  "git push origin 'HEAD:x>y'", "git push origin 'HEAD:feat/RPL-1-x>y'", 'git push origin "HEAD:feat/RPL-1-x>y"', "git push origin HEAD:feat/RPL-1-x\\>y", `${redirectPush} '2>&1'`,
+  // No refspec left: judged as an implicit push.
+  "git push origin > x", "git push > x",
+  // Expansion in the file name, or a redirection this parser does not settle.
+  `${redirectPush} > $F`, `${redirectPush} > "$F"`, `${redirectPush} > $(date)`, `${redirectPush} > \`date\``, `${redirectPush} > $(git push origin master)`,
+  `> $F ${redirectPush}`, "git > $F push origin feat/x", `${redirectPush} >`, `${redirectPush} > >(tee log) master`, `${redirectPush} {fd}>x`, `${redirectPush} <> x`,
+  // A second push or refspec behind the redirection.
+  `${redirectPush} 2>&1; git push origin master`, `${redirectPush} 2>&1 && git push origin feat/x`, `${redirectPush} 2>&1 | git push origin master`, `${redirectPush} >x&git push origin master`,
+  `${redirectPush} master 2>&1`, `${redirectPush} 2>&1 feat/x`, `${redirectPush} > x feat/x`,
+  // A digit is a file descriptor only when it is bare and touches the operator.
+  "git push origin 2 > x", "git push origin 2>x", `${redirectPush} 2 > x`, `${redirectPush} '2'>x`, `${redirectPush} \\2>x`, `${redirectPush} 22>x`, "git push origin feat/x2>/dev/null",
+];
+for (const cloud of [false, true]) {
+  const options = { branch: "feat/RPL-1-x", optedIn: true, cloud };
+  // jiraPreToolUsePayload is the hook path: an internal fault there allows the call, so a throw counts as "not denied".
+  const refused = command => denied(jiraPreToolUsePayload(bash(command), { options })) || denied(evaluatePushGuard(bash(command), { resolveBranch: () => "feat/RPL-1-x" }));
+  for (const command of redirectAllowed) if (refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must pass: ${command}`);
+  for (const command of redirectDenied) if (!refused(command)) nameFailures.push(`redirect (cloud=${cloud}) must be denied: ${command}`);
 }
 // RPL-392 review regressions: exact remote-tracking match, tag targets, deletions, fail-closed unknown names.
 const gitRx = (dir, ...args) => spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8" });
