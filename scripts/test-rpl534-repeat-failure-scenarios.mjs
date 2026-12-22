@@ -232,6 +232,52 @@ knownGap("(d) 개별 테스트 파일 안의 기본값을 느슨하게 바꾸면
   },
 });
 
+// (e) 같은 저장소에서 worktree만 바꿔 같은 원인이 반복됐다.
+function gitOk(cwd, ...args) {
+  const result = run("git", ["-c", "user.name=scenario-test", "-c", "user.email=scenario@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+function newRepository(name) {
+  const main = path.join(temporaryRoot, name, "repo");
+  fs.mkdirSync(main, { recursive: true });
+  gitOk(main, "init", "-q");
+  gitOk(main, "commit", "-q", "--allow-empty", "-m", "base");
+  return main;
+}
+
+function recordAt(cwd, scope, key, strategy) {
+  return run(process.execPath, [LEDGER_CLI, "record", "--scope", scope, "--source", "review", "--invariant-key", key,
+    "--strategy", strategy, "--cwd", cwd]);
+}
+
+scenario("(e) worktree 2개에서 같은 범위·같은 원인을 기록하면 2회째에 멈추고 어느 worktree에서 봐도 멈춰 있다", () => {
+  const main = newRepository("shared");
+  const [first, second] = ["wt-1", "wt-2"].map(name => path.join(temporaryRoot, "shared", name));
+  for (const worktree of [first, second]) gitOk(main, "worktree", "add", "-q", "--detach", worktree);
+  const key = "ledger:worktree-split";
+  assert.equal(recordAt(first, "RPL-534", key, "첫 수정").status, ALLOW);
+  assertStopped(recordAt(second, "RPL-534", key, "둘째 수정"),
+    { status: "STOP", key, count: 2, strategies: ["첫 수정", "둘째 수정"] });
+  for (const cwd of [main, first, second]) {
+    const result = run(process.execPath,
+      [LEDGER_CLI, "evaluate", "--scope", "RPL-534", "--invariant-key", key, "--cwd", cwd]);
+    assert.equal(result.status, STOPPED, result.stderr);
+  }
+});
+
+scenario("(e 반례) 이름이 같은 다른 clone의 실패는 세지도 안내하지도 않는다", () => {
+  const main = newRepository("clone-a");
+  const clone = path.join(temporaryRoot, "clone-b", "repo");
+  gitOk(temporaryRoot, "clone", "-q", main, clone);
+  assert.equal(recordAt(main, "RPL-534", "ledger:clone-count", "원본 수정").status, ALLOW);
+  const counted = recordAt(clone, "RPL-534", "ledger:clone-count", "다른 clone 수정");
+  assert.equal(counted.status, ALLOW, counted.stdout + counted.stderr);
+  assert.equal(recordAt(main, "RPL-534", "ledger:clone-notice", "원본 수정").status, ALLOW);
+  assert.equal(recordAt(clone, "RPL-535", "ledger:clone-notice", "다른 clone 수정").stderr, "");
+});
+
 let failed = 0;
 let gaps = 0;
 try {

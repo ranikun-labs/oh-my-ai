@@ -646,3 +646,39 @@ export function recordClear() {
     "clear는 AI가 실행할 수 없습니다. 장부 파일 복구는 Owner 수동 복구 절차(계약 문서 \"반복 실패 장부\")로만 합니다.",
   );
 }
+
+// Writer·App Server가 오류 코드로 자동으로 만드는 키. 원인을 가리키지 않아 작업마다 같은 이름이 나오는 것이 정상이다.
+const GENERIC_WRITER_KEY_PATTERN = /^(?:writer|appserver):/;
+const MAX_WARNED_SCOPES = 3;
+const MAX_WARNED_SCOPE_LENGTH = 128;
+
+const isGenericWriterFailure = (source, key) => source === "writer" && GENERIC_WRITER_KEY_PATTERN.test(key);
+
+function printableScope(scope) {
+  const text = scope.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "?");
+  return text.length > MAX_WARNED_SCOPE_LENGTH ? `${text.slice(0, MAX_WARNED_SCOPE_LENGTH)}...` : text;
+}
+
+/**
+ * RPL-534: 같은 원인 키의 실패가 다른 scope에도 있으면 안내 문구를, 없으면 null을 돌려준다. 읽기만 한다.
+ * 횟수는 여전히 scope별로 센다. 이 안내는 판정(ALLOW·STOP·CHECKPOINT)에 쓰지 않는다.
+ * cwds는 읽을 장부 위치 목록이다(공유 장부, 이전 형식의 worktree별 장부).
+ */
+export function renderSameKeyScopeWarning(cwds, input = {}, options = {}) {
+  const scope = normalizeScope(input.scope);
+  const key = readInvariantKey(input.invariantKey);
+  if (key === null || isGenericWriterFailure(input.source, key)) return null;
+  const events = cwds.flatMap(cwd => {
+    const location = locate(cwd, options);
+    return withPhysicalStateLock(location, () => loadState(location).events);
+  });
+  const others = [...new Set(events
+    .filter(event => event.kind === "failure" && event.invariant_key === key && event.scope !== scope
+      && !isGenericWriterFailure(event.source, key))
+    .map(event => event.scope))];
+  if (others.length === 0) return null;
+  const shown = others.slice(0, MAX_WARNED_SCOPES).map(printableScope).join(", ");
+  const rest = others.length > MAX_WARNED_SCOPES ? ` 외 ${others.length - MAX_WARNED_SCOPES}개` : "";
+  return `같은 원인 키(${key})의 실패가 다른 범위에도 있습니다: ${shown}${rest}. `
+    + "범위가 다르면 반복으로 세지 않습니다. 같은 원인이면 그 범위로 다시 기록하세요.";
+}
