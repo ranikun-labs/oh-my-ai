@@ -56,10 +56,10 @@ const record = (over = {}, extraLines = []) => {
     "CI: run 1 success",
     ...extraLines,
   ];
-  return { body: lines.filter((l) => l !== null).join("\n") };
+  return { body: lines.filter((l) => l !== null).join("\n"), author_association: "MEMBER" };
 };
 const EFFORT_UNKNOWN_LINES = ["Effort: 요청 medium / 실제 UNKNOWN (런타임에서 관측하지 못함)"];
-const comment = (c) => ({ body: c.body });
+const comment = (c) => ({ body: c.body, author_association: c.author_association ?? "MEMBER" });
 const review = (login, state, commit = HEAD) => ({ user: { login }, state, commit_id: commit });
 
 let n = 0;

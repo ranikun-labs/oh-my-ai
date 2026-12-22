@@ -76,7 +76,7 @@
     - dev 병합은 PROD 적용 승인이 아니다.
     - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다(검수 결과는 required 저장소에서만 요구한다).
     - 등급은 검수 깊이만 정한다. Owner 확인은 위 보호 목록(보호 규칙 파일·신뢰 루트·`owner_confirm_paths`·보안 키워드)에 걸린 파일로 정한다. 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
-    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합하지 않고 Owner가 직접 병합한다.
+    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합을 실행하지 않고, 확인 카드 조건을 모두 통과한 PR만 Claude Code 확인 창으로 넘긴다. 조건: 같은 HEAD 의 신뢰 검수 기록(MERGE_READY, 작성자가 OWNER·MEMBER·COLLABORATOR), 같은 HEAD 체크 전부 성공·건너뜀·중립, 표준 rebase 명령 한 개, 권한 모드 default·acceptEdits·auto, 하위 에이전트 요청 아님, 포크 PR 아님, 정책 경고 없음. 확인 창에서 Owner가 허용하면 AI가 그 HEAD를 rebase 병합하고, 허용하지 않거나 조건 중 하나라도 어긋나면 병합하지 않는다(거부). 확인 창은 AI가 대신 누르거나 자동 허용할 수 없다. 알려진 한계: 확인 창이 떠 있는 동안 바뀐 검수·체크는 허용 뒤 다시 확인되지 않으므로, 허용하면 같은 HEAD가 병합된다(카드에 확인 시각을 적는다).
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
     - 순수 동기화(main → 통합 브랜치) PR만 merge commit(`merge_method=merge`)을 허용한다. 가드가 GitHub 사실로 같은 저장소, head가 main의 현재 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음을 모두 확인할 때만 연다. required 저장소라면 같은 HEAD의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.

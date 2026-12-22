@@ -1,5 +1,7 @@
 # V0.1 내부 Alpha E2E 점검 절차 (RPL-448 Lane G)
 
+> 초대 방식 Private Beta 기준이다. Open Beta는 `server/deploy/open-beta-e2e.md`를 본다.
+
 이 문서는 실제 DEV 환경에서 사람이 따라 하며 단계별 통과 여부를 기록하는 절차다.
 자동화 범위는 `alpha-smoke.mjs`의 읽기 전용 확인뿐이다. 나머지 단계는 사람이 브라우저·메일·Claude 앱에서 수행한다.
 

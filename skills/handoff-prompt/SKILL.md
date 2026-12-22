@@ -117,14 +117,14 @@ Structured Handoff Candidate를 만들기 전에 Durable Context의 존재와 �
 `BASE_REF`는 이번 Handoff의 실제 base(PR base 등)로 바꾼다. 근거가 재사용 불가면 exit 1이다.
 
 ```bash
-BASE_REF=refs/remotes/origin/master
+BASE_REF=refs/remotes/origin/dev
 oh-my-ai context-checkpoint handoff-preflight --recorded-source --base-ref "$BASE_REF"
 ```
 
 Source를 기록하는 시점은 사람이 Checkpoint를 해결할 때다. 그 시점의 clean 상태를 검증하고 저장한다.
 
 ```bash
-BASE_REF=refs/remotes/origin/master
+BASE_REF=refs/remotes/origin/dev
 printf '{"base":"%s","head":"%s","tree":"%s"}\n' \
   "$(git rev-parse "$BASE_REF")" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
   | oh-my-ai context-checkpoint resolve no-update --evidence-stdin --base-ref "$BASE_REF"
