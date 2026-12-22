@@ -1079,18 +1079,79 @@ try {
       nestedRepo(path.join(wt, "src", "a.txt"), c.script);
     } });
     await refusedWithoutCommand(c, "tracked file replaced by a nested repository");
-    c = withGitlink(filterFixture({ config: {}, edit: wt => {
-      armNested(path.join(wt, "src", "sub"), c.script);
-      fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n");
-    } }));
-    await refusedWithoutCommand(c, "edit inside an existing gitlink");
   });
-  await test("K9 writerCommit: a repository with an untouched gitlink still commits", async () => {
-    const c = withGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "diff"), "in scope\n") }));
+  const sub = f => path.join(f.repo.wt, "src", "sub");
+  const refusedBeforeStart = async (c, label) => {
+    const result = await run(c.f);
+    assert.equal(result.status, "BLOCKED", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_NESTED_REPOSITORY", label);
+    assert.deepEqual(result.nestedRepositories, ["src/sub"], label);
+    assert.equal(c.f.calls.length, 0, `${label}: Codex must not start`);
+    assert.equal(fs.existsSync(c.marker), false, `${label}: no command from the nested repository may run`);
+    assert.deepEqual(lockFiles(c.f), [], label);
+  };
+  await test("K9 writerCommit: an initialized gitlink is refused before Codex, uncommitted work inside is kept", async () => {
+    let c = withGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "src", "sub", "x.txt"), "CODEX\n") }));
+    fs.writeFileSync(path.join(sub(c.f), "x.txt"), "user work\n");
+    await refusedBeforeStart(c, "uncommitted work inside");
+    assert.equal(fs.readFileSync(path.join(sub(c.f), "x.txt"), "utf8"), "user work\n");
+    c = withGitlink(filterFixture({ config: {} }));
+    await refusedBeforeStart(c, "clean");
+    c = withGitlink(filterFixture({ config: {} }));
+    armNested(sub(c.f), c.script);
+    fs.writeFileSync(path.join(sub(c.f), "x.txt"), "x\n");
+    fs.rmSync(c.marker, { force: true });
+    await refusedBeforeStart(c, "only the nested git config changed");
+    c = withGitlink(filterFixture({ config: {} }));
+    fs.rmSync(path.join(sub(c.f), ".git"), { recursive: true });
+    await refusedBeforeStart(c, "files without .git, which git does not report either");
+  });
+  await test("K9 writerCommit: a gitlink that cannot be checked is refused before Codex", async () => {
+    const c = withGitlink(filterFixture({ config: {} }));
+    c.f.deps.fs = { ...fs, readdirSync: (dir, ...rest) => {
+      if (String(dir).endsWith("sub")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return fs.readdirSync(dir, ...rest);
+    } };
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0);
+  });
+  const emptyGitlink = c => {
+    withGitlink(c);
+    fs.rmSync(sub(c.f), { recursive: true });
+    fs.mkdirSync(sub(c.f));
+    return c;
+  };
+  await test("K9 writerCommit: a repository whose gitlinks are not initialized still commits", async () => {
+    const c = emptyGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "diff"), "in scope\n") }));
     reApprove(c.f, { scope: ["diff"] }); // a file named like the subcommand must not receive its option
     const result = await run(c.f);
     assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
     assert.equal(git(c.f.repo.wt, "diff", "--name-only", c.revision, "HEAD"), "diff");
+  });
+  await test("K9 writerCommit: a gitlink initialized while Codex runs is refused, no nested command runs", async () => {
+    const edits = {
+      "new commit": (dir, script) => nestedRepo(dir, script),
+      "no commit yet": dir => { git(dir, "init", "-q"); fs.writeFileSync(path.join(dir, "x.txt"), "x\n"); },
+      "files only": dir => fs.writeFileSync(path.join(dir, "x.txt"), "x\n"),
+    };
+    for (const [label, change] of Object.entries(edits)) {
+      const c = emptyGitlink(filterFixture({ config: {}, edit: wt => {
+        change(path.join(wt, "src", "sub"), c.script);
+        fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n");
+      } }));
+      await refusedWithoutCommand(c, label);
+    }
+  });
+  await test("K8 writerCommit: a user edit made while the start state is recorded blocks the run", async () => {
+    const { f } = filterFixture();
+    let edited = false;
+    f.deps.git = (cwd, args) => {
+      if (!edited && args.includes("--list")) { edited = true; fs.writeFileSync(path.join(cwd, "src", "a.txt"), "user\n"); }
+      return realGit(cwd, args);
+    };
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+    assert.equal(f.calls.length, 0);
   });
   await test("K10 writerCommit: no git call of the Writer path runs fsmonitor, on success and on refusal", async () => {
     for (const fail of [false, true]) {
