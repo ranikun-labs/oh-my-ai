@@ -79,6 +79,25 @@ before(async () => {
   }
 });
 
+// 엔진 없이도 도는 시험. 주소만 판정하고 접속하지 않는다.
+test("엔드포인트 안전장치: localhost와 127.0.0.1만 허용하고, 실제 AWS와 비슷하게 꾸민 주소는 거부한다", () => {
+  for (const ok of ["http://localhost:8000", "http://127.0.0.1:8000", "http://LOCALHOST:8000"]) {
+    assert.doesNotThrow(() => assertLocalEndpoint(ok), ok);
+  }
+  for (const bad of [
+    "https://dynamodb.ap-northeast-2.amazonaws.com",
+    "http://localhost.example.com:8000",
+    "http://127.0.0.1.example.com:8000",
+    "http://notlocalhost:8000",
+    "http://localhost@example.com:8000",
+    "http://localhost:8000@example.com",
+    "http://example.com/?host=localhost#127.0.0.1",
+    "http://0.0.0.0:8000",
+  ]) {
+    assert.throws(() => assertLocalEndpoint(bad), /localhost만 허용한다/, bad);
+  }
+});
+
 // 분기 세 가지의 시작 상태. h1: ttl이 하한 이상, h2: ttl이 하한 미만, h3: ttl 없음(묘비 분기).
 const BRANCHES = {
   h1: (d) => ({ consentedAt: T0 - 1000, consentVersion: "v0", consentRef: "r0", ttl: FLOOR(d) + 500 }),
