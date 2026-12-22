@@ -91,6 +91,8 @@ SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TAB
 # 연결 해제 켜기(꺼짐→켜짐)와 허용 계정 변경의 사람 확인 표시. PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
 # 서버 게이트(assemble.mjs 활성화 게이트, backlink-proof.mjs)는 백링크 점검 PASS 기록과 Owner 승인 뒤에만 켜라고 정한다.
 readonly DISC_ACTIVATION_PHRASE="backlink-pass-owner-approved"
+# 전체 계정(all)은 시험용 목록과 다른 문구를 요구한다. 시험 때 쓰던 명령으로 모든 사용자에게 열리는 실수를 막는다.
+readonly DISC_ALL_PHRASE="all-accounts-p1-p4-closed-owner-approved"
 OAUTH_DISCONNECT_ACTIVATION_CONFIRM="${OAUTH_DISCONNECT_ACTIVATION_CONFIRM:-}"
 DISC_ALLOW_DROPPED=0  # 명시 꺼짐에서 함수의 깨진 허용 계정 값을 넣지 않기로 했으면 1
 DISC_ADDR_DROPPED=0   # 꺼짐 상태에서 깨졌거나 한쪽만 남은 연결 해제 주소를 넣지 않기로 했으면 1
@@ -107,6 +109,7 @@ usage() {
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
   꺼짐→켜짐과 허용 계정 변경은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
+  허용 계정이 all이면 문구가 다르다: OAUTH_DISCONNECT_ACTIVATION_CONFIRM=all-accounts-p1-p4-closed-owner-approved
 EOF
 }
 
@@ -378,9 +381,24 @@ recheck_inherited() {
     || die "함수의 연결 해제·선택 설정이 배포 준비 중에 바뀌었습니다. 아무것도 바꾸지 않았습니다. 다시 실행하세요 (값은 출력하지 않음)."
 }
 
+# 이번 배포 결과의 허용 계정에 맞는 확인 문구. 입력이 없으면 함수에 있던 값을 이어받으므로 그 값으로 정한다.
+disc_confirm_phrase() {
+  if [ "${OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES:-$CUR_ALLOW}" = all ]; then printf '%s' "$DISC_ALL_PHRASE"; else printf '%s' "$DISC_ACTIVATION_PHRASE"; fi
+}
+
+# 해제가 미치는 범위를 값 없이 개수로만 알린다(중복 해시는 하나로 센다).
+log_disconnect_scope() {
+  local n
+  [ -n "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" ] || return 0
+  if [ "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" = all ]; then log "범위: 전체 계정"; return 0; fi
+  n="$(printf '%s\n' "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" | tr ',' '\n' | sort -u | wc -l | tr -d ' ')"
+  log "범위: 허용 계정 ${n}개"
+}
+
 # 연결 해제 스위치와 주소를 정한다. 입력이 있으면 입력을, 없으면 함수의 첫 읽기 값을 쓴다.
 resolve_disconnect_env() {
-  local before="꺼짐" after="꺼짐" source="명시 입력" input_addr=0 pair_cur=0 pair_ok=0
+  local before="꺼짐" after="꺼짐" source="명시 입력" input_addr=0 pair_cur=0 pair_ok=0 phrase
+  phrase="$(disc_confirm_phrase)"
   case "$CUR_ON" in
     true) before="켜짐" ;;
     ""|false) ;;
@@ -408,8 +426,8 @@ resolve_disconnect_env() {
     [ "$pair_ok" = 1 ] || die "연결 해제 주소가 일부만 있거나 형식이 틀려 켤 수 없습니다. OAUTH_ORIGIN과 OAUTH_DISCONNECT_RETURN_URL을 함께 명시하세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
     # 확인 표시는 꺼짐(또는 새 함수)→켜짐, 또는 주소가 없던 켜진 함수에 주소를 새로 주는 경우에만 요구한다.
     if [ "$before" != "켜짐" ] || { [ "$pair_cur" = 0 ] && [ "$input_addr" = 1 ]; }; then
-      [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" = "$DISC_ACTIVATION_PHRASE" ] \
-        || die "연결 해제를 켜려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$DISC_ACTIVATION_PHRASE 를 함께 주세요. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니며 함수 환경에 저장하지 않습니다. 켜기 조건은 harness-foundation-docs의 docs/contracts/backend-service-foundation/platform-v2-auth-contract.md §10.2.a에 있습니다. 네 조건이 모두 닫히고, 점검 PASS 기록과 Owner 승인이 있어야 켭니다. 아무것도 바꾸지 않았습니다."
+      [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" = "$phrase" ] \
+        || die "연결 해제를 켜려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$phrase 를 함께 주세요. 이 값은 사람의 확인 표시일 뿐 PASS 증명이 아니며 함수 환경에 저장하지 않습니다. 켜기 조건은 harness-foundation-docs의 docs/contracts/backend-service-foundation/platform-v2-auth-contract.md §10.2.a에 있습니다. 네 조건이 모두 닫히고, 점검 PASS 기록과 Owner 승인이 있어야 켭니다. 아무것도 바꾸지 않았습니다."
     fi
   elif [ -n "$OAUTH_ORIGIN$OAUTH_DISCONNECT_RETURN_URL" ] && [ "$pair_ok" = 0 ]; then
     # 끄기: 함수에서 이어받은 깨진 주소는 명시 false일 때만 뺀다. 입력 없는 재배포는 막힌 함수를 말없이 다시 열지 않도록 중단한다.
@@ -424,6 +442,7 @@ resolve_disconnect_env() {
   fi
   resolve_disconnect_allow "$after"
   log "연결 해제 스위치: $before → $after ($source)"
+  log_disconnect_scope
   if [ "$DISC_ADDR_DROPPED" != 1 ]; then
     log_change OAUTH_ORIGIN "$CUR_ORIGIN" "$OAUTH_ORIGIN"
     log_change OAUTH_DISCONNECT_RETURN_URL "$CUR_RETURN" "$OAUTH_DISCONNECT_RETURN_URL"
@@ -433,10 +452,12 @@ resolve_disconnect_env() {
 
 # 해제를 처리할 계정을 정한다. 입력이 있으면 입력을, 없으면 함수의 값을 쓴다. 인자: 이번 배포 뒤의 스위치(켜짐|꺼짐).
 resolve_disconnect_allow() {
+  local phrase
+  phrase="$(disc_confirm_phrase)"
   if [ -n "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" ]; then
     # 목록을 바꾸면 해제할 수 있는 사람이 바뀐다. all 전환도 여기에 걸린다. 스위치가 꺼져 있어도 다음 켜기에 쓰일 값이므로 같게 본다.
-    if [ "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" != "$CUR_ALLOW" ] && [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" != "$DISC_ACTIVATION_PHRASE" ]; then
-      die "OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES를 바꾸려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$DISC_ACTIVATION_PHRASE 를 함께 주세요. 끄기만 하려면 이 값을 빼고 OAUTH_DISCONNECT_ENABLED=false만 주세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
+    if [ "$OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES" != "$CUR_ALLOW" ] && [ "$OAUTH_DISCONNECT_ACTIVATION_CONFIRM" != "$phrase" ]; then
+      die "OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES를 바꾸려면 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=$phrase 를 함께 주세요. 끄기만 하려면 이 값을 빼고 OAUTH_DISCONNECT_ENABLED=false만 주세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
     fi
     return 0
   fi
