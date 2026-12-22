@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// RPL-225: standing_scope 승인 근거는 정본(Foundation Taxonomy §8.3 확장 개정) 발효 전이고 task_83 경로에 연결되지 않아
-// 모든 Create 경로에서 거부한다(fail-closed). 근거 없는 기존 건별 승인 동작은 그대로 유지한다.
+// RPL-225: 승인 객체에 넣은 standing_scope 근거는 모든 Create 경로에서 거부한다(판정 우회 금지). 근거는 start 입력으로만 받고 판정은 시스템이 한다.
+// 근거 없는 기존 건별 승인 동작과 묶음 경로는 그대로 유지한다.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";

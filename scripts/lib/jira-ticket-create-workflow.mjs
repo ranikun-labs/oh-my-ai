@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -264,6 +264,50 @@ function reserveTask83Request(requestId) {
   }
 }
 
+// RPL-225 standing scope(정본 §8.3 확장 개정). 판정은 순수 함수다. 실제 승인 객체는 Search 단계의 판정이 합성하고,
+// 호출자가 승인 객체에 authority를 직접 넣는 것은 applyJiraPreviewApproval에서 거부한다.
+export const APPROVAL_LEVELS = new Set(["careful", "report", "delegate"]);
+// 실행 환경이 주는 값만 신뢰한다. 없거나 알 수 없는 값은 careful(건별 승인)로 취급한다.
+export function normalizeApprovalLevel(value) {
+  return APPROVAL_LEVELS.has(value) ? value : "careful";
+}
+function standingAuthorityValid(authority) {
+  return Boolean(authority) && typeof authority === "object" && !Array.isArray(authority)
+    && authority.kind === "standing_scope" && normalizedText(authority.authority_ref) !== "" && normalizedText(authority.scope) !== "";
+}
+
+/**
+ * 건별 승인을 생략해도 되는지 판정한다. eligible이 아니면 기존 Preview → 건별 승인 경로를 그대로 쓴다.
+ * requestIdAvailable은 "예약 가능(아직 미사용)"이다. 실제 예약은 승인 단계에서 원자적으로 한다(판정만으로 ID를 소모하지 않는다).
+ */
+export function standingScopeDecision({
+  issueType, issueTypeId, authority, approvalLevel, effective, duplicateVerdict, metadataValid, requestIdAvailable, now = Date.now(),
+} = {}) {
+  const no = (reason) => ({ eligible: false, reason });
+  if (issueType !== "Task") {
+    // Bug: 정본 확장의 발효 증거를 받을 입력 수단이 없어 항상 거부한다. Sub-task·Epic 등은 스키마 미구현이다.
+    if (issueType === "Bug") return no("Bug는 정본 확장 발효 증거가 없어 standing scope 대상이 아니다 — 건별 승인");
+    return no("Task 외 유형은 standing scope 스키마 미구현 — 건별 승인");
+  }
+  if (issueTypeId !== "10010") return no("Task 유형 ID(10010) 불일치 — 건별 승인");
+  if (!APPROVAL_LEVELS.has(approvalLevel) || approvalLevel === "careful") return no("승인 레벨이 careful이거나 알 수 없음 — 건별 승인");
+  const effectiveProblem = task83EffectiveError(effective, now);
+  if (effectiveProblem) return no(effectiveProblem + " — 건별 승인");
+  if (!standingAuthorityValid(authority)) return no("standing_scope 근거(kind·authority_ref·scope) 없음 또는 빈 값 — 건별 승인");
+  if (duplicateVerdict !== "none") return no(`중복 판정 ${String(duplicateVerdict)} — Create 0, 사람이 결정`);
+  if (metadataValid !== true) return no("메타데이터 검증 실패 — 건별 승인");
+  if (requestIdAvailable !== true) return no("요청 ID 사용 불가(이미 예약·사용) — 건별 승인");
+  return { eligible: true, reason: "Task·§8.3 발효 확인·standing_scope 근거·중복 없음·메타데이터 통과" };
+}
+
+function task83RequestIdAvailable(requestId) {
+  try {
+    return !existsSync(join(task83LedgerDir(), createHash("sha256").update(requestId).digest("hex") + ".json"));
+  } catch {
+    return false;
+  }
+}
+
 function task83CreateFields(t) {
   const s = t.selection;
   return {
@@ -429,6 +473,9 @@ function previewPayload(state, search) {
     runtime_evidence: state.runtime_evidence,
     // 시도(attempt)를 해시 재료에 넣어 preview_id가 시도마다 달라지게 한다. 같은 내용이어도 시도 A의 승인은 시도 B에 쓰이지 않는다.
     attempt_id: state.attempt_id ?? null,
+    // RPL-225: 승인 레벨과 근거는 Preview 해시에 묶는다. 바뀌면 이전 승인은 무효다. 입력이 없으면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(state.approval_level !== undefined ? { approval_level: state.approval_level } : {}),
+    ...(state.authority !== undefined ? { authority: state.authority } : {}),
   });
 }
 
@@ -593,6 +640,9 @@ export function beginJiraTicketCreateWorkflow(input) {
     // 시도(attempt) 식별자. 저장본 재적재로 같은 시도가 되살아나는지 원장으로 가린다.
     attempt_id: randomUUID(),
   };
+  // RPL-225: 승인 레벨과 standing scope 근거는 실행 환경이 주는 값만 쓴다(Preview 해시에 포함).
+  if (input.approval_level !== undefined) state.approval_level = input.approval_level;
+  if (input.authority !== undefined) state.authority = input.authority;
   state.report.preview_evidence.push(`Runtime: ${state.runtime ?? "unknown"}`);
   state.target_mode = state.metadata?.target_create != null;
   // M-01: Epic에 Target 계약이 없으면 Search 전에 막는다. Legacy나 §8.3 Task 경로로 대신 진행하지 않는다.
@@ -716,11 +766,37 @@ export function applyJiraSearchResult(state, search) {
   if (!validSiteOrigin(state.runtime_evidence.jira_site_origin)) return terminal(state, {
     allowed_next_step: "Verify the Jira Site Origin before approving a Create Preview",
   });
+  // RPL-225: Target 모드에는 standing scope를 적용하지 않는다. Task·§8.3 발효·근거·중복 없음·메타데이터가 모두 맞을 때만 건별 승인을 합성한다.
+  const decision = standingScopeDecision({
+    issueType: state.metadata.issue_type, issueTypeId: state.metadata.task_83?.create_metadata?.issue_type_id,
+    authority: state.authority, approvalLevel: state.approval_level === undefined ? undefined : normalizeApprovalLevel(state.approval_level),
+    effective: state.metadata.task_83?.effective, duplicateVerdict: search.status,
+    metadataValid: state.task83_mode === true && task83MetadataError(state.metadata) === null,
+    requestIdAvailable: state.task83_mode === true && task83RequestIdAvailable(state.metadata.task_83?.request_id),
+  });
+  state.report.preview_evidence.push(`Approval route: ${decision.eligible && !state.target_mode ? "standing_scope" : "per_preview"} — ${decision.reason}`);
+  if (decision.eligible && !state.target_mode) {
+    // 합성 승인은 건별 승인과 같은 검사(Preview 해시·소비 원장·요청 ID 예약·Metadata 재확인)를 모두 거친다.
+    state.report.approval_source = "standing_scope";
+    state.report.authority_ref = state.authority.authority_ref;
+    return approvePreview(state, { status: "approved", preview_id: state.preview_id, source: "standing_scope", authority_ref: state.authority.authority_ref });
+  }
   return { state, report: state.report, required_action: { type: "preview_required", preview_id: state.preview_id, preview: state.preview } };
 }
 
-/** Approval is valid only for the exact canonical Preview emitted above. */
+/** Public approval entry. Any approval object that claims standing scope is refused; standing approval is minted only by the Search-stage decision. */
 export function applyJiraPreviewApproval(state, approval) {
+  if (approval && typeof approval === "object" && (approval.authority !== undefined || approval.source !== undefined || approval.authority_ref !== undefined)) {
+    return terminal(state, {
+      approval_status: "blocked", verification_status: "not_verifiable",
+      allowed_next_step: "승인 객체에 standing_scope 근거를 넣지 않는다. 근거는 start 입력으로만 주고, 판정은 시스템이 한다. 건별 Preview 승인을 받는다",
+    });
+  }
+  return approvePreview(state, approval);
+}
+
+/** Approval is valid only for the exact canonical Preview emitted above. */
+function approvePreview(state, approval) {
   if (state.target_mode && targetCreateError(state.metadata?.target_create, state.metadata))
     return terminal(state, { approval_status: "blocked", target_create_status: "blocked",
       allowed_next_step: "Revalidate live Target metadata before Preview approval" });
@@ -758,11 +834,6 @@ export function applyJiraPreviewApproval(state, approval) {
       approval_status: "stale_or_missing", verification_status: "not_verifiable", allowed_next_step: "현재 Preview를 다시 승인",
     });
   }
-  // RPL-225: standing_scope 근거는 아직 연결되지 않았다. 정본 §8.3 task_83 경로(발효 검사·요청 ID 예약) 연결 전까지 모든 경로에서 거부한다.
-  if (approval.authority !== undefined) return terminal(state, {
-    approval_status: "blocked", verification_status: "not_verifiable",
-    allowed_next_step: "standing_scope 근거는 아직 지원하지 않는다(확장 개정 발효 전·task_83 경로 연결 전). 건별 Preview 승인을 받는다",
-  });
   // RPL-569: Legacy도 승인 시점에 Create Metadata를 다시 확인한다(시간 경과로 증거가 만료되면 Create를 허가하지 않는다).
   // 증거 내용이 바뀐 경우는 위 preview_id 비교에서 이미 걸린다.
   if (!state.target_mode && !state.task83_mode) {
