@@ -84,13 +84,21 @@ function build({ statuses, plan = {}, failureGate, failureLedger, scope = approv
     statuses,
     observed: 0,
     revision: 0,
+    // RPL-236: incremental mode reports only the rows that changed since the previous observation (a real delta).
+    incremental: false,
+    lastSeen: { ...statuses },
     async observe() {
       source.observed += 1;
       source.revision += 1;
       const prior = store.value?.sourceCoverage.find(row => row.uri === ISSUE_URI)?.revision ?? null;
-      return { sourceUri: ISSUE_URI, sourceRevision: `jira-snapshot/rev-${source.revision}`,
-        expectedPriorRevision: prior, refreshScope: "FULL_SOURCE", coverage: "COMPLETE", partialReasons: [],
-        observations: observationsOf(source.statuses) };
+      const refresh = { sourceUri: ISSUE_URI, sourceRevision: `jira-snapshot/rev-${source.revision}`,
+        expectedPriorRevision: prior, coverage: "COMPLETE", partialReasons: [] };
+      if (source.incremental) {
+        const changed = observationsOf(source.statuses).filter(item => source.lastSeen[item.id] !== item.status);
+        source.lastSeen = { ...source.statuses };
+        return { ...refresh, refreshScope: "INCREMENTAL_DELTA", observations: changed };
+      }
+      return { ...refresh, refreshScope: "FULL_SOURCE", observations: observationsOf(source.statuses) };
     },
   };
   const calls = [];
@@ -483,6 +491,33 @@ await test("R1b current source BLOCKED: save 응답 유실 후 resume해도 현�
   assert.equal(resumed.code, "NEXT_NOT_READY");
   assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
   assert.equal(h.ledger.readEvent(KEY_CLI_A).state, "SAVED", "A's save is proven, so the event is SAVED");
+});
+
+await test("RPL-236 정상 증분 갱신: 변경된 A만 담긴 delta가 와도 체크포인트에 READY로 남은 B를 한 번 dispatch하고 NEXT_NOT_READY로 멈추지 않는다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.source.incremental = true; // the next observation lists only A (DONE); B is unchanged and stays READY in the Checkpoint
+  const res = await h.engine.onCompletion(completionA);
+  assert.equal(res.steps[0].dispatched?.status, "DISPATCHED", `got ${JSON.stringify(res.steps[0])}`);
+  assert.deepEqual(h.calls.map(call => call.taskId), ["A", "B"], "runner calls: A (seed) + B once each");
+  assert.equal(h.ledger.readAttempt("B").state, "COMPLETED");
+  assert.notEqual(res.steps.at(-1).code, "NEXT_NOT_READY");
+});
+
+await test("RPL-236 증분 갱신이 B를 BLOCKED로 보여 주면 저장된 READY여도 B를 dispatch하지 않고 NEXT_NOT_READY로 멈춘다", async () => {
+  const h = build({ statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.source.incremental = true;
+  h.store.saveFaults.push("after-unreadable"); // stored: A DONE, B READY; the save response is lost
+  const stopped = await h.engine.onCompletion(completionA);
+  assert.equal(stopped.steps[0].code, "CHECKPOINT_CONFLICT");
+  h.source.statuses.B = "BLOCKED"; // the resume's delta lists B, so B's stored READY is stale
+
+  const resumed = await h.engine.resume(completionA);
+  assert.equal(h.calls.length, 1, "runner must not be called for B");
+  assert.equal(resumed.status, "STOPPED", `got ${resumed.status}/${resumed.code}`);
+  assert.equal(resumed.code, "NEXT_NOT_READY");
+  assert.equal(h.ledger.readAttempt("B"), null, "no Attempt is created for B");
 });
 
 await test("R2 second source: 같은 attempt의 cli 완료가 claim만 되고 멈춘 뒤 resume해도 A는 한 번만 저장되고 PR HEAD를 덮어쓰지 않는다", async () => {
