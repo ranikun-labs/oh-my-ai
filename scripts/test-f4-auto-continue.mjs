@@ -1144,6 +1144,39 @@ await test("RPL-240 관측: READY 아님은 저장 후 멈추고, 같은 revisio
   assert.equal(h.calls.length, 2);
 });
 
+await test("RPL-240 미반영: 승인 범위 밖 source의 관측은 업무 행에 반영되지 않으므로 OBSERVATION_NOT_APPLIED로 멈추고 저장하지 않는다", async () => {
+  const h = await settledB();
+  h.source.intercept = async observe => ({ ...await observe(), sourceUri: "https://github.com/ranikun-labs/oh-my-ai/pull/1" });
+  await refusedUnchanged(h, "OBSERVATION_NOT_APPLIED");
+});
+
+await test("RPL-240 관측 중 변경: 관측 도중 C가 시작되거나 B의 Attempt가 바뀌면 저장하지 않는다", async () => {
+  const h = await settledB();
+  const before = JSON.stringify(h.store.value);
+  const saveCalls = h.store.saveCalls;
+  h.source.intercept = async observe => {
+    h.ledger.createAttempt("C", { taskId: "C", attemptId: "c-1", sourceRevision: "x", state: "DISPATCHED", runnerStatus: "SUCCEEDED" });
+    return observe();
+  };
+  const started = await h.engine.reobserve("B");
+  assert.deepEqual([started.code, started.blockingTaskId, started.saved], ["NOT_AFTER_COMPLETION", "C", false]);
+  assert.equal(h.store.saveCalls, saveCalls);
+  assert.equal(JSON.stringify(h.store.value), before);
+
+  const g = await settledB();
+  const beforeG = JSON.stringify(g.store.value);
+  const saveCallsG = g.store.saveCalls;
+  g.source.intercept = async observe => {
+    const attempt = g.ledger.readAttempt("B");
+    assert.ok(g.ledger.updateAttempt("B", attempt, { ...attempt, attemptId: "b-other" })); // still FAILED, another run
+    return observe();
+  };
+  const changed = await g.engine.reobserve("B");
+  assert.deepEqual([changed.code, changed.saved], ["ATTEMPT_STATE_CHANGED", false]);
+  assert.equal(g.store.saveCalls, saveCallsG);
+  assert.equal(JSON.stringify(g.store.value), beforeG);
+});
+
 await test("RPL-240 저장: CAS 충돌·저장 실패는 성공으로 보고하지 않고, 응답 유실은 재조회로만 확정한다", async () => {
   const h = await settledB();
   // Another process saves while this one observes: its Checkpoint must survive.
