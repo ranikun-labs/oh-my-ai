@@ -14,13 +14,13 @@
 //   설정값은 응답·로그에 넣지 않는다. 루프백만 허용한 구성은 함수 URL에서 의미가 없으므로 거부한다.
 //
 // 인스턴스 상태: guard(한도 카운터)와 techHiveGate(동시 실행 슬롯)는 인스턴스마다 하나씩 만든다. 요청마다 새로 만들지 않는다.
+// 콜드 스타트 (RPL-547): MCP SDK·도구·토큰 검증기 모듈은 정적으로 읽지 않는다. 검사만으로 끝나는 응답(401·403·404·405·PRM)은
+// 이 모듈들이 필요 없다. 검사를 통과한 요청이 처음 필요할 때 한 번만 읽는다.
 // MCP 서버와 transport는 요청마다 새로 만들고 끝나면 닫는다 (stateless, http.mjs와 같다).
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { createMcpServer } from "./app.mjs";
-import { createTechHiveGate } from "./tools/tech-hive-check.mjs";
 import { createRequestGuard, LOOPBACK_HOSTNAMES, MAX_BODY_BYTES, MCP_PATH } from "./request-guard.mjs";
 import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
+import { readVerifierEnv } from "../oauth/verifier-env.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -104,7 +104,8 @@ async function authorizeOAuth(headers, oauth, sourceIp) {
   let verdict;
   try {
     verdict = await oauth.verifyAccess(match[1]);
-  } catch {
+  } catch (err) {
+    if (err instanceof VerifierUnavailableError) return { ok: false, response: rpcError(500, -32603, MISCONFIGURED_MESSAGE) };
     verdict = { ok: false, status: 503 };
   }
   // 검증된 accountId가 비어 있으면 허용하지 않는다(사용자 격리의 전제).
@@ -116,6 +117,28 @@ async function authorizeOAuth(headers, oauth, sourceIp) {
   }
   oauth.authFailures.recordFailure(sourceIp);
   return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
+}
+
+/** 검증기 모듈을 준비하지 못했다(설정·패키지 문제). 저장소 오류(503)와 달리 서버 설정 오류(500)로 닫는다. */
+class VerifierUnavailableError extends Error {}
+
+/** 한 번만 실행하고 결과를 재사용한다. 실패는 남기지 않아 다음 요청이 다시 시도한다. */
+function once(load) {
+  let pending = null;
+  return () => {
+    pending ??= load().catch((err) => { pending = null; throw err; });
+    return pending;
+  };
+}
+
+/** MCP 처리 모듈. 동시 실행 슬롯(gate)은 여기서 한 번 만들어 인스턴스마다 하나를 유지한다. */
+async function loadMcpRuntime() {
+  const [{ WebStandardStreamableHTTPServerTransport }, { createMcpServer }, { createTechHiveGate }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"),
+    import("./app.mjs"),
+    import("./tools/tech-hive-check.mjs"),
+  ]);
+  return { Transport: WebStandardStreamableHTTPServerTransport, createMcpServer, techHiveGate: createTechHiveGate() };
 }
 
 /** Content-Length를 정수로 바꾼다. 숫자가 아니면 undefined (실제 바이트 검사가 맡는다). */
@@ -143,7 +166,7 @@ function protectedResourceResponse(prmBody) {
   return { statusCode: 200, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }, body: prmBody };
 }
 
-async function handleEvent(event, guard, serverOptions, oauth, prmBody) {
+async function handleEvent(event, guard, serverOptions, oauth, prmBody, mcpRuntime) {
   const headers = event.headers ?? {};
   const http = event.requestContext?.http ?? {};
   const verdict = guard.check({
@@ -191,8 +214,9 @@ async function handleEvent(event, guard, serverOptions, oauth, prmBody) {
     body: bodyBytes,
   });
 
-  const server = createMcpServer(requestOptions);
-  const transport = new WebStandardStreamableHTTPServerTransport({
+  const { Transport, createMcpServer, techHiveGate } = await mcpRuntime();
+  const server = createMcpServer({ ...requestOptions, techHiveGate });
+  const transport = new Transport({
     sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
     enableJsonResponse: true,      // SSE 대신 JSON 한 번 응답
   });
@@ -234,10 +258,11 @@ export function createLambdaHandler(env = {}, options = {}) {
     // fail closed: 설정이 안전하지 않으면 모든 이벤트에 고정 500을 준다.
     return misconfigured;
   }
-  const serverOptions = { env, techHiveGate: createTechHiveGate() };
+  const serverOptions = { env };
+  const mcpRuntime = once(loadMcpRuntime);
   return async function lambdaHandler(event) {
     try {
-      return await handleEvent(event ?? {}, guard, serverOptions, oauth, prmBody);
+      return await handleEvent(event ?? {}, guard, serverOptions, oauth, prmBody, mcpRuntime);
     } catch {
       // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
       return rpcError(500, -32603, INTERNAL_MESSAGE);
@@ -245,20 +270,30 @@ export function createLambdaHandler(env = {}, options = {}) {
   };
 }
 
-// 람다 진입점. 처음 호출될 때 process.env로 한 번만 만든다. OAuth 모드면 그때 런타임 검증기를 만들고, 실패하면 500으로 닫힌다.
+// 람다 진입점. 처음 호출될 때 process.env로 한 번만 만든다. OAuth 모드면 그때 검증기 설정을 검사하고, 잘못됐으면 500으로 닫힌다.
 let defaultHandlerPromise;
 export const handler = (event) => {
   defaultHandlerPromise ??= buildDefaultHandler(process.env);
   return defaultHandlerPromise.then((h) => h(event));
 };
 
-/** 기본 handler를 만든다. 검증기 준비에 실패하면 createLambdaHandler가 모든 요청을 500으로 닫는다. */
-export async function buildDefaultHandler(env) {
+/**
+ * 기본 handler를 만든다. 검증기 설정이 없거나 잘못됐으면 createLambdaHandler가 모든 요청을 500으로 닫는다.
+ * 검증기 모듈(oidc-provider·AWS SDK)은 토큰이 있는 첫 요청이 읽는다. 읽지 못하면 그 요청을 500으로 닫는다(통과시키지 않는다).
+ * loadVerifier: 시험용 주입점.
+ */
+export async function buildDefaultHandler(env, { loadVerifier = loadRuntimeVerifier } = {}) {
   if (!isOAuthMcpAuthEnabled(env)) return createLambdaHandler(env);
-  try {
-    const { createRuntimeVerifier } = await import("../oauth/runtime-verifier.mjs");
-    return createLambdaHandler(env, { verifyAccess: await createRuntimeVerifier(env) });
-  } catch {
-    return createLambdaHandler(env, {});
-  }
+  if (readVerifierEnv(env) === null) return createLambdaHandler(env, {});
+  const verifier = once(async () => {
+    const verify = await loadVerifier(env).catch(() => null);
+    if (typeof verify !== "function") throw new VerifierUnavailableError("검증기를 준비하지 못했다");
+    return verify;
+  });
+  return createLambdaHandler(env, { verifyAccess: async (raw) => (await verifier())(raw) });
+}
+
+async function loadRuntimeVerifier(env) {
+  const { createRuntimeVerifier } = await import("../oauth/runtime-verifier.mjs");
+  return createRuntimeVerifier(env);
 }

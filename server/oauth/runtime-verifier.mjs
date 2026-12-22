@@ -10,6 +10,7 @@
 import { createDynamoReadStore } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
 import { MCP_SCOPE } from "./provider-config.mjs";
+import { readVerifierEnv } from "./verifier-env.mjs";
 
 
 export async function defaultLoadSdk() {
@@ -31,12 +32,9 @@ export async function defaultLoadSdk() {
  * @returns {Promise<((raw: string) => Promise<object>) | null>}
  */
 export async function createRuntimeVerifier(env, { loadSdk = defaultLoadSdk, now } = {}) {
-  const tableName = env.OAUTH_TOKEN_TABLE;
-  const accountStatusTable = env.OAUTH_ACCOUNT_STATUS_TABLE;
-  const resourceId = env.OAUTH_RESOURCE_ID;
-  if (typeof tableName !== "string" || tableName.trim() === "") return null;
-  if (typeof accountStatusTable !== "string" || accountStatusTable.trim() === "") return null;
-  if (typeof resourceId !== "string" || !/^https:\/\/[^\s]+$/.test(resourceId)) return null;
+  const cfg = readVerifierEnv(env);
+  if (cfg === null) return null;
+  const { tableName, accountStatusTable, resourceId } = cfg;
   try {
     const { client, commands } = await loadSdk();
     const store = createDynamoReadStore({ client, commands, tableName, accountStatusTable });
