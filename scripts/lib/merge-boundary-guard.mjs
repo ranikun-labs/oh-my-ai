@@ -15,7 +15,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, harnessSnapshot, isIntegrationBase, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
+import { OWNER_CONFIRM_BASE_MESSAGE, OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, harnessSnapshot, isIntegrationBase, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -85,6 +85,12 @@ export function tokenize(text) {
     if (ch === '"') { state = "double"; markQuoted(); continue; }
     if (ch === " " || ch === "\t") { endTok(); continue; }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") { endSeg(); continue; }
+    // RPL-533 Delta O-1: 따옴표 밖 단어 시작의 # 는 셸처럼 줄 끝까지 주석이다. 주석 다음 줄의 명령은 따로 판정한다.
+    // 단어 가운데의 #(foo#bar)와 따옴표 안의 #("a#b")는 리터럴이다.
+    if (ch === "#" && cur === null) {
+      while (i + 1 < text.length && text[i + 1] !== "\n" && text[i + 1] !== "\r") i++;
+      continue;
+    }
     // 단독 중괄호({ ... })는 명령 묶음이다. {owner}처럼 단어 일부인 중괄호는 리터럴이다.
     if ((ch === "{" || ch === "}") && cur === null && (i + 1 >= text.length || /[\s;]/.test(text[i + 1]))) { endSeg(); continue; }
     add(ch, ch === "$" || ch === "`", true);
@@ -127,7 +133,7 @@ function extractSubstitutions(text) {
 function repoFromOrigin(cwd) {
   try {
     const url = execFileSync("git", ["-C", cwd, "remote", "get-url", "origin"], {
-      encoding: "utf8", timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8", killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     const m = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url);
     return m ? m[1] : null;
@@ -518,31 +524,7 @@ function denyOutput(reason) {
 // hookInput: 훅 JSON 객체. 차단이면 hookSpecificOutput 객체, 그 밖이면 null.
 // 2단계 문자 기준(깜빡 방지 범위): 원문에 따옴표 밖 gh 단어가 있고 병합 텍스트(merge, pulls/)가 있는데
 // 따옴표 밖 gh 단어 수가 분류기가 확정한 gh 호출 수보다 많으면 판정 밖의 gh 호출이 있는 것이므로, 표준 병합이 함께 있어도 차단한다.
-// RPL-495: PR 의 base 브랜치 이름을 읽는다(읽기 전용 GitHub API). 실패하면 null 이고, null 이면 UNKNOWN 완화가 없다(fail-closed).
-export function prBaseRef(repo, pr, cwd, processEnv = process.env) {
-  try {
-    const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.ref"], {
-      cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
-    });
-    return out.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-// RPL-366 MAJOR-02: PR base 의 실제 커밋 SHA(API base.sha). 외부 검수의 변경 파일 판정 기준이다. 실패는 null(거부 쪽으로 간다).
-export function prBaseSha(repo, pr, cwd, processEnv = process.env) {
-  try {
-    const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${pr}`, "--jq", ".base.sha"], {
-      cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
-    });
-    return out.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-// deps.resolveBase: 테스트용 주입점. 기본값은 prBaseRef 다. 병합 대상마다 한 번 호출되며(RPL-495 후속: 영수증 종류와 무관), 실패(null)는 거부다.
+// deps.resolveBase: 테스트용 주입점. 기본값은 PR 사실(prefetch)의 base 이름이다. 병합 대상마다 한 번 호출되며(RPL-495 후속: 영수증 종류와 무관), 실패(null)는 거부다.
 export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = {}) {
   if (!hookInput || typeof hookInput !== "object" || hookInput.tool_name !== "Bash") return null;
   const command = hookInput.tool_input?.command;
@@ -565,8 +547,17 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       if (!isSha(t.sha)) return denyOutput("sha 인자가 없거나 40자리 소문자 hex가 아니어서 병합할 HEAD를 고정할 수 없습니다(SHA 고정 병합 규칙 위반)");
       // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
       // RPL-533 #644 1b: PR 상세 읽기는 facts 한 번으로 모은다(base 이름·base SHA 를 따로 조회하지 않는다).
-      const factsEarly = deps.prFacts ? deps.prFacts(t) : prMergeFacts(t.repo, t.pr, cwd, env);
-      const base = deps.resolveBase ? (deps.resolveBase() ?? null) : (factsEarly?.baseRef ?? null);
+      // RPL-533 Delta N-3: PR 사실은 자식 프로세스에서 동시에 읽는다. 필수 읽기 실패는 정책 거부가 아니라 조회 실패로 먼저 말한다(N-4).
+      const pre = deps.prFacts ? { facts: deps.prFacts(t) ?? null } : prefetchMergeFacts(t.repo, t.pr, t.sha, cwd, env);
+      const factsEarly = pre?.facts ?? null;
+      if (!factsEarly) return denyOutput(`${t.repo}#${t.pr}: GitHub 조회 실패 또는 시간 초과로 PR 사실을 확인하지 못했습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)`);
+      // 읽기 성공분만 넘긴다. 없는 값은 기존 읽기 경로가 다시 읽고, 그때도 실패하면 fail-closed 로 거부한다.
+      const pdeps = {
+        ...deps,
+        listComments: deps.listComments ?? (pre.comments ? () => pre.comments : undefined),
+        listChecks: deps.listChecks ?? (pre.checks ? () => pre.checks : undefined),
+      };
+      const base = deps.resolveBase ? (deps.resolveBase() ?? null) : (factsEarly.baseRef ?? null);
       if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
       // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 일반 계약이다. merge(merge commit)는 순수 동기화로 판정된 PR 에서만 허용한다(RPL-526).
       // 생략·그 밖의 방식은 거부한다.
@@ -605,12 +596,12 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       const policy = deps.delta ? { delta: deps.delta } : (deps.policyPath
         ? loadDeltaPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })
         : loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }));
-      const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: deps.listReviews, listComments: deps.listComments, listFiles: deps.listFiles });
+      const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: pdeps.listReviews, listComments: pdeps.listComments, listFiles: pdeps.listFiles });
       if (!v.ok) {
         // RPL-533: Owner 승인 병합이 꺼진 보호 경로만 사람 확인 카드로 넘긴다. 나머지 거부와 확인 조건 미달은 deny 다.
         if (v.code !== OWNER_CONFIRM_CODE) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
         if (!askEnvelope) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}] ${askEnvelopeProblem(hookInput, targets)}`);
-        const gate = askGate({ t, v, base, branchPolicy, policy, deps, cwd, env });
+        const gate = askGate({ t, v, base, branchPolicy, policy, deps: pdeps, cwd, env });
         if (!gate.ok) return denyOutput(`${t.repo}#${t.pr}: ${gate.message} [${OWNER_CONFIRM_CODE}]`);
         askInfo = gate;
       }
