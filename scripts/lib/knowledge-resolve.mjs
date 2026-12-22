@@ -77,7 +77,7 @@ function parseArgs(args) {
   return o;
 }
 
-function git(cwd, args, env) {
+export function git(cwd, args, env) {
   const cleanEnv = { ...process.env };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete cleanEnv[k];
   return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 120000, env: { ...cleanEnv, ...env } });
