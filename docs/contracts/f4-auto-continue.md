@@ -144,7 +144,7 @@
 
 배경: Codex `workspace-write` 샌드박스는 linked worktree 밖의 공통 git 디렉터리(`index.lock`, objects)에 쓰지 못해 Writer가 커밋을 만들지 못했다(`f4-auto-continue-wsl-runbook.md` 11.3). 그래서 Main이 A와 B 사이에 손으로 커밋했고, 무인 A→B가 막혔다. 이 단계는 `runCodexWriter`가 Codex 실행 뒤 Main 프로세스에서 변경을 커밋해 이 수작업을 없앤다. 샌드박스 안의 자식 프로세스는 여전히 커밋하지 않는다.
 
-- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 기존 동작은 바뀌지 않는다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
+- **옵트인**: `request.writerCommit === true`일 때만 동작한다. 기본값은 `false`이며 커밋하지 않는다. 아래 filter 끄기와 중첩 저장소 거부는 옵션과 관계없이 모든 Writer 실행에 적용한다. 옵션이 boolean이 아니면 `REQUEST_INVALID`로 spawn 전에 막는다.
 - **메시지**: `request.writerCommitMessage`, 기본값 `chore(writer): <taskId> 시도 <attemptId> 변경 반영`. 한 줄, 200자 이하, 빈 문자열 금지. 잘못되면 spawn 전에 `REQUEST_INVALID`.
 - **실행 조건**: 기존 검사를 모두 통과한 뒤에만 실행한다. 원격 ref 불변, scope 통과(변경 파일이 전부 `scope` 안), `processTreeUnconfirmed` 아님, `SUCCEEDED`, 미커밋 변경(tracked·staged·untracked)이 1개 이상. 변경이 없으면 커밋하지 않고 결과는 그대로 둔다.
 - **커밋 전 검사(add 이전)**: 아래를 모두 통과해야만 `git add`를 실행한다. 속성·filter·중첩 저장소 검사는 commit 직전에 한 번 더 한다. 하나라도 실패하면 아무것도 stage·커밋하지 않는다.
@@ -163,15 +163,17 @@
 - **한계**: worktree의 git 설정(예: `commit.gpgsign`)은 그대로 적용된다. 서명이 필요한 레포에서는 커밋이 실패하고 `WRITER_COMMIT_FAILED`로 닫힌다. 변경 파일이 아주 많으면 argv 길이 제한에 걸릴 수 있으며, 이 경우에도 `WRITER_COMMIT_FAILED`다. F4 `buildRequest`가 `writerCommit: true`를 설정하도록 바꾸는 일은 이 단계에 포함하지 않는다(후속).
 - **clean filter 거부 (RPL-238)**: `git add`는 속성이 가리키는 filter의 clean·process 명령을 Main 권한으로 실행한다. 그래서 커밋할 파일에 이런 filter가 걸려 있으면 `git add` 전에 `WRITER_COMMIT_FAILED`로 거부하고, 결과의 `filterBlocked`에 파일과 드라이버 이름을 최대 50개 적는다. 속성의 위치(루트·하위 디렉터리 `.gitattributes`, `info/attributes`, 사용자 전역 속성 파일)는 가리지 않는다.
   - 명령이 없는 filter 이름, smudge만 있는 filter, 삭제된 파일, symlink는 막지 않는다. `required`가 켜졌는데 명령이 없으면 거부한다.
-  - `git diff` 같은 조회도 바뀐 파일을 비교할 때 filter를 실행한다. 그래서 `writerCommit` 실행에서는 Codex가 끝난 뒤의 조회·add·commit에 filter를 끄는 `-c` 옵션을 준다. 끈 채로 원본이 커밋되지 않도록 commit 직전에 같은 검사를 한 번 더 한다.
+  - `git diff` 같은 조회도 바뀐 파일을 비교할 때 filter를 실행한다. 그래서 모든 Writer 실행에서 Codex 실행 전후의 조회·add·commit에 filter를 끄는 `-c` 옵션을 준다. 끈 채로 원본이 커밋되지 않도록 commit 직전에 같은 검사를 한 번 더 한다.
   - git-lfs 대상 파일을 바꾼 Writer 결과는 자동 커밋되지 않는다. 사람이 확인하고 커밋한다. 내용이 같아도 다시 저장한 파일은 바뀐 것으로 본다.
   - 이름에 `=`가 들었거나 이름이 UTF-8이 아닌 filter 드라이버는 `-c`로 끌 수 없어 Codex 실행 전에 `WRITER_GUARD_UNAVAILABLE`로 막는다.
-- **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 `writerCommit` 실행의 모든 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 이 확인은 Codex를 띄우기 직전에 한 번 더 한다. 확인하다 오류가 나거나 gitlink 이름이 UTF-8이 아니면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 초기화된 submodule이 필요한 작업은 `writerCommit` 없이 실행하고 사람이 커밋한다.
-- **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. `writerCommit` 실행에서 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
+- **실행 전 dirty 검사 (RPL-238)**: 이 검사도 filter를 실행하지 않는다. filter를 끄면 손대지 않은 git-lfs 파일도 변경으로 나올 수 있다. 그런 파일은 index가 기록한 시각(나노초)·inode·크기와 정확히 같을 때만 깨끗하다고 본다. 그 밖의 변경은 모두 `WRITER_WORKTREE_DIRTY`다.
+  - 내용은 같지만 시각이나 inode가 바뀐 filter 대상 파일(`touch`, 디렉터리 복사 등)도 막힌다. 사람이 직접 만든 상태가 맞는지 확인하고 `git status`를 한 번 실행하면 index가 갱신되어 풀린다. 이 명령은 filter를 사람 권한으로 실행하므로, 앞선 Writer 실행이 남긴 변경이 있으면 먼저 내용을 확인한다.
+- **중첩 저장소 (RPL-238)**: 중첩 저장소의 git 설정은 Writer가 고칠 수 있어 그 안의 filter도 Main 권한으로 실행될 수 있다. 그래서 모든 Writer 실행의 `git diff`에 `--ignore-submodules=dirty`를 명령줄로 준다(`.gitmodules`가 `-c` 설정보다 우선하기 때문). 이 옵션 때문에 안쪽의 미커밋 변경을 볼 수 없으므로, 내용이 있는 gitlink가 하나라도 있으면 Codex 실행 전에 `WRITER_NESTED_REPOSITORY`로 막고 `nestedRepositories`에 경로를 최대 50개 적는다. `.git` 없이 파일만 있어도 막는다. 이 확인은 Codex를 띄우기 직전에 한 번 더 한다. 확인하다 오류가 나거나 gitlink 이름이 UTF-8이 아니면 `WRITER_GUARD_UNAVAILABLE`로 막는다. 초기화되지 않은(비어 있는) gitlink만 있으면 정상 진행한다. 실행 중 gitlink가 채워지거나 새 중첩 저장소가 생기면 커밋하지 않는다. 이 거부는 `writerCommit`을 끈 실행에도 적용한다. 초기화된 submodule이 있는 worktree에서는 Writer를 실행할 수 없으므로, submodule을 비운 별도 worktree를 쓴다.
+- **UTF-8이 아닌 이름 (RPL-238)**: git 출력을 UTF-8로 읽으므로 그런 이름은 정확히 알 수 없다. 안전 판단에 쓰는 경로가 이런 이름이면 없는 파일로 보지 않고 거부한다. 추적 파일에 이런 이름이 있으면 `git add` 뒤 거부할 때 index를 되돌리지 않는다.
 - **잔여 위험 (추적 디렉터리 안의 `.git`)**: Codex가 추적 중인 디렉터리 안에 `.git`을 만들어도 드러나지 않고 성공으로 끝날 수 있다. 이 실행은 그 안에서 명령을 실행하지 않지만, 나중에 사람이 그 디렉터리에서 git을 쓰면 심어진 설정이 실행될 수 있다.
-- **잔여 위험 (clean filter)**: Codex 실행 전 dirty 검사는 filter를 끄지 않는다. 앞선 실행이 남긴 변경이 있으면, 다음 실행을 막는 이 검사 자체가 Writer 내용에 filter를 Main 권한으로 실행한다. `writerCommit`이 꺼진 실행은 scope 검사도 filter를 끄지 않고 중첩 저장소 안의 filter도 실행할 수 있다. 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다.
+- **잔여 위험 (clean filter)**: 드라이버 목록을 읽은 직후 새 드라이버가 git 설정에 추가되면 그 명령은 막지 못한다. 파일 시스템의 시각 단위 안에서 checkout 직후 같은 크기로 바뀐 filter 대상 파일은 실행 전 검사가 구별하지 못할 수 있다. 끄는 것은 filter뿐이다. git 설정이 저장소 안 파일을 include하면 Writer가 그 파일에 적은 다른 명령 설정은 막지 못한다. 실측으로 `remote.origin.uploadpack`이 Codex 종료 뒤 원격 확인(`git ls-remote`)에서 Main 권한으로 1회 실행됐다.
 
-단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K13).
+단위 검증: `scripts/test-cross-runtime-codex-writer.mjs` 섹션 J (T1–T6), 섹션 K (K1–K16).
 - K1 숨은 staged 변경(worktree에서 되돌린 out-of-scope 파일)이 커밋되지 않는다.
 - K2 staged 내용이 worktree와 다른 in-scope 파일은 `WRITER_COMMIT_FAILED`로 거부된다.
 - K3 `git add`·`commit`이 `post-index-change` 훅과 fsmonitor를 실행하지 않는다.
@@ -183,6 +185,8 @@
 - K11 ignore로 숨긴 `.gitattributes`는 거부된다.
 - K12 `git add` 전후에 다른 곳에서 stage한 변경은 지워지지 않는다.
 - K13 이름이 UTF-8이 아닌 gitlink와 filter 드라이버는 Codex 실행 전에 거부된다.
+- K15 앞선 실행이 남긴 속성·드라이버 스크립트·include 설정·중첩 저장소 설정으로 filter가 실행되지 않는다(`writerCommit` 켬·끔, 첫 실행과 다음 실행).
+- K16 깨끗한 git-lfs worktree는 막히지 않고, 사용자의 미커밋 변경과 범위 밖 변경은 계속 막힌다.
 
 ## 재사용 계약
 
