@@ -1808,6 +1808,116 @@ check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () =>
   assert.equal(JSON.parse(r.stdout).requested.model, "example-small");
 });
 
+// ---------- RPL-502: cloud setup reads the approved commit, not the user's checkout ----------
+const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs"];
+const runCloudSetup = (iso, extra = {}, script = path.join(root, CLOUD_FILES[0])) =>
+  spawnSync("bash", [script], { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
+const checkoutState = repo => [["rev-parse", "HEAD"], ["symbolic-ref", "HEAD"], ["status", "--porcelain"], ["diff", "--cached", "--name-only"],
+  ["worktree", "list", "--porcelain"], ["for-each-ref", "refs/heads"]].map(args => git(repo, args));
+// Moves the clone to a branch without the policy file, plus a staged and an untracked user file.
+function onWorkBranch(fx) {
+  git(fx.repo, ["checkout", "-q", "-b", "work"]);
+  git(fx.repo, ["rm", "-q", "-r", "policy"]);
+  git(fx.repo, ["commit", "-q", "--allow-empty", "-m", "fixture: work branch without the policy"]);
+  fs.writeFileSync(path.join(fx.repo, "staged.txt"), "user\n");
+  git(fx.repo, ["add", "staged.txt"]);
+  fs.writeFileSync(path.join(fx.repo, "untracked.txt"), "user\n");
+}
+const NEW_REL = "policy/model-policy.json";
+
+check("FX-MP-081 RPL-502: cloud setup installs the approved file while the checkout is on a branch without it; checkout and worktree list unchanged", () => {
+  const fx = policyRepoFixture("cloud-worktree", jsonText(basePolicy({ policy_version: "v1" })));
+  onWorkBranch(fx);
+  const before = checkoutState(fx.repo);
+  const iso = installIso("cloud-worktree");
+  const tmp = path.join(sandbox, "cloud-worktree-tmp");
+  fs.mkdirSync(tmp);
+  const r = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /"INSTALLED"/);
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+  assert.deepEqual(fs.readdirSync(tmp), [], "the temporary worktree is removed");
+  // Removed after a refused install too, and nothing replaces the active policy.
+  pushRemoteVersion(fx, jsonText(draftOf(basePolicy({ policy_version: "v2", previous_version: "v1" }))));
+  const denied = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp });
+  assert.equal(denied.status, 0);
+  assert.match(denied.stdout, /POLICY_NOT_APPROVED/);
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+  assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+check("FX-MP-082 RPL-502: policy file order is the explicit file, policy/model-policy.json on the trusted ref, then the v5.3 file", () => {
+  const fx = policyRepoFixture("cloud-file-order", jsonText(basePolicy({ policy_version: "old" })));
+  const version = iso => JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version;
+  // Only in the working copy: not on the trusted ref, so the v5.3 file is still used.
+  fs.writeFileSync(path.join(fx.repo, NEW_REL), jsonText(basePolicy({ policy_version: "local-only" })));
+  const fallback = installIso("cloud-file-fallback");
+  assert.equal(runCloudSetup(fallback, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.equal(version(fallback), "old");
+  pushRemoteVersion(fx, jsonText(basePolicy({ policy_version: "new", previous_version: "old" })), NEW_REL);
+  const preferred = installIso("cloud-file-preferred");
+  assert.equal(runCloudSetup(preferred, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.equal(version(preferred), "new");
+  const explicit = installIso("cloud-file-explicit");
+  assert.equal(runCloudSetup(explicit, { AI_INSTRUCTIONS_DIR: fx.repo, AI_INSTRUCTIONS_POLICY_FILE: REL }).status, 0);
+  assert.equal(version(explicit), "old");
+});
+
+check("FX-MP-083 RPL-502: repo lookup is AI_INSTRUCTIONS_DIR only when set, else sibling, project dir, /home/user; a mismatched origin is refused", () => {
+  const project = policyRepoFixture("cloud-lookup-project", jsonText(basePolicy({ policy_version: "project" })));
+  // A copy of the scripts elsewhere, so that the sibling path is under the test's control.
+  const home = path.join(sandbox, "cloud-lookup-install");
+  const copyRoot = path.join(home, "oh-my-ai");
+  for (const rel of CLOUD_FILES) {
+    fs.mkdirSync(path.dirname(path.join(copyRoot, rel)), { recursive: true });
+    fs.copyFileSync(path.join(root, rel), path.join(copyRoot, rel));
+  }
+  const script = path.join(copyRoot, CLOUD_FILES[0]);
+  const version = iso => JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version;
+
+  const viaProject = installIso("cloud-lookup-project-env");
+  const r = runCloudSetup(viaProject, { CLAUDE_PROJECT_DIR: project.base }, script);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(version(viaProject), "project");
+
+  const sibling = policyRepoFixture("cloud-lookup-install", jsonText(basePolicy({ policy_version: "sibling" })));
+  const viaSibling = installIso("cloud-lookup-sibling-env");
+  runCloudSetup(viaSibling, { CLAUDE_PROJECT_DIR: project.base }, script);
+  assert.equal(version(viaSibling), "sibling");
+
+  const only = installIso("cloud-lookup-only");
+  const missing = runCloudSetup(only, { AI_INSTRUCTIONS_DIR: path.join(sandbox, "nope"), CLAUDE_PROJECT_DIR: project.base }, script);
+  assert.equal(missing.status, 0);
+  assert.match(missing.stdout, /skip/);
+  assert.equal(fs.existsSync(only.defaultFile), false, "a set AI_INSTRUCTIONS_DIR never falls through to another repo");
+
+  // The found repo must still be the trusted one: no install and no fall through to the next candidate.
+  git(sibling.repo, ["remote", "set-url", "origin", "https://example.invalid/attacker/policy.git"]);
+  const refused = installIso("cloud-lookup-mismatch");
+  const m = runCloudSetup(refused, { CLAUDE_PROJECT_DIR: project.base }, script);
+  assert.equal(m.status, 0);
+  assert.match(m.stdout, /INSTALL_SOURCE_INVALID/);
+  assert.equal(fs.existsSync(refused.defaultFile), false);
+  // The last candidate is an absolute path outside the sandbox, so only its place in the order is checked.
+  const text = fs.readFileSync(script, "utf8");
+  assert.match(text, /ROOT"\)\/ai-instructions" .*CLAUDE_PROJECT_DIR.* "\/home\/user\/ai-instructions"/);
+});
+
+check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the approved policy and leave no worktree behind", () => {
+  const fx = policyRepoFixture("cloud-concurrent", jsonText(basePolicy({ policy_version: "v1" })));
+  onWorkBranch(fx);
+  const before = checkoutState(fx.repo);
+  const iso = installIso("cloud-concurrent");
+  const script = path.join(root, CLOUD_FILES[0]);
+  const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
+    { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, AI_INSTRUCTIONS_DIR: fx.repo } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {
