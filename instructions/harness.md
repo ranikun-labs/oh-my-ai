@@ -50,7 +50,7 @@
     - 에픽(RPL-629): 등록된 에픽 대상 PR은 같은 HEAD의 검수 기록·체크 통과면 AI가 병합하고, 에픽 → dev는 전체 변경으로 재판정한다(`docs/contracts/review-merge-responsibility.md` 5절).
     - 위험 등급은 추천 기준이다. Owner 확인 대상 해당 여부가 애매하면 Owner 확인 대상으로 본다. Writer·Main의 자기 판정은 인정하지 않는다.
     - 검수 모드가 advisory인 저장소는 검수 기록을 병합 조건으로 요구하지 않는다. required 저장소는 같은 HEAD의 최신 검수 기록(PR 코멘트: Review: MERGE_READY, HEAD 전체 SHA, Writer·Reviewer가 비어 있지 않고 서로 다름)이 있어야 한다. 같은 HEAD에서 필수 체크가 모두 성공하고 저장소 규칙을 충족한다.
-    - 병합 방식은 rebase merge다. 예외: 아래 "순수 동기화" 조건을 모두 만족하는 PR과 등록된 에픽의 dev 동기화 PR만 merge commit(`merge_method=merge`)을 쓴다.
+    - 병합 방식이 rebase merge다. 예외: 아래 "순수 동기화" 조건을 모두 만족하는 PR과 등록된 에픽의 dev 동기화 PR만 merge commit(`merge_method=merge`)을 쓴다.
     - 경로 허용 목록이 있는 저장소(platform-infra)는 목록 밖 파일이 하나라도 있으면 Owner 확인 대상이다. 이 판정은 `verifyMergeBoundary` 한 곳에서 하므로 훅·pr-finish·CLI가 같은 결과를 낸다.
     - 작업 브랜치 → dev 통합 브랜치(oh-my-ai는 dev)를 API로 병합할 때는 `gh api -X PUT repos/{owner}/{repo}/pulls/{n}/merge`에 `merge_method=rebase`와 `sha=<검수 고정 HEAD 전체 SHA>`를 항상 함께 넘긴다. `merge_method`를 생략하면 GitHub 기본값인 merge commit이 생긴다.
     - dev → main 승격은 `merge_method=merge`(merge commit)로 하며, 위 rebase 규칙이 아니라 Owner 확인을 받은 PR로만 진행한다.
