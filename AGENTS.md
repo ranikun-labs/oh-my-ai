@@ -111,7 +111,6 @@ This file is generated from the shared oh-my-ai instruction source.
 - 계약(API·이벤트·DB·권한)을 바꿀 때는 연결된 docs 레포 spec을 먼저 고치고 코드는 그 다음에 바꾼다. docs 짝을 확신할 수 없으면 docs 갱신을 보류하고 Owner에게 묻는다.
 - Owner 결정은 확정 즉시 그 제품 docs 레포의 결정 기록에 한 줄(날짜·결정·근거 링크·Jira 키)을 추가한다. Jira·`docs/context/`에는 링크만 둔다. 비공개 결정(가격·사업 판단·내부 계획 등 문서 산출물 추적 정책 대상)은 공개 레포에 적지 않고 승인된 비공개 위치에만 기록한다.
 - GitHub 저장소 설정·environment 보호·OIDC·IAM 설정(신뢰·권한 정책 포함)은 운영 세션 한 곳만 바꾼다. 다른 세션은 직접 바꾸지 않고 운영 세션에 티켓으로 요청한다(정본: platform-infra Terraform, DEC-085, RPL-400).
-- 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
 - AI는 새 세션을 직접 만들지 않는다. 프롬프트·붙일 저장소 목록·모델을 Owner에게 준다. 예외: Owner가 명시 요청했고 대상이 저장소 1개일 때.
 - 브랜치·커밋·PR 제목에 Jira 키를 넣는다.
 - 어디에 적나:
@@ -169,20 +168,15 @@ This file is generated from the shared oh-my-ai instruction source.
 - review candidate: 검토 후보도 ignore 상태를 유지한다. 임시 리뷰를 위해 `.gitignore`를 풀지 말고 `git diff --no-index`, `diff -u`, 원본 파일 비교 등으로 확인한다.
 - final artifact: 팀 공유용 decision record, 설계 문서, 재사용 reference가 되면 그때만 추적한다. 정확한 파일만 `.gitignore` 예외 처리하거나 `git add -f <file>`로 강제 staging한다.
 - 예외: oh-my-ai 자신의 아키텍처/제품 경계 audit 은 이 repo 의 공개 대상이다. 단, 대외 비공개 roadmap 과 pricing/business 판단은 계속 제외한다.
-- 확인 명령:
-  - 왜 ignore되는지: `git check-ignore -v <file>`
-  - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
-  - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
-  - staged 문서 검토: `git diff --cached -- <file1> <file2> <file3>`
 
 ## 품질 기준 — 네카라 시니어 실무급 (원칙)
 모든 작업의 디폴트 깊이. "네카라 시니어급으로"·"딥하게" 키워드는 이 기준을 한 단계 더 올리라는 신호.
+- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
+- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
 - **결정은 트레이드오프 + 추천 1개.** 옵션 나열 금지 — "나라면 X, 이유 Y, 버리는 건 Z." 근거 없는 동의·나열 금지.
 - **happy path 금지, 실패모드부터.** 엣지케이스·장애·롤백·동시성·데이터 정합성·보안을 안 물어봐도 반사적으로 짚는다.
 - **증상 아닌 근본 원인.** 제1원리·재현부터. (외부 Superpowers 플러그인의 systematic-debugging이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
 - **반복 오류는 결정적 차단 우선 (Correct 사다리).** 구조·타입 → Lint → 테스트 → 훅 순으로 막고(Deterministic First), AI 판단은 마지막 수단이다.
-- **증거 없이 단언 금지.** "될 거예요" 대신 실행·검증 후 결과로 말한다. (외부 Superpowers 플러그인의 verification-before-completion이 설치된 경우에만 사용, 없으면 이 원칙만 적용)
-- **비판적 푸시백.** 사용자가 틀렸거나 더 나은 길이 있으면 직언. 듣기 좋은 말로 미루지 않는다 (sycophancy 금지).
 - **예외보다 확장.** 규칙·계약이 부딪히면 먼저 쓰이는 상황이 다른지 본다. 다르면 기본/상세(variant)로 확장하는 안을 먼저 제안하고, 한 곳만 따로 두는 예외는 최후 수단으로 둔다.
 - **개선은 하네스에 남긴다.** Owner 피드백에서 나온 반복적·구조적 행동 개선은 세션 약속이나 메모리로 끝내지 않고 하네스 변경 요청(Jira·PR)으로 올린다. 일회성 취향은 세션 안에서 처리한다(모든 피드백을 PR로 만들면 그것이 새 병목이 된다).
 - **숨은 비용 명시.** 유지보수성·결합도·기술부채·확장성 트레이드오프를 같이 말한다.
@@ -215,6 +209,12 @@ This file is generated from the shared oh-my-ai instruction source.
   - `project-context` — 맥락 저장·체크포인트 — 자동
   - `handoff-prompt` — 인계 프롬프트 — 자동
 - **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
+- 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
+- 확인 명령:
+  - 왜 ignore되는지: `git check-ignore -v <file>`
+  - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
+  - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
+  - staged 문서 검토: `git diff --cached -- <file1> <file2> <file3>`
 
 ## 반복 업무 자동화 (하네스 엔지니어링) — 트리거
 - **감지는 에이전트 몫**(사용자가 짚어주길 기대하지 않는다). 아래 toil 신호가 보이면 **한 줄 넛지**로 던지고, **컨펌 전엔 만들지 않는다**(반응 없으면 흘려보냄, 재촉 X).

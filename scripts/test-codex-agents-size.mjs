@@ -30,6 +30,9 @@ const MUST_KEEP = [
   "## 문서 산출물 추적 정책",
 ];
 const DETAIL_BOUNDARY = "## 품질 기준";
+// Quality lines with no full equivalent in the must-keep part. They sit right
+// after the boundary, so only the real cap applies, not the 1 KiB margin.
+const DELIVERED_LINES = ["- **증거 없이 단언 금지.**", "- **비판적 푸시백.**"];
 // Detail sections that must stay after the boundary (they may be cut).
 const DETAIL_AFTER_BOUNDARY = ["## 하네스 용어", "## 작업 라우팅", "## 스킬 사용 로그"];
 
@@ -69,6 +72,17 @@ const boundary = lineStart(DETAIL_BOUNDARY);
 if (boundary < 0) failures.push(`상세 절 경계가 없다: ${DETAIL_BOUNDARY}`);
 else if (boundary <= previous) failures.push(`상세 절 경계가 필수 항목 앞에 있다: ${DETAIL_BOUNDARY}`);
 else if (boundary > SAFE_BYTES) failures.push(`필수 영역 끝(${boundary})이 ${SAFE_BYTES}바이트를 넘는다`);
+
+for (const item of DELIVERED_LINES) {
+  const startChar = lineStartChar(item);
+  if (startChar < 0) {
+    failures.push(`전달해야 할 줄이 없다: ${item}`);
+    continue;
+  }
+  const nextChar = text.indexOf("\n", startChar);
+  const end = toBytes(nextChar < 0 ? text.length : nextChar);
+  if (end > CAP_BYTES) failures.push(`전달해야 할 줄의 끝(${end})이 상한 ${CAP_BYTES}바이트를 넘는다: ${item}`);
+}
 
 for (const item of DETAIL_AFTER_BOUNDARY) {
   const off = lineStart(item);
