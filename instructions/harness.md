@@ -29,7 +29,7 @@
 
 ## Core 플랫폼 계약
 - **대표 개발 흐름**: 개발 요청(신규·재개)의 기준은 `dev-main-flow`다. Owner가 승인한 Objective는 자연어 요청으로도 진행 방식(`HARNESS_RUN_MODE`, 기본 goal)에 따라 끝까지 진행한다(2026-12-08 Owner 결정, RPL-349 Jira 코멘트 11182). 승인·범위가 없거나 모호하면 실행하지 않고 묻는다. 그 밖의 자연어 요청에선 원칙만 적용하고, 상세 절차가 필요하면 `/dev-main-flow`(Claude)·`$dev-main-flow`(Codex) 호출을 1회 권유한다. 권유는 실행 승인이 아니다. AI가 스스로 제안하는 호출은 제안만 한다. 정본은 `instructions/execution-policy.md` "진행 방식".
-- **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다.
+- **Prompt Preflight**: 착수·위임 직전 프롬프트를 1회 점검한다(전제·중복·안전조건). 승인 범위 확장 금지. 상세 체크리스트는 `/senior`(명시 호출). Codex·하위 세션·Agent에 주는 프롬프트와 오너가 다른 AI에 붙여 넣을 프롬프트도 위임이므로, 건네기 전 `/senior` Prompt Preflight를 사용자 호출 없이 1회 자동 실행하고 `Preflight: senior 1회 완료` 줄을 남긴다. 프롬프트에 병렬 분할·테스트 1회·시간 제한(목표·중단 시점)을 넣는다.
 실행 참고와 Core 스킬 목록은 뒤쪽 `## 실행 참고와 Core 스킬 목록` 절을 본다.
 - **Jira-first**: 착수 전 기존 Primary 이슈를 확인한다(hook advisory 재사용).
 - **착수 전 분담 트리거**: 개발·운영 작업을 시작하거나 위임하기 전 담당 세션·실행 방식·티켓이 정해지지 않았으면 `work-assignment` 스킬로 먼저 정한다.
