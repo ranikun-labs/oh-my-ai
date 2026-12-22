@@ -25,7 +25,8 @@
 - Technical Labels:
 - Issue Type:
 
-All Target values except Technical Labels are minimum Create input. Missing,
+All Target values except Technical Labels are minimum Create input,
+except Priority when it is not on the live Create screen (RPL-569). Missing,
 whitespace-only, or `Not Verifiable` values stop with `Mutation: 0`.
 
 ## Ticket Card (optional, RPL-198)

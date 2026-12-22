@@ -1,5 +1,5 @@
 {
-  "description": "Governance v1.4 §8.3 일반 RPL Task 경로 offline fixture. 테스트가 observed_at과 request_id를 실행 시점에 채우고, 시나리오별로 값을 바꾼다. 실제 Jira 값이 아니다.",
+  "description": "Governance v1.4 §8.3 일반 RPL Task 경로 offline fixture. 테스트가 observed_at과 request_id를 실행 시점에 채우고, 시나리오별로 값을 바꾼다. 실제 Jira 값이 아니다. base_task_83은 priority·assignee·labels가 Create 화면에 있는 변형이고, observed_task_fields는 2026-12-22에 관측한 RPL 작업(10010) 형태(셋 다 화면에 없음, 값은 가짜)다.",
   "base_metadata": {
     "project": "RPL",
     "product": "Dev Harness",
@@ -30,6 +30,9 @@
       "can_create": true,
       "fields": {
         "summary": { "required": true, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "string" } },
+        "priority": { "required": false, "hasDefaultValue": false, "defaultValue": null, "allowedValues": [{ "id": "3", "name": "High" }], "schema": { "type": "priority" } },
+        "assignee": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "user" } },
+        "labels": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "array", "items": "string" } },
         "customfield_10042": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "option" } },
         "customfield_10043": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "option" } },
         "customfield_10044": { "required": false, "hasDefaultValue": false, "defaultValue": null, "schema": { "type": "array" } },
@@ -55,6 +58,24 @@
       "component": { "id": "10101", "value": "Jira Workflow" },
       "concerns": [{ "id": "20001", "value": "보안" }]
     }
+  },
+  "observed_task_fields": {
+    "issuetype": { "required": true, "hasDefaultValue": false, "schema": { "type": "issuetype" } },
+    "project": { "required": true, "hasDefaultValue": false, "schema": { "type": "project" } },
+    "summary": { "required": true, "hasDefaultValue": false, "schema": { "type": "string" } },
+    "reporter": { "required": true, "hasDefaultValue": true, "schema": { "type": "user" } },
+    "customfield_10045": { "required": true, "hasDefaultValue": true, "defaultValue": [{ "accountId": "fixture-user" }], "schema": { "type": "array", "items": "user" } },
+    "customfield_10108": { "required": true, "hasDefaultValue": false, "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select" }, "allowedValues": [{ "id": "10001", "value": "Dev Harness" }] },
+    "customfield_10109": { "required": true, "hasDefaultValue": false, "schema": { "type": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select" }, "allowedValues": [{ "id": "10101", "value": "Jira Workflow" }] },
+    "customfield_10110": { "required": false, "hasDefaultValue": false, "schema": { "type": "array", "items": "option", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:multicheckboxes" }, "allowedValues": [{ "id": "20001", "value": "보안" }] },
+    "customfield_10015": { "required": false, "hasDefaultValue": false, "schema": { "type": "date" } },
+    "customfield_10144": { "required": false, "hasDefaultValue": false, "schema": { "type": "string" } },
+    "parent": { "required": false, "hasDefaultValue": false, "schema": { "type": "issuelink" } },
+    "description": { "required": false, "hasDefaultValue": false, "schema": { "type": "string" } },
+    "duedate": { "required": false, "hasDefaultValue": false, "schema": { "type": "date" } },
+    "issuelinks": { "required": false, "hasDefaultValue": false, "schema": { "type": "array", "items": "issuelinks" } },
+    "fixVersions": { "required": false, "hasDefaultValue": false, "schema": { "type": "array", "items": "version" } },
+    "attachment": { "required": false, "hasDefaultValue": false, "schema": { "type": "array", "items": "attachment" } }
   },
   "create_ok": { "kind": "created", "key": "RPL-901", "url": "https://jira.example/browse/RPL-901", "project": "RPL" },
   "read_ok": {
