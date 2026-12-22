@@ -203,7 +203,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 | D-3 | 정렬 | 관련도 정렬은 선택 옵션이며 기본 정렬은 그대로 둔다(12.5) |
 | D-4 | 본문 검색 | 현재 구현안 채택 안 함. 재설계(12.6) |
 
-- 결정 기록: 결정 기록 위치 미정(이 저장소에는 결정 로그 파일이 없다). 기록 위치가 정해지면 한 줄씩 추가한다.
+- 결정 기록: `shared-ai-architecture`의 `docs/decisions/README.md`에 남긴다. 기록 PR은 https://github.com/ranikun-labs/shared-ai-architecture/pull/29 이며, 병합 전이다(병합 여부는 이 문서에서 단정하지 않는다).
 
 ### 12.2 스키마 v2 호환 규칙
 
@@ -270,26 +270,31 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 - **v2 구현 때 검증**: v2 구현 PR에서 테스트를 추가해야 검증된다. 이 PR에서는 NOT_RUN이다.
 - **미래 기능 필요**: 해당 기능이 생기기 전에는 검증할 수 없다. NOT_RUN을 유지한다.
 
+RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 `beta-knowledge-*`로 바뀐다).
+
 | ID | 정의 | 상태 | 검증 위치 |
 |---|---|---|---|
-| INV-01 | 접근 실패(401·403·404·5xx·타임아웃·네트워크)는 "결과 없음"과 다른 `coverage.state`로 보고한다. 접근 실패를 "문서 없음"으로 쓰지 않는다. | 지금 검증 | `server/test/beta-knowledge-source-contract.test.mjs`, `server/test/knowledge-github.test.mjs` |
+| INV-01 | 접근 실패(401·403·404·5xx·타임아웃·네트워크)는 "결과 없음"과 다른 `coverage.state`로 보고한다. 접근 실패를 "문서 없음"으로 쓰지 않는다. | 지금 검증 | `server/test/beta-knowledge-source-contract.test.mjs`, `server/test/beta-knowledge-github.test.mjs` |
 | INV-02 | 반환 항목마다 `repo`·`path`가 있고, `coverage[레포].source_revision`은 null이 아닌 커밋 SHA다. 승인된 v2는 항목별 revision이 아니라 레포별 `source_revision`이다. 초안의 항목별 `source_id`·`revision`은 v2 범위 밖이다. | v2 구현 때 검증 | v2 스키마·서버 테스트(구현 PR에서 추가) |
 | INV-03 | 요청자 `access_scope`와 교집합이 없는 문서는 반환하지 않는다. `excluded`에도 제목·본문을 넣지 않고 이유 코드만 쓴다. | 미래 기능 필요(NOT_RUN). `access_scope`가 없다. 로그인 설계(RPL-282·284) 뒤에 정한다. | 미정 |
 | INV-04 | `access_scope` 집합이 비면 결과는 0건이고, `coverage`는 "접근 범위 없음"을 보고한다. | 미래 기능 필요(NOT_RUN). INV-03과 같은 설계 뒤에 정한다. | 미정 |
-| INV-05 | 원천 응답이 잘리면(truncated) 일부만으로 결과를 만들지 않고 그 원천을 `structure_error`로 제외한다. | 지금 검증 | `server/test/knowledge-github.test.mjs`, `server/test/knowledge-resolve.test.mjs` |
-| INV-06 | 허용 목록(또는 visibility)이 확인되지 않으면 원천을 읽지 않는다. 읽기 전 거부가 읽기 후 필터보다 우선한다. | 지금 검증(레포 단위) | `server/test/knowledge-public-allowlist.test.mjs` |
+| INV-05 | 원천 응답이 잘리면(truncated) 일부만으로 결과를 만들지 않고 그 원천을 `structure_error`로 제외한다. | 지금 검증 | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs` |
+| INV-06 | 허용 목록(또는 visibility)이 확인되지 않으면 원천을 읽지 않는다. 읽기 전 거부가 읽기 후 필터보다 우선한다. | 지금 검증(레포 단위) | `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-07 | 원천에서 사라진 문서는 MCP v2 `excluded`에 `source_removed`로 남긴다. 경고에만 두지 않는다. CLI 출력은 바뀌지 않는다. | v2 구현 때 검증. 현재는 경고만 있고, `scripts/test-knowledge-core.mjs`가 그 경고 동작을 고정한다. | v2 서버 테스트(구현 PR에서 추가) |
-| INV-08 | 같은 (원천, 고정 커밋 SHA, 질의)이면 같은 결과를 낸다. 시각·입력 순서에 의존하지 않는다. | v2 구현과 함께 검증한다. 지금 구현으로도 가능하지만 아직 테스트가 없다. | 구현 PR에서 추가할 결정성 테스트 |
-| INV-09 | 어댑터 오류·응답·로그에 토큰·비밀값·서명된 URL을 넣지 않는다. | 지금 검증(개별 검사만. 금지 패턴 전역 검사는 없다) | `server/test/knowledge-github.test.mjs`, `server/test/knowledge-resolve.test.mjs`, `server/test/knowledge-public-allowlist.test.mjs` |
+| INV-08 | 같은 (원천, 고정 커밋 SHA, 질의)이면 같은 결과를 낸다. 시각·입력 순서에 의존하지 않는다. | 지금 검증(결정성 테스트는 PR #615(RPL-575)가 추가한다. #615가 먼저 병합되어야 한다) | `scripts/test-knowledge-source-contract.mjs` |
+| INV-09 | 어댑터 오류·응답·로그에 토큰·비밀값·서명된 URL을 넣지 않는다. | 지금 검증(개별 검사만. 금지 패턴 전역 검사는 없다) | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs`, `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-10 | 판정 코어(`judgeSnapshot`)는 파일시스템·네트워크·프로세스를 import하지 않는다. 입력은 source 객체뿐이다. | 지금 검증 | `scripts/test-knowledge-core.mjs` |
 | INV-11 | 기존 CLI 출력과 manifest 바이트가 바뀌지 않는다. | 지금 검증(부분: 키 집합·구조 기준이며 바이트 골든 스냅샷은 없다) | `scripts/test-knowledge-manifest.mjs`, `scripts/test-knowledge-resolve.mjs` |
-| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). CLI는 경고 후 계속한다(fail-open). 두 동작의 차이는 테스트에 명시한다. | 부분(CLI fail-open 경로 테스트가 확인되지 않았다) | `server/test/knowledge-github.test.mjs`, `scripts/test-knowledge-core.mjs` |
+| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). CLI는 경고 후 계속한다(fail-open). 두 동작의 차이는 테스트에 명시한다. | 부분(CLI fail-open 경로 테스트가 확인되지 않았다) | `server/test/beta-knowledge-github.test.mjs`, `scripts/test-knowledge-core.mjs` |
 | INV-13 | 출력이 `contracts/knowledge-resolve.schema.json`에 맞지 않으면 응답하지 않는다. `coverage.state`는 5종 enum이다. | 미완. 현재 테스트는 `KNOWN_GAP`으로 skip된다. skip은 PASS로 세지 않는다. 구현 PR이 skip을 활성화한다. | `server/test/beta-knowledge-source-contract.test.mjs` |
 | INV-14 | 원천이 바뀌어 같은 문서의 `revision`이 달라지면, 이전 `revision`으로 만든 인용은 "이전 버전"으로 표시한다. 새 내용을 덮어 쓴 것처럼 보이면 안 된다. | 미래 기능 필요(NOT_RUN). 인용 저장 기능이 없다. | 미정 |
 
 - 현재 레포 단위 허용 목록 거부는 INV-06이 검증한다. 이 검증은 INV-03·INV-04(문서 단위 접근 범위)를 대신하지 않는다.
 - 외부 문서·내장 Knowledge 원천은 어댑터가 없어 모든 불변식이 NOT_RUN이다.
-- 미실행 6개는 두 부류다. v2 구현 때 검증할 항목은 INV-02·INV-07·INV-08이다. 미래 기능이 필요한 항목은 INV-03·INV-04·INV-14이다.
+- 미실행 6개는 세 부류다.
+  - v2 구현 때 검증: INV-02·INV-07.
+  - 지금 구현으로 검증: INV-08(결정성 테스트는 PR #615가 추가한다).
+  - 미래 기능 필요(NOT_RUN 유지): INV-03·INV-04·INV-14.
 
 추가 계약 규칙(표에 없는 것도 구현 테스트에 같이 넣는다):
 - 비-`ok` 레포의 항목은 `results`와 `excluded` 어디에도 없다.
@@ -302,7 +307,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 ### 12.8 결정된 질문 (2026-12-22 Owner 승인, RPL-573 코멘트 12097)
 
-- 결정 기록 위치는 미정이라 이 절에만 적는다(12.1과 같다). 이 절 밖의 후속 항목은 RPL-604에서 다룬다.
+- 결정 기록: `shared-ai-architecture`의 `docs/decisions/README.md`에 남긴다. 기록 PR은 https://github.com/ranikun-labs/shared-ai-architecture/pull/29 이며, 병합 전이다(12.1과 같다). 이 절 밖의 후속 항목은 RPL-604에서 다룬다.
 - Q1 (5종 밖 CLI 상태): MCP `coverage.state`는 5종만 낸다. `remote_mismatch`·`stale_clone`·`offline`은 CLI 전용 이름으로 유지하고 MCP로 매핑하지 않는다. (추천 채택)
 - Q2 (CLI JSON·골든·`schema_version`): 바꾸지 않는다. CLI `schema_version`은 1이고 CLI JSON에 `effective_from`·`rank`를 넣지 않는다. (추천 채택)
 - Q3 (v1 소비자와 전환 방식): 한 번에 전환한다. (추천 채택) 전환 전 확인 결과(2026-12-22):
