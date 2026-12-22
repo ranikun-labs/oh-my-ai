@@ -206,7 +206,7 @@ AI는 이 값을 바꾸지 않는다. 승인 레벨 가드(`scripts/lib/approval
 - O 값이 없거나 형식이 틀리면 코드의 기본값을 쓴다(출처 `default`). 형식 오류는 경고로 `status`·`doctor`에 보인다. 빈 목록은 허용이 아니라 기본값으로 돌아간다.
 - 정책 파일 값(O)은 `status`·`doctor`에 실제 값과 출처(`policy-file` | `default`)로 표시된다.
 - U 값은 병합 게이트를 바꾸지 않는다. 병합 게이트는 S와 O로만 판정한다.
-- 강도 UNKNOWN 완화(RPL-495)는 O의 통합 브랜치와 low 등급에서만 열린다. 비공개 정책의 증명 경로(켜진 모든 강도가 등급 이상)는 이 완화와 별개다.
+- 검수자의 실제 추론 강도는 병합 차단 조건이 아니다. 관측하지 못하면 UNKNOWN으로 기록하고, 그 사실만으로 PASS·MERGE_READY를 바꾸지 않는다. (RPL-401, 2026-12-21 Owner 결정)
 - 상세 계약(분류표, 근거 파일:줄, 미확인 항목)은 `docs/contracts/workflow-preset-settings.md`를 본다.
 
 ## 공통 안전 규칙
