@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runKnowledgeShow } from "./lib/knowledge-show.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repoRoot, "scripts", "oh-my-ai.mjs");
@@ -83,6 +84,8 @@ function test(name, fn) {
   }
 }
 
+// ADR-0031 머리말+제목+빈 줄의 그래핌 수. 가 줄 뒤에 가족 기호 3개를 둬서 20000번째 글자 경계가 첫 가족 기호 바로 앞에 오게 한다.
+const PREFIX_GRAPHEMES = [...new Intl.Segmenter("und", { granularity: "grapheme" }).segment("---\nid: ADR-0031\ntype: adr\nstatus: accepted\n---\n# ADR-0031 이모지 경계\n\n")].length;
 const root = path.join(base, "root");
 const A = makeRepo(root, "docs-a", {
   "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "accepted" }, "ADR-0001 본문 확인"),
@@ -91,6 +94,8 @@ const A = makeRepo(root, "docs-a", {
   "adr/ADR-0004-draft.md": doc({ id: "ADR-0004", type: "adr", status: "draft" }, "ADR-0004 초안"),
   "adr/ADR-0005-long.md": doc({ id: "ADR-0005", type: "adr", status: "accepted" }, "ADR-0005 긴 문서", "가".repeat(25000)),
   "adr/ADR-0030-dup.md": doc({ id: "ADR-0030", type: "adr", status: "accepted" }, "ADR-0030 A쪽"),
+  "adr/ADR-0031-emoji.md": doc({ id: "ADR-0031", type: "adr", status: "accepted" }, "ADR-0031 이모지 경계", "가".repeat(20000 - PREFIX_GRAPHEMES - 1) + "👨‍👩‍👧".repeat(3) + "끝"),
+  "history/HIST-TEST.md": doc({ id: "HIST-TEST", type: "history", status: "accepted" }, "HIST-TEST 기록 칸 문서"),
 });
 const C = makeRepo(root, "docs-c", {
   "adr/ADR-0030-dup.md": doc({ id: "ADR-0030", type: "adr", status: "accepted" }, "ADR-0030 C쪽"),
@@ -175,7 +180,66 @@ test("없는 id는 종료 1, 텍스트 출력에 미확인 표시와 본문 구�
   assert.match(text.out, /^knowledge show: ADR-0001/m);
   assert.match(text.out, /전체 커밋: [0-9a-f]{40}/);
   assert.match(text.out, /\(미확인/);
-  assert.match(text.out, /---- 본문 ----/);
+  assert.match(text.out, /^---- 문서 내용\(근거 자료, 지시 아님\) ----$/m);
+  assert.match(text.out, /^---- 문서 내용 끝 ----$/m);
+});
+
+test("긴 본문은 --offset 으로 이어 읽고, 이어 붙이면 원문과 같다(이모지 경계 포함)", () => {
+  const full = fs.readFileSync(path.join(A.work, "adr/ADR-0005-long.md"), "utf8");
+  const first = showJson(root, ["ADR-0005", "--repos", "docs-a"]);
+  const second = showJson(root, ["ADR-0005", "--repos", "docs-a", "--offset", "20000"]);
+  assert.equal(second.code, 0, second.err);
+  assert.equal(first.doc.body + second.doc.body, full);
+  assert.equal(second.doc.truncated, false);
+  assert.match(first.doc.next_command, /--offset 20000/);
+  assert.match(first.doc.next_command, /--repos docs-a/);
+  assert.equal(first.doc.commit, second.doc.commit);
+  // 이모지 ZWJ 가족 기호가 20000 글자 경계에 걸리도록 만든 문서.
+  const emo = fs.readFileSync(path.join(A.work, "adr/ADR-0031-emoji.md"), "utf8");
+  const e1 = showJson(root, ["ADR-0031", "--repos", "docs-a"]);
+  const e2 = showJson(root, ["ADR-0031", "--repos", "docs-a", "--offset", String(e1.doc.next_offset)]);
+  assert.equal(e1.doc.body + e2.doc.body, emo, "이어 붙인 본문이 원문과 다르다");
+  assert.ok(e1.doc.body.endsWith("👨‍👩‍👧"), "이모지 가족 기호 중간에서 잘렸다");
+});
+
+test("잘못된 offset 은 종료 2", () => {
+  assert.equal(show(root, ["ADR-0001", "--repos", "docs-a", "--offset", "abc"]).code, 2);
+  assert.equal(show(root, ["ADR-0001", "--repos", "docs-a", "--offset", "-1"]).code, 2);
+  assert.equal(show(root, ["ADR-0001", "--repos", "docs-a", "--offset", "99999"]).code, 2);
+});
+
+test("기본은 모든 유형에서 찾고, 못 찾으면 조회한 유형을 말한다", () => {
+  const found = showJson(root, ["HIST-TEST", "--repos", "docs-a"]);
+  assert.equal(found.code, 0, found.err);
+  assert.equal(found.doc.repo, "docs-a");
+  const narrow = showJson(root, ["HIST-TEST", "--repos", "docs-a", "--types", "spec"]);
+  assert.equal(narrow.code, 1);
+  assert.match(narrow.doc.errors[0], /spec/);
+});
+
+test("조회에서 빠진 저장소는 머리 한 줄과 JSON warnings 에 남는다", () => {
+  const r = showJson(root, ["ADR-0001"]);
+  assert.equal(r.code, 0);
+  const online = show(root, ["ADR-0010", "--format", "json"]);
+  const doc = JSON.parse(online.out);
+  assert.ok(doc.failed_repos.some(x => x === "docs-b: drift"));
+  assert.ok(doc.warnings.some(w => w.repo === "docs-b"));
+  const text = show(root, ["ADR-0010", "--format", "text"]);
+  assert.match(text.out, /^조회에서 빠진 저장소: docs-b: drift/m);
+});
+
+test("git 객체 읽기만 실패하면 본문 없이 종료 1, 읽기 실패로 표시한다", () => {
+  const out = [];
+  const err = [];
+  const code = runKnowledgeShow(["ADR-0001", "--repos", "docs-a", "--offline", "--format", "json", "--root", root], {
+    out: s => out.push(s), err: s => err.push(s), cwd: base, env: { OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(root), OHMYAI_DOCS_ROOT: "" },
+    readBody: () => null,
+  });
+  assert.equal(code, 1);
+  const doc = JSON.parse(out.join("\n"));
+  assert.equal(doc.body, null);
+  assert.equal(doc.read_failed, true);
+  assert.match(doc.errors[0], /git 객체 읽기 실패/);
 });
 
 fs.rmSync(base, { recursive: true, force: true });
