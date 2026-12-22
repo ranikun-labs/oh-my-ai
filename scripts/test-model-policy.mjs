@@ -1559,6 +1559,255 @@ check("FX-MP-069 RPL-436: an explicit --capabilities-file that is not committed 
   assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false);
 });
 
+// ---------- RPL-142: temporary overrides, `default` command, first install of a later version ----------
+const OV_START = Date.parse("2026-01-05T00:00:00Z");
+const OV_END = Date.parse("2026-01-12T00:00:00Z");
+const override = (patch = {}) => ({
+  id: "ov-1", role: "writer", runtime: "example-runtime", risk: "*", ...LARGE_FAST,
+  starts_at: "2026-01-05T00:00:00Z", ends_at: "2026-01-12T00:00:00Z", reason: "fixture window", approval_ref: "EXAMPLE-1", ...patch,
+});
+const withOverrides = (...entries) => basePolicy({ temporary_overrides: entries });
+const pick = (policy, now, extra = {}) => selectDefault({ policy, role: "writer", runtime: "example-runtime", risk: "medium", now, ...extra });
+
+check("FX-MP-071 RPL-142: every malformed temporary override makes the whole policy POLICY_INVALID; a valid one passes", () => {
+  assert.deepEqual(validateModelPolicy(withOverrides(override())).errors, []);
+  assert.deepEqual(validateModelPolicy(withOverrides()).errors, []);
+  const rejected = [
+    ["must be an array", basePolicy({ temporary_overrides: {} })],
+    ["must be an object", withOverrides("x")],
+    ["duplicates id", withOverrides(override(), override({ starts_at: "2026-02-01T00:00:00Z", ends_at: "2026-02-02T00:00:00Z" }))],
+    ["id missing or not", withOverrides(override({ id: "bad id" }))],
+    ["extra is not allowed", withOverrides(override({ extra: 1 }))],
+    ["role ghost is not defined", withOverrides(override({ role: "ghost" }))],
+    ["runtime must be a concrete runtime", withOverrides(override({ runtime: "*" }))],
+    ["risk must be", withOverrides(override({ risk: "gate" }))],
+    ["starts_at must be ISO-8601", withOverrides(override({ starts_at: "2026-01-05T00:00:00" }))],
+    ["starts_at must be ISO-8601", withOverrides(override({ starts_at: "2026-01-05" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: "2026-02-30T00:00:00Z" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: "2026-01-12T25:00:00Z" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: OV_END }))],
+    ["must be before ends_at", withOverrides(override({ ends_at: "2026-01-05T09:00:00+09:00" }))],
+    ["references unknown model", withOverrides(override({ model: "example-unlisted" }))],
+    ["not listed in roles.writer.allowed", withOverrides(override({ mode: "standard" }))],
+    ["overlaps temporary_overrides[0]", withOverrides(override(), override({ id: "ov-2", risk: "low", starts_at: "2026-01-11T00:00:00Z", ends_at: "2026-01-20T00:00:00Z" }))],
+  ];
+  for (const key of Object.keys(override())) {
+    const entry = override();
+    delete entry[key];
+    rejected.push([`temporary_overrides[0].${key}`, withOverrides(entry)]);
+  }
+  const off = withOverrides(override());
+  off.models[1].modes.fast = false;
+  off.roles.writer.default = off.roles.writer.default.filter(rule => rule.model !== "example-large");
+  rejected.push(["selects an option that is OFF", off]);
+  const bare = withOverrides(override());
+  bare.roles.writer.default = [{ runtime: "example-runtime", risk: "low", ...SMALL_HIGH }];
+  rejected.push(["no permanent default to return to for risk medium/high", bare]);
+  for (const [message, policy] of rejected) {
+    const errors = validateModelPolicy(policy).errors;
+    assert.ok(errors.some(e => e.includes(message)), `${message}: ${JSON.stringify(errors)}`);
+    assert.equal(pick(policy, OV_START).code, "POLICY_INVALID", message);
+  }
+  // Back-to-back windows, disjoint risks and another runtime are not overlaps.
+  assert.deepEqual(validateModelPolicy(withOverrides(
+    override({ risk: "low" }), override({ id: "ov-2", risk: "high" }), override({ id: "ov-3", runtime: "other-runtime" }),
+    override({ id: "ov-4", starts_at: "2026-01-12T00:00:00Z", ends_at: "2026-01-13T00:00:00Z" }),
+  )).errors, []);
+});
+
+check("FX-MP-072 RPL-142: window is [start, end); after the end the permanent default returns with no write", () => {
+  const policy = withOverrides(override());
+  const permanent = pick(basePolicy(), OV_START);
+  assert.deepEqual(permanent.selection, SMALL_HIGH);
+  assert.equal(permanent.applied_override, null);
+  const snapshot = JSON.stringify(policy);
+  for (const now of [OV_START - 1, OV_END, OV_END + 1, NaN, "2026-01-06T00:00:00Z", new Date("x")]) {
+    assert.deepEqual(pick(policy, now), permanent, `no override at ${String(now)}`);
+  }
+  for (const now of [OV_START, OV_END - 1, new Date(OV_START)]) {
+    const r = pick(policy, now);
+    assert.equal(r.status, "SELECTED");
+    assert.deepEqual(r.selection, LARGE_FAST);
+    assert.deepEqual(r.applied_override, { id: "ov-1", starts_at: "2026-01-05T00:00:00Z", ends_at: "2026-01-12T00:00:00Z" });
+    assert.match(r.reasons.join(" "), /ov-1.*2026-01-12T00:00:00Z/);
+  }
+  assert.equal(JSON.stringify(policy), snapshot);
+  // Another runtime, and a risk outside the override, keep their permanent default inside the window.
+  assert.equal(pick(policy, OV_START, { runtime: "other" }).applied_override, null);
+  assert.equal(pick(withOverrides(override({ risk: "high" })), OV_START).applied_override, null);
+});
+
+check("FX-MP-073 RPL-142: +09:00 and Z spellings of the same instants give the same boundaries", () => {
+  const kst = withOverrides(override({ starts_at: "2026-01-05T09:00:00+09:00", ends_at: "2026-01-12T09:00:00+09:00" }));
+  for (const [now, model] of [[OV_START - 1, "example-small"], [OV_START, "example-large"], [OV_END - 1, "example-large"], [OV_END, "example-small"]]) {
+    assert.equal(pick(kst, now).selection.model, model);
+    assert.equal(pick(withOverrides(override()), now).selection.model, model);
+  }
+});
+
+// Policy with a writer override next to a reviewer role and review_grades, for the execution location.
+const defaultCaps = () => ({
+  example: { models: ["example-small", "example-large"], efforts: [...EFFORTS], modes: [...MODES], by_model: {
+    "example-small": { efforts: ["high"], modes: ["standard"] }, "example-large": { efforts: ["high"], modes: ["standard", "fast"] },
+  } },
+  ...capsOk(),
+});
+function overridePolicyWithReviewer(patch = {}) {
+  const p = withOverrides(override());
+  const rv = reviewerPolicy();
+  p.models.push(...rv.models);
+  p.roles.reviewer = { allowed: rv.roles.reviewer.allowed, default: [{ runtime: "claude", risk: "*", ...rvTuple("medium") }] };
+  p.review_grades = {
+    standard: [{ provider: RV_PROVIDER, model: RV_OPUS, effort: "medium" }],
+    high: [{ provider: RV_PROVIDER, model: RV_OPUS, effort: "high" }],
+  };
+  return { ...p, ...patch };
+}
+function defaultIso(name, policy, caps = defaultCaps()) {
+  const iso = isolatedEnv(name);
+  writeJson(iso.defaultFile, policy);
+  writeJson(path.join(iso.dir, CAPS_NAME), caps);
+  return iso;
+}
+const runDefault = (iso, args) => {
+  const r = runCli(["default", ...args], iso.env);
+  return { status: r.status, json: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+};
+const WRITER_ARGS = ["--role", "writer", "--runtime", "example-runtime", "--risk", "medium"];
+
+check("FX-MP-074 RPL-142: a reviewer override is rejected; reviewer defaults and review_grades are the same before, during and after", () => {
+  const bad = overridePolicyWithReviewer({ temporary_overrides: [override({ role: "reviewer", runtime: "claude", ...rvTuple("high") })] });
+  assert.ok(validateModelPolicy(bad).errors.some(e => e.includes("reviewer cannot be overridden")));
+  const policy = overridePolicyWithReviewer();
+  assert.deepEqual(validateModelPolicy(policy).errors, []);
+  const at = now => {
+    const byRisk = selectDefault({ policy, role: "reviewer", runtime: "claude", risk: "high", now });
+    assert.equal(byRisk.status, "SELECTED");
+    const byGrade = libModelPolicy.resolveDefaultSelection({ policy, runtimeCapabilities: capsOk(), role: "reviewer", runtime: "claude", grade: "standard", now });
+    assert.equal(byGrade.status, "ALLOW");
+    return JSON.stringify([byRisk, byGrade.requested, reviewerDefaults(policy, "standard"), reviewerDefaults(policy, "high")]);
+  };
+  assert.equal(at(OV_START), at(OV_START - 1));
+  assert.equal(at(OV_END), at(OV_START - 1));
+});
+
+check("FX-MP-075 RPL-142: CLI default reads the execution location and prints requested, UNKNOWN effective and the override", () => {
+  const iso = defaultIso("default-allow", overridePolicyWithReviewer());
+  const during = runDefault(iso, [...WRITER_ARGS, "--at", "2026-01-06T09:00:00+09:00"]);
+  assert.equal(during.status, 0, JSON.stringify(during));
+  assert.deepEqual(during.json.requested, { provider: "example", model: "example-large", family: "example-family", version: "2", effort: "high", mode: "fast" });
+  assert.deepEqual(during.json.effective, { model: "UNKNOWN", effort: "UNKNOWN", mode: "UNKNOWN" });
+  assert.equal(during.json.applied_override.id, "ov-1");
+  assert.equal(during.json.evaluated_at, "2026-01-06T00:00:00.000Z");
+  assert.equal(during.json.dry_run, true);
+  assert.equal(during.json.risk, "medium");
+  const after = runDefault(iso, [...WRITER_ARGS, "--at", "2026-01-12T00:00:00Z"]);
+  assert.equal(after.json.requested.model, "example-small");
+  assert.equal(after.json.applied_override, null);
+  const live = runDefault(iso, WRITER_ARGS);
+  assert.equal(live.status, 0);
+  assert.equal("dry_run" in live.json, false);
+  // The dry override path is ignored, as for status.
+  const elsewhere = path.join(sandbox, "default-allow", "other.json");
+  writeJson(elsewhere, basePolicy({ policy_version: "v9" }));
+  const r = runCli(["default", ...WRITER_ARGS], { ...iso.env, OH_MY_AI_MODEL_POLICY: elsewhere });
+  assert.equal(JSON.parse(r.stdout).policy_version, "v2");
+});
+
+check("FX-MP-076 RPL-142: CLI default --grade picks the runtime provider's tuple; missing one is NO_DEFAULT; misuse is exit 2", () => {
+  const iso = defaultIso("default-grade", overridePolicyWithReviewer());
+  const ok = runDefault(iso, ["--role", "reviewer", "--runtime", "claude", "--grade", "standard"]);
+  assert.equal(ok.status, 0, JSON.stringify(ok));
+  assert.equal(ok.json.requested.model, RV_OPUS);
+  assert.equal(ok.json.requested.mode, "standard");
+  assert.equal(ok.json.grade, "standard");
+  for (const [runtime, grade] of [["codex", "standard"], ["claude", "gate"], ["other", "standard"]]) {
+    const none = runDefault(iso, ["--role", "reviewer", "--runtime", runtime, "--grade", grade]);
+    assert.equal(none.status, 1);
+    assert.equal(none.json.code, "NO_DEFAULT");
+    assert.equal(none.json.requested, null);
+  }
+  for (const args of [
+    ["--role", "writer", "--runtime", "claude", "--grade", "high"],
+    ["--role", "reviewer", "--runtime", "claude", "--grade", "ultra"],
+    ["--role", "reviewer", "--runtime", "claude", "--grade", "high", "--risk", "high"],
+    ["--role", "writer", "--runtime", "claude"],
+    ["--role", "writer", "--risk", "low"],
+    [...WRITER_ARGS, "--at", "2026-01-06T00:00:00"],
+    [...WRITER_ARGS, "--model", "example-small"],
+    [...WRITER_ARGS, "extra"],
+  ]) assert.equal(runDefault(iso, args).status, 2, args.join(" "));
+});
+
+check("FX-MP-077 RPL-142: CLI default denies an unsupported model or effort without conversion; substitutes are listed, not applied", () => {
+  const effort = runDefault(defaultIso("default-effort", overridePolicyWithReviewer()), ["--role", "reviewer", "--runtime", "claude", "--grade", "high"]);
+  assert.equal(effort.status, 1);
+  assert.equal(effort.json.code, "RUNTIME_UNSUPPORTED");
+  assert.equal(effort.json.requested.effort, "high", "the denied effort is reported as is");
+  assert.deepEqual(effort.json.approved_substitutes, []);
+
+  const caps = defaultCaps();
+  caps.example = { ...caps.example, models: ["example-large"], by_model: { "example-large": caps.example.by_model["example-large"] } };
+  const policy = basePolicy({ substitutions: [
+    { from: SMALL_HIGH, to: LARGE_FAST },
+    { from: SMALL_HIGH, to: tuple("example-large", "medium") }, // listed but not allowed for the role: not a candidate
+    { from: LARGE_FAST, to: SMALL_HIGH },
+  ] });
+  const model = runDefault(defaultIso("default-model", policy, caps), WRITER_ARGS);
+  assert.equal(model.status, 1);
+  assert.equal(model.json.status, "DENY");
+  assert.equal(model.json.code, "RUNTIME_UNSUPPORTED");
+  assert.equal(model.json.requested.model, "example-small");
+  assert.deepEqual(model.json.approved_substitutes, [LARGE_FAST]);
+
+  const missing = runDefault(isolatedEnv("default-missing"), WRITER_ARGS);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.json.code, "POLICY_MISSING");
+  assert.equal(runDefault(defaultIso("default-draft", draftOf(basePolicy())), WRITER_ARGS).json.code, "POLICY_NOT_APPROVED");
+  assert.equal(runDefault(defaultIso("default-badcaps", basePolicy(), { example: {} }), WRITER_ARGS).json.code, "RUNTIME_CAPABILITIES_INVALID");
+});
+
+check("FX-MP-078 RPL-142: diff shows overrides ADDED/REMOVED/CHANGED; status lists their state without reason or approval_ref", () => {
+  const change = (from, to) => diffPolicies(from, to).changes.filter(c => c.path === "temporary_overrides[ov-1]").map(c => c.change);
+  const on = withOverrides(override());
+  assert.deepEqual(change(basePolicy(), on), ["ADDED"]);
+  assert.deepEqual(change(on, basePolicy()), ["REMOVED"]);
+  assert.deepEqual(change(on, withOverrides(override({ ends_at: "2026-01-13T00:00:00Z" }))), ["CHANGED"]);
+  assert.deepEqual(change(on, withOverrides(override({ approval_ref: "EXAMPLE-2" }))), ["CHANGED"]);
+  assert.deepEqual(change(on, structuredClone(on)), []);
+  const iso = defaultIso("status-overrides", on);
+  const state = now => describeActivePolicy(iso.env, { now }).temporary_overrides.map(o => `${o.id}:${o.state}`);
+  assert.deepEqual(state(OV_START - 1), ["ov-1:scheduled"]);
+  assert.deepEqual(state(OV_START), ["ov-1:active"]);
+  assert.deepEqual(state(OV_END), ["ov-1:expired"]);
+  const text = runCli(["status"], iso.env).stdout;
+  assert.match(text, /"temporary_overrides"/);
+  assert.ok(!text.includes("fixture window") && !text.includes("EXAMPLE-1"));
+});
+
+check("FX-MP-079 RPL-142: a first install accepts a non-null previous_version, rollback then has no archive; apply still denies", () => {
+  const policy = basePolicy({ policy_version: "v2", previous_version: "v1" });
+  const fx = policyRepoFixture("install-first-later", jsonText(policy));
+  const iso = installIso("install-first-later");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALLED");
+  assert.equal(describeActivePolicy(iso.env).previous_copy_available, false);
+  assert.equal(rollbackPolicy(iso.env, { isTTY: true, confirm: () => true }).code, "POLICY_MISSING");
+  const strict = isolatedEnv("apply-first-later");
+  const denied = applyPolicy(strict.env, fx.file, { isTTY: true, confirm: () => true });
+  assert.equal(denied.code, "POLICY_INVALID");
+  assert.equal(fs.existsSync(strict.defaultFile), false);
+});
+
+check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () => {
+  const iso = defaultIso("default-facade", basePolicy());
+  const r = spawnSync(process.execPath, [path.join(here, "oh-my-ai.mjs"), "models", "default", ...WRITER_ARGS],
+    { encoding: "utf8", env: { PATH: process.env.PATH, ...iso.env } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).requested.model, "example-small");
+});
+
 let passed = 0;
 const failures = [];
 for (const { name, fn } of cases) {
