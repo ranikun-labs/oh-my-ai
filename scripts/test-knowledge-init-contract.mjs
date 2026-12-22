@@ -10,9 +10,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  ACTION_KINDS, BRANCH_PREFIX, COVERAGE_STATES, SOURCE_KINDS,
-  computePlanHash, initBranchName, isSafeRelPath, planToResponse, validateInitInput,
+  ACTION_KINDS, ACTION_MAX_ITEMS, BRANCH_PREFIX, COVERAGE_STATES, CREATE_MAX_TOTAL_BYTES, LIST_MAX_ITEMS, NOTE_MAX_LENGTH, SOURCE_KINDS,
+  computePlanHash, initBranchName, isSafeCreatePath, isSafeRelPath, planToResponse, validateInitInput,
 } from "./lib/knowledge-init-contract.mjs";
+
+const MAX_PATH_LENGTH = 300;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHA = "3f9a1c2b4d5e6f708192a3b4c5d6e7f8091a2b3c";
@@ -93,7 +95,7 @@ test("응답 변환: create는 content 대신 해시·길이만, 나머지는 co
     errors: ["not a directory: /abs/secret/path"],
     warnings: ["not a git work tree: skip"],
   };
-  const res = planToResponse({ ...plan, errors: [] }, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: { errors: [] } });
+  const res = planToResponse({ ...plan, errors: [] }, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: { errors: [], file: "same" } });
   const json = JSON.stringify(res);
   assert.equal(json.includes("# ADR"), false, "본문이 응답에 남으면 안 된다");
   const create = res.actions.find(a => a.kind === "create");
@@ -117,20 +119,79 @@ test("응답 변환: create는 content 대신 해시·길이만, 나머지는 co
 test("F1: 매니페스트 구조 오류가 있으면 structure_error, verified false, manifest_sha null, 검사 결과 없으면 던진다", () => {
   const opts = { repo: "docs-two", sourceKind: "git", sourceRevision: SHA };
   const plan = { actions: [{ kind: "exists", path: ".", note: "x" }], errors: [], warnings: [] };
-  const broken = planToResponse(plan, { ...opts, manifest: { errors: ["duplicate id \"ADR-0001\": docs/adr/a.md, docs/decisions/b.md"] } });
+  const broken = planToResponse(plan, { ...opts, manifest: { errors: ["duplicate id \"ADR-0001\": docs/adr/a.md, docs/decisions/b.md"], file: "unchecked" } });
   assert.equal(broken.coverage.state, "structure_error");
   assert.equal(broken.coverage.verified, false);
   assert.equal(broken.coverage.manifest_sha, null);
   assert.deepEqual(broken.errors, ["manifest_structure_error"]);
   assert.equal(JSON.stringify(broken).includes("ADR-0001"), false, "구조 오류 원문이 응답에 남으면 안 된다");
 
-  const clean = planToResponse(plan, { ...opts, manifest: { errors: [] } });
+  const clean = planToResponse(plan, { ...opts, manifest: { errors: [], file: "same" } });
   assert.equal(clean.coverage.state, "ok");
   assert.equal(clean.coverage.verified, true);
   assert.equal(clean.coverage.manifest_sha, null, "매니페스트 파일 해시를 확인하지 않았으므로 채우지 않는다");
 
   assert.throws(() => planToResponse(plan, opts), /manifest check result required/, "검사 결과 없이 검증 성공을 만들면 안 된다");
-  assert.throws(() => planToResponse(plan, { ...opts, manifest: { errors: "x" } }), /must be an array/);
+  assert.throws(() => planToResponse(plan, { ...opts, manifest: { errors: "x", file: "same" } }), /must be an array/);
+  assert.throws(() => planToResponse(plan, { ...opts, manifest: { errors: [] } }), /manifest.file invalid/, "file 상태 없이 검증 성공을 만들면 안 된다");
+});
+
+test("N1: 목록 파일 비교 결과가 응답 상태를 정한다. same일 때만 verified true", () => {
+  const plan = { actions: [{ kind: "exists", path: ".", note: "x" }], errors: [], warnings: [] };
+  const opts = { repo: "docs-two", sourceKind: "git", sourceRevision: SHA };
+  const missing = planToResponse(plan, { ...opts, manifest: { errors: [], file: "missing" } });
+  assert.equal(missing.coverage.state, "manifest_missing");
+  assert.equal(missing.coverage.verified, false);
+  const drift = planToResponse(plan, { ...opts, manifest: { errors: [], file: "differs" } });
+  assert.equal(drift.coverage.state, "drift");
+  assert.equal(drift.coverage.verified, false, "원본과 다르면 검증 성공이 아니다");
+  assert.equal(drift.coverage.manifest_sha, null);
+});
+
+test("F5 경로 규칙: 위험 세그먼트·제어 문자·끝 점/공백·.git·.github·대소문자 변형은 모든 종류에서 거부", () => {
+  const dangerous = [
+    "a/.git/config", "a/.GIT/x", ".git", ".github/workflows/x.yml", ".GitHub/x.md", "docs/.github/x.md",
+    "README.md.", "README.md ", "a/b. /c", "a\u0001b", "a\u007fb", "a\u0000b", "C:\\x", "x\\y",
+  ];
+  for (const bad of dangerous) assert.equal(isSafeRelPath(bad), false, JSON.stringify(bad));
+  for (const ok of ["docs/adr/ADR-0001.md", "decisions/a.b.md", "docs/.gitignore-like", "README"]) {
+    assert.equal(isSafeRelPath(ok), true, ok);
+  }
+});
+
+test("F5 create 경로: '.'·끝 '/'·상대·절대는 파일 경로가 아니므로 거부", () => {
+  for (const bad of [".", "docs/", "/abs.md", "../x.md", "a//b.md", "", "x".repeat(301)]) {
+    assert.equal(isSafeCreatePath(bad), false, JSON.stringify(bad));
+  }
+  assert.equal(isSafeCreatePath("adr/README.md"), true);
+  const plan = { actions: [{ kind: "create", path: "docs/", note: "x", content: "a" }], errors: [], warnings: [] };
+  assert.throws(() => planToResponse(plan, { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: { errors: [], file: "same" } }), /unsafe path/);
+});
+
+test("F5 중복: 대소문자만 다른 경로는 같은 계획에서 해시 계산을 거부한다", () => {
+  assert.throws(() => computePlanHash([{ kind: "create", path: "docs/A.md", content_sha256: "a".repeat(64) }, { kind: "exists", path: "docs/a.md" }]), /duplicate path/);
+  assert.throws(() => computePlanHash([{ kind: "exists", path: "docs" }, { kind: "exists", path: "DOCS/" }]), /duplicate path/);
+});
+
+test("F4 상한: 검사 상수는 계약 파일의 maxItems·maxLength와 같다", () => {
+  const contract = JSON.parse(fs.readFileSync(path.join(repoRoot, "contracts", "knowledge-init-plan.schema.json"), "utf8"));
+  assert.equal(contract.output.properties.actions.maxItems, ACTION_MAX_ITEMS);
+  assert.equal(contract.output.properties.errors.maxItems, LIST_MAX_ITEMS);
+  assert.equal(contract.output.properties.warnings.maxItems, LIST_MAX_ITEMS);
+  assert.equal(contract.$defs.action.properties.note.maxLength, NOTE_MAX_LENGTH);
+  assert.equal(contract.$defs.action.properties.path.maxLength, MAX_PATH_LENGTH);
+});
+
+test("F4 상한 거부: 항목 501, 경고 51은 자르지 않고 거부", () => {
+  const opts = { repo: "docs-two", sourceKind: "git", sourceRevision: SHA, manifest: { errors: [], file: "same" } };
+  const many = { actions: Array.from({ length: ACTION_MAX_ITEMS + 1 }, (_, i) => ({ kind: "exists", path: `d${i}`, note: "x" })), errors: [], warnings: [] };
+  assert.throws(() => planToResponse(many, opts), /limit actions/);
+  const warn = { actions: [{ kind: "exists", path: ".", note: "x" }], errors: [], warnings: Array.from({ length: LIST_MAX_ITEMS + 1 }, () => "w") };
+  assert.throws(() => planToResponse(warn, opts), /limit warnings/);
+  const longNote = { actions: [{ kind: "exists", path: ".", note: "x".repeat(NOTE_MAX_LENGTH + 1) }], errors: [], warnings: [] };
+  assert.throws(() => planToResponse(longNote, opts), /note/);
+  const big = { actions: [{ kind: "create", path: "a.md", note: "n", content: "x".repeat(CREATE_MAX_TOTAL_BYTES + 1) }], errors: [], warnings: [] };
+  assert.throws(() => planToResponse(big, opts), /limit bytes/);
 });
 
 test("응답 변환 거부: 잘못된 SHA·kind·repo·exists에 본문·create에 본문 없음", () => {
