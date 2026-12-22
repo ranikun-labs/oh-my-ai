@@ -201,8 +201,8 @@ export async function writeInitPlan({ plan, creates, client, base, target, actor
 async function runLocked(ctx) {
   const { call, branch, plan, fullName } = ctx;
   const listed = await listInitCandidates(call, fullName);
-  if (listed === null) return outcome("not_started", { branch, reason: "list_incomplete" });
-  if (listed.length > 0) return reviewCandidates(ctx, listed);
+  if (listed.incomplete) return outcome("not_started", { branch, reason: listed.incomplete });
+  if (listed.candidates.length > 0) return reviewCandidates(ctx, listed.candidates);
 
   const baseCommit = await readBaseCommit(ctx);
   const tree = await buildTree(ctx, baseCommit);
@@ -231,21 +231,34 @@ async function runLocked(ctx) {
  * 계약(client.listOpenPulls): 반환은 { items, complete: true }다.
  * 요구 조건(client 구현 측): GitHub 목록은 페이지로 나뉘고 head 접두사 필터가 없다. client는 전 페이지를 모두 읽어
  * 전체 열린 PR을 items로 넘겨야 한다. 일부만 읽었으면 complete를 true로 두면 안 된다(RPL-284 구현 PR에서 확인).
- * fork PR은 head 레포 이름이 확인되고 대상과 다를 때만 후보에서 뺀다(외부인이 fork PR을 열어 둬도 막히지 않게).
- * 이름이 없거나 null이면 후보로 남겨 막는다(fail-closed).
+ * 접두사가 맞는 항목 판정(이름은 대소문자 무시, 올바른 owner/repo 형식일 때만 이름으로 인정):
+ *   (1) base 레포가 대상과 같아야 한다. 없거나 다르면 목록을 믿을 수 없다(예: 레포 이름 변경 후 옛 설정) → list_base_mismatch.
+ *   (2) head 레포 이름이 올바른 형식이고 base와 다를 때만 fork로 보고 후보에서 뺀다.
+ *       없음·빈 문자열·형식 오류는 "모름"이므로 후보로 남겨 막는다(fail-closed).
+ * 반환: { candidates } 또는 { incomplete: 사유 코드 }. 사유가 있으면 쓰기 금지.
  */
 async function listInitCandidates(call, fullName) {
   const listing = await call("listOpenPulls", { head_prefix: BRANCH_PREFIX });
-  if (!listing || listing.complete !== true || !Array.isArray(listing.items)) return null;
+  if (!listing || listing.complete !== true || !Array.isArray(listing.items)) return { incomplete: "list_incomplete" };
   const candidates = [];
   for (const p of listing.items) {
-    if (!p || typeof p !== "object" || !p.head || typeof p.head !== "object" || typeof p.head.ref !== "string") return null;
+    if (!p || typeof p !== "object" || !p.head || typeof p.head !== "object" || typeof p.head.ref !== "string") {
+      return { incomplete: "list_incomplete" };
+    }
     if (!p.head.ref.startsWith(BRANCH_PREFIX)) continue;
-    const headRepo = p.head.repo?.full_name;
-    if (typeof headRepo === "string" && headRepo.toLowerCase() !== fullName) continue;
+    if (repoNameOf(p.base?.repo) !== fullName) return { incomplete: "list_base_mismatch" };
+    const headName = repoNameOf(p.head.repo);
+    if (headName !== null && headName !== fullName) continue;
     candidates.push(p);
   }
-  return candidates;
+  return { candidates };
+}
+
+const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** 레포 객체에서 owner/repo 이름을 소문자로 읽는다. 없거나 형식이 맞지 않으면 null(모름). */
+function repoNameOf(repo) {
+  const name = repo?.full_name;
+  return typeof name === "string" && REPO_NAME_RE.test(name) ? name.toLowerCase() : null;
 }
 
 async function readBaseCommit({ call, plan }) {
@@ -376,8 +389,8 @@ async function openPull(ctx, { reusedRef, expectedSha }) {
     if (e?.status === 422) {
       // 다른 실행이 방금 PR을 만들었을 수 있다. 다시 확인하고 같은 소유 검사를 거친다.
       const again = await listInitCandidates(call, ctx.fullName);
-      if (again === null) return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: "list_incomplete_after_pull" });
-      if (again.length > 0) return reviewCandidates(ctx, again);
+      if (again.incomplete) return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: `${again.incomplete}_after_pull` });
+      if (again.candidates.length > 0) return reviewCandidates(ctx, again.candidates);
     }
     return outcome("outcome_unknown", { branch, reused_ref: reusedRef, reason: "create_pull_failed" });
   }

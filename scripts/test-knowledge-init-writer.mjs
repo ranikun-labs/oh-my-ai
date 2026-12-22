@@ -311,6 +311,84 @@ test("(2b-mix) m1: fork PR 2개와 우리 PR 1개가 섞이면 우리 PR만 후�
   assertNoForbiddenOrDefaultWrites(store, log);
 });
 
+// M3: 레포 이름이 바뀐 뒤 옛 이름이 설정된 상태. head·base가 모두 새 이름이면 같은 레포의 PR이므로 fork로 빼면 안 된다.
+// base가 대상과 다르면 목록 자체를 믿을 수 없으므로 쓰기 0건으로 멈춘다.
+const OLD_TARGET = { owner: "ranikun-labs", name: "docs-old" };
+test("M3: 설정은 옛 이름(o/old), PR의 head·base는 새 이름(o/new)이면 ref·PR 생성 0건, not_started(list_base_mismatch)", async () => {
+  const store = newStore();
+  seedPr(store, makePlan());
+  const { result, log } = await run(store, {}, { target: OLD_TARGET });
+  assert.equal(result.status, "not_started", JSON.stringify(result));
+  assert.equal(result.reason, "list_base_mismatch");
+  assert.equal(writesOf(log), 0);
+  assert.equal(store.refs.size, 0);
+  assert.equal(store.pulls.length, 1, "PR을 새로 만들지 않는다");
+  assertNoForbiddenOrDefaultWrites(store, log);
+});
+
+test("M3: 422 뒤 재조회에서 같은 상황이면 outcome_unknown(list_base_mismatch_after_pull), PR 성공 생성 0건, 잠금 유지", async () => {
+  const store = newStore();
+  const lock = memoryLock();
+  const newNamePr = {
+    number: 1, state: "open", html_url: "https://example.invalid/pull/1",
+    head: { ref: branchOf(makePlan()), sha: "e".repeat(40), repo: { full_name: FULL_NAME } },
+    base: { ref: BASE_BRANCH, repo: { full_name: FULL_NAME } },
+    user: { id: ACTOR_ID },
+  };
+  const { result, log } = await run(store, {
+    createPullError: http(422, "exists"),
+    listResponses: [{ items: [], complete: true }, { items: [newNamePr], complete: true }],
+  }, { target: OLD_TARGET, lock });
+  assert.equal(result.status, "outcome_unknown");
+  assert.equal(result.reason, "list_base_mismatch_after_pull");
+  assert.equal(count(log, "createPull"), 1, "재시도하지 않는다");
+  assert.equal(store.pulls.length, 0, "PR은 하나도 생기지 않았다");
+  assert.equal(lock.held.size, 1);
+  assertNoForbiddenOrDefaultWrites(store, log);
+});
+
+test("빈 문자열 이름: head.repo.full_name이 \"\"이면 모름이므로 막는다(fork로 빼지 않음), ref_conflict(foreign_pr_fork), 쓰기 0", async () => {
+  await assertForeignConflict(pr => { pr.head.repo = { full_name: "" }; }, "foreign_pr_fork");
+});
+
+// 조합표: head 이름 × base 이름(대상은 항상 ranikun-labs/docs-two). 각 행의 기대 결과를 고정한다.
+//  base 같음: head 같음/대소문자만 다름 → 우리 PR로 본다(existing_pr)
+//             head 다른 올바른 이름(fork) → 후보에서 뺀다(created)
+//             head 빈 문자열·없음·형식 오류 → 모름이므로 막는다(ref_conflict foreign_pr_fork)
+//  base 다름·빈 문자열·없음 → 목록을 믿지 않는다(not_started list_base_mismatch)
+const HEAD_NAME_CASES = {
+  same: FULL_NAME, sameCaseDiff: "RANIKUN-LABS/Docs-Two", fork: "other/docs-two",
+  empty: "", missing: undefined, malformed: "docs-two",
+};
+const BASE_NAME_CASES = { same: FULL_NAME, other: "ranikun-labs/docs-old", empty: "", missing: undefined };
+const COMBO_EXPECTED = {
+  "same/same": { status: "existing_pr" },
+  "sameCaseDiff/same": { status: "existing_pr" },
+  "fork/same": { status: "created" },
+  "empty/same": { status: "ref_conflict", reason: "foreign_pr_fork" },
+  "missing/same": { status: "ref_conflict", reason: "foreign_pr_fork" },
+  "malformed/same": { status: "ref_conflict", reason: "foreign_pr_fork" },
+};
+const setRepo = (obj, name) => {
+  if (name === undefined) delete obj.repo;
+  else obj.repo = { full_name: name };
+};
+test("조합표: head·base 이름(같음/대소문자만 다름/다름/빈 문자열/없음/형식 오류)별 결과를 고정한다", async () => {
+  for (const [hk, hv] of Object.entries(HEAD_NAME_CASES)) {
+    for (const [bk, bv] of Object.entries(BASE_NAME_CASES)) {
+      const key = `${hk}/${bk}`;
+      const expected = COMBO_EXPECTED[key] ?? { status: "not_started", reason: "list_base_mismatch" };
+      const store = newStore();
+      seedPr(store, makePlan(), pr => { setRepo(pr.head, hv); setRepo(pr.base, bv); });
+      const { result, log } = await run(store, {});
+      assert.equal(result.status, expected.status, `${key}: ${JSON.stringify(result)}`);
+      if (expected.reason) assert.equal(result.reason, expected.reason, key);
+      assert.equal(count(log, "createPull") + count(log, "createRef"), expected.status === "created" ? 2 : 0, `${key}: 쓰기 수`);
+      assertNoForbiddenOrDefaultWrites(store, log);
+    }
+  }
+});
+
 test("(2c) F2: head 레포 정보가 null이거나 이름이 없으면 fork인지 확인되지 않으므로 막는다(fail-closed)", async () => {
   await assertForeignConflict(pr => { pr.head.repo = null; }, "foreign_pr_fork");
   await assertForeignConflict(pr => { pr.head.repo = {}; }, "foreign_pr_fork");
