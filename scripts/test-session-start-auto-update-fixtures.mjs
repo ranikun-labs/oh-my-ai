@@ -360,6 +360,64 @@ test("skip notice: modified files, merge in progress and wrong upstream are repo
   assertSkipped(f, startSession(f), /커밋 안 된 변경 1개/, /진행 중인 병합/, /추적 브랜치/);
 });
 
+test("skip notice: following the advice for untracked or modified files really resumes the update", () => {
+  // 커밋을 권하면 로컬 이력이 갈라져 fast-forward 가 다시 조용히 멈춘다. 안내대로 했을 때 갱신되는지 확인한다.
+  const untracked = makeFixture("skip-advice-untracked");
+  const untrackedTarget = advanceRemote(untracked);
+  addUntracked(untracked);
+  const first = startSession(untracked);
+  assertSkipped(untracked, first, /저장소 밖으로 옮기기/);
+  assert.doesNotMatch(first.message, /커밋하/);
+  fs.renameSync(path.join(untracked.clone, "private-notes.txt"), path.join(untracked.root, "private-notes.txt"));
+  assert.equal(startSession(untracked).applied, true);
+  assert.equal(head(untracked), untrackedTarget);
+
+  const changed = makeFixture("skip-advice-changed");
+  const changedTarget = advanceRemote(changed);
+  fs.writeFileSync(path.join(changed.clone, "VERSION"), "local edit\n");
+  const second = startSession(changed);
+  assertSkipped(changed, second, /저장소 밖에 보관하고 되돌리기/);
+  assert.doesNotMatch(second.message, /커밋하/);
+  fs.copyFileSync(path.join(changed.clone, "VERSION"), path.join(changed.root, "VERSION.kept"));
+  git(changed.clone, ["checkout", "--", "VERSION"]);
+  assert.equal(startSession(changed).applied, true);
+  assert.equal(head(changed), changedTarget);
+});
+
+test("skip notice: the upstream command is complete and works as printed", () => {
+  const f = makeFixture("skip-advice-upstream");
+  const target = advanceRemote(f);
+  git(f.clone, ["branch", "--unset-upstream"]);
+  const out = startSession(f);
+  assertSkipped(f, out, /git branch -u origin\/main 실행/);
+  git(f.clone, /git (branch -u \S+)/.exec(out.message)[1].split(" "));
+  assert.equal(startSession(f).applied, true);
+  assert.equal(head(f), target);
+});
+
+test("skip notice: missing origin/HEAD advice tells the user to check the default branch", () => {
+  const f = makeFixture("skip-advice-origin-head");
+  dropOriginHead(f);
+  assertSkipped(f, startSession(f), /set-head origin -a 실행 후 현재 브랜치가 그 기본 브랜치인지 확인/);
+});
+
+test("skip notice: reading the state runs no repository-configured command and leaves the index untouched", () => {
+  const f = makeFixture("skip-read-only");
+  const marker = path.join(f.root, "configured-command-ran");
+  const script = path.join(f.root, "monitor.sh");
+  fs.writeFileSync(script, `#!/bin/sh\n: > "${marker}"\nexit 1\n`, { mode: 0o755 });
+  dropOriginHead(f);
+  addUntracked(f);
+  // 내용은 같고 시각만 다르면 git status 가 index 를 새로 쓰려 한다.
+  fs.utimesSync(path.join(f.clone, "VERSION"), new Date(NOW), new Date(NOW));
+  git(f.clone, ["config", "core.fsmonitor", script]);
+  const index = path.join(f.clone, ".git", "index");
+  const before = fs.readFileSync(index);
+  assertSkipped(f, startSession(f), /추적 안 된 항목 1개/);
+  assert.equal(fs.existsSync(marker), false, "configured command must not run");
+  assert.equal(before.equals(fs.readFileSync(index)), true, "index must not be rewritten");
+});
+
 test("skip notice: silent when opted out, in CI, up to date, or on a work branch", () => {
   const off = makeFixture("skip-off");
   dropOriginHead(off);
