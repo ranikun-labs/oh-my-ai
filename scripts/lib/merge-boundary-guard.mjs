@@ -493,7 +493,7 @@ function askGate({ t, v, base, branchPolicy, policy, deps, cwd, env }) {
     `대상 브랜치: ${base} · HEAD(전체 SHA): ${t.sha}`,
     `확인 시각(UTC): ${new Date().toISOString()}`,
     `보호 확인 경로 ${names.length}개: ${names.slice(0, 5).join(", ")}${more}`,
-    "검수: 같은 HEAD 의 검수 기록 있음(MERGE_READY, 작성자가 조직 구성원·협업자, Writer·Reviewer 분리)",
+    "검수: 같은 HEAD 의 검수 기록 있음(MERGE_READY, 작성자가 조직 구성원·협업자, Writer·Reviewer 분리). 이 기록은 실제 검수가 수행됐는지 증명하지 않습니다. Owner가 확인하세요.",
     `체크: ${raw.check_runs.length}개 모두 완료(성공·건너뜀·중립)`,
     "허용하면 AI 가 이 HEAD 를 rebase 방식으로 병합합니다(merge_method=rebase, sha 고정). 허용하지 않으면 병합하지 않습니다.",
     "알려진 한계: 이 시각 이후의 검수·체크 철회는 반영되지 않습니다(허용 뒤 훅이 다시 확인하지 않습니다).",

@@ -89,7 +89,7 @@ export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integr
   if (pull.head?.sha !== parsed.sha) return null; // 검수한 HEAD와 현재 PR head가 다르면 거부
   const bases = integrationBases ?? rebaseAutoBases();
   if (!bases.includes(pull.base?.ref)) return null; // RPL-264: 통합 브랜치만. main(승격)은 정책과 무관하게 제외된다(rebaseAutoBases).
-  // RPL-533 #644 1d: 보호 경로(Owner 확인 또는 검수 필수 하향 후보, 이름 변경 전 경로 포함)가 하나라도 있거나 파일 목록을 끝까지 못 읽으면
+  // RPL-533 #644 1d: 보호 경로(Owner 확인 대상, 이름 변경 전 경로 포함)가 하나라도 있거나 파일 목록을 끝까지 못 읽으면
   // 자동 허용하지 않는다(무출력). 확인 창과 병합 가드의 판정을 그대로 쓰므로 목록을 따로 만들지 않는다.
   let files;
   let delta;

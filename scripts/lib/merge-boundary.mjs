@@ -509,22 +509,6 @@ export const OWNER_CONFIRM_BASE_MESSAGE = "main 승격·비통합 브랜치 병�
 // 확인 카드(ask)로 바꾼다. pr-finish·CLI 는 문자열과 무관하게 거부로 남는다.
 export const OWNER_CONFIRM_CODE = "owner_confirm_required";
 
-// RPL-533 B: 키워드에만 걸리는 파일 중 정책의 review_required_paths 에 명시된 파일은 Owner 카드 없이 검수 기록(같은 HEAD MERGE_READY)만 요구한다.
-// 하향 가능 범위는 코드 상수(아래 목록)와 정책의 교집합이다. 정책에 ** 를 넣어도 이 목록 밖 파일은 내려가지 않는다.
-// 검사 workflow(.github/**)는 하향 대상이 아니다(RPL-533 #644 2번: 패치의 위험 표현만으로는 보호 수준 하향을 막을 수 없다).
-export const OAUTH_DISPLAY_ONLY = Object.freeze(["server/oauth/disconnect-page.mjs", "server/oauth/user-guide.mjs"]);
-export const DOWNGRADE_CODE_ALLOW = Object.freeze(["server/test/**", ...OAUTH_DISPLAY_ONLY]);
-const DOWNGRADE_NEVER_GLOBS = Object.freeze([
-  "scripts/lib/merge-boundary*.mjs", "scripts/merge-boundary*.mjs", "config/**", "scripts/ci/**", "hooks/**",
-  ".claude/**", "claude/**", "codex/**", ".github/**", "scripts/fixtures/**",
-  "scripts/*hook*.mjs", "scripts/*guard*.mjs", "scripts/lib/*hook*.mjs", "scripts/lib/*guard*.mjs",
-  "scripts/*pre-push*.mjs", "scripts/lib/*pre-push*.mjs", "scripts/*-check.mjs", "scripts/lib/*-check*.mjs",
-  "scripts/pr-finish.mjs", "scripts/oh-my-ai.mjs", "scripts/lib/model-policy.mjs", "scripts/lib/push-guard.mjs",
-  "scripts/merge-runtime-hooks.mjs", "scripts/test-git-rules-contract.mjs", "scripts/test-merge-boundary*.mjs",
-  "server/oauth/**", "server/deploy/**", "**/auto-review-advisory*", "**/remote-harness-lambda-deploy*",
-  "**/lambda-package-digest*", "**/baseline-all-tests*", "**/validate-*", "**/rules-snapshot-*", "**/pr-key-check*", "**/verify-jira-*",
-]);
-
 // 보호 목록(자기 보호): 이 파일들은 정책 키와 무관하게 Owner 확인 대상이다. 신뢰 루트 테스트도 포함한다.
 export const GATE_OWNER_TRUST_ROOTS = Object.freeze([
   "scripts/lib/merge-boundary*.mjs",
@@ -696,42 +680,6 @@ export function checksProblem(raw) {
   if (bad.length > 0) return `체크가 모두 성공·건너뜀·중립으로 끝나지 않았습니다(${bad.slice(0, 3).map((c) => String(c?.name ?? "?")).join(", ")})`;
   return null;
 }
-// 보호 파일이라 정책으로 내릴 수 없는가(코드 고정 목록).
-function downgradeNever(file) {
-  if (OAUTH_DISPLAY_ONLY.includes(file)) return false;
-  if (PROTECTED_PATHS.includes(file)) return true;
-  if (file.startsWith(".github/")) return true;
-  if (file.startsWith("server/oauth/") || file.startsWith("server/deploy/")) return true;
-  return DOWNGRADE_NEVER_GLOBS.some((g) => globMatches(g, file));
-}
-// 구조 경계인가(Owner 확인 경로·신뢰 루트·보호 규칙 파일). 정책 파일 구조가 깨졌으면 구조 경계로 본다(fail-closed).
-function ownerStructural(file, delta) {
-  if (PROTECTED_PATHS.includes(file)) return true;
-  if (GATE_OWNER_TRUST_ROOTS.some((g) => globToRe(g).test(file))) return true;
-  if (GATE_OWNER_TRUST_TESTS.some((g) => globToRe(g).test(file))) return true;
-  if (!Array.isArray(delta.owner_confirm_paths) || !delta.owner_confirm_paths.every(isNonEmptyString)) return true;
-  return delta.owner_confirm_paths.some((g) => globToRe(g).test(file));
-}
-// 검수 필수 단계로 내릴 수 있는 파일이면 정책 항목을, 아니면 null 을 돌려준다.
-// 조건(모두): 코드 하향 목록 안, 고정 거부 목록 밖, 구조 경계(owner_confirm_paths·신뢰 루트) 밖, 키워드에만 걸림,
-// 정책 목록에 명시, PR 에서 추가(added)·수정(modified)된 파일(삭제·이름 변경은 Owner 확인).
-export function reviewDowngradeEntry(file, delta, getRecs) {
-  const list = delta?.review_required_paths;
-  if (!Array.isArray(list)) return null;
-  if (typeof file !== "string" || file === "" || file.startsWith("/") || file.split("/").includes("..")) return null;
-  if (!DOWNGRADE_CODE_ALLOW.some((g) => globMatches(g, file))) return null;
-  if (downgradeNever(file)) return null;
-  if (ownerStructural(file, delta)) return null;
-  const lower = file.toLowerCase();
-  if (!(Array.isArray(delta.boundary_path_keywords) && delta.boundary_path_keywords.some((k) => lower.includes(k)))) return null;
-  const entry = list.find((e) => e && typeof e === "object" && isNonEmptyString(e.path) && isNonEmptyString(e.class) && isNonEmptyString(e.basis) && globMatches(e.path, file));
-  if (!entry) return null;
-  const recs = getRecs();
-  if (!Array.isArray(recs)) return null;
-  const rec = recs.find((r) => r && r.filename === file);
-  if (!rec || (rec.status !== "added" && rec.status !== "modified") || rec.previous_filename) return null;
-  return entry;
-}
 
 // 병합 경계 판정 한 번. 통과면 { ok: true }, 거부면 { ok: false, stopped_reason, message }.
 // 호출자(훅·pr-finish)는 facts 를 병합 직전에 한 번 읽어 넘긴다. facts 가 null 이면 거부한다(fail-closed).
@@ -749,18 +697,8 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
     if (pathProblem) return refused(pathProblem);
     const pol = policy ?? loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref" });
     // Owner 확인 경로가 바뀐 PR 은 Owner 승인 병합이 켜진 저장소에서만, 같은 HEAD 의 신뢰 Owner APPROVED 가 있어야 한다.
-    // RPL-533 B: 정책 목록(review_required_paths)에 명시된 키워드 파일은 Owner 카드 없이 같은 HEAD 검수 기록만 요구한다(코드 고정 목록 제외).
-    let recs;
-    const getRecs = () => {
-      if (recs === undefined) {
-        try { recs = listFiles ? listFiles() : listPrFiles(repo, pr, cwd, env); } catch { recs = null; }
-      }
-      return recs;
-    };
-    const flagged = facts.files.filter((f) => isOwnerConfirmPath(f, pol));
-    const reviewPaths = flagged.filter((f) => reviewDowngradeEntry(f, pol.delta, getRecs));
-    const reviewSet = new Set(reviewPaths);
-    const ownerPaths = flagged.filter((f) => !reviewSet.has(f));
+    // 검수 기록(같은 HEAD MERGE_READY)만으로 보호 경로를 통과시키지 않는다(RPL-533: 같은 계정의 기록은 위조 가능하므로 허가 근거가 아니다).
+    const ownerPaths = facts.files.filter((f) => isOwnerConfirmPath(f, pol));
     if (ownerPaths.length > 0) {
       const ownerMessage = `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌었지만 이 저장소의 Owner 승인 병합이 꺼져 있거나 정책 형식이 맞지 않아 AI 병합을 거부합니다. Owner 가 직접 처리하세요(fail-closed)`;
       if (!ownerApprovalEnabled(branchPolicy, repo)) {
@@ -776,7 +714,7 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
       const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: branchPolicy.ownerApproval.repos[repo].logins });
       if (problem) return refused(problem);
     }
-    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments, force: reviewPaths.length > 0 });
+    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments });
     if (reviewProblem) return refused(reviewProblem);
     return { ok: true, stopped_reason: null, message: null };
   } catch (e) {

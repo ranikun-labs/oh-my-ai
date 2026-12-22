@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// RPL-533: Owner 확인 경로 PR 의 "확인 카드(ask)" 병합과 검수 필수 단계(review_required_paths) 판정 테스트.
+// RPL-533: Owner 확인 경로 PR 의 "확인 카드(ask)" 병합 판정 테스트.
 // - 보호 경로 PR 은 Owner 승인 병합이 꺼진 저장소에서 deny 대신 permissionDecision "ask" 를 낸다(모든 조건 통과 시에만).
 // - verifyMergeBoundary(pr-finish·CLI 호출자)는 ask 를 내지 않고 거부 코드(owner_confirm_required)만 준다.
 // - 검수 기록은 신뢰 작성자(OWNER·MEMBER·COLLABORATOR)만 센다. 외부인의 MERGE_READY 는 무시한다.
-// - 키워드에만 걸리는 테스트·표시 파일(코드 하향 목록 ∩ 정책 목록)만 Owner 카드 없이 검수 기록을 요구한다.
-//   검사 workflow(.github/**)·가드·설정·server/oauth 나머지·server/deploy 는 정책으로 내려가지 않는다.
+// - 키워드에만 걸리는 테스트·표시 파일도 dev 와 같이 Owner 확인 대상이다(검수 기록은 카드의 선행 조건일 뿐이다).
+//   검수 기록만으로 보호 경로를 허가하는 경로는 없다.
 // 네트워크에 닿지 않는다. 모든 GitHub 사실은 주입한다.
 import assert from "node:assert/strict";
 import { DEFAULT_POLICY_PATH, loadBranchPolicy, loadDeltaPolicy, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
@@ -184,20 +184,29 @@ ok("정책 경고가 있으면 ask 금지(deny)");
   ok("verifyMergeBoundary 는 ask 를 내지 않고 owner_confirm_required 거부 코드만 준다(pr-finish·CLI)");
 }
 
-// ── B. 검수 필수 단계(review_required_paths) ─────────────────────────
+// ── B. 키워드에만 걸리는 파일(하향 기능 제거 후: dev 와 같은 Owner 확인 대상) ─────────────────────────
+// 이전 기대(검수 기록만으로 통과)는 같은 계정이 쓴 MERGE_READY 코멘트로 보호 경로를 열 수 있어 제거했다(RPL-533 R5).
 const PT = "server/test/oauth-live.test.mjs"; // 키워드(auth)에만 걸리는 테스트 파일
 const DISPLAY = "server/oauth/disconnect-page.mjs";
 {
   assert.equal(verdict(guard(hook(), D({ files: [PT], comments: [] }))), "deny");
-  ok("인증 키워드 테스트 파일은 검수 기록이 없으면 deny(Owner 카드 대신 검수 필수)");
+  ok("인증 키워드 테스트 파일은 검수 기록이 없으면 deny(확인 카드 조건 미달)");
 }
 {
-  assert.equal(verdict(guard(hook(), D({ files: [PT] }))), "pass");
-  ok("인증 키워드 테스트 파일은 같은 HEAD 신뢰 MERGE_READY 가 있으면 Owner 카드 없이 통과(pass)");
+  // 수정 전 기대는 "pass"였다. 수정 전 코드에서 이 입력은 검수 기록만으로 통과했다(허가 근거가 코멘트 한 줄이었다).
+  assert.equal(verdict(guard(hook(), D({ files: [PT] }))), "ask");
+  ok("server/test 만 바꾼 PR + 신뢰 작성자 MERGE_READY 코멘트 → 허용이 아니라 확인 카드(ask)");
 }
 {
-  assert.equal(verdict(guard(hook(), D({ files: [DISPLAY] }))), "pass");
-  ok("표시 전용 disconnect-page 는 검수 기록이 있으면 pass");
+  assert.equal(verdict(guard(hook(), D({ files: [DISPLAY] }))), "ask");
+  ok("표시 전용 disconnect-page 도 검수 기록이 있어도 Owner 확인 카드(ask)");
+}
+{
+  // 코멘트(검수 기록)만으로 보호 경로가 통과(pass·allow)되는 입력이 없다.
+  for (const f of [PT, DISPLAY, "server/oauth/user-guide.mjs", "server/test/auth-other.test.mjs", PROT]) {
+    assert.equal(verdict(guard(hook(), D({ files: [f], comments: [REC] }))), "ask", f);
+  }
+  ok("검수 기록(MERGE_READY)만으로는 보호 경로가 pass·allow 되지 않는다(모두 ask)");
 }
 {
   assert.equal(verdict(guard(hook(), D({ files: ["server/oauth/handler.mjs"] }))), "ask");
@@ -224,7 +233,7 @@ const DISPLAY = "server/oauth/disconnect-page.mjs";
   ok("정책에 workflow 와 .github/** 를 넣어도 ask(코드 고정 거부)");
 }
 {
-  // 정책에 ** 를 넣어도 코드 하향 목록 밖 파일은 내려가지 않는다(RPL-533 #644 4).
+  // 정책에 넓은 항목(예전 하향 키 review_required_paths)을 넣어도 무시되고 Owner 확인은 그대로다(RPL-533 #644 4, R5).
   const wide = { ...policy.delta, review_required_paths: [{ path: "**", class: "x", basis: "x" }] };
   for (const f of ["scripts/lib/gh-merge-allow.mjs", "scripts/lib/gh-api-read-allow.mjs", "server/src/auth.mjs", "db/migration/1.sql", PROT, "config/review-policy.json"]) {
     const d = D({ files: [f], comments: [REC] });
@@ -252,7 +261,7 @@ const DISPLAY = "server/oauth/disconnect-page.mjs";
 {
   const v = verify({ facts: facts([PT]), branchPolicy: file, listComments: () => [], listFiles: () => [{ filename: PT, status: "modified" }] });
   assert.equal(v.ok, false, "pr-finish 경로도 검수 필수 파일은 검수 기록을 요구");
-  ok("verifyMergeBoundary 도 검수 필수 파일에 검수 기록을 요구한다");
+  ok("verifyMergeBoundary 도 보호 경로를 검수 기록만으로 통과시키지 않는다(Owner 확인 거부 코드)");
 }
 
 // ── C. 확인 카드 문구와 거부 사유(RPL-533 #644 10)
