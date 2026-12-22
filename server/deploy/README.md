@@ -174,6 +174,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - MCP 배포(`lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. 함수 이름은 `<이름>-oauth`, 핸들러는 `server/oauth/lambda-handler.handler`다.
 - 공개 URL을 만들지 않는다. 외부 노출은 후속 PR의 커스텀 도메인 경로에서 한다.
 - 연결 해제 설정(`OAUTH_DISCONNECT_ENABLED`·`OAUTH_ORIGIN`·`OAUTH_DISCONNECT_RETURN_URL`)은 주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 `true`·`false`를 명시할 때만 되고, 바뀌는 항목은 첫 쓰기 전에 알린다(값은 출력하지 않는다). `OAUTH_CHATGPT_CLIENT_ID`·`OAUTH_RECONSENT_URL`도 같은 규칙이다. 규칙은 `OAUTH-LAMBDA.md` §5에 있다.
+- 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`(사람 확인 표시, PASS 증명 아님)와 서버 활성화 게이트 조건(백링크 점검 PASS 기록, Owner 승인)이 함께 있어야 한다. 스크립트는 점검 기록과 승인을 검사하지 않는다.
 - 실행 역할·배포 역할 정책 초안과 근거 표는 `server/deploy/OAUTH-LAMBDA.md`에 있다. 전부 Owner 게이트이고 아직 적용하지 않았다.
 - 시험: `scripts/test-oauth-lambda-deploy.mjs` (가짜 aws, AWS 호출 없음).
 

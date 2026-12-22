@@ -309,7 +309,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 주지 않으면 함수에 있던 값을 유지한다. 쓰기 전에 서버와 같은 검사(`readOAuthEnv`)로 확인한다 |
-| `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개를 같은 명령에 함께 준다. `false`면 스위치만 빼고 주소는 남긴다. 함수의 기존 값이 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
+| `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개를 같은 명령에 함께 준다. 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM` 확인 표시가 필요하다(아래 "연결 해제 켜기 전 조건"). `false`면 스위치를 빼고, 주소는 모양이 맞을 때만 남긴다(없거나 깨졌거나 한쪽뿐이면 넣지 않는다). 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
@@ -319,6 +319,18 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 1. 선행 조건: Identity 동의 클라이언트 표에 `devai-chatgpt`를 등록한다. platform-services 설정 `platform.identity.dev-ai.consent-clients[n].client-id / name / scopes-cap`(DevAiConsentClients.java)이며, 목록이 비어 있으면 동의가 fail-closed로 닫힌다. 이 저장소에서는 바꾸지 않는다.
 2. 그다음 `OAUTH_CHATGPT_CLIENT_ID=devai-chatgpt`를 넣고 배포한다. 순서가 거꾸로면 동의 기록이 생기지 않아 연결이 끝나지 않을 수 있다. 한 번 넣은 뒤의 배포는 이 값을 생략해도 함수에 있던 값이 유지된다.
 3. 기존 ChatGPT 연결은 `devai-claude` 이름의 grant로 남아 있다. 해제 또는 재연결로 정리한다.
+
+**연결 해제 켜기 전 조건 (꺼짐→켜짐, RPL-447 2차)**
+- 스크립트는 켜기를 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`가 있을 때만 진행한다. 이 값은 사람이 아래 조건을 확인했다는 표시일 뿐이고, PASS를 증명하지 않는다. 함수 환경에는 저장하지 않는다.
+- 서버 게이트(`server/oauth/assemble.mjs`의 연결 해제 "활성화 게이트" 주석, `server/oauth/backlink-proof.mjs`의 활성화 게이트)는 다음이 모두 된 뒤에만 켜라고 정한다.
+  1. 백링크 점검(`createBacklinkProof`)이 PASS로 기록돼 있다. 코드는 기록을 읽지 않는다. 기록 확인은 Owner 활성화 절차다.
+  2. Owner 승인이 있다.
+  3. P1–P4 차단 조건이 없다. 이 저장소에는 P1–P4 목록이 없으므로 Owner 활성화 게이트 문서를 따른다.
+- 스크립트는 1과 3을 검사하지 않는다. 확인 표시가 있어도 사실과 다를 수 있으니, 켜기 전에 점검 기록을 먼저 확인한다.
+- 이미 켜진 함수를 이어받는 재배포에는 확인 표시가 필요 없다.
+- 끄기는 항상 열려 있다. 주소가 없거나 깨졌거나 한쪽만 있으면 주소를 넣지 않고 끈다. 근거: 서버는 깨진 `OAUTH_ORIGIN`이 있으면 스위치와 상관없이 모든 요청을 403으로 막는다(`assemble.mjs` `readOAuthEnv`·조립의 `originInvalid`).
+- 되돌리기(ChatGPT 클라이언트 ID·재동의 주소): 이 스크립트로는 지울 수 없다. 함수 환경은 통째로 바뀌므로, 나머지 키를 보존해 직접 고치거나(Owner 승인 후) 바꿀 값을 명시해 다시 배포한다.
+- 쓰기 직전에 이어받은 값을 다시 읽어 첫 읽기와 다르면 중단한다. 이 재확인과 쓰기 사이에는 아주 짧은 간격이 남으며, 완전한 원자성은 아니다(한계).
 
 - 값은 이 문서와 스크립트 출력에 넣지 않는다. 스크립트는 위 이름만 함수에 넣고, 값을 출력하지 않는다 (시험으로 확인).
 
