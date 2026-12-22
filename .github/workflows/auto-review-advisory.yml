@@ -17,11 +17,17 @@ concurrency:
 
 jobs:
   advisory-review:
-    if: github.event.label.name == 'ai-review' && github.event.pull_request.head.repo.full_name == github.repository
-    # 키는 Environment `ai-review` 의 secret 으로만 둔다(저장소 secret 금지). 보호 설정은 운영 세션(RPL-400) 몫이다.
+    # 기본 브랜치를 향한 PR 만 실행한다. 기본 브랜치의 워크플로 정의(github.sha)만 인증 권한과 함께 돈다.
+    if: github.event.label.name == 'ai-review' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
+    # WIF 설정(Environment 변수 4개)과 모델(AI_REVIEW_MODEL)은 Environment `ai-review` 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
     environment: ai-review
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # id-token: write 는 GitHub OIDC 요청 토큰 발급용이다. job 단위라 이 job 의 모든 step 에 노출된다(알려진 한계, 문서 §1).
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
     steps:
       # 같은 HEAD 에 이미 검수 코멘트(NOT_RUN 제외)가 있으면 재호출하지 않는다. 라벨을 다시 달아도 유료 호출 0회.
       - name: 중복 확인
@@ -34,11 +40,11 @@ jobs:
           marker="<!-- auto-review-advisory head=${HEAD_SHA} -->"
           hits=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"${marker}\")) and ((.body | contains(\"- 상태: NOT_RUN\")) | not)) | .id")
           if [ -n "$hits" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
-      # 보안: 워크플로 정의와 키를 쓰는 스크립트는 모두 base 에서 온다. PR head 는 git 객체로만 가져와 diff 에만 쓴다(head 코드 실행 없음).
+      # 보안: 검수 스크립트는 신뢰된 기본 브랜치의 고정 SHA(github.sha, pull_request_target 에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head 는 git 객체로만 가져와 diff 입력으로만 쓰고 실행하지 않는다.
       - uses: actions/checkout@v4
         if: steps.dedupe.outputs.skip != 'true'
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: 고정 HEAD 가져오기
@@ -57,7 +63,11 @@ jobs:
       - name: AI 검수 1회 실행
         if: steps.dedupe.outputs.skip != 'true'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # WIF 설정은 이 step 에만 전달한다. 스크립트가 가드를 모두 통과한 뒤에만 OIDC 토큰을 교환한다.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
