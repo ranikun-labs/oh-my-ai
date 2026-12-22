@@ -5,9 +5,9 @@
 import Provider from "oidc-provider";
 import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
-import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, createDynamoReadStore, observedRefreshMiss, runInRevocationScope, runInRotationScope, sha256Hex } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
-import { createRefusalLogger } from "./refusal-log.mjs";
+import { createRefusalLogger, REFRESH_REFUSAL_EVENT, REFRESH_REFUSAL_REASONS } from "./refusal-log.mjs";
 
 const REVOCATION_PATH = "/revoke";
 
@@ -20,6 +20,24 @@ export function isRevocationPath(rawUrl) {
   let decoded;
   try { decoded = decodeURIComponent(pathPart); } catch { decoded = pathPart; }
   return decoded.toLowerCase().replace(/\/+$/, "") === REVOCATION_PATH;
+}
+
+/**
+ * /token 갱신 거부를 기록한다(RPL-447). 라이브러리는 응답 상태·본문을 정한 뒤 grant.error를 알리므로 거부 결정은 이미 끝나 있다.
+ * 리스너가 던지면 응답이 바뀔 수 있어 모든 오류를 삼킨다. 사유는 어댑터가 이미 읽은 사실만 쓴다(추가 조회 없음).
+ */
+function recordRefreshRefusals(provider, now) {
+  const log = createRefusalLogger({ event: REFRESH_REFUSAL_EVENT, reasons: REFRESH_REFUSAL_REASONS });
+  provider.on("grant.error", (ctx, err) => {
+    try {
+      if (err?.error !== "invalid_grant" || ctx?.oidc?.params?.grant_type !== "refresh_token") return;
+      const miss = observedRefreshMiss();
+      if (!miss) return;
+      log({ reason: miss.reason, grantIdHash: miss.grantId ? sha256Hex(miss.grantId) : null, at: now() });
+    } catch {
+      // 기록 실패는 응답을 바꾸지 않는다.
+    }
+  });
 }
 
 /**
@@ -45,6 +63,7 @@ export async function createOAuthService(deps) {
     clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
   });
   const provider = new Provider(deps.issuer, config);
+  recordRefreshRefusals(provider, now);
   const providerCallback = provider.callback();
   return {
     provider,

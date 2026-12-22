@@ -140,8 +140,13 @@ S2의 거부 사유는 계정 존재를 드러내지 않으려고 "미인증"이
      - 같은 1분 창에서는 같은 연결의 두 번째 거부가 줄로 남지 않는다. 그래서 다음 줄이 없어도 거부되지 않은 것이 아니다.
      - 줄이 없다고 거부되지 않은 것은 아니다. 기록이 빠지는 이유는 다음과 같다: (1) 인스턴스 하나당 (사유, grantIdHash) 항목 상한은 창마다 1000개다. 상한에 처음 닿은 창에는 식별자 없는 `mcp_access_refused_sampled` 줄이 한 번 남는다. (2) 기록 쓰기가 실패하면 그 창에서는 다시 쓰지 않는다(삼키고 다음 창을 기다린다). (3) `grant_missing`(연결 기록이 TTL로 지워진 뒤 요청)은 기록하지 않는다. (4) 창과 상한은 인스턴스마다 따로 센다.
      - 판정: 위 인정 조건을 만족하는 줄을 찾았을 때만 `serverMcpRefusalRecorded`를 채운다. 찾지 못하면 "기록 확인 못함"으로 남기고, 앱에서 본 거부(`accessDenied`)만으로 S10을 합격시키지 않는다.
-   - `serverRecordConfirmed`: `/token` 400 `invalid_grant`(refresh 거부)의 서버 기록. **현재 이 기록은 없다.** `server/oauth`에서 토큰 엔드포인트 거부를 남기는 코드가 없다(확인함).
-   - 따라서 `serverRecordConfirmed`를 채울 수 없고, S10은 **실행 안 함(NOT_RUN)으로 남고, 6절의 남은 막힘**이다. `/token` 거부 기록 수단이 정해지기 전까지 S10을 합격으로 적지 않는다.
+     - 해제가 끝까지 정리되면 access 기록 자체가 지워진다. 그 뒤 요청은 `unknown_token`으로 거부되고 이 줄은 남지 않는다. 줄은 폐기 표식은 있고 access 기록이 아직 남아 있을 때만 나온다. 그래서 정상 해제에서는 줄이 없는 것이 보통이다.
+   - `serverRecordConfirmed`: `/token` 400 `invalid_grant`(refresh 거부)의 서버 기록. 배포된 **OAuth 함수**(MCP 함수가 아니다)의 표준 출력 로그에서 `event: "token_refresh_refused"`인 줄을 찾는다. `reason`에 따라 뜻이 다르다.
+     - `grant_revoked`: 갱신하려던 연결에 폐기 표식이 있었다. 사용자가 해제했다는 증명은 아니다(재사용 감지·계정 차단도 같은 표식이다). 위 MCP 기록과 같은 인정 조건(완료 1분 전부터 1분 뒤까지 같은 사유의 다른 줄이 없음)을 만족할 때만 `serverRecordConfirmed`를 채운다.
+     - `refresh_token_not_found`: 제시된 refresh의 기록이 저장소에 없었다. `grantIdHash`는 항상 `null`이다. 모르는 토큰, 만료 뒤 지워진 토큰, 해제로 지워진 토큰을 구분하지 않는다. **이 줄만으로는 `serverRecordConfirmed`를 채우지 않는다.** 시각과 함께 메모에만 적는다.
+     - 해제는 아직 쓰지 않은 refresh 기록을 지운다. 그래서 정상 해제 뒤 앱의 갱신은 보통 `refresh_token_not_found`로 남는다. `grant_revoked`는 이미 쓴 refresh를 다시 냈거나 기록 정리가 덜 끝났을 때 나온다.
+     - 줄이 없다고 거부되지 않은 것은 아니다. 앱이 갱신을 시도하지 않았을 수 있고, 1분 창·상한·쓰기 실패는 MCP 기록과 같다(상한 표시는 `token_refresh_refused_sampled`). 특히 `refresh_token_not_found`는 인스턴스마다 1분에 한 줄뿐이다.
+   - 두 항목을 인정 조건대로 채우지 못하면 S10은 **실행 안 함(NOT_RUN)**이다. 정상 해제에서는 채우지 못하는 것이 보통이다(6절의 남은 막힘).
 
 - 503은 거부로 세지 않는다. 저장소 장애일 수 있다.
 - "미완료"가 뜨면 해제가 확정되지 않은 것이다. 합격이 아니며 "다시 시도"로 끝낸다.
@@ -260,5 +265,5 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 - 필수 단계가 모두 합격이면 `verdict`가 `PASS`, 아니면 `HOLD`다. `PASS`도 출시 승인이 아니다. 출시는 Owner가 정한다.
 - MCP 토큰 원문이 필요한 단계를 실행하지 못하면 결과는 `HOLD`로 남는다. 이 단계를 어떻게 실행할지, 또는 남은 위험으로 받아들일지는 Owner가 정한다.
 - 운영 기록에 시험한 커밋, 실행 시각, `stages` 세 값, 단계별 결과, 실행 안 함의 이유를 적는다.
-- 남은 막힘(현재): S10의 `/token` 거부 서버 기록(`serverRecordConfirmed`)이 없다. MCP 거부 기록(`serverMcpRefusalRecorded`)은 추가됐지만 이것만으로 S10을 채우지 않는다. 따라서 S10과 `stages.activated.disconnect`는 `NOT_RUN`이며, `/token` 거부 기록 수단이 정해질 때까지 연결 해제 합격은 없다.
+- 남은 막힘(현재): S10의 서버 기록. MCP 거부 기록과 `/token` 갱신 거부 기록은 있지만, 정상 해제는 토큰 기록을 지우므로 시험 연결의 거부라고 가리킬 수 있는 줄이 보통 남지 않는다. 인정 조건을 만족하는 줄을 찾지 못하면 S10과 `stages.activated.disconnect`는 `NOT_RUN`이다. 앱에서 본 거부와 `refresh_token_not_found` 줄을 합격 근거로 받아들일지는 Owner가 정한다.
 - 이 시험은 CI가 아니다. PR에는 결과 요약만 남긴다.

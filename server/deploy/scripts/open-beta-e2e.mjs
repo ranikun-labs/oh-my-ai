@@ -125,7 +125,8 @@ const OBSERVATIONS = {
   S5c: ["appConnected", "toolsListed"],
   S6c: ["toolResultSeen"],
   // 서버 기록 두 항목: serverMcpRefusalRecorded는 MCP 거부 기록(event mcp_access_refused, reason revoked|grant_revoked)을 실제로 찾았을 때만 true.
-  // serverRecordConfirmed는 /token 400 invalid_grant 기록을 찾았을 때만 true. /token 기록은 아직 없어 이 항목은 채울 수 없다.
+  // serverRecordConfirmed는 /token 갱신 거부 기록(event token_refresh_refused)의 reason이 grant_revoked이고 절차서 S10의 인정 조건을 만족할 때만 true.
+  // reason refresh_token_not_found는 해제로 지워진 토큰과 모르는 토큰을 구분하지 못하므로 이 항목의 근거가 아니다.
   S10: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "serverMcpRefusalRecorded", "serverRecordConfirmed"],
   S10b: ["otherClientToolResultSeen"],
   S10c: ["toolWorkedJustBefore", "completedShown", "accessDenied", "refreshDenied", "otherClientToolResultSeen", "serverMcpRefusalRecorded", "serverRecordConfirmed"],

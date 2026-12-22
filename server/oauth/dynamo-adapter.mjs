@@ -82,7 +82,18 @@ export const issuanceKey = (accountId, clientId) => `${accountId}\n${clientId}`;
 
 /** 요청 하나의 회전 범위를 연다. 서버 콜백을 이 함수로 감싼다. */
 export function runInRotationScope(fn) {
-  return rotationScope.run({ pendingConsume: null }, fn);
+  return rotationScope.run({ pendingConsume: null, refreshMiss: null }, fn);
+}
+
+// 거부 기록용 관찰(RPL-447). find가 이미 읽은 사실만 요청 범위에 남긴다. 추가 조회가 없고 판정에 쓰지 않는다.
+function noteRefreshMiss(reason, grantId) {
+  const scope = rotationScope.getStore();
+  if (scope) scope.refreshMiss = { reason, grantId };
+}
+
+/** 이 요청에서 find가 본 "refresh 기록 없음" 또는 "grant 폐기 표식". 없으면 null. */
+export function observedRefreshMiss() {
+  return rotationScope.getStore()?.refreshMiss ?? null;
 }
 
 // /revoke 요청 범위. 이 범위에서는 grant 레코드를 폐기 표시하지 않는다(#100 §10.2: 제시된 토큰 1개만 폐기).
@@ -579,9 +590,15 @@ class DynamoAdapter {
       ConsistentRead: true,
     }));
     const item = res?.Item;
-    if (!item) return undefined;
+    if (!item) {
+      if (this.model === "RefreshToken") noteRefreshMiss("refresh_token_not_found", null);
+      return undefined;
+    }
     // 폐기된 grant는 provider에 보이지 않는다(재발급·재사용 경로가 grant를 찾지 못하게 한다).
-    if (this.model === "Grant" && item.revoked !== undefined) return undefined;
+    if (this.model === "Grant" && item.revoked !== undefined) {
+      noteRefreshMiss("grant_revoked", id);
+      return undefined;
+    }
     const payload = { ...item.payload };
     if (this.hashed && "jti" in payload) payload.jti = id;
     if (item.consumed !== undefined) payload.consumed = item.consumed;
