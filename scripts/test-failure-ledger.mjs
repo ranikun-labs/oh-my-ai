@@ -585,6 +585,33 @@ check("[RPL-534 지적 번호 키] 안정적인 검수 키와 검수가 아닌 s
     "UNKNOWN", "키 누락은 기존대로 UNKNOWN이다");
 });
 
+check("[RPL-534 지적 번호 키] 하이픈 없이 붙여 쓴 지적 번호도 검수 원인 키로 받지 않는다", () => {
+  const scope = "task:finding-id-compact";
+  const accepted = [];
+  for (const key of ["f07", "f7", "f123", "m01", "b2", "n1", "p1", "b64", "review:f07", "review:major:m01", "review:m1",
+    "auto-review:minor:n2", "oauth:f07:callback"]) {
+    try {
+      recordFailure(repository, { scope, source: "review", invariantKey: key, strategy: "수정" }, gateOptions);
+      accepted.push(key);
+    } catch (error) {
+      assert.equal(error.code, "invariant_key_unstable", key);
+    }
+  }
+  assert.deepEqual(accepted, []);
+  // 대문자는 키 형식 검사에서 먼저 거부된다.
+  assert.throws(() => recordFailure(repository, { scope, source: "review", invariantKey: "F7", strategy: "수정" }, gateOptions),
+    (error) => error.code === "invariant_key_invalid");
+});
+
+check("[RPL-534 지적 번호 키] 번호처럼 보여도 설명이 붙은 원인 이름은 그대로 기록한다", () => {
+  for (const [index, key] of ["p256-key-mismatch", "m1-mac-path", "b64-decode", "f16-overflow", "n1-query", "p256",
+    "crypto:p256", "crypto:b64", "latency:p99", "dtype:f16", "review:major:b64-decode", "review:f16-overflow"].entries()) {
+    const result = recordFailure(repository, { scope: `task:named-cause-${index}`, source: "review", invariantKey: key,
+      strategy: "수정" }, gateOptions);
+    assert.equal(result.warning ?? null, null, key);
+  }
+});
+
 check("[RPL-534 지적 번호 키] 출시 차단 표식은 지적 번호 키여도 저장하고 STOP하며 안정적인 키를 쓰라고 경고한다", () => {
   const scope = "RPL-534-FID4";
   const result = recordFailure(repository, { scope, source: "review", invariantKey: "finding:f-1", strategy: "출시 차단",

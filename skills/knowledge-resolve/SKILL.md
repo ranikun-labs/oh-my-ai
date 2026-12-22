@@ -20,16 +20,19 @@ metadata:
 ## 명령
 
 ```bash
-ohmyai knowledge resolve --topic "결제 권한" --format text
-ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture --format text
+ohmyai knowledge resolve --topic "결제 commerce" --format text
+ohmyai knowledge resolve --topic "인증 authorization" --repos shared-ai-architecture --format text
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
+
+이미 받아 둔 폴더는 `resolve`·`show`가 조회할 때마다 `git fetch origin main`으로 갱신한다(작업 파일은 바꾸지 않는다). 끄려면 `--offline`을 붙인다.
 
 본문 읽기(RPL-608): `ohmyai knowledge show <id> [--offset N] [--format text]`. 같은 판정을 거친 문서의 본문을 판정된 고정 커밋에서 읽는다. 모든 유형에서 찾고, 긴 본문은 `--offset`으로 이어 읽는다. 경로 인자는 받지 않는다. 보이지 않는 문서는 본문 없이 사유와 종료 코드 1을 낸다.
 
 - `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다(넓게 매칭, 노이즈 허용. 누락을 피하는 것이 목적이다).
   - 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
   - 질문 전체 문장 대신 핵심 키워드 1~2개나 ID로 검색한다. 무관한 문서가 섞일 수 있으므로 결과의 제목·범위를 읽고 거른다.
+  - 제목·소제목이 영어인 문서가 많다. 한국어와 영어 핵심어를 함께 넣고(`결제 commerce`), 0건이면 영어로 한 번 더 조회한다. 그래도 0건이면 아래 "규칙"의 "결과 없음 ≠ 문서 없음"을 따른다.
 - 짧은 약어(`auth` 등)보다 구체 키워드(`authentication`·`authorization`)를 쓴다. 약어는 소제목에서 놓치기 쉽다.
 - 읽는 범위(순서대로 본다. 응답 스키마는 그대로다):
   1. 키워드가 응답의 `id`·`path`·`title`·`effective_scope`에 있으면 문서 전문을 읽는다.

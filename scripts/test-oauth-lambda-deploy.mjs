@@ -415,7 +415,10 @@ test("ON: OAUTH_CHATGPT_CLIENT_ID가 형식 오류이거나 OAUTH_CLIENT_ID와 �
 });
 
 // RPL-447: 연결 해제 설정. 배포는 함수 환경을 통째로 쓰므로, 입력이 없으면 함수에 있던 값을 유지하고 바꾸는 것은 명시 입력으로만 한다.
-const DISC_ON = { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL };
+const ALLOW_KEY = "OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES";
+const ALLOW_A = "a1".repeat(32); // 시험용 가짜 해시
+const ALLOW_B = "b2".repeat(32);
+const DISC_ON = { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, [ALLOW_KEY]: ALLOW_A };
 const DISC_KEYS = Object.keys(DISC_ON);
 const ACTIVATION = "backlink-pass-owner-approved"; // 꺼짐→켜짐 사람 확인 표시(스크립트 상수와 같은 값)
 const NEW_ORIGIN = "https://oauth-new.example.invalid";
@@ -430,10 +433,10 @@ function runDisconnect(current, extraEnv = {}, { envError } = {}) {
   const file = path.join(ctx.state, "last-env.json");
   const vars = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).Variables : null;
   const disc = vars && Object.fromEntries(DISC_KEYS.filter((k) => k in vars).map((k) => [k, vars[k]]));
-  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL, ACCOUNT]) {
+  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL, ALLOW_A, ALLOW_B, ACCOUNT]) {
     assert.equal(r.stdout.includes(v) || r.stderr.includes(v), false, "값이 출력됐다");
   }
-  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL]) assert.equal(r.calls.includes(v), false, "호출 인자에 값이 있다");
+  for (const v of [ORIGIN, RETURN_URL, NEW_ORIGIN, NEW_RETURN_URL, ALLOW_A, ALLOW_B]) assert.equal(r.calls.includes(v), false, "호출 인자에 값이 있다");
   return { ...r, disc };
 }
 
@@ -443,7 +446,7 @@ function assertRefused(r, pattern, label) {
   assert.doesNotMatch(r.calls, writeCalls, label);
 }
 
-test("연결 해제: 켜져 있는 함수를 설정 없이 다시 배포해도 세 값이 그대로 남는다", () => {
+test("연결 해제: 켜져 있는 함수를 설정 없이 다시 배포해도 네 값이 그대로 남는다", () => {
   const r = runDisconnect(DISC_ON);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.disc, DISC_ON);
@@ -478,14 +481,14 @@ test("연결 해제: true와 주소 두 개를 명시하면 켜지고, 바뀌는
 test("연결 해제: 끄기는 false를 명시했을 때만 되고, 주소 두 개는 남는다", () => {
   const r = runDisconnect(DISC_ON, { OAUTH_DISCONNECT_ENABLED: "false" });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(r.disc, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  assert.deepEqual(r.disc, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, [ALLOW_KEY]: ALLOW_A });
   assert.match(r.stderr, /연결 해제 스위치: 켜짐 → 꺼짐 \(명시 입력\)/);
 });
 
 test("연결 해제: 주소만 새로 주면 스위치는 유지하고 주소가 바뀐다고 알린다", () => {
   const r = runDisconnect(DISC_ON, { OAUTH_ORIGIN: NEW_ORIGIN, OAUTH_DISCONNECT_RETURN_URL: NEW_RETURN_URL });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(r.disc, { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: NEW_ORIGIN, OAUTH_DISCONNECT_RETURN_URL: NEW_RETURN_URL });
+  assert.deepEqual(r.disc, { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: NEW_ORIGIN, OAUTH_DISCONNECT_RETURN_URL: NEW_RETURN_URL, [ALLOW_KEY]: ALLOW_A });
   assert.match(r.stderr, /OAUTH_ORIGIN: 바뀜/);
   assert.match(r.stderr, /OAUTH_DISCONNECT_RETURN_URL: 바뀜/);
 });
@@ -495,6 +498,7 @@ test("연결 해제: true인데 주소가 빠졌거나 스위치가 true·false�
     { OAUTH_DISCONNECT_ENABLED: "true" },
     { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN },
     { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_DISCONNECT_RETURN_URL: RETURN_URL },
+    { OAUTH_DISCONNECT_ENABLED: "true", OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL }, // 허용 계정 없음
     ...["TRUE", "1", "yes", "on", " true", "False"].map((v) => ({ ...DISC_ON, OAUTH_DISCONNECT_ENABLED: v })),
   ];
   for (const extra of bad) {
@@ -680,6 +684,7 @@ test("함수에 있는 서버 설정 이름이 재배포 뒤에도 모두 남는
     OAUTH_DISCONNECT_ENABLED: "true",
     OAUTH_ORIGIN: ORIGIN,
     OAUTH_DISCONNECT_RETURN_URL: RETURN_URL,
+    [ALLOW_KEY]: ALLOW_A,
     OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD,
     OAUTH_RECONSENT_URL: RECONSENT_URL,
   };
@@ -708,6 +713,8 @@ test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트�
 
 // 2차 보강(독립 검수 M-1·MINOR 1·3·5). 켜기는 사람 확인을 요구하고, 끄기는 깨진 주소가 있어도 열려 있다.
 const ACT_KEY = "OAUTH_DISCONNECT_ACTIVATION_CONFIRM";
+const ACTIVATION_ALL = "all-accounts-p1-p4-closed-owner-approved"; // 전체 계정(all) 전용 확인 표시
+const phraseFor = (allow) => (allow === "all" ? ACTIVATION_ALL : ACTIVATION);
 
 test("연결 해제 켜기(꺼짐·새 함수→켜짐): 확인 표시가 없거나 다르면 AWS 쓰기 전에 거부한다", () => {
   for (const current of [null, {}, { OAUTH_DISCONNECT_ENABLED: "false" }]) {
@@ -757,6 +764,70 @@ test("연결 해제 끄기: 유효한 주소 두 개는 끌 때도 그대로 남
   assert.equal(r.vars.OAUTH_ORIGIN, ORIGIN);
   assert.equal(r.vars.OAUTH_DISCONNECT_RETURN_URL, RETURN_URL);
   assert.equal("OAUTH_DISCONNECT_ENABLED" in r.vars, false);
+});
+
+// RPL-447: 해제를 처리할 계정(해시 목록 또는 all). 누가 해제할 수 있는지가 바뀌는 배포는 사람 확인을 요구한다.
+test("허용 계정: 목록 변경과 all 전환은 확인 표시가 있어야 하고, 있으면 바뀜이라고만 알린다", () => {
+  for (const next of [`${ALLOW_A},${ALLOW_B}`, ALLOW_B, "all"]) {
+    for (const current of [DISC_ON, { ...DISC_ON, OAUTH_DISCONNECT_ENABLED: "false" }, {}]) {
+      const label = `${Object.keys(current).length} ${next.length}`;
+      assertRefused(runDisconnect(current, { [ALLOW_KEY]: next }), new RegExp(ACT_KEY), label);
+      const ok = runDisconnect(current, { [ALLOW_KEY]: next, [ACT_KEY]: phraseFor(next) });
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.equal(ok.disc[ALLOW_KEY], next);
+      assert.equal(ok.disc.OAUTH_DISCONNECT_ENABLED, current.OAUTH_DISCONNECT_ENABLED === "true" ? "true" : undefined, "목록만으로 켜지지 않는다");
+      assert.match(ok.stderr, new RegExp(`${ALLOW_KEY}: (바뀜|새로 넣음)`));
+    }
+  }
+});
+
+test("허용 계정: 시험용 확인 문구로는 all이 통과하지 않고, 전체 계정 문구로는 목록이 통과하지 않는다", () => {
+  const ALL_ON = { ...DISC_ON, [ALLOW_KEY]: "all" };
+  // 켜기, 켜진 채 전환, 꺼진 채 미리 넣기 모두 막는다.
+  for (const [current, input] of [[null, ALL_ON], [{}, ALL_ON], [DISC_ON, ALL_ON], [DISC_ON, { [ALLOW_KEY]: "all" }], [{}, { [ALLOW_KEY]: "all" }]]) {
+    assertRefused(runDisconnect(current, { ...input, [ACT_KEY]: ACTIVATION }), new RegExp(ACTIVATION_ALL), "all + 시험용 문구");
+    assert.equal(runDisconnect(current, { ...input, [ACT_KEY]: ACTIVATION_ALL }).status, 0, "all + 전체 문구");
+  }
+  // 이미 all이 들어 있는 꺼진 함수를 켜는 경우도 같다.
+  assertRefused(runDisconnect({ ...ALL_ON, OAUTH_DISCONNECT_ENABLED: "false" }, { ...ALL_ON, [ACT_KEY]: ACTIVATION }), new RegExp(ACTIVATION_ALL), "all이 있던 함수 켜기");
+  assertRefused(runDisconnect({}, { ...DISC_ON, [ACT_KEY]: ACTIVATION_ALL }), new RegExp(ACTIVATION), "목록 + 전체 문구");
+});
+
+test("허용 계정: 배포 로그는 범위를 개수로만 알리고 첫 쓰기 전에 나온다", () => {
+  for (const [allow, scope] of [[ALLOW_A, "범위: 허용 계정 1개"], [`${ALLOW_A},${ALLOW_B}`, "범위: 허용 계정 2개"], [`${ALLOW_A},${ALLOW_A}`, "범위: 허용 계정 1개"], ["all", "범위: 전체 계정"]]) {
+    const r = runDisconnect({ ...DISC_ON, [ALLOW_KEY]: allow }); // 이어받기. 해시 미출력은 runDisconnect가 확인한다
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stderr.split("\n").filter((l) => l.startsWith("범위:")), [scope]);
+    assert.ok(r.stderr.indexOf(scope) < r.stderr.indexOf("패키지 생성 완료"));
+  }
+});
+
+test("허용 계정: 형식이 틀리거나 all과 섞인 입력은 AWS 호출 없이, 값을 출력하지 않고 중단한다", () => {
+  const bad = ["acct-raw-value-1", ALLOW_A.toUpperCase(), ALLOW_A.slice(1), `${ALLOW_A},`, `${ALLOW_A}, ${ALLOW_B}`, `all,${ALLOW_A}`, `${ALLOW_A},all`, "ALL", " all", `${ALLOW_A}\n`];
+  for (const v of bad) {
+    const r = runDisconnect(DISC_ON, { ...DISC_ON, [ALLOW_KEY]: v, [ACT_KEY]: ACTIVATION });
+    assertRefused(r, new RegExp(ALLOW_KEY), JSON.stringify(v));
+    assert.equal(r.calls, "", "AWS 호출이 있었다");
+    if (v.length > 4) assert.equal(r.stderr.includes(v), false, "값이 출력됐다");
+  }
+});
+
+test("허용 계정: 켜진 함수에 값이 없거나 깨졌으면 입력 없는 재배포를 중단하고, false로는 끌 수 있다", () => {
+  const { [ALLOW_KEY]: _allow, ...noAllow } = DISC_ON;
+  for (const current of [noAllow, { ...DISC_ON, [ALLOW_KEY]: `all,${ALLOW_A}` }, { ...DISC_ON, [ALLOW_KEY]: 'x","OAUTH_X":"y' }]) {
+    assertRefused(runDisconnect(current), new RegExp(ALLOW_KEY), "켜짐 유지");
+    const off = runDisconnect(current, { OAUTH_DISCONNECT_ENABLED: "false" });
+    assert.equal(off.status, 0, off.stderr);
+    assert.deepEqual(off.disc, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  }
+  assertRefused(runDisconnect({ [ALLOW_KEY]: "broken-value" }), new RegExp(ALLOW_KEY), "꺼진 함수의 깨진 값, 입력 없음");
+});
+
+test("허용 계정: 패키지 준비 중 함수의 값이 바뀌면 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  for (const [k, v] of Object.entries(DISC_ON)) fs.writeFileSync(path.join(ctx.state, `cur-${k}`), v);
+  fs.writeFileSync(path.join(ctx.bin, "npm"), FAKE_NPM.replace("#!/usr/bin/env bash\n", `#!/usr/bin/env bash\nprintf all > "$FAKE_STATE/cur-${ALLOW_KEY}"\n`), { mode: 0o755 });
+  assertRefused(run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1 }), /배포 준비 중에 바뀌었습니다/, "바뀐 허용 계정");
 });
 
 test("guard_known_names 호출이 배포 본문에 있고 서버 검사보다 먼저 돈다 (호출을 지우면 실패)", () => {
@@ -810,9 +881,9 @@ test("재현 2의 해결: 같은 깨진 함수를 false로 명시하면 주소�
 });
 
 test("스위치만 켜져 있고 주소가 없던 함수에 주소를 새로 주면 확인 표시를 요구한다", () => {
-  const r = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true" }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
+  const r = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true", [ALLOW_KEY]: ALLOW_A }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL });
   assertRefused(r, /OAUTH_DISCONNECT_ACTIVATION_CONFIRM/, "확인 없음");
-  const ok = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true" }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, [ACT_KEY]: ACTIVATION });
+  const ok = runDisconnect({ OAUTH_DISCONNECT_ENABLED: "true", [ALLOW_KEY]: ALLOW_A }, { OAUTH_ORIGIN: ORIGIN, OAUTH_DISCONNECT_RETURN_URL: RETURN_URL, [ACT_KEY]: ACTIVATION });
   assert.equal(ok.status, 0, ok.stderr);
 });
 

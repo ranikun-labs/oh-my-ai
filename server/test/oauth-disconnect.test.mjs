@@ -191,6 +191,64 @@ describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 
   });
 });
 
+// ---- 허용 계정 거부의 로그 코드 (RPL-447) ----
+
+describe("목록 밖 거부는 고정 코드 로그로 저장소 장애와 구분된다", () => {
+  const CODE = "disconnect_account_not_allowed";
+  const SESSION = "S".repeat(43);
+
+  // 기본 로그(console.log)를 가로챈다. 운영에서 실제로 나가는 문자열을 본다.
+  async function consumeOnce({ handoff, service, accountAllowed = () => false, breakGet = false, onLog = () => {} }) {
+    const client = memoryClient();
+    const start = createDisconnectStart({ clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SESSION, returnUrl: RETURN_URL });
+    assert.equal((await start({ method: "GET", query: startQuery(), headers: {} })).statusCode, 303);
+    const flow = breakGet ? { send: async () => { throw new StorageUnavailableError(new Error("down")); } } : client;
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => { lines.push(args.map(String).join(" ")); onLog(); };
+    try {
+      const consume = createDisconnectConsume({
+        client: flow, commands: cmds, tableName: TABLE, now: () => NOW, accountAllowed,
+        handoff: { consume: handoff ?? (async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY })) },
+        service: { consume: service ?? (async () => { throw new Error("부르면 안 된다"); }) },
+      });
+      const r = await consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: UID }), headers: { cookie: cookieHeader(SESSION) } });
+      return { r, lines };
+    } finally {
+      console.log = original;
+    }
+  }
+
+  test("거부 때 정확히 한 줄, 코드만 남는다(계정·해시·nonce·키 없음)", async () => {
+    const { r, lines } = await consumeOnce({});
+    assert.equal(r.statusCode, 503);
+    assert.equal(lines.length, 1);
+    assert.deepEqual(JSON.parse(lines[0]), { event: CODE }, "코드 말고 다른 필드가 없다");
+  });
+
+  test("로그가 예외를 던져도 응답은 같은 503이다", async () => {
+    const normal = await consumeOnce({});
+    const broken = await consumeOnce({ onLog: () => { throw new Error("log down"); } });
+    assert.equal(broken.lines.length, 1, "전제: 로그를 시도했다");
+    assert.deepEqual(broken.r, normal.r);
+  });
+
+  test("저장소 장애 503과 허용 계정 처리에는 이 코드가 없다", async () => {
+    const down = async () => { throw new StorageUnavailableError(new Error("down")); };
+    const cases = [
+      [{ breakGet: true }, 503],
+      [{ handoff: down }, 503],
+      [{ accountAllowed: () => true, service: down }, 503],
+      [{ accountAllowed: () => true, service: async () => ({ status: "completed", disconnectId: "dx-log" }) }, 200],
+    ];
+    for (const [input, status] of cases) {
+      const { r, lines } = await consumeOnce(input);
+      assert.equal(r.statusCode, status);
+      assert.equal(lines.some((l) => l.includes(CODE)), false);
+    }
+  });
+});
+
 // ---- /disconnect/start · /disconnect/consume 핸들러 단위 ----
 
 function httpFlow({ handoffResult = null, serviceResult = { status: "completed", disconnectId: "dx-1" }, returnUrl = RETURN_URL } = {}) {
@@ -208,7 +266,7 @@ function httpFlow({ handoffResult = null, serviceResult = { status: "completed",
   const start = createDisconnectStart({
     clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET, returnUrl,
   });
-  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
   return { client, start, consume, handoffCalls, serviceCalls };
 }
 
@@ -664,7 +722,7 @@ describe("D4 · 해제 시작 303은 한 번이고, 같은 소비를 다시 보�
       },
     };
     const svc = { consume: async (a) => { serviceCalls.push(a); return { status: "completed", disconnectId: "dx-d4" }; } };
-    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
     const body = JSON.stringify({ nonce: NONCE, interactionUid: UID });
     const first = await consume({ method: "POST", body, headers: { cookie: cookieHeader() } });
     assert.equal(first.statusCode, 200);

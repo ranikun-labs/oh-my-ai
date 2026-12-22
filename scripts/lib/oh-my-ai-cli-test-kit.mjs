@@ -131,6 +131,15 @@ export function snapshot(dir) {
   return out.sort();
 }
 
+export function coreOf(dir) {
+  return coreIdsOf(discoverSkills(dir)).filter(e => e.present).map(e => e.skill);
+}
+
+export function assertLinkedTo(linkPath, sourceDir) {
+  assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), `${linkPath} is not a symlink`);
+  assert.equal(fs.realpathSync(linkPath), fs.realpathSync(sourceDir));
+}
+
 export function test(name, fn) {
   try {
     fn();

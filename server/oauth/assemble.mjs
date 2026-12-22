@@ -20,6 +20,7 @@ import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider
 import { judgeAccount } from "./account-policy.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
+import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
 import { createBacklinkEnumerator } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
@@ -29,6 +30,9 @@ import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
 // 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
 export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
+// 해제를 처리할 계정(해시 목록 또는 단독 all, disconnect-allowlist.mjs). 스위치가 켜져도 이 값이 없거나 틀리면 해제 세 경로만 503이다.
+// 로그인·토큰 경로는 이 값의 영향을 받지 않는다.
+export const OAUTH_DISCONNECT_ALLOW_ENV_NAME = "OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES";
 
 // 해제 전용 선택 설정. 연결 해제 시작은 이 값이 없으면 503이다(fail-closed).
 //   OAUTH_DISCONNECT_RETURN_URL: FE 복귀 주소(https, query·fragment 없음). 303 Location의 기반이다. 요청값은 쓰지 않는다.
@@ -131,7 +135,8 @@ export function readOAuthEnv(env) {
   const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
   if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
   const chatgptClientId = chatgptClientIdRaw;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid, identityLoginUrl, handoffTable, chatgptClientId };
+  const disconnectAccountAllowed = parseDisconnectAllowlist(env[OAUTH_DISCONNECT_ALLOW_ENV_NAME]); // 무효면 null(조립은 계속한다)
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, disconnectAccountAllowed, origin, originInvalid, identityLoginUrl, handoffTable, chatgptClientId };
 }
 
 /**
@@ -196,7 +201,7 @@ function unavailableHandler() {
  * @param {Function} [deps.interactionHandler] 로그인·동의 연결점(Identity Bridge). 없으면 interaction 경로는 503이다.
  * @param {object} [deps.disconnectHandoff] createDisconnectHandoffConsumer 결과. 없으면 /disconnect/consume은 503이다.
  * @param {object} [deps.familyRevoke] Family 폐기 주입(createFamilyRevoke 결과). 없으면 열거 증명 부재로 항상 incomplete다.
- *   OAUTH_DISCONNECT_ENABLED가 "true"가 아니면 해제 경로는 모두 503이다.
+ *   OAUTH_DISCONNECT_ENABLED가 "true"가 아니거나 OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES가 유효하지 않으면 해제 경로는 모두 503이다.
  * @returns {Promise<{handler: Function, service: object|null}>}
  */
 export async function assembleOAuthLambda(env, deps) {
@@ -289,7 +294,7 @@ export async function assembleOAuthLambda(env, deps) {
       interactionBase: cfg.consentPath ?? undefined,
       now,
     });
-    // 연결 해제(§10.2.b). 기능 스위치가 "true"일 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
+    // 연결 해제(§10.2.b). 기능 스위치가 "true"이고 허용 계정 설정이 유효할 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
     // Family 폐기는 완료 증명이 있어야만 completed가 된다. 열거 증명은 백링크 목록을 ConsistentRead로 읽은 것이다(backlink-proof.mjs).
     // [활성화 게이트] OAUTH_DISCONNECT_ENABLED=true는 createBacklinkProof 점검 결과가 PASS로 기록된 뒤에만 켠다(Owner Gate).
     //   이 파일은 점검 기록을 읽지 않는다. 기록 확인은 활성화 절차의 책임이다. 기본값은 꺼짐이다.
@@ -303,7 +308,7 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const disconnectEnabled = String(env[OAUTH_DISCONNECT_ENV_NAME] ?? "").trim() === "true";
+    const disconnectEnabled = String(env[OAUTH_DISCONNECT_ENV_NAME] ?? "").trim() === "true" && cfg.disconnectAccountAllowed !== null;
     let disconnectStart;
     let disconnectConsume;
     if (disconnectEnabled) {
@@ -314,7 +319,7 @@ export async function assembleOAuthLambda(env, deps) {
           consent: consentStore, familyRevoke, store: { client, commands, tableName: cfg.tokenTable }, now,
         });
         disconnectConsume = createDisconnectConsume({
-          client, commands, tableName: cfg.tokenTable, handoff: deps.disconnectHandoff, service, now,
+          client, commands, tableName: cfg.tokenTable, handoff: deps.disconnectHandoff, service, accountAllowed: cfg.disconnectAccountAllowed, now,
         });
       }
     }

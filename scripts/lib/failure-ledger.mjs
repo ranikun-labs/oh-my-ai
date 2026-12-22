@@ -32,6 +32,10 @@ const INVARIANT_KEY_PATTERN = /^[a-z0-9:_-]{1,128}$/;
 // 검수 지적 번호(라운드마다 새로 붙는 이름). ':'로 나눈 조각 단위로 본다. F-번호는 뒤에 설명이 붙어도 번호로 본다.
 // 이 저장소 검수가 쓰는 M·B·N·P 번호는 조각 전체가 번호일 때만 본다(n-1-query, p-256 같은 정상 키를 막지 않는다).
 const FINDING_ID_KEY_PATTERN = /^finding:|(?:^|:)(?:finding[-_]?\d+|f[-_]\d+)(?:$|[:_-])|(?:^|:)[bmnp][-_]\d{1,2}(?:$|:)/;
+// 하이픈 없이 붙여 쓴 번호(f07, m01, b2). 조각 전체가 번호일 때만 본다(f16-overflow, b64-decode는 원인 이름이다).
+// 0으로 시작하면 어느 조각에 있어도 번호다. 그 밖에는 키 전체가 번호이거나 앞이 검수·심각도 이름뿐일 때만 번호로 본다
+// (crypto:b64, latency:p99는 앞 조각이 원인을 설명하므로 허용한다). b·m·n·p는 두 자리까지라 p256도 허용한다.
+const COMPACT_FINDING_ID_KEY_PATTERN = /(?:^|:)(?:f0\d{1,2}|[bmnp]0\d)(?:$|:)|^(?:(?:review|auto-review|blocker|major|minor|nit|note):)*(?:f\d{1,3}|[bmnp]\d{1,2})$/;
 const CLASS_PATTERN = /^[a-z][a-z_]{0,31}$/;
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/;
 const SOURCES = new Set(["writer", "review", "ci"]);
@@ -112,7 +116,8 @@ function readInvariantKey(value) {
 // 새 검수 기록에만 적용한다. 저장된 옛 기록의 읽기 검증(validateStoredEvents)은 이 함수를 부르지 않는다.
 // 예외: 출시 차단 표식은 반복 횟수와 무관하게 즉시 멈추므로 거부하지 않고 저장하며, 경고 문구만 돌려준다.
 function checkFindingIdKey(source, key, releaseBlocker) {
-  if (source !== "review" || !FINDING_ID_KEY_PATTERN.test(key)) return null;
+  if (source !== "review") return null;
+  if (!FINDING_ID_KEY_PATTERN.test(key) && !COMPACT_FINDING_ID_KEY_PATTERN.test(key)) return null;
   const reason = `검수 지적 번호(${key})는 라운드마다 바뀌어 원인 키로 쓸 수 없습니다.`;
   const guide = "깨진 불변조건을 가리키는 안정적인 키를 쓰세요(예: review:major:scope-gate). 지적 번호는 strategy에 적습니다.";
   if (releaseBlocker === true) return `${reason} 출시 차단이라 그대로 기록했습니다. 다음 기록부터 ${guide}`;

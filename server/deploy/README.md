@@ -173,10 +173,11 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 스크립트: `server/deploy/oauth-lambda-deploy.sh`. `--enable` 또는 `OAUTH_LAMBDA_ENABLE=1`이 없으면 아무것도 하지 않는다 (AWS 호출 0건).
 - MCP 배포(`lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. 함수 이름은 `<이름>-oauth`, 핸들러는 `server/oauth/lambda-handler.handler`다.
 - 공개 URL을 만들지 않는다. 외부 노출은 후속 PR의 커스텀 도메인 경로에서 한다.
-- 연결 해제 설정(`OAUTH_DISCONNECT_ENABLED`·`OAUTH_ORIGIN`·`OAUTH_DISCONNECT_RETURN_URL`)은 주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 `true`·`false`를 명시할 때만 되고, 바뀌는 항목은 첫 쓰기 전에 알린다(값은 출력하지 않는다). `OAUTH_CHATGPT_CLIENT_ID`·`OAUTH_RECONSENT_URL`도 같은 규칙이다. 규칙은 `OAUTH-LAMBDA.md` §5에 있다.
+- 연결 해제 설정(`OAUTH_DISCONNECT_ENABLED`·`OAUTH_ORIGIN`·`OAUTH_DISCONNECT_RETURN_URL`·`OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES`)은 주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 `true`·`false`를 명시할 때만 되고, 바뀌는 항목은 첫 쓰기 전에 알린다(값은 출력하지 않는다). `OAUTH_CHATGPT_CLIENT_ID`·`OAUTH_RECONSENT_URL`도 같은 규칙이다. 규칙은 `OAUTH-LAMBDA.md` §5에 있다.
 - 연결 해제 켜기 조건의 원문은 harness-foundation-docs의 `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §10.2.a(P1–P4)에 있다. 네 조건이 모두 닫히고, 백링크 점검 PASS 기록과 Owner 승인이 있어야 켠다. 현재 상태값은 여기에 복사하지 않는다.
-- 켜기 명령에는 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`(사람 확인 표시, PASS 증명 아님)가 필요하다. 스크립트는 점검 기록과 승인을 검사하지 않는다.
-- 끄기는 명시 `OAUTH_DISCONNECT_ENABLED=false`일 때 함수에서 이어받은 깨진 연결 해제 주소와 깨진 재동의 주소를 뺀다. ChatGPT 클라이언트 ID가 깨졌거나 환경 조회가 실패하면 끌 수 없고 중단한다(`OAUTH-LAMBDA.md` §5).
+- 연결 해제는 스위치가 켜져도 `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES`에 있는 계정만 처리한다. 값이 없거나 틀리면 연결 해제만 503으로 닫힌다.
+- 켜기와 허용 계정 변경 명령에는 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`(사람 확인 표시, PASS 증명 아님)가 필요하다. 허용 계정이 `all`이면 다른 문구를 요구한다(`OAUTH-LAMBDA.md` §5). 스크립트는 점검 기록과 승인을 검사하지 않는다.
+- 끄기는 명시 `OAUTH_DISCONNECT_ENABLED=false`일 때 함수에서 이어받은 깨진 연결 해제 주소, 깨진 허용 계정, 깨진 재동의 주소를 뺀다. ChatGPT 클라이언트 ID가 깨졌거나 환경 조회가 실패하면 끌 수 없고 중단한다(`OAUTH-LAMBDA.md` §5).
 - 실행 역할·배포 역할 정책 초안과 근거 표는 `server/deploy/OAUTH-LAMBDA.md`에 있다. 전부 Owner 게이트이고 아직 적용하지 않았다.
 - 시험: `scripts/test-oauth-lambda-deploy.mjs` (가짜 aws, AWS 호출 없음).
 

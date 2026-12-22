@@ -185,7 +185,7 @@ check_common_artifact() {
   require_fixed "does not choose, recommend, or run any next step automatically" "$handoff"
 
   next_step_section="$(section_body "## Human Review: Choose the Next Step" "$handoff")"
-  if printf '%s\n' "$next_step_section" | grep -q -E -- '- \[[xX]\]'; then
+  if grep -q -E -- '- \[[xX]\]' <<<"$next_step_section"; then
     fail "next step is preselected in $handoff"
   fi
   if grep -q -i -E 'Recommended action|Complexity detected|System selected|External context required|Superpowers required|Automatically run Superpowers' "$handoff"; then
@@ -219,7 +219,7 @@ check_positive() {
   local handoff="$artifact/handoff-candidate.md"
 
   require_fixed "Add a small documentation-only example" "$handoff"
-  if ! section_body "## Project Context References" "$handoff" | grep -q -E '^- `docs/context/|Needs human review'; then
+  if ! grep -q -E '^- `docs/context/|Needs human review' <<<"$(section_body "## Project Context References" "$handoff")"; then
     fail "Project Context References lacks a candidate or conservative review marker in $handoff"
   fi
 }
@@ -235,7 +235,7 @@ check_negative() {
   require_fixed "Do not treat this Candidate as Runtime Invocation" "$handoff"
 
   allowed="$(section_body "## Allowed Actions" "$handoff")"
-  if printf '%s\n' "$allowed" | grep -q -i -E 'commit|push|merge|deploy|배포|runtime'; then
+  if grep -q -i -E 'commit|push|merge|deploy|배포|runtime' <<<"$allowed"; then
     fail "Allowed Actions grants an unsafe action in $handoff"
   fi
 }
@@ -252,7 +252,7 @@ check_multiline_slug() {
   esac
 
   dir_name="$(basename "$artifact")"
-  printf '%s' "$dir_name" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[a-z0-9]+(-[a-z0-9]+)*$' \
+  grep -Eq '^[0-9]{8}T[0-9]{6}Z-[a-z0-9]+(-[a-z0-9]+)*$' <<<"$dir_name" \
     || fail "artifact directory name does not match expected slug shape: $dir_name"
 
   [ "$(work_start_named_artifact_count "$dir_name")" = "1" ] \
@@ -367,34 +367,34 @@ check_runtime_entry_suggestion() {
   [ -n "$visible_output" ] || fail "missing user-visible Work-start suggestion payload"
   [ -n "$internal_context" ] || fail "missing internal Work-start consent context"
 
-  printf '%s\n' "$visible_output" | grep -q -F -- "Suggested by oh-my-ai: Work-start" || fail "visible payload missing Work-start suggestion"
-  printf '%s\n' "$visible_output" | grep -q -F -- "oh-my-ai" || fail "visible payload missing oh-my-ai brand"
-  printf '%s\n' "$visible_output" | grep -q -F -- "Work-start" || fail "visible payload missing Work-start name"
-  printf '%s\n' "$visible_output" | grep -q -F -- "Work-start는 로컬 Artifact를 생성합니다" || fail "visible payload does not explain artifact behavior"
-  printf '%s\n' "$visible_output" | grep -q -F -- "아직 Work-start는 실행되지 않았습니다" || fail "visible payload does not state Work-start has not run"
-  printf '%s\n' "$visible_output" | grep -q -F -- "$explicit_entry" || fail "visible payload does not provide explicit follow-up entry"
-  printf '%s\n' "$visible_output" | grep -q -F -- "사용하지 않으려면 현재 요청을 그대로 계속하세요" || fail "visible payload does not provide skip path"
+  grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$visible_output" || fail "visible payload missing Work-start suggestion"
+  grep -q -F -- "oh-my-ai" <<<"$visible_output" || fail "visible payload missing oh-my-ai brand"
+  grep -q -F -- "Work-start" <<<"$visible_output" || fail "visible payload missing Work-start name"
+  grep -q -F -- "Work-start는 로컬 Artifact를 생성합니다" <<<"$visible_output" || fail "visible payload does not explain artifact behavior"
+  grep -q -F -- "아직 Work-start는 실행되지 않았습니다" <<<"$visible_output" || fail "visible payload does not state Work-start has not run"
+  grep -q -F -- "$explicit_entry" <<<"$visible_output" || fail "visible payload does not provide explicit follow-up entry"
+  grep -q -F -- "사용하지 않으려면 현재 요청을 그대로 계속하세요" <<<"$visible_output" || fail "visible payload does not provide skip path"
 
-  printf '%s\n' "$internal_context" | grep -q -F -- "Suggested by oh-my-ai: Work-start" || fail "internal context missing Work-start suggestion"
-  printf '%s\n' "$internal_context" | grep -q -F -- "state: SUGGESTED" || fail "internal context missing SUGGESTED state"
-  printf '%s\n' "$internal_context" | grep -q -F -- "no Work-start Engine has run" || fail "internal context does not state no engine ran"
-  printf '%s\n' "$internal_context" | grep -q -F -- "no local Artifact has been created" || fail "internal context does not state no artifact was created"
-  printf '%s\n' "$internal_context" | grep -q -F -- "Suggestion text is not a tool instruction" || fail "internal context does not separate text from tool instructions"
-  printf '%s\n' "$internal_context" | grep -q -F -- "Suggestion text is not a Skill invocation request" || fail "internal context does not separate text from skill invocation"
-  printf '%s\n' "$internal_context" | grep -q -F -- "Suggestion text is not Engine consent" || fail "internal context does not separate text from engine consent"
-  printf '%s\n' "$internal_context" | grep -q -F -- "  $explicit_entry" || fail "internal context does not provide runtime explicit entry"
-  printf '%s\n' "$internal_context" | grep -q -F -- "Do not run \`$explicit_command_name\`, \`make work-start\`, \`scripts/work-start.sh\`, or the Work-start Skill from this suggestion." \
+  grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$internal_context" || fail "internal context missing Work-start suggestion"
+  grep -q -F -- "state: SUGGESTED" <<<"$internal_context" || fail "internal context missing SUGGESTED state"
+  grep -q -F -- "no Work-start Engine has run" <<<"$internal_context" || fail "internal context does not state no engine ran"
+  grep -q -F -- "no local Artifact has been created" <<<"$internal_context" || fail "internal context does not state no artifact was created"
+  grep -q -F -- "Suggestion text is not a tool instruction" <<<"$internal_context" || fail "internal context does not separate text from tool instructions"
+  grep -q -F -- "Suggestion text is not a Skill invocation request" <<<"$internal_context" || fail "internal context does not separate text from skill invocation"
+  grep -q -F -- "Suggestion text is not Engine consent" <<<"$internal_context" || fail "internal context does not separate text from engine consent"
+  grep -q -F -- "  $explicit_entry" <<<"$internal_context" || fail "internal context does not provide runtime explicit entry"
+  grep -q -F -- "Do not run \`$explicit_command_name\`, \`make work-start\`, \`scripts/work-start.sh\`, or the Work-start Skill from this suggestion." <<<"$internal_context" \
     || fail "internal context does not explicitly block execution from suggestion"
-  if printf '%s\n' "$visible_output"$'\n'"$internal_context" | grep -q -E 'work-start artifact created:|oh-my-ai Work-start artifacts created:'; then
+  if grep -q -E 'work-start artifact created:|oh-my-ai Work-start artifacts created:' <<<"$visible_output"$'\n'"$internal_context"; then
     fail "suggestion output looks like engine execution"
   fi
-  if printf '%s\n' "$visible_output"$'\n'"$internal_context" | grep -q -i -E 'ask the user to invoke|execute /work-start|run /work-start'; then
+  if grep -q -i -E 'ask the user to invoke|execute /work-start|run /work-start' <<<"$visible_output"$'\n'"$internal_context"; then
     fail "suggestion contains imperative execution wording"
   fi
 
   repeated_output="$(run_prompt_hook_for_runtime "$runtime" "$task_file")"
   repeated_visible_output="$(printf '%s\n' "$repeated_output" | json_string_field systemMessage)"
-  if printf '%s\n' "$repeated_output" | grep -q -F -- "Suggested by oh-my-ai: Work-start"; then
+  if grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$repeated_output"; then
     fail "same request was re-suggested after suppression"
   fi
   if [ -n "$repeated_visible_output" ]; then
@@ -423,10 +423,10 @@ check_runtime_entry_no_suggestion() {
   if [ -n "$(printf '%s\n' "$output" | json_string_field systemMessage)" ]; then
     fail "generic code task produced user-visible Work-start suggestion"
   fi
-  if printf '%s\n' "$(printf '%s\n' "$output" | json_string_field hookSpecificOutput.additionalContext)" | grep -q -F -- "Suggested by oh-my-ai: Work-start"; then
+  if grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$(printf '%s\n' "$output" | json_string_field hookSpecificOutput.additionalContext)"; then
     fail "generic code task produced internal Work-start suggestion"
   fi
-  if printf '%s\n' "$output" | grep -q -F -- "Suggested by oh-my-ai: Work-start"; then
+  if grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$output"; then
     fail "generic code task produced Work-start suggestion"
   fi
 
@@ -455,7 +455,7 @@ check_runtime_entry_synthetic_task_notification() {
   rm -f -- "$state_file"
 
   natural_output="$(run_prompt_hook_for_runtime "$runtime" "$natural_task_file")"
-  printf '%s\n' "$natural_output" | grep -q -F -- "Suggested by oh-my-ai: Work-start" \
+  grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$natural_output" \
     || fail "real user prompt did not establish suggestion state before synthetic notification"
   [ -f "$state_file" ] || fail "real user prompt did not create suggestion state"
   before_state_hash="$(sha256_file "$state_file")"
@@ -497,7 +497,7 @@ check_runtime_entry_explicit_prompt_no_suggestion() {
   if [ -n "$(printf '%s\n' "$output" | json_string_field systemMessage)" ]; then
     fail "explicit $runtime Work-start prompt produced a suggestion systemMessage"
   fi
-  if printf '%s\n' "$output" | grep -q -F -- "Suggested by oh-my-ai: Work-start"; then
+  if grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$output"; then
     fail "explicit $runtime Work-start prompt produced a suggestion payload"
   fi
 
@@ -525,19 +525,19 @@ check_runtime_entry_explicit() {
   cleanup_paths+=("$artifact")
 
   check_common_artifact "$artifact" "$FIXTURE_ROOT/FX-WSH-001-positive-doc-task"
-  printf '%s\n' "$output" | grep -q -F -- "oh-my-ai Work-start completed." || fail "explicit output missing completion marker"
-  printf '%s\n' "$output" | grep -q -F -- "Artifact directory:" || fail "explicit output missing artifact directory label"
-  printf '%s\n' "$output" | grep -q -F -- "$artifact" || fail "explicit output missing actual artifact path"
-  printf '%s\n' "$output" | grep -q -F -- "Status:" || fail "explicit output missing status label"
-  printf '%s\n' "$output" | grep -q -F -- "Needs human review" || fail "explicit output missing review status"
-  printf '%s\n' "$output" | grep -q -F -- "Choose the next step:" || fail "explicit output missing next step label"
-  printf '%s\n' "$output" | grep -q -F -- "- Direct Handoff" || fail "explicit output missing Direct Handoff"
-  printf '%s\n' "$output" | grep -q -F -- "- Plan First" || fail "explicit output missing Plan First"
-  printf '%s\n' "$output" | grep -q -F -- "- Gather Context" || fail "explicit output missing Gather Context"
-  printf '%s\n' "$output" | grep -q -F -- "Work-start has not modified the requested product code." || fail "explicit output missing no-product-code-change marker"
-  printf '%s\n' "$output" | grep -q -F -- "Review the Candidate before continuing." || fail "explicit output missing stop/review marker"
+  grep -q -F -- "oh-my-ai Work-start completed." <<<"$output" || fail "explicit output missing completion marker"
+  grep -q -F -- "Artifact directory:" <<<"$output" || fail "explicit output missing artifact directory label"
+  grep -q -F -- "$artifact" <<<"$output" || fail "explicit output missing actual artifact path"
+  grep -q -F -- "Status:" <<<"$output" || fail "explicit output missing status label"
+  grep -q -F -- "Needs human review" <<<"$output" || fail "explicit output missing review status"
+  grep -q -F -- "Choose the next step:" <<<"$output" || fail "explicit output missing next step label"
+  grep -q -F -- "- Direct Handoff" <<<"$output" || fail "explicit output missing Direct Handoff"
+  grep -q -F -- "- Plan First" <<<"$output" || fail "explicit output missing Plan First"
+  grep -q -F -- "- Gather Context" <<<"$output" || fail "explicit output missing Gather Context"
+  grep -q -F -- "Work-start has not modified the requested product code." <<<"$output" || fail "explicit output missing no-product-code-change marker"
+  grep -q -F -- "Review the Candidate before continuing." <<<"$output" || fail "explicit output missing stop/review marker"
 
-  if printf '%s\n' "$output" | grep -q -i -E '수정할까요|구현하겠습니다|관련 코드를 분석하겠습니다|Worker로 진행|Plan First 자동 실행'; then
+  if grep -q -i -E '수정할까요|구현하겠습니다|관련 코드를 분석하겠습니다|Worker로 진행|Plan First 자동 실행' <<<"$output"; then
     fail "explicit output contains continuation wording"
   fi
 
@@ -646,7 +646,7 @@ BASH
       fail "concurrent Work-start produced an unexpected handoff_ref for $artifact"
     fi
     # Scratch files must not leak into the Candidate directory (no fixed-name .tmp or .head leftovers).
-    if find "$sandbox/product/$artifact" -maxdepth 1 \( -name '.*.tmp*' -o -name '*.head' \) | grep -q .; then
+    if [ -n "$(find "$sandbox/product/$artifact" -maxdepth 1 \( -name '.*.tmp*' -o -name '*.head' \))" ]; then
       dump_concurrent_work_start_diagnostics "$sandbox"
       fail "concurrent Work-start left scratch files in $artifact"
     fi
@@ -775,13 +775,13 @@ check_codex_runtime_entry_argument_normalization() {
   dir_name="$(basename "$artifact")"
 
   check_common_artifact "$artifact" "$FIXTURE_ROOT/FX-WSH-001-positive-doc-task"
-  printf '%s\n' "$output" | grep -q -F -- "Needs human review" || fail "Codex normalized explicit output missing review status"
-  printf '%s\n' "$output" | grep -q -F -- "- Direct Handoff" || fail "Codex normalized explicit output missing Direct Handoff"
-  printf '%s\n' "$output" | grep -q -F -- "- Plan First" || fail "Codex normalized explicit output missing Plan First"
-  printf '%s\n' "$output" | grep -q -F -- "- Gather Context" || fail "Codex normalized explicit output missing Gather Context"
-  printf '%s\n' "$output" | grep -q -F -- "Review the Candidate before continuing." || fail "Codex normalized explicit output missing stop/review marker"
+  grep -q -F -- "Needs human review" <<<"$output" || fail "Codex normalized explicit output missing review status"
+  grep -q -F -- "- Direct Handoff" <<<"$output" || fail "Codex normalized explicit output missing Direct Handoff"
+  grep -q -F -- "- Plan First" <<<"$output" || fail "Codex normalized explicit output missing Plan First"
+  grep -q -F -- "- Gather Context" <<<"$output" || fail "Codex normalized explicit output missing Gather Context"
+  grep -q -F -- "Review the Candidate before continuing." <<<"$output" || fail "Codex normalized explicit output missing stop/review marker"
 
-  if printf '%s\n' "$dir_name" | grep -q -E '(^|-)work-start($|-)'; then
+  if grep -q -E '(^|-)work-start($|-)' <<<"$dir_name"; then
     fail "Codex command token leaked into artifact slug: $dir_name"
   fi
   if grep -r -q -F -- '$work-start 멀티라인' "$artifact"; then
@@ -820,7 +820,7 @@ check_codex_runtime_entry_task_preservation() {
     fail "Codex command token leaked into preserved-task artifact body: $artifact"
   fi
   grep -r -q -F -- "$preserved_task" "$artifact" || fail "Codex task body work-start mention was not preserved"
-  printf '%s\n' "$dir_name" | grep -q -F -- "work-start" || fail "Codex task body work-start mention was not preserved in slug: $dir_name"
+  grep -q -F -- "work-start" <<<"$dir_name" || fail "Codex task body work-start mention was not preserved in slug: $dir_name"
 
   echo "passed: $(basename "$fixture_dir") codex-task-preservation"
 }
@@ -893,7 +893,7 @@ WORK_START_BASE_TOOLS=(bash date sed awk find cut sort head wc tr mkdir mktemp m
 manifest_field() {
   local field="$1"
   local file="$2"
-  sed -n "s/^[[:space:]]*${field}: //p" "$file" | head -1 | tr -d "'"
+  sed -n "s/^[[:space:]]*${field}: //p" "$file" | awk 'NR == 1' | tr -d "'"
 }
 
 candidate_block_count() {
@@ -983,8 +983,68 @@ check_search_backend_degradation() {
   echo "passed: FX-WSH-100-search-backend-degradation backend-degradation"
 }
 
+# RPL-538: a long task description must not kill Work-start or change its result.
+# Every input is far larger than a pipe buffer (64KB), so a reader that stops early
+# always breaks its writer: the outcome does not depend on scheduling.
+check_long_input_work_start() {
+  local sandbox="$STATE_ROOT/long-input-work-start" i status artifact manifest keywords doc_word code_word
+  mkdir -p "$sandbox/home" "$sandbox/product/src"
+  git -C "$sandbox/product" init -q
+
+  run_long_input() {
+    status=0
+    ( cd "$sandbox/product" && HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/home" TASK='' TASK_FILE="$1" \
+      bash "$REPO/scripts/work-start.sh" ) > "$sandbox/out" 2>&1 || status=$?
+    [ "$status" = 0 ] || fail "long input ($1) Work-start exited $status: $(tail -c 300 "$sandbox/out")"
+    artifact="$sandbox/product/$(parse_artifact_from_output < "$sandbox/out")"
+    manifest="$artifact/context-manifest.yaml"
+    require_file "$artifact/handoff-candidate.md"
+  }
+
+  # 1) Many distinct words, mixed with Korean: the first 12 keywords are kept in order.
+  awk 'BEGIN { printf "Migration 이관"; for (i = 1; i <= 100000; i++) printf " 작업 word%06d%s", i, (i % 1000 ? "" : "\n") }' \
+    > "$sandbox/product/words.txt"
+  run_long_input words.txt
+  keywords="$(sed -n '/^## Search keywords$/,/^$/s/^- //p' "$artifact/sources.md" | tr '\n' ' ')"
+  [ "$keywords" = "migration word000001 word000002 word000003 word000004 word000005 word000006 word000007 word000008 word000009 word000010 word000011 " ] \
+    || fail "long input selected unexpected keywords: $keywords"
+  [ "$(manifest_field preset "$manifest")" = "migration" ] || fail "long input lost the migration preset"
+
+  # 2) Korean-only text with the deciding word on the first line: the preset must not silently become general.
+  awk 'BEGIN { print "이관 작업"; for (i = 1; i <= 200; i++) { for (j = 1; j <= 300; j++) printf "한글 설명 "; print "" } }' \
+    > "$sandbox/product/korean.txt"
+  run_long_input korean.txt
+  [ "$(manifest_field preset "$manifest")" = "migration" ] \
+    || fail "long Korean input produced preset $(manifest_field preset "$manifest") instead of migration"
+
+  # 3) Two very long words, each in 15 candidate files: the related file list stops at 20 entries.
+  doc_word="$(head -c 8192 /dev/zero | tr '\0' 'q')"
+  code_word="$(head -c 8192 /dev/zero | tr '\0' 'z')"
+  for i in $(seq 10 24); do
+    printf '%s\n' "$doc_word" > "$sandbox/product/src/doc-$i.md"
+    printf '%s\n' "$code_word" > "$sandbox/product/src/code-$i.sh"
+  done
+  printf '%s\n' "$doc_word $code_word" > "$sandbox/product/long-word.txt"
+  run_long_input long-word.txt
+  [ "$(section_body "## Related File References" "$artifact/handoff-candidate.md" | grep -c '^- `')" = 20 ] \
+    || fail "long word input did not list exactly 20 related files"
+
+  # 4) A real failure upstream of the keyword limit must still fail the run.
+  mkdir -p "$sandbox/bin"
+  printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in "-cs "*) cat >/dev/null; exit 7 ;; esac' "exec '$(command -v tr)' \"\$@\"" > "$sandbox/bin/tr"
+  chmod +x "$sandbox/bin/tr"
+  status=0
+  ( cd "$sandbox/product" && PATH="$sandbox/bin:$PATH" HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/home" TASK='short task text' TASK_FILE='' \
+    bash "$REPO/scripts/work-start.sh" ) > "$sandbox/out" 2>&1 || status=$?
+  [ "$status" = 7 ] || fail "keyword extraction error was hidden (exit $status, expected 7)"
+
+  unset -f run_long_input
+  echo "passed: long input work-start"
+}
+
 require_file "skills/work-start/SKILL.md"
 
+check_long_input_work_start
 check_concurrent_work_start strict
 check_concurrent_work_start lying concurrent-work-start-lying-mkdir
 
@@ -995,10 +1055,10 @@ check_concurrent_work_start_diagnostics() {
   printf '%s\n' "SECOND-OUT-MARKER" > "$sandbox/second.out"
   printf '%s\n' "4242 .oh-my-ai/work-start/20261119T000000Z-task 1" > "$sandbox/mkdir-trace.log"
   diag="$(dump_concurrent_work_start_diagnostics "$sandbox" 2>&1)"
-  printf '%s\n' "$diag" | grep -q -F -- "--- concurrent work-start diagnostics ---" || fail "diagnostics missing header"
-  printf '%s\n' "$diag" | grep -q -F -- "FIRST-OUT-MARKER" || fail "diagnostics missing first.out content"
-  printf '%s\n' "$diag" | grep -q -F -- "SECOND-OUT-MARKER" || fail "diagnostics missing second.out content"
-  printf '%s\n' "$diag" | grep -q -F -- "4242 .oh-my-ai/work-start/20261119T000000Z-task 1" || fail "diagnostics missing mkdir-trace.log content"
+  grep -q -F -- "--- concurrent work-start diagnostics ---" <<<"$diag" || fail "diagnostics missing header"
+  grep -q -F -- "FIRST-OUT-MARKER" <<<"$diag" || fail "diagnostics missing first.out content"
+  grep -q -F -- "SECOND-OUT-MARKER" <<<"$diag" || fail "diagnostics missing second.out content"
+  grep -q -F -- "4242 .oh-my-ai/work-start/20261119T000000Z-task 1" <<<"$diag" || fail "diagnostics missing mkdir-trace.log content"
   echo "passed: concurrent work-start diagnostics dump"
 }
 
