@@ -3,7 +3,11 @@
 // 모듈 로드는 새 프로세스에서 로더 훅으로 기록한다. AWS를 호출하지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { createOAuthLambdaEntry } from "../oauth/lambda-handler.mjs";
 import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
@@ -229,4 +233,38 @@ describe("RPL-547 늦게 읽기의 재시도와 인스턴스 공유 상태", () 
     const bodies = (await Promise.all([call(1), call(2), call(3)])).map((r) => r.body);
     assert.equal(bodies.filter((b) => b.includes("검사 요청이 많아")).length, 1);
   });
+});
+
+describe("RPL-547 배포 전 패키지 점검은 토큰 검증기 읽기 실패를 잡는다", () => {
+  const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+  /** 스크립트에 들어 있는 점검 코드를 꺼내, 패키지 모양의 임시 폴더에서 돌린다. */
+  function runSmoke(script, { omitPackage = null } = {}) {
+    const text = fs.readFileSync(path.join(ROOT, script), "utf8");
+    const smoke = /<<'SMOKE_JS'\n([\s\S]*?)\nSMOKE_JS\n/.exec(text)[1];
+    const inputs = /PACKAGE_PATHS=\(([\s\S]*?)\)/.exec(text)[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean);
+    const stage = fs.mkdtempSync(path.join(os.tmpdir(), "rpl547-smoke-"));
+    try {
+      for (const p of inputs) fs.cpSync(path.join(ROOT, p), path.join(stage, p), { recursive: true });
+      const modules = path.join(ROOT, "server/node_modules");
+      const out = path.join(stage, "server/node_modules");
+      fs.mkdirSync(out);
+      for (const name of fs.readdirSync(modules)) if (name !== omitPackage) fs.symlinkSync(path.join(modules, name), path.join(out, name));
+      const file = path.join(stage, "smoke.mjs");
+      fs.writeFileSync(file, smoke);
+      return spawnSync(process.execPath, [file], { cwd: stage, encoding: "utf8", env: { PATH: process.env.PATH, SMOKE_TOKEN: "test-only-token", SMOKE_LAMBDA_URL: new URL(`file://${stage}/server/src/lambda.mjs`).href } });
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
+  }
+
+  for (const script of ["server/deploy/lambda-pilot.sh", "scripts/deploy/build-package.sh"]) {
+    test(`${script}: 정상 패키지는 통과하고, AWS SDK가 빠지면 실패한다`, () => {
+      const good = runSmoke(script);
+      assert.equal(good.status, 0, good.stderr);
+      const broken = runSmoke(script, { omitPackage: "@aws-sdk" });
+      assert.equal(broken.status, 1);
+      assert.match(broken.stderr, /token verifier/);
+    });
+  }
 });

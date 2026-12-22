@@ -526,6 +526,15 @@ const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
   params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
 const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
   && callOff.body.includes('"isError":true') && callOff.body.includes("알 수 없는 도구: knowledge_resolve");
+// 토큰 검증기: 핸들러가 늦게 읽으므로 위 점검으로는 읽기 실패가 드러나지 않는다. 가짜 설정으로 만들기만 한다(AWS 호출 없음).
+const { createRuntimeVerifier } = await import(new URL("../oauth/runtime-verifier.mjs", process.env.SMOKE_LAMBDA_URL));
+const verifier = await createRuntimeVerifier({
+  OAUTH_TOKEN_TABLE: "smoke-token", OAUTH_ACCOUNT_STATUS_TABLE: "smoke-status", OAUTH_RESOURCE_ID: "https://smoke.example.invalid/mcp",
+});
+if (typeof verifier !== "function") {
+  console.error("smoke failed: token verifier");
+  process.exit(1);
+}
 if (!ok || !offOk) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
     + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));
@@ -535,7 +544,7 @@ SMOKE_JS
   if ! ( cd "$stage" && SMOKE_TOKEN="$smoke_token" SMOKE_LAMBDA_URL="file://$stage/server/src/lambda.mjs" node "$smoke_file" >&2 ); then
     die "패키지 실행 점검 실패. 모듈이나 계약 파일이 빠졌을 수 있어 배포를 중단했습니다."
   fi
-  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy)"
+  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy, 토큰 검증기 읽기)"
 }
 
 # 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.
