@@ -274,6 +274,10 @@ const STANDING_REF = /^(DEC-\d+|RPL-\d+ comment \d+|RPL-\d+#comment-\d+)$/;
 const STANDING_REQUIRED = ["requester", "scope", "revocation"];
 
 // 구조화된 근거의 형식·필수 항목·철회 방법만 확인한다. 실제로 Owner가 지시했는지(진위)는 코드가 확인하지 못한다.
+// 쓰기 제한 표지는 없음(undefined·null)과 false만 허용한다. 그 밖의 값(문자열 "true" 포함)은 제한으로 본다.
+export function writeRestrictionSet(...values) {
+  return values.some((v) => v !== undefined && v !== null && v !== false);
+}
 export function standingAuthorityError(authority, task83 = {}) {
   if (!authority || typeof authority !== "object" || Array.isArray(authority)) return "standing_scope 근거 없음";
   if (authority.kind !== "standing_scope") return "근거 kind가 standing_scope가 아님";
@@ -684,6 +688,9 @@ export function beginJiraTicketCreateWorkflow(input) {
   // RPL-225: 승인 레벨과 standing scope 근거는 실행 환경이 주는 값만 쓴다(Preview 해시에 포함).
   if (input.approval_level !== undefined) state.approval_level = input.approval_level;
   if (input.authority !== undefined) state.authority = input.authority;
+  // 쓰기 제한 표지는 시작 입력 최상위에서도 받는다(metadata·authority와 같은 규칙으로 판정한다).
+  if (input.write_restricted !== undefined) state.write_restricted = input.write_restricted;
+  if (input.read_only !== undefined) state.read_only = input.read_only;
   state.report.preview_evidence.push(`Runtime: ${state.runtime ?? "unknown"}`);
   state.target_mode = state.metadata?.target_create != null;
   // M-01: Epic에 Target 계약이 없으면 Search 전에 막는다. Legacy나 §8.3 Task 경로로 대신 진행하지 않는다.
@@ -820,7 +827,10 @@ export function applyJiraSearchResult(state, search) {
     requestIdAvailable: state.task83_mode === true && task83RequestIdAvailable(state.metadata.task_83?.request_id),
     targetMode: state.target_mode === true, subIssue: state.metadata.sub_issue === true,
     task83AuthorityKind: state.metadata.task_83?.authority_kind, task83AuthorityRef: state.metadata.task_83?.authority_ref,
-    writeRestricted: state.metadata.write_restricted === true || state.metadata.read_only === true || state.write_restricted === true || state.authority?.write_restricted === true,
+    writeRestricted: writeRestrictionSet(
+      state.metadata.write_restricted, state.metadata.read_only, state.write_restricted, state.read_only,
+      state.authority?.write_restricted, state.authority?.read_only,
+    ),
     searchFlow: firstSearchAfterStart ? "fresh" : "stale",
     revalidationProblem: startRevalidationError(state),
   });
