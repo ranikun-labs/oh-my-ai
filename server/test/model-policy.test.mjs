@@ -87,7 +87,8 @@ describe("(a) initialize -> tools/list", () => {
   test("initialize은 세션 ID 없이 프로토콜 버전을 돌려준다", async () => {
     const out = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } });
     assert.equal(out.status, 200);
-    assert.equal(out.body.result.serverInfo.name, "oh-my-ai-remote-harness");
+    assert.equal(out.body.result.serverInfo.name, "dev-ai");
+    assert.equal(out.body.result.serverInfo.title, "Dev AI");
     assert.ok(out.body.result.capabilities.tools);
     assert.equal(out.headers.get("mcp-session-id"), null);
     assert.equal(out.headers.get("cache-control"), "no-store");
@@ -100,6 +101,35 @@ describe("(a) initialize -> tools/list", () => {
     assert.equal(tool.annotations.readOnlyHint, true);
     assert.deepEqual(tool.inputSchema.required, ["operation", "role", "runtime", "risk"]);
     assert.ok(tool.outputSchema.required.includes("decision"));
+  });
+
+  test("연결한 고객이 받는 initialize·tools/list 응답에 내부 이름과 저장소 경로가 없다 (RPL-527)", async () => {
+    // 기본·공개 베타·내부 검증(knowledge_resolve 켬) 노출 구성을 모두 본다.
+    const configs = { base: {}, beta: { OH_MY_AI_BETA_MODE: "1" }, knowledge: { OHMYAI_KNOWLEDGE_TOOL: "on" } };
+    const internal = /oh-my-ai|remote-harness|ranikun-labs|(?:^|[^\w])(?:docs|scripts|server|contracts|skills|instructions|config)\/[\w.-]/i;
+    const leaks = [];
+    for (const [label, extra] of Object.entries(configs)) {
+      const server = createHttpServer({ env: { ...env, ...extra }, runtimeCapabilities: CAPS });
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      try {
+        for (const [method, params] of [
+          ["initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } }],
+          ["tools/list", {}],
+        ]) {
+          const res = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+            method: "POST", headers: mcpHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          });
+          const text = await res.text();
+          const { result } = JSON.parse(text);
+          assert.ok(method === "initialize" ? result?.serverInfo : result?.tools?.length > 0, `${label} ${method}: 정상 응답이 아니다`);
+          const index = text.includes(repoRoot) ? text.indexOf(repoRoot) : text.search(internal);
+          if (index >= 0) leaks.push(`${label} ${method}: ${text.slice(Math.max(0, index - 40), index + 60)}`);
+        }
+      } finally {
+        await new Promise(resolve => server.close(resolve));
+      }
+    }
+    assert.deepEqual(leaks, []);
   });
 
   test("GET /mcp와 DELETE /mcp는 405", async () => {

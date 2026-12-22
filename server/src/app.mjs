@@ -26,7 +26,9 @@ import {
   validateToolInput as validateHarnessCheckInput,
 } from "./tools/harness-check.mjs";
 
-export const SERVER_NAME = "oh-my-ai-remote-harness";
+// 연결한 고객에게 보이는 제품 이름이다. 내부 이름을 쓰지 않는다 (RPL-527). title은 화면 표시용이다.
+export const SERVER_NAME = "dev-ai";
+export const SERVER_TITLE = "Dev AI";
 export const SERVER_VERSION = "0.1.0";
 // 공개 베타 모드(RPL-357). 미설정·빈 값·"0"·"false"만 끈 상태다.
 // 그 밖의 값(예: "yes", "TRUE", "1")은 모두 켠 것으로 본다(fail-closed): 오타가 노출 범위를 넓히지 않게 한다.
@@ -147,7 +149,7 @@ export function createMcpServer(options = {}) {
   const tools = buildTools(options);
   const byName = new Map(tools.map(tool => [tool.name, tool]));
   const server = new Server(
-    { name: SERVER_NAME, version: SERVER_VERSION },
+    { name: SERVER_NAME, title: SERVER_TITLE, version: SERVER_VERSION },
     { capabilities: { tools: {} } },
   );
 

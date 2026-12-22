@@ -155,6 +155,8 @@ try {
     env: fixtureEnv,
   });
   assert.equal(docRecord.availability, "available", JSON.stringify(docRecord));
+  // Recorded with only origin/master present; the documented example then uses oh-my-ai's integration branch (dev).
+  runGit(docRepo, ["update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/master"]);
   // The invocation documented in handoff-prompt must apply the source check, clean and dirty.
   const handoffSkill = fs.readFileSync(path.join(productRoot, "skills", "handoff-prompt", "SKILL.md"), "utf8");
   const documentedBlock = [...handoffSkill.matchAll(/```bash\n([\s\S]*?)```/gu)]
@@ -370,6 +372,12 @@ try {
     env: fixtureEnv,
     encoding: "utf8",
   });
+  // A repository with only origin/master follows the guidance by replacing BASE_REF.
+  const masterOnly = spawnSync("bash", ["-c", documentedCommand.replace("refs/remotes/origin/dev", "refs/remotes/origin/master")],
+    { cwd: recordedRepo, env: fixtureEnv, encoding: "utf8" });
+  assert.equal(masterOnly.status, 0, masterOnly.stdout + masterOnly.stderr);
+  assert.match(masterOnly.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/dev", "refs/remotes/origin/master"]);
   const recordedClean = runDocumentedIn(recordedRepo);
   assert.equal(recordedClean.status, 0, recordedClean.stdout + recordedClean.stderr);
   assert.match(recordedClean.stdout, /source_evidence: LOCAL_SOURCE_MATCH/u);
@@ -379,6 +387,7 @@ try {
   assert.match(movedHead.stdout, /source_evidence: NOT_REUSABLE \(head_or_tree_changed\)/u);
   runGit(recordedRepo, ["reset", "-q", "--hard", "HEAD~1"]);
   runGit(recordedRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordedRepo, ["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   const movedBase = runDocumentedIn(recordedRepo);
   assert.equal(movedBase.status, 1, movedBase.stdout);
   assert.match(movedBase.stdout, /source_evidence: NOT_REUSABLE \(base_changed\)/u);
@@ -411,6 +420,7 @@ try {
     "default recording procedure must record source evidence");
   const recordingRepo = makeRepository("project-context-recording");
   runGit(recordingRepo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  runGit(recordingRepo, ["update-ref", "refs/remotes/origin/dev", "HEAD"]);
   runGit(recordingRepo, ["commit", "--allow-empty", "-qm", "checkpointed work"]);
   const recordingActivity = recordCheckpointActivity({
     cwd: recordingRepo,
