@@ -10,32 +10,32 @@ const STOP_DECISIONS = new Set(["STOP", "CHECKPOINT"]);
 
 // RPL-542: one ledger anchor for both the record path and the gate path. The anchor is the repository's main
 // worktree (see resolveLedgerAnchor), so a worktree, Resume, or session change cannot split the count.
-// The gate also reads the current worktree's own file, which older builds wrote, so an active STOP there blocks too.
+// Every call also reads the current worktree's own file, which older builds wrote, and decides on the merged events.
 function createCliFailureLedger(lease, options) {
   const worktreePath = lease.worktreePath;
   const anchor = resolveLedgerAnchor(worktreePath);
-  const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env };
+  const ledgerOptions = { stateRootOverride: options.stateRootOverride, env: options.env, legacyCwd: worktreePath };
   const scope = lease.taskId;
   // The last STOP or CHECKPOINT the gate returned. The in-runner gate call reports through this (see main).
   let lastBlock = null;
   // Returns the first STOP or CHECKPOINT decision, or null when the Writer run may start. Throws on any read error.
   const gate = () => {
-    for (const cwd of [anchor, worktreePath]) {
-      const decision = evaluateScopeFailures(cwd, { scope }, ledgerOptions);
-      if (decision.status !== "ALLOW") {
-        lastBlock = decision;
-        return decision;
-      }
-    }
-    return null;
+    // One decision over both files: judging them separately would count one failure in each as two first failures
+    // and let the Writer run once more (RPL-534).
+    const decision = evaluateScopeFailures(anchor, { scope }, ledgerOptions);
+    if (decision.status === "ALLOW") return null;
+
+    lastBlock = decision;
+    return decision;
   };
   // RPL-534 사례 6: scope에 출시 차단 표식이 남았는지. 읽기 오류는 null이 아니라 "UNREADABLE"로 돌려 재개 안내를 막는다.
   const releaseBlocker = () => {
     try {
-      for (const cwd of [anchor, worktreePath]) {
-        const decision = checkReleaseBlocker(cwd, { scope }, ledgerOptions);
-        if (decision.code === "RELEASE_BLOCKER") return decision;
-      }
+      const decision = checkReleaseBlocker(anchor, { scope }, ledgerOptions);
+      // The blocker counts in either file, and approach-change in either file does not lift it.
+      // See releaseBlockerOf.
+      if (decision.code === "RELEASE_BLOCKER") return decision;
+
       return null;
     } catch {
       return "UNREADABLE";

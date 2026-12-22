@@ -720,11 +720,11 @@ check("[RPL-534 worktree 공유] 예전 worktree별 파일의 STOP·CHECKPOINT�
   assert.equal(changeAt(worktree, "legacy.stop", key, "옛 1").status, 1, "예전 전략의 반복은 거부한다");
   assert.equal(fs.readFileSync(legacyFile, "utf8"), before, "예전 파일은 바뀌지 않는다");
 
-  // 예전 STOP은 기존처럼 전략 변경으로 풀 수 있어야 한다. 예전 파일에는 감사 기록만 덧붙는다.
+  // 예전 STOP은 기존처럼 전략 변경으로 풀 수 있어야 한다. 전략 변경은 공유 장부에만 남는다.
   const changed = changeAt(worktree, "legacy.stop", key, "완전히 새 전략");
   assert.equal(changed.status, 0, changed.stderr);
   assert.equal(cliAt(worktree, ["evaluate", "--scope", "legacy.stop", "--invariant-key", key]).status, 0);
-  assert.deepEqual(JSON.parse(fs.readFileSync(legacyFile, "utf8")).events.slice(0, -1), JSON.parse(before).events);
+  assert.equal(fs.readFileSync(legacyFile, "utf8"), before);
 
   fs.writeFileSync(legacyFile, "{");
   const count = readEvents().length;
@@ -763,34 +763,186 @@ check("[RPL-534 전략 변경] 공유 장부와 예전 파일 중 하나라도 �
   }
   assert.equal(change("전략 D").status, 0);
   assert.equal(evaluate(), 0);
+  assert.equal(legacyText(), before[1], "정상 해제도 예전 파일을 바꾸지 않는다");
 });
 
-check("[RPL-534 전략 변경] 예전 파일 쓰기만 실패하면 계속 막고, 같은 명령을 다시 실행하면 회복한다", () => {
-  const { worktree, scope, key, legacyFile, legacyText, change, evaluate } = legacyStop("partial-worktree");
-  const before = legacyText();
-  // 자식 CLI에서 예전 파일로 바꿔 넣는 마지막 단계만 실패시킨다.
-  const fault = path.join(temporaryRoot, "fail-legacy-publish.mjs");
-  fs.writeFileSync(fault, `import fs from "node:fs";
-const rename = fs.renameSync;
-fs.renameSync = (from, to) => {
-  if (to === ${JSON.stringify(legacyFile)}) throw Object.assign(new Error("injected"), { code: "EIO" });
-  return rename(from, to);
-};
-`);
-  const partial = spawnSync(process.execPath, ["--import", fault, cli, "approach-change", "--scope", scope,
-    "--invariant-key", key, "--by", "o", "--reason", "r", "--new-strategy", "전략 C", "--ref", "ref", "--cwd", worktree],
-  { encoding: "utf8", env: process.env });
-  assert.equal(partial.status, 1, partial.stdout);
-  assert.match(partial.stderr, /approach_change_partial.*공유 장부에는 기록했지만.*state_publish_failed.*다시 실행/);
-  assert.equal(legacyText(), before);
-  assert.equal(evaluate(), 2);
-  const changes = () => readEvents().filter(event => event.scope === scope && event.kind === "approach_change").length;
-  assert.equal(changes(), 1);
+// 자기 장부를 가진 새 저장소. shared는 공유 장부, legacy는 wt[0]의 예전 형식 장부를 읽고 쓴다.
+function mergedRepository(name, worktreeCount = 1) {
+  const main = path.join(temporaryRoot, name, "main");
+  fs.mkdirSync(main, { recursive: true });
+  const git = (...args) => {
+    const result = spawnSync("git", ["-c", "user.name=ledger-test", "-c", "user.email=ledger@example.invalid",
+      "-c", "commit.gpgsign=false", ...args], { cwd: main, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "base");
+  const wt = Array.from({ length: worktreeCount }, (_, index) => path.join(temporaryRoot, name, `wt-${index}`));
+  wt.forEach(worktree => git("worktree", "add", "-q", "--detach", worktree));
+  const file = dir => {
+    const location = resolveUserLocalStateLocation(dir, LEDGER_FILE, gateOptions);
+    return {
+      path: location.filePath,
+      text: () => readUserLocalState(location),
+      events: () => JSON.parse(readUserLocalState(location) ?? '{"events":[]}').events,
+      write: events => publishUserLocalStateAtomically(location, `${JSON.stringify({ version: 1,
+        events: events.map((event, index) => ({ seq: index + 1, ...event })) }, null, 2)}\n`),
+    };
+  };
+  return { main, wt, shared: file(main), legacy: file(wt[0]) };
+}
 
-  const retried = change("전략 C");
-  assert.equal(retried.status, 0, retried.stderr);
-  assert.equal(changes(), 1, "공유 장부에는 다시 쓰지 않는다");
-  assert.equal(evaluate(), 0);
+const MERGE_SCOPE = "merge:task";
+const MERGE_KEY = "merge:cause";
+const at = seconds => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+const failed = (seconds, strategy, scope = MERGE_SCOPE) => ({ ts: at(seconds), scope, kind: "failure",
+  invariant_key: MERGE_KEY, source: "review", class: null, strategy, head_sha: null });
+const changedTo = (seconds, strategy) => ({ ts: at(seconds), scope: MERGE_SCOPE, kind: "approach_change",
+  invariant_key: MERGE_KEY, by: "o", reason: "r", new_strategy: strategy, ref: "ref" });
+const recordMerged = (cwd, strategy) => recordReview(cwd, MERGE_SCOPE, MERGE_KEY, strategy);
+const evaluateMerged = cwd => cliAt(cwd, ["evaluate", "--scope", MERGE_SCOPE, "--invariant-key", MERGE_KEY]);
+const gateMerged = repo => evaluateScopeFailures(repo.main, { scope: MERGE_SCOPE },
+  { ...gateOptions, legacyCwd: repo.wt[0] }).status;
+
+function assertBlocked(result, status, count) {
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.ok(result.stdout.includes(`판정: ${status} (`), result.stdout);
+  assert.ok(result.stdout.includes(`반복 횟수: ${count}회`), result.stdout);
+}
+
+check("[RPL-534 장부 합산] 예전 1회와 신규 1회는 STOP이고, 전략 변경으로 풀린 뒤 2회 실패하면 CHECKPOINT다", () => {
+  const repo = mergedRepository("merge-one-plus-one");
+  const [cwd] = repo.wt;
+  repo.legacy.write([failed(1, "전략 A")]);
+  const before = repo.legacy.text();
+  assert.equal(evaluateMerged(cwd).status, 0);
+  assertBlocked(recordMerged(cwd, "전략 B"), "STOP", 2);
+  assertBlocked(evaluateMerged(cwd), "STOP", 2);
+  assert.equal(gateMerged(repo), "STOP", "자동 실행 게이트도 같은 판정이어야 한다");
+  assert.equal(changeAt(cwd, MERGE_SCOPE, MERGE_KEY, "전략 A").status, 1);
+  assert.equal(evaluateMerged(cwd).status, 2, "거부된 전략 변경은 정지를 풀지 않는다");
+  assert.equal(changeAt(cwd, MERGE_SCOPE, MERGE_KEY, "전략 C").status, 0);
+  assert.equal(evaluateMerged(cwd).status, 0);
+  assert.equal(gateMerged(repo), "ALLOW");
+  assert.equal(recordMerged(cwd, "전략 C").status, 0);
+  assertBlocked(recordMerged(cwd, "전략 C 보완"), "CHECKPOINT", 2);
+  assert.equal(gateMerged(repo), "CHECKPOINT");
+  assert.match(changeAt(cwd, MERGE_SCOPE, MERGE_KEY, "전략 D").stderr, /approach_change_checkpoint_active/);
+  assert.equal(repo.legacy.text(), before);
+});
+
+check("[RPL-534 장부 합산] 예전 전략 변경 앞의 실패는 다시 세지 않고, 변경 뒤 1회와 신규 1회는 CHECKPOINT다", () => {
+  const repo = mergedRepository("merge-after-change");
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), changedTo(3, "C")]);
+  const before = repo.legacy.text();
+  assert.equal(recordMerged(repo.wt[0], "C 시도").status, 0);
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), changedTo(3, "C"), failed(4, "C 시도")]);
+  const second = repo.legacy.text();
+  assert.notEqual(second, before);
+  assertBlocked(evaluateMerged(repo.wt[0]), "CHECKPOINT", 2);
+  assertBlocked(recordMerged(repo.wt[0], "C 보완"), "CHECKPOINT", 3);
+  assert.equal(repo.legacy.text(), second);
+});
+
+check("[RPL-534 장부 합산] 복사된 같은 기록은 한 번만 세고, 내용만 비슷한 실패는 합치지 않는다", () => {
+  const repo = mergedRepository("merge-dedupe");
+  repo.legacy.write([failed(1, "A")]);
+  repo.shared.write([failed(1, "A")]);
+  assert.match(evaluateMerged(repo.wt[0]).stdout, /ALLOW .*기록 1회/);
+  assert.equal(gateMerged(repo), "ALLOW");
+  // 같은 기록을 다시 보내면 기존 계약대로 새 실패로 센다(기록 요청에 중복 방지 키가 없다).
+  assertBlocked(recordMerged(repo.wt[0], "A"), "STOP", 2);
+  repo.shared.write([failed(2, "A")]);
+  assertBlocked(evaluateMerged(repo.wt[0]), "STOP", 2);
+});
+
+check("[RPL-534 장부 합산] 같은 전략 변경이 다른 시각으로 양쪽에 있어도 그 사이의 실패가 사라지지 않는다", () => {
+  const repo = mergedRepository("merge-duplicate-change");
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), changedTo(3, "C")]);
+  repo.shared.write([failed(4, "C 시도"), changedTo(5, "C")]);
+  assert.match(evaluateMerged(repo.wt[0]).stdout, /ALLOW .*기록 1회/);
+  assertBlocked(recordMerged(repo.wt[0], "C 보완"), "CHECKPOINT", 2);
+  // 순서를 바꿔 공유 장부의 변경이 먼저여도 같다.
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), failed(4, "C 시도"), changedTo(5, "C")]);
+  repo.shared.write([changedTo(3, "C")]);
+  assertBlocked(recordMerged(repo.wt[0], "C 보완"), "CHECKPOINT", 2);
+});
+
+check("[RPL-534 장부 합산] 시각이 같거나 뒤집혀도 덜 엄격해지지 않고, 예전 기록을 못 본 전략 변경은 CHECKPOINT를 풀지 못한다", () => {
+  const repo = mergedRepository("merge-clock");
+  const [cwd] = repo.wt;
+  repo.legacy.write([failed(5, "A"), failed(5, "B")]);
+  repo.shared.write([changedTo(5, "C")]);
+  assert.equal(evaluateMerged(cwd).status, 2, "같은 시각이면 실패를 변경 뒤로 본다");
+  repo.shared.write([failed(9, "X"), changedTo(4, "C")]);
+  assert.equal(evaluateMerged(cwd).status, 2, "파일 안의 시각이 뒤집혀도 뒤의 실패를 버리지 않는다");
+
+  // 예전 기록의 시각이 미래여도 지금 기록하는 실패는 그 뒤의 일이다.
+  const future = Math.ceil((Date.now() - Date.UTC(2026, 0, 1)) / 1000) + 3600;
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), changedTo(future, "C")]);
+  repo.shared.write([]);
+  assert.equal(recordMerged(cwd, "C 시도").status, 0);
+  assertBlocked(recordMerged(cwd, "C 보완"), "CHECKPOINT", 2);
+
+  repo.legacy.write([failed(1, "A"), failed(2, "B"), changedTo(3, "C"), failed(4, "C 시도"), failed(5, "C 보완")]);
+  repo.shared.write([]);
+  // main worktree는 예전 worktree 파일을 보지 못하므로 변경이 받아들여진다. 그 worktree의 CHECKPOINT는 남아야 한다.
+  assert.equal(changeAt(repo.main, MERGE_SCOPE, MERGE_KEY, "D").status, 0);
+  assertBlocked(evaluateMerged(cwd), "CHECKPOINT", 2);
+  assert.equal(gateMerged(repo), "CHECKPOINT");
+});
+
+check("[RPL-534 장부 합산] 어느 쪽 장부가 손상돼도 기록과 조회를 모두 거부하고 두 파일을 바꾸지 않는다", () => {
+  const repo = mergedRepository("merge-corrupt");
+  const target = ["--scope", MERGE_SCOPE, "--invariant-key", MERGE_KEY];
+  for (const broken of ["shared", "legacy"]) {
+    repo.shared.write([failed(1, "A")]);
+    repo.legacy.write([failed(2, "B")]);
+    fs.writeFileSync(repo[broken].path, "{");
+    const before = [repo.shared.text(), repo.legacy.text()];
+    for (const result of [
+      recordMerged(repo.wt[0], "C"),
+      evaluateMerged(repo.wt[0]),
+      changeAt(repo.wt[0], MERGE_SCOPE, MERGE_KEY, "D"),
+      cliAt(repo.wt[0], ["retry-check", ...target, "--candidate-head-sha", "abcdef1"]),
+    ]) {
+      assert.equal(result.status, 1, `${broken}: ${result.stdout}`);
+      assert.match(result.stderr, /ledger_corrupt/);
+    }
+    assert.throws(() => gateMerged(repo), error => error.code === "ledger_corrupt");
+    assert.deepEqual([repo.shared.text(), repo.legacy.text()], before);
+  }
+});
+
+check("[RPL-534 장부 합산] 여러 worktree가 동시에 기록해도 유실·중복이 없고 ALLOW는 1건이며, 예전 1회가 있으면 0건이다", async () => {
+  const repo = mergedRepository("merge-concurrent", 3);
+  const race = async key => (await Promise.all([...repo.wt, ...repo.wt].map((cwd, index) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "record", "--scope", MERGE_SCOPE, "--source", "review",
+      "--invariant-key", key, "--strategy", `동시 ${index}`, "--cwd", cwd], { env: process.env, stdio: "ignore" });
+    child.on("error", reject);
+    child.on("close", status => resolve({ index, status }));
+  }))));
+  const plain = await race("merge:plain");
+  assert.deepEqual(plain.map(item => item.status).sort(), [0, 2, 2, 2, 2, 2]);
+  assert.deepEqual(repo.shared.events().map(event => event.seq), [1, 2, 3, 4, 5, 6]);
+  assert.equal(new Set(repo.shared.events().map(event => event.strategy)).size, 6);
+  repo.legacy.write([failed(1, "A")]);
+  const before = repo.legacy.text();
+  const withLegacy = await race(MERGE_KEY);
+  assert.ok(withLegacy.filter(item => item.index % 3 === 0).every(item => item.status === 2), "예전 1회가 있는 worktree는 바로 멈춘다");
+  assert.equal(repo.shared.events().length, 12);
+  assert.equal(repo.legacy.text(), before);
+});
+
+check("[RPL-534 장부 합산] 다른 범위와 다른 clone의 실패는 합치지 않는다", () => {
+  const repo = mergedRepository("merge-isolation");
+  const other = mergedRepository("merge-isolation-other");
+  repo.legacy.write([failed(1, "A", "merge:other-scope")]);
+  const separate = recordMerged(repo.wt[0], "B");
+  assert.equal(separate.status, 0, separate.stdout);
+  assert.match(separate.stderr, /merge:other-scope/, "예전 파일의 다른 범위도 안내한다");
+  const clone = recordMerged(other.wt[0], "C");
+  assert.deepEqual([clone.status, clone.stderr], [0, ""]);
 });
 
 check("[RPL-534 worktree 공유] git hook 환경 변수가 있어도 공유 장부에 기록하고, 위치를 정할 수 없으면 멈춘다", () => {
