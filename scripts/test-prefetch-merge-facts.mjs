@@ -23,7 +23,7 @@ const detail = { state: "open", title: "t", user: { login: "x" }, mergeable: tru
   base: { ref: "dev", sha: "${BASE}", repo: { full_name: "${REPO}" } }, head: { ref: "feat/x", sha: "${HEAD}", repo: { full_name: "${REPO}" } } };
 let out;
 if (ep.includes("/compare/")) { if (fail) process.exit(1); out = "ahead\\n"; }
-else if (ep.endsWith("/git/ref/heads/main")) out = "${BASE}\\n";
+else if (ep.endsWith("/git/matching-refs/heads/main")) out = JSON.stringify([{ ref: "refs/heads/main", object: { type: "commit", sha: "${BASE}" } }]);
 else if (ep.endsWith("/pulls/644/files")) out = "docs/a.md\\t\\n";
 else if (ep.endsWith("/pulls/644")) out = JSON.stringify(detail);
 else if (ep.includes("/issues/644/comments")) out = "[]";

@@ -11,6 +11,22 @@ const PAGE_LIMIT = 100;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
+// RPL-612: main 끝 조회 규칙(두 읽기 경로 공용). ref 단건 조회의 404 는 "없음"과 "권한 없음"이 같은 모양이라 근거로 쓰지 않는다.
+// matching-refs 는 이름 앞부분이 같은 ref 를 200 으로 돌려주므로, 성공한 빈 목록만 main 없음의 근거가 된다.
+export const mainRefEndpoint = (repo) => `repos/${repo}/git/matching-refs/heads/main`;
+// 반환: main 끝 SHA, 또는 main 이 확실히 없으면 null. 판단이 애매하면 throw 한다(호출자는 조회 실패로 거부한다).
+export function parseMainTip(text) {
+  const refs = JSON.parse(text);
+  if (!Array.isArray(refs)) throw new Error("main ref 응답 형식 오류");
+  if (refs.length === 0) return null;
+  const exact = refs.filter((r) => r?.ref === "refs/heads/main");
+  // main-x 처럼 앞부분만 같은 브랜치만 있으면 없음으로 단정하지 않는다(fail-closed).
+  if (exact.length !== 1) throw new Error("main ref 를 하나로 확정하지 못함");
+  const sha = exact[0].object?.sha;
+  if (typeof sha !== "string" || !SHA_RE.test(sha)) throw new Error("main ref SHA 형식 오류");
+  return sha;
+}
+
 export async function readAll(repo, pr, sha, budgetMs) {
   const deadline = Date.now() + budgetMs;
   const left = () => {
@@ -39,7 +55,7 @@ export async function readAll(repo, pr, sha, budgetMs) {
   // 1차(동시): PR 상세, main 끝, 코멘트, 체크 런. 파일 목록은 아직 읽지 않는다(R3-2: 첫 PR 상세가 확정된 뒤에 읽는다).
   const [before, mainTip, comments, checks] = await Promise.allSettled([
     gh([detailUrl]).then((t) => JSON.parse(t)),
-    gh([`${base}/git/ref/heads/main`, "--jq", ".object.sha"]).then((t) => t.trim()),
+    gh([mainRefEndpoint(repo)]).then(parseMainTip),
     listPaged(`${base}/issues/${pr}/comments`),
     gh([`${base}/commits/${sha}/check-runs?per_page=100`]).then((t) => JSON.parse(t)),
   ]);
