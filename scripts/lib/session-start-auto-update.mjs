@@ -59,16 +59,17 @@ export function runSessionStartAutoUpdate({
   gitTimeoutMs = AUTO_UPDATE_GIT_TIMEOUT_MS,
   canonicalOrigin = CANONICAL_ORIGIN,
   targetBranch = AUTO_UPDATE_TARGET_BRANCH,
+  sessionSource,
   runInstall = runSetupInstall,
 } = {}) {
   try {
-    return attemptAutoUpdate(env, now, gitTimeoutMs, canonicalOrigin, targetBranch, runInstall);
+    return attemptAutoUpdate(env, now, gitTimeoutMs, canonicalOrigin, targetBranch, runInstall, sessionSource);
   } catch {
     return NONE;
   }
 }
 
-function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, runInstall) {
+function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, runInstall, sessionSource) {
   if (env[AUTO_UPDATE_ENV] !== "1") return NONE;
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
@@ -93,6 +94,10 @@ function attemptAutoUpdate(env, now, timeoutMs, canonicalOrigin, targetBranch, r
   const branch = eligibleBranch(repo, env, timeoutMs);
   const detached = branch === "" && eligibleDetached(repo, env, timeoutMs);
   if (!branch && !detached) return NONE;
+  // Cloud detached 체크아웃은 신규 세션 시작(source=startup)에서만 옮긴다(RPL-481 조건 1).
+  // 재개·압축·초기화·source 미상은 fetch·스탬프 없이 아무것도 하지 않는다. 그래서 다음 신규 시작이 스로틀에 막히지 않는다.
+  // 실행 중인 세션은 시작 때 읽은 버전을 그대로 쓴다. 장기 세션은 다음 신규 세션 시작까지 구버전을 유지한다.
+  if (detached && sessionSource !== "startup") return NONE;
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;

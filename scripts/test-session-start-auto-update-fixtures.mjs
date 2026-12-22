@@ -421,12 +421,14 @@ function fakeInstall(calls, { started = true } = {}) {
   };
 }
 
-function runDetached(f, { now = NOW, calls = [], started = true, runInstall } = {}) {
+// 신규 세션 시작(source=startup)만 Cloud detached 체크아웃을 갱신한다(RPL-481 조건 1). 기본 호출은 신규 세션으로 본다.
+function runDetached(f, { now = NOW, calls = [], started = true, runInstall, sessionSource = "startup" } = {}) {
   return runSessionStartAutoUpdate({
     env: f.env(),
     now,
     canonicalOrigin: f.origin,
     ...DETACHED,
+    sessionSource,
     runInstall: runInstall ?? fakeInstall(calls, { started }),
   });
 }
@@ -465,7 +467,7 @@ test("detached + managed + default target: follows remote dev tip, not main (RPL
   const mainTip = git(f.seed, ["rev-parse", "HEAD"]);
   assert.notEqual(devTip, mainTip);
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, sessionSource: "startup", runInstall: fakeInstall(calls) });
   assert.equal(out.applied, true, "must move to origin/dev");
   assert.equal(head(f), devTip, "HEAD must be the remote dev tip");
   assert.notEqual(head(f), mainTip, "must not follow main");
@@ -473,17 +475,39 @@ test("detached + managed + default target: follows remote dev tip, not main (RPL
   assert.deepEqual(calls, [["install-shared"]]);
 });
 
-test("detached + managed + default target: remote dev missing → HEAD kept, nothing installed (fetch failure keeps the existing version)", () => {
+test("detached + managed + default target: remote dev missing → HEAD kept (fetch failure keeps the existing version)", () => {
   const f = manage(detachedFixture("detached-dev-missing"));
   const before = head(f);
   advanceRemote(f); // main 만 있고 dev 는 없다. main 으로 이동하면 실패다.
   const calls = [];
-  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, runInstall: fakeInstall(calls) });
+  const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, sessionSource: "startup", runInstall: fakeInstall(calls) });
   assert.equal(out.applied, false);
   assert.equal(head(f), before, "existing HEAD must be preserved");
-  // 설치 확정 기록이 없는 체크아웃은 HEAD가 그대로여도 설치를 다시 시도한다(기존 계약). 이 테스트는 이동 여부만 본다.
-  assert.equal(calls.length <= 1, true);
+  // 설치 확정 기록이 없는 체크아웃은 HEAD가 그대로여도 설치를 다시 시도할 수 있다(기존 계약). 이 테스트는 HEAD 보존만 본다.
+  assert.ok(calls.length <= 1, "at most one install attempt; the existing contract may retry it");
 });
+
+// RPL-481 조건 1: 재개·압축·초기화·미상(source 없음)은 체크아웃을 옮기지 않고 fetch·스탬프도 남기지 않는다.
+// 그래야 같은 날 뒤에 오는 신규 세션 시작이 스로틀에 막히지 않는다. 실행 중인 세션은 시작 때 읽은 버전을 유지한다.
+for (const source of ["resume", "compact", "clear", undefined, "", "unknown-future-value"]) {
+  test(`detached + managed + session source ${JSON.stringify(source ?? null)}: HEAD, stamp, state unchanged (only a new session start updates)`, () => {
+    const f = manage(detachedFixture(`detached-source-${String(source ?? "none").replace(/[^a-z0-9]/gi, "_")}`));
+    const before = head(f);
+    const stateBefore = fs.readFileSync(stateFilePath(f), "utf8");
+    git(f.seed, ["checkout", "-q", "-b", "dev"]);
+    fs.writeFileSync(path.join(f.seed, "VERSION"), "dev-channel-source\n");
+    git(f.seed, ["commit", "-qam", "dev source"]);
+    git(f.seed, ["push", "-q", "origin", "dev"]);
+    git(f.seed, ["checkout", "-q", "main"]);
+    const calls = [];
+    const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin, sessionSource: source, runInstall: fakeInstall(calls) });
+    assert.equal(out.applied, false);
+    assert.equal(head(f), before, "non-startup session must not move HEAD");
+    assert.deepEqual(calls, [], "non-startup session must not install");
+    assert.equal(fs.existsSync(f.stamp) || fs.existsSync(path.join(stateDirOf(f), "auto-update-last-attempt")), false, "no throttle stamp for non-startup events");
+    assert.equal(fs.readFileSync(stateFilePath(f), "utf8"), stateBefore, "state file unchanged");
+  });
+}
 
 test("detached + clean: installs dev-main-flow only when it was installed before", () => {
   const f = manage(detachedFixture("detached-devflow"));

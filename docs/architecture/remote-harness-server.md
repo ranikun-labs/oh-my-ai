@@ -833,6 +833,9 @@ RPL-499 호환 PR은 dev·main을 CI·보호·자율 병합 경로에 미리 추
 - 열린 PR의 base를 `master`에서 `dev`로 옮긴 뒤 병합 순서를 확인한다.
 - 설치·업데이트 기준을 `main`으로 바꾼다: `scripts/lib/oh-my-ai-facade.mjs`의 `DEFAULT_BRANCH`와 `update` 기본 ref(`origin/master`), `scripts/lib/session-start-auto-update.mjs`의 fast-forward 기준(`origin/master`).
   - 예외(2026-12-22 Owner 결정, RPL-481): Cloud 자동 갱신(`session-start-auto-update.mjs`)의 기준은 `dev`로 먼저 바꿨다. `dev`는 내부 개발용 임시 갱신 채널이며, `main` 안정 릴리스 전환은 별도 Owner 결정이다. 위 `session-start-auto-update.mjs` 항목은 `main`이 아니라 이 결정으로 대체된다. `oh-my-ai-facade.mjs`와 외부 사용자 설치 기준은 이번에 바꾸지 않았다.
+  - 신규 세션에서만 갱신: Cloud detached 체크아웃은 SessionStart의 `source=startup`(신규 세션 시작)에서만 옮긴다. `resume`·`compact`·`clear`·source 미상은 아무것도 하지 않고 스탬프도 남기지 않는다. 실행 중인 세션은 시작 때 읽은 버전을 유지하고, 장기 세션은 다음 신규 세션 시작까지 구버전을 쓴다. 주의: `source` 값을 넘기는 호출부(`scripts/oh-my-ai.mjs`의 hook 진입점)는 보호 경로라 Owner 확인 전에는 바꾸지 않았다. 그 전까지 detached 갱신은 실행되지 않는다(안전한 쪽).
+  - 설치 실패 시 복구 방식(설계, 미구현): 현재는 체크아웃을 먼저 옮기고 설치는 나중에 돌려서 설치 실패 시 HEAD가 옮겨진 채 남는다. 목표는 설치 성공 후에만 활성 HEAD를 옮기는 staged 방식이다(대상 SHA를 관리 디렉터리의 별도 detached 사본에 준비해 설치·검증 후 활성 체크아웃을 전환). 파괴적 명령(reset·clean·force·rebase)은 쓰지 않는다.
+  - `master`에 고정된 기존 체크아웃의 1회 전환(파괴적 명령 없이, 작업 트리가 clean일 때만): `git -C <체크아웃> status --porcelain`이 비어 있는지 확인한 뒤 `git -C <체크아웃> fetch origin dev`와 `git -C <체크아웃> checkout --detach origin/dev`를 실행한다. 로컬 커밋이 있으면 중단하고 Owner에게 묻는다.
 - 설치 안내 URL을 `main`으로 바꾼다: `skills/dev-main-flow/SKILL.md`의 `blob/master` 링크와 README 설치 가이드의 raw 링크.
 - 검수 신뢰 기준을 바꾼다: `scripts/lib/merge-boundary.mjs`의 `BASE_REF`(현재 값 `origin/dev`)는 병합 판정이 정책 파일을 읽는 신뢰 출처다(RPL-401로 영수증 체계는 제거됨). 값을 바꾸는 것은 보호 파일 변경이므로 Owner 확인 후 바꾼다.
 - `baseline-all-tests.yml`의 `git branch --force master origin/master`는 fixture가 master를 찾는 동안 그대로 둔다. 전환 후 기본 ref 기반으로 바꾸되 master fallback을 남긴다.
