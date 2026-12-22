@@ -71,12 +71,12 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 
 | 항목 | careful (꼼꼼) | report (보고형, 기본) | delegate (위임) |
 |---|---|---|---|
-| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 같은 HEAD의 필수 체크 통과 후 병합하고 보고(검수 모드가 required인 저장소는 같은 HEAD의 검수 기록(PR 코멘트, Writer·Reviewer 분리)도 필요. GitHub 승인은 요구하지 않는다). Jira 신규 생성은 Preview 승인 또는 standing scope 조건 충족(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인 또는 standing scope 조건 충족(아래 Jira 티켓 생성 계약) |
+| PR 생성·병합·Jira 쓰기 | 매번 Owner 확인 | 고정 목록만 확인. 나머지는 같은 HEAD의 필수 체크 통과 후 병합하고 보고(검수 모드가 required인 저장소는 같은 HEAD의 검수 기록(PR 코멘트, Writer·Reviewer 분리)도 필요. GitHub 승인은 요구하지 않는다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) | report와 같음 (병합 확인 범위는 같다). Jira 신규 생성은 Preview 승인(아래 Jira 티켓 생성 계약) |
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
-| Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성. standing scope 조건을 모두 충족하면 건별 승인 없이 1회 생성 후 보고 |
+| Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성 |
 | 다음 작업 | 매번 확인 | 확인 | 같은 승인 Objective 안의 READY 작업은 자동으로 이어감 |
-| MINOR 후속 티켓 | 건별 질문 | 묶어서 1회 질문 | 재사용은 묻지 않음. 신규 생성은 Preview 승인 또는 standing scope 조건 충족 후 생성하고 보고 |
+| MINOR 후속 티켓 | 건별 질문 | 묶어서 1회 질문 | 재사용은 묻지 않음. 신규 생성은 Preview 승인 후 생성하고 보고 |
 | 진행 보고 빈도 | 단계마다 | 묶음 끝에 1회 | 묶음 끝에 1회 |
 | Writer·검수 모델 | 활성 모델 정책(개인 정책 파일)을 따름 | 활성 모델 정책을 따름 | 활성 모델 정책을 따름 |
 
@@ -115,7 +115,7 @@ AI는 레벨을 바꾸지 않는다. 레벨 변경은 Owner만 한다. AI가 파
 승인 레벨과 무관하게 적용한다. 정본 절차는 `skills/jira-ticket/SKILL.md`다. 이 절은 세 문서가 같은 말을 하도록 정한 요약이다.
 
 1. 기존 티켓 검색과 재사용은 묻지 않는다. 같은 범위의 티켓이 있으면 그 번호를 쓴다(Owner 승인 2026-12-20).
-2. 신규 생성은 `jira-ticket`의 Preview와 현재 `preview_id` 승인이 있어야 한다. 예외(RPL-225): Owner가 지시한 업무 범위 안에서 Foundation Taxonomy §8.3 standing scope 조건 (a)~(h)를 모두 충족하면 건별 승인 없이 1회 생성하고 근거(`standing_scope`, Legacy 경로)를 보고한다. 조건을 하나라도 확인하지 못하면 기존 승인을 받는다. **정본(Foundation) 발효 전에는 기존 승인 절차를 따른다.** `careful`·`report`·`delegate` 모두 같다. 이 예외는 수정·삭제·전환·Done 권한을 넓히지 않는다.
+2. 신규 생성은 `jira-ticket`의 Preview와 현재 `preview_id` 승인이 있어야 한다. `careful`·`report`·`delegate` 모두 같다. `delegate`는 신규 생성의 확인을 없애지 않는다. standing scope(Foundation Taxonomy §8.3 확장 개정)는 발효 전이며 구현도 연결되지 않아 **적용하지 않는다**(`authority` 근거는 거부된다). **정본 발효 전에는 기존 승인 절차를 따른다.**
 3. 생성 승인은 구현 승인이 아니다. 생성 후 반환 Key를 read-back으로 확인하고, 실행 권한은 따로 판정한다.
 4. 실행 권한 판정(연결 조건, 네 가지 모두 충족. 예외 대상은 jira-ticket Preview 승인으로 생성·read-back 확인된 티켓): (a) 승인된 Preview의 parent 키가 현재 위임된 Objective의 Primary Jira와 같다, (b) 그 Objective에 대한 Owner 원문(승인 기록)이 이 하위 작업 종류를 포함한다. 연결할 때 보고에 Owner 원문 인용 1줄과 출처(Jira 코멘트 ID 또는 대화 위치)를 남기고, 인용할 수 없으면 확인 못 함으로 보고하고 1회 묻는다. (c) Repo가 같다. (d) 작업할 Writer가 위임된 Objective의 Writer와 같다. 넷이 모두 확인되면 착수 질문 없이 `dev-main-flow`로 잇되, 작업 대상은 위임된 parent Primary 그대로다(Primary). 새 하위 티켓은 추적·기록용 참조로만 연결하고, 그 티켓을 자기 Primary로 하는 별도 실행은 새 Writer 배정으로 하며, 한 Writer 세션은 Primary를 바꾸지 않는다(Foundation harness-foundation-docs docs/governance/ai-session-governance.md §3, §4.1). 기존 Owner 승인 원문이 그 하위 작업을 포함하면 새 Owner 승인이나 착수 질문 없이 배정해 진행하고, 포함 근거로 Owner 원문 인용 1줄과 출처를 남긴다. 포함하지 않거나 인용할 수 없으면 새 Owner 승인을 1회 묻는다. 하위 작업 1개는 PR 1개다. 이 별도 실행은 Writer 동일 조건과 무관하다(그 조건은 parent Primary 연결에만 적용). 하나라도 확인하지 못하면 연결하지 않고 티켓 번호와 함께 착수 여부를 1회 묻는다. 이 조건은 `docs/harness/communication-spec.md` 6.2.1 좁은 예외와 같다.
 5. 이 연결은 권한을 늘리지 않는다. 고정 목록(보호 경로·보안·권한·인증·PROD 등)과 Owner Gate는 그대로 적용된다.
