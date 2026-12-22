@@ -31,7 +31,7 @@ This file is generated from the shared oh-my-ai instruction source.
 
 # Shared Harness
 
-잘렸으면 이 지침의 원본 파일(전역 설치면 설치된 지침 파일)을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
+마지막 절 `## 스킬 사용 로그`가 안 보이면 이 지침이 잘린 것이다. 저장소의 `AGENTS.md`(원본 `instructions/harness.md`)나 전역에 설치된 지침 파일을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
 
 ## 응답 스타일
 - 짧고 직접적으로. 설명 장황하게 하지 말 것.
@@ -182,7 +182,7 @@ This file is generated from the shared oh-my-ai instruction source.
 - **숨은 비용 명시.** 유지보수성·결합도·기술부채·확장성 트레이드오프를 같이 말한다.
 - 간결하되 깊게 (표현 원칙과 함께).
 
-잘렸으면 이 지침의 원본 파일(전역 설치면 설치된 지침 파일)을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
+마지막 절 `## 스킬 사용 로그`가 안 보이면 이 지침이 잘린 것이다. 저장소의 `AGENTS.md`(원본 `instructions/harness.md`)나 전역에 설치된 지침 파일을 끝까지 읽는다. 뒤쪽 절도 똑같이 적용된다.
 
 ## 실행 참고와 Core 스킬 목록
 
@@ -210,7 +210,7 @@ This file is generated from the shared oh-my-ai instruction source.
   - `handoff-prompt` — 인계 프롬프트 — 자동
 - **Library**: 기술·도메인 Skill은 필요할 때만 로드하고 본문을 미리 읽지 않는다.
 - 질문 박스로 확정된 Owner 결정은 훅이 기록 대기 큐에 넣고, 결정 로그 기록 커밋이 확인될 때까지 매 프롬프트·Stop마다 한 줄로 알린다(advisory, 막지 않음). 비우기: `oh-my-ai decisions clear`.
-- 확인 명령:
+- 문서 산출물 추적 확인 명령:
   - 왜 ignore되는지: `git check-ignore -v <file>`
   - ignored 신규 문서 diff: `git diff --no-index /dev/null <file>`
   - 최종 승인 문서 staging: `git add -f <file1> <file2> <file3>`
