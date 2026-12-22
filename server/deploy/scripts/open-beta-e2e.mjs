@@ -32,8 +32,8 @@ const PLACEHOLDER = /\$\{(loginId|email|password|code)\}/g;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 // "거부됨"으로 인정하는 상태. 429(한도)·404(경로 오류)·5xx(장애)는 거부를 증명하지 않는다.
 const DENY_STATUS = new Set([400, 401, 403]);
-// 배포 버전을 반드시 대조할 서비스. 병합해도 자동 배포되지 않는 두 서버다. 설정에 더 적으면 그것도 대조한다.
-const REQUIRED_SERVICES = ["mcp", "oauth"];
+// 배포 버전을 반드시 대조할 서비스. Identity가 다르면 이용 자격 기준이 다르므로 결과를 합칠 수 없다. 설정에 더 적으면 그것도 대조한다.
+const REQUIRED_SERVICES = ["mcp", "oauth", "identity"];
 
 /** 시나리오 정본의 단계 목록. OPTIONAL_STEPS가 아닌 단계는 전부 PASS여야 출시 판정이 된다. */
 export const STEPS = [
@@ -44,6 +44,7 @@ export const STEPS = [
   ["S3", "실제 SES 이메일 인증 (사람 단계)"],
   ["S3a", "잘못된·재사용·만료·타 계정 코드 거부"],
   ["S4", "인증 직후 운영자 승인 없이 로그인 (쿠키 refresh, 메모리 access)"],
+  ["S4a", "허용 목록 밖 계정의 연결 해제 거부 (사람 단계)"],
   ["S5", "Claude MCP OAuth 연결 (사람 단계)"],
   ["S5a", "변조 access 토큰 거부"],
   ["S5b", "토큰 갱신 후 재시작 유지"],
@@ -71,18 +72,27 @@ export const STEPS = [
 
 /**
  * 결과 파일 형식. 단계 이름이나 합격 기준이 바뀌면 올린다. 다른 형식의 앞 결과에는 합치지 않는다.
- * open-beta-2: 운영자 승인 단계(S3b·S3c·S3d)를 없애고 회수·정지 계정 거부(S13-L·S13-C)를 필수로 둔 기준.
+ * open-beta-2: 운영자 승인 단계(S3b·S3c·S3d)를 없애고 회수·정지 계정 거부(S13-L·S13-C)와 목록 밖 계정의 해제 거부(S4a)를 필수로 둔 기준.
  */
 export const RESULT_FORMAT = "open-beta-2";
 
 /** 전제가 갖춰졌을 때만 하는 단계. NOT_RUN이어도 필수 범위 판정을 막지 않지만 결과에 따로 드러난다. FAIL은 막는다. */
 export const OPTIONAL_STEPS = new Set(["S5c", "S6c", "S10b", "S10c", "S11"]);
 
+/**
+ * 연결 해제 허용 목록을 등록해 OAuth를 재배포한 뒤, 그 배포 하나에서 이어서 해야 하는 단계.
+ * 커밋이 같아도 설정이 다르면 다른 배포다. 설정 버전 번호가 모두 같을 때만 한 장으로 합친다.
+ */
+export const CONFIG_BOUND_STEPS = new Set(["S4a", "S5", "S5a", "S5b", "S6", "S7-M", "S8-M", "S8a-M", "S8b", "S10", "S10a", "S13-C", "S5c", "S6c", "S10b", "S10c", "S11"]);
+/** 설정 버전 번호. 점검 기록에 붙이는 비식별 번호(1~999999)만 받는다. 허용 목록의 해시나 계정 값이 섞여 들어오지 못하게 한다. */
+const configVersionOf = (v) => (Number.isInteger(v) && v >= 1 && v <= 999_999 ? v : null);
+
 /** 이 실행기가 직접 진행하는 단계. 나머지는 manual 입력이 없으면 NOT_RUN이다. */
 const AUTOMATED = new Set(["V0", "S0", "S1", "S2", "S3", "S4", "S7-W", "S8-W", "S9a", "S9", "S13-L"]);
 
 const NOT_AUTOMATED_REASON = {
   S3a: "별도 테스트 계정·만료 코드가 필요해 이 실행기가 자동화하지 않음",
+  S4a: "허용 목록 밖 시험 계정으로 연결 해제 시도(사람 단계, 전제 필요)",
   S5: "Claude 앱 동의 화면(사람 단계)",
   S5a: "MCP access 사본이 필요(--token-steps로 따로 실행)",
   S5b: "Claude 앱 재시작(사람 단계)",
@@ -105,6 +115,7 @@ const NOT_AUTOMATED_REASON = {
 
 /** 사람 단계의 전제. 입력 파일 prerequisites에 true가 없으면 PASS로 받지 않는다. */
 const PREREQUISITES = {
+  S4a: "disconnectEnabled",
   S10: "disconnectEnabled",
   S5c: "chatgptClientRegistered",
   S6c: "chatgptClientRegistered",
@@ -118,6 +129,7 @@ const PREREQUISITES = {
 const OBSERVATIONS = {
   S3a: ["wrongCodeRejected", "reusedCodeRejected", "expiredCodeRejected", "otherAccountCodeRejected"],
   S4: ["accessNotInBrowserStorage"],
+  S4a: ["separateAccountUsed", "notAllowedLogSeen", "noWritesConfirmed"],
   S5: ["appConnected", "toolsListed"],
   S5a: ["tamperedAccessRejected401"],
   S5b: ["reconnectedWithoutLogin"],
@@ -308,12 +320,12 @@ const notRun = (reason) => ({ status: "NOT_RUN", reason });
 /** 배포본에서 읽은 SHA와 시험 대상 SHA를 대조한다. 읽지 못했으면 NOT_RUN, 하나라도 다르면 FAIL이다. */
 export function judgeDeployed(targetCommits, deployedCommits) {
   const names = Object.keys(targetCommits ?? {});
-  if (!REQUIRED_SERVICES.every((n) => names.includes(n))) return notRun("시험 대상 커밋(mcp·oauth) 설정 없음");
+  if (!REQUIRED_SERVICES.every((n) => names.includes(n))) return notRun(`시험 대상 커밋(${REQUIRED_SERVICES.join("·")}) 기록 없음`);
   const unread = names.filter((n) => typeof deployedCommits?.[n] !== "string" || !FULL_SHA.test(deployedCommits[n]));
   const differs = names.filter((n) => !unread.includes(n) && deployedCommits[n] !== targetCommits[n]);
   if (differs.length) return fail(`배포본이 시험 대상 커밋과 다름: ${differs.join(", ")}`, { differs });
   if (unread.length) return notRun(`배포본 SHA를 읽지 않음: ${unread.join(", ")}`);
-  return { status: "PASS", source: "manual", evidence: { matched: names } }; // SHA는 사람이 함수 설명에서 읽어 넣은 값이다
+  return { status: "PASS", source: "manual", evidence: { matched: names } }; // SHA는 사람이 함수 설명과 Identity 배포 기록에서 읽어 넣은 값이다
 }
 
 const validManual = (m) => Boolean(m) && (m.status === "PASS" || m.status === "FAIL") && typeof m.note === "string" && m.note !== "";
@@ -391,12 +403,20 @@ export function judgeManual(id, m, prerequisites, phase = "merge") {
   return { status: "PASS", source: "manual", evidence: { ...evidence, observed: need } };
 }
 
+/** S5 이후 단계의 PASS는 그 단계를 본 배포의 설정 버전 번호가 이번 결과의 번호와 같을 때만 인정한다. FAIL은 그대로 남긴다. */
+function bindConfig(id, judged, m, configVersion) {
+  if (!CONFIG_BOUND_STEPS.has(id) || judged.status !== "PASS") return judged;
+  if (configVersion === null) return notRun("OAuth 설정 버전 번호 없음(입력 oauthConfigVersion)");
+  if (configVersionOf(m?.configVersion) !== configVersion) return notRun("이 단계를 본 OAuth 설정 버전 번호가 없거나 이번 번호와 다름(S4a·S5부터 다시 한다)");
+  return { ...judged, evidence: { ...judged.evidence, configVersion } };
+}
+
 /** 자동화하지 않은 단계에 사람 입력을 반영한다. 순서상 앞의 필수 단계가 FAIL이면 뒤 입력은 받지 않는다. */
-function applyManual(results, manual, prerequisites, phase = "merge") {
+function applyManual(results, manual, prerequisites, phase = "merge", configVersion = null) {
   let earlierFail = null;
   for (const [id] of STEPS) {
     if (!results[id]) {
-      const judged = judgeManual(id, manual?.[id], prerequisites, phase);
+      const judged = bindConfig(id, judgeManual(id, manual?.[id], prerequisites, phase), manual?.[id], configVersion);
       results[id] = earlierFail && judged.status !== "FAIL" ? notRun(`BLOCKED: ${earlierFail} FAIL`) : judged;
     }
     if (results[id].status === "FAIL" && !earlierFail) earlierFail = id;
@@ -418,7 +438,7 @@ export function buildPlan(cfgResult) {
   const { config: c, missing } = cfgResult;
   const reqLine = (n) => c.requests[n] ? `${c.requests[n].method} <identity>${c.requests[n].path}` : "(요청 설정 없음)";
   const callsOf = {
-    V0: () => ["사람: 배포된 함수 설명의 SHA를 입력 파일 deployedCommits에 적음"],
+    V0: () => ["사람: 배포된 함수 설명(mcp·oauth)과 Identity 배포 기록의 SHA를 입력 파일 deployedCommits에 적음"],
     S0: () => [c.alpha ? "alpha-smoke (읽기 전용)" : "(alpha 설정 없음)"],
     S1: () => [reqLine("signup")],
     S2: () => [reqLine("login")],
@@ -434,6 +454,7 @@ export function buildPlan(cfgResult) {
     id, title, optional: OPTIONAL_STEPS.has(id), automated: AUTOMATED.has(id), calls: callsOf[id]?.() ?? [],
     ...(AUTOMATED.has(id) ? {} : { reason: NOT_AUTOMATED_REASON[id] }),
     ...(PREREQUISITES[id] ? { prerequisite: PREREQUISITES[id] } : {}),
+    ...(CONFIG_BOUND_STEPS.has(id) ? { oauthConfigVersion: "필수" } : {}),
     ...(OBSERVATIONS[id] ? { observe: OBSERVATIONS[id] } : {}),
     ...(DISCONNECT_STEPS.has(id) ? { disconnectProof: [...PROOF_COUNTS, ...PROOF_FLAGS, ...PROOF_TIMES] } : {}),
   }));
@@ -516,7 +537,7 @@ export async function runE2E(cfgResult, deps) {
     }
     mustPass("S3");
   }
-  // S4 로그인. 인증 직후 바로 시도한다. 사이에 사람 입력을 두지 않아 운영자 승인이 끼어들 틈이 없다.
+  // S4 로그인. 인증 직후 바로 시도하고 운영자 승인을 묻지 않는다. 다른 창에서 한 운영자 부여는 막거나 알아낼 수 없으므로 절차서가 금지한다.
   let login = null;
   if (!guard("S4")) {
     const r = await call(ctx, "login", { vars, origin: ctx.cfg.feOrigin });
@@ -591,6 +612,7 @@ const BLOCKED_STATES = new Set(["revoked", "suspended"]);
 
 /**
  * 회수(revoked)·정지(suspended)된 계정의 로그인을 확인한다. "권한 없음" 오류로 거부된 때만 PASS다.
+ * 계정이 정말 회수·정지됐는지는 실행기가 알 수 없다. 상태는 운영자가 신고한 값이라 source를 auto+manual로 둔다.
  * 다른 거부(비밀번호 틀림 등)나 장애는 이 경계를 증명하지 않으므로 NOT_RUN, 로그인이 되면 FAIL이다.
  */
 async function checkBlockedLogin(ctx, account, mainLoginId) {
@@ -599,10 +621,10 @@ async function checkBlockedLogin(ctx, account, mainLoginId) {
   ctx.masker.add(loginId); ctx.masker.add(password);
   if (loginId.trim().toLowerCase() === String(mainLoginId).trim().toLowerCase()) return notRun("blockedAccount가 일반 흐름의 시험 계정과 같음(별도 계정이 필요)");
   const r = await call(ctx, "login", { vars: { loginId, password }, origin: ctx.cfg.feOrigin });
-  const evidence = { ...ev(r), accountState: state };
+  const evidence = { ...ev(r), accountStateReportedByOperator: state };
   const session = r.hasAccess || r.cookies.some((c) => c.name === ctx.cfg.fields.refreshCookieName && c.value !== "");
-  if (session || ok(ctx, "login", r)) return fail("회수·정지된 계정의 로그인이 거부되지 않음", evidence);
-  if (denied(ctx, r) && r.errorCode === ctx.cfg.fields.notGrantedErrorCode) return pass(evidence);
+  if (session || ok(ctx, "login", r)) return { ...fail("회수·정지된 계정의 로그인이 거부되지 않음", evidence), source: "auto+manual" };
+  if (denied(ctx, r) && r.errorCode === ctx.cfg.fields.notGrantedErrorCode) return { ...pass(evidence), source: "auto+manual" };
   return { ...notRun("권한 없음 오류가 아니어서 회수·정지 때문에 거부됐다고 볼 수 없음(계정·비밀번호·서버 상태 확인)"), evidence };
 }
 
@@ -634,24 +656,36 @@ function priorResults(prior) {
   return Object.fromEntries(rows.map(({ id, title: _title, ...rest }) => [id, rest]));
 }
 
-/** 배포본 SHA가 확인되지 않아 합치지 못한 오류. 문구는 고정 안내와 서비스 이름뿐이라 그대로 보여 줘도 된다. */
+/** 배포본(커밋 SHA·설정 버전 번호)이 확인되지 않아 합치지 못한 오류. 문구는 고정 안내와 서비스 이름뿐이라 그대로 보여 줘도 된다. */
 class DeployedCommitsError extends Error {}
+
+/** 앞 결과에 S5 이후 단계가 기록돼 있으면 설정 버전 번호가 이번 입력과 같아야 한다. 없거나 다르면 던진다. 값은 문구에 넣지 않는다. */
+function requireSameConfig(prior, results, configVersion) {
+  const bound = prior.oauthConfigVersion !== null && prior.oauthConfigVersion !== undefined;
+  const tokenDone = Object.entries(results).some(([id, r]) => isTokenResult(id, r) && r.status !== "NOT_RUN");
+  if ((bound || tokenDone) && (configVersion === null || configVersionOf(prior.oauthConfigVersion) !== configVersion)) {
+    throw new DeployedCommitsError("앞 결과의 OAuth 설정 버전 번호가 입력 파일 oauthConfigVersion과 다르거나 없다. OAuth를 다시 배포했으면 --execute 결과 파일에서 시작해 S4a·S5부터 다시 한다");
+  }
+}
 
 /**
  * 앞 실행 결과에 사람 단계를 합친다. 네트워크를 호출하지 않고 자동 단계의 판정을 바꾸지 않는다.
  * 사람 단계는 입력 파일에 있는 것만 반영한다(입력 파일은 매번 전체를 담는다). S4는 HTTP 확인이 통과했던 경우에만 완성한다.
  */
-export function mergeManual(prior, { manual = {}, prerequisites = {}, deployedCommits } = {}) {
+export function mergeManual(prior, { manual = {}, prerequisites = {}, deployedCommits, oauthConfigVersion } = {}) {
+  const configVersion = configVersionOf(oauthConfigVersion);
   const results = {};
   if (typeof prior?.target?.commits !== "object" || prior.target.commits === null) throw new Error("앞 실행 결과에 시험 대상 기록이 없다");
   // 재배포 뒤에 본 사람 단계를 앞 배포본의 결과에 붙이지 않는다. 배포본 SHA를 모두 읽어 같다고 확인된 때만 합친다.
   const deployed = judgeDeployed(prior.target.commits, deployedCommits);
-  if (deployed.status !== "PASS") throw new DeployedCommitsError(`${deployed.reason}. 사람 단계를 본 배포본 SHA를 함수 설명에서 읽어 입력 파일 deployedCommits에 적는다. 앞 실행과 다르면 --execute부터 새로 한다`);
+  if (deployed.status !== "PASS") throw new DeployedCommitsError(`${deployed.reason}. 사람 단계를 본 배포본 SHA를 함수 설명과 Identity 배포 기록에서 읽어 입력 파일 deployedCommits에 적는다. 앞 실행과 다르면 --execute부터 새로 한다`);
   // MCP 토큰 단계를 실행한 결과(auto-token)도 자동 단계처럼 유지한다. 사람 입력으로 바꾸지 못한다.
-  for (const [id, r] of Object.entries(priorResults(prior))) if (AUTOMATED.has(id) || isTokenResult(id, r)) results[id] = r;
+  const before = priorResults(prior);
+  requireSameConfig(prior, before, configVersion);
+  for (const [id, r] of Object.entries(before)) if (AUTOMATED.has(id) || isTokenResult(id, r)) results[id] = r;
   if (results.S4.status === "NOT_RUN" && results.S4.httpPassed === true) results.S4 = withStorageCheck(pass(results.S4.evidence), manual.S4, "merge");
-  applyManual(results, manual, prerequisites, "merge");
-  return finalize(results, { cfg: { loopback: prior.loopback !== false }, target: prior.target }); // 표시가 없으면 모의 결과로 본다
+  applyManual(results, manual, prerequisites, "merge", configVersion);
+  return finalize(results, { cfg: { loopback: prior.loopback !== false }, target: prior.target, configVersion }); // 표시가 없으면 모의 결과로 본다
 }
 
 export function finalize(results, ctx) {
@@ -659,12 +693,15 @@ export function finalize(results, ctx) {
   const optionalNotRun = rows.filter((r) => OPTIONAL_STEPS.has(r.id) && r.status === "NOT_RUN").map((r) => r.id);
   const allPass = rows.every((r) => r.status === "PASS" || optionalNotRun.includes(r.id));
   const loopback = Boolean(ctx.cfg.loopback);
-  const verdict = allPass && !loopback ? "PASS" : "HOLD";
+  // S5 이후 단계를 하나라도 한 결과에만 번호를 남긴다. 번호 없이는 PASS가 되지 않는다.
+  const configUsed = [...CONFIG_BOUND_STEPS].some((id) => results[id].status !== "NOT_RUN");
+  const oauthConfigVersion = configUsed ? configVersionOf(ctx.configVersion) : null;
+  const verdict = allPass && oauthConfigVersion !== null && !loopback ? "PASS" : "HOLD";
   const counts = { PASS_auto: 0, PASS_manual: 0, FAIL: 0, NOT_RUN: 0 };
   for (const r of rows) counts[r.status === "PASS" ? ((r.source ?? "").includes("manual") ? "PASS_manual" : "PASS_auto") : r.status] += 1;
   const basis = counts.PASS_manual > 0 ? `자동 ${counts.PASS_auto}건 + 운영자 서약 ${counts.PASS_manual}건(실행기가 검증하지 않은 값 포함)` : "필수 단계 전부 자동 PASS";
   return {
-    mode: "execute", format: RESULT_FORMAT, loopback, target: ctx.target ?? null, counts, verdict,
+    mode: "execute", format: RESULT_FORMAT, loopback, target: ctx.target ?? null, oauthConfigVersion, counts, verdict,
     verdictReason: verdict === "PASS" ? `${basis}${optionalNotRun.length ? `. 선택 단계 미실행: ${optionalNotRun.join(", ")}` : ""}` : loopback ? "loopback(모의) 대상은 출시 판정에 쓸 수 없음" : "PASS가 아닌 필수 단계 또는 FAIL이 있음",
     // 배포됨·활성화됨은 시험 통과가 아니다. 읽는 사람이 섞지 않도록 따로 낸다.
     stages: {
@@ -936,7 +973,7 @@ async function runRevokeGroup(ctx, http, t, put) {
 
 /**
  * MCP 토큰 단계를 실행해 앞 실행 결과에 채운다. 다른 단계의 판정은 바꾸지 않는다.
- * @param deps { prior, secrets, deployedCommits, askCallback({label,url,retryReason})->string|undefined, fetch, masker, now, sleep, notice, runSmoke }
+ * @param deps { prior, secrets, deployedCommits, oauthConfigVersion, askCallback({label,url,retryReason})->string|undefined, fetch, masker, now, sleep, notice, runSmoke }
  */
 export async function runTokenSteps(cfgResult, deps) {
   const cfg = cfgResult.config;
@@ -944,6 +981,8 @@ export async function runTokenSteps(cfgResult, deps) {
   // 다른 배포본·다른 주소의 결과를 한 장으로 합치지 않는다. 네트워크 호출 전에 거부한다.
   if (targetDiff(deps.prior, cfg).length) throw new Error("앞 결과와 현재 설정의 시험 대상이 다르다");
   const target = deps.prior.target;
+  const configVersion = configVersionOf(deps.oauthConfigVersion);
+  requireSameConfig(deps.prior, results, configVersion);
   const loopback = Boolean(cfg.loopback) || deps.prior.loopback !== false;
   const { loginId, email, password } = deps.secrets ?? {};
   const alphaEnv = { ALPHA_MCP_URL: cfg.alpha?.mcpUrl, ALPHA_OAUTH_URL: cfg.alpha?.oauthUrl, ALPHA_EXPECT_FLAG: "on" };
@@ -961,7 +1000,7 @@ export async function runTokenSteps(cfgResult, deps) {
   const put = (id, r) => { pending.delete(id); results[id] = { ...r, source: "auto-token" }; };
   const finish = (reason) => {
     for (const id of [...pending]) put(id, notRun(reason));
-    return finalize(results, { cfg: { loopback }, target });
+    return finalize(results, { cfg: { loopback }, target, configVersion });
   };
 
   const failedId = STEPS.map(([id]) => id).find((id) => results[id].status === "FAIL");
@@ -970,6 +1009,7 @@ export async function runTokenSteps(cfgResult, deps) {
   const unmet = TOKEN_PREREQUISITES.find((id) => results[id].status !== "PASS") ?? (loginOk ? undefined : "S4");
   if (unmet) return finish(`BLOCKED: ${unmet} PASS 아님`);
   if (!cfg.mcpOAuthClientId) return finish("설정 mcpOAuthClientId 없음");
+  if (configVersion === null) return finish("OAuth 설정 버전 번호 없음(입력 oauthConfigVersion)");
   if (!ctx.oauthOrigin) return finish("설정 alpha.oauthUrl 없음");
   // 앞 실행 뒤 다시 배포됐을 수 있으므로 배포 버전과 자동 점검을 다시 본다.
   if (judgeDeployed(cfg.targetCommits, deps.deployedCommits).status !== "PASS") return finish("BLOCKED: 배포본 SHA가 시험 대상과 다르거나 읽지 않음");
@@ -992,7 +1032,7 @@ export async function runTokenSteps(cfgResult, deps) {
     if (failed) return finish(`BLOCKED: ${failed} FAIL`);
     for (const id of group) if (pending.has(id)) put(id, notRun(t.reason ?? "BLOCKED: 같은 연결의 앞 단계가 PASS 아님"));
   }
-  return finalize(results, { cfg: { loopback }, target });
+  return finalize(results, { cfg: { loopback }, target, configVersion });
 }
 
 // ---------- CLI ----------
@@ -1109,11 +1149,11 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
     };
     try {
       const done = await runTokenSteps(cfgResult, {
-        prior, fetch: fetchImpl, masker, secrets: { loginId, email, password }, deployedCommits: inputs.deployedCommits, askCallback, notice: io.err, ...extraDeps,
+        prior, fetch: fetchImpl, masker, secrets: { loginId, email, password }, deployedCommits: inputs.deployedCommits, oauthConfigVersion: inputs.oauthConfigVersion, askCallback, notice: io.err, ...extraDeps,
       });
       io.out(render(done, masker));
       return done.verdict === "PASS" ? 0 : 1;
-    } catch { io.err("설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
+    } catch (e) { io.err(e instanceof DeployedCommitsError ? e.message : "설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
     finally { callbackPrompter?.close(); }
   }
 
