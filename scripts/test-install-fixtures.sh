@@ -1962,6 +1962,24 @@ check_missing_core_source_is_reported() {
   [ "$status" -ne 0 ] || fail "doctor --strict passed although an installed Core skill lost its source"
   require_fixed "missing source: Core skills not in this checkout: senior" "$output"
 
+  mv "$TEMP_ROOT/missing-core-source/senior-moved" "$clone/skills/senior"
+
+  # SKILL.md 의 metadata.tier 로만 Core 인 Skill도 원본이 통째로 사라지면 잡아야 한다.
+  mv "$clone/skills/knowledge-resolve" "$TEMP_ROOT/missing-core-source/moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although knowledge-resolve lost its source"
+  require_fixed "missing source: Core skills not in this checkout: knowledge-resolve" "$output"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared must stay exit 0 when knowledge-resolve has no source"
+  require_fixed "Core skills: incomplete" "$output"
+  require_fixed "Core skills with no source in this checkout: knowledge-resolve" "$output"
+  mv "$TEMP_ROOT/missing-core-source/moved" "$clone/skills/knowledge-resolve"
+  mv "$clone/skills/work-assignment" "$TEMP_ROOT/missing-core-source/moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although work-assignment lost its source"
+  require_fixed "missing source: Core skills not in this checkout: work-assignment" "$output"
+
   echo "passed: a Core skill without a source is reported by install summary, doctor and session notice"
 }
 

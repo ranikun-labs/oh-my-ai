@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
+import { TRANSITIONAL_CORE_IDS, coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
 import { captureExposureBaseline, checkExposureLinks, loadBaseline } from "./check-skill-exposure-links.mjs";
 import { DEPENDENCY_MISSING_EXIT_CODE, missingYamlDependency } from "./lib/yaml-dependency.mjs";
 
@@ -43,6 +43,7 @@ try {
   testExposureBaselineRealTree();
   testPilotGates();
   testTierPrecedence();
+  testMetadataCoreIdsAreListed();
   console.log("skill-discovery fixtures: PASS");
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
@@ -82,6 +83,15 @@ function testTierPrecedence() {
   const bad = discoverSkills(badRoot);
   assert.ok(bad.errors.some(e => /metadata\.tier "gold" must be one of core\|library/.test(e)));
   console.log("ok: tier precedence (group > metadata > manifest > default) and invalid metadata.tier");
+}
+
+// RPL-205: metadata.tier 로만 Core 인 Skill은 원본이 사라지면 필수였다는 정보도 사라진다. 목록에 없으면 누락 진단이 놓친다.
+function testMetadataCoreIdsAreListed() {
+  const metaCore = discoverSkills(repoRoot).skills.filter(s => s.tier === "core" && s.tierSource === "metadata").map(s => s.name);
+  assert.ok(metaCore.length > 0, "real tree must have flat metadata.tier core skills (fixture drift?)");
+  const unlisted = metaCore.filter(id => !TRANSITIONAL_CORE_IDS.includes(id));
+  assert.deepEqual(unlisted, [], `add these metadata.tier core skills to TRANSITIONAL_CORE_IDS: ${unlisted.join(", ")}`);
+  console.log(`ok: every flat metadata.tier core skill is listed in TRANSITIONAL_CORE_IDS (${metaCore.join(", ")})`);
 }
 
 function writeTiered(dir, name, tier) {
