@@ -10,10 +10,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow,
+  CONTRACT_FIELDS, applyJiraPreviewApproval, applyJiraSearchResult, beginJiraTicketCreateWorkflow, runJiraTicketCreateWorkflow,
 } from "./lib/jira-ticket-create-workflow.mjs";
 
 process.env.OH_MY_AI_JIRA_PREVIEW_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "rpl569-default-ledger-"));
+process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "rpl569-task83-ledger-"));
 
 const contract = Object.fromEntries(CONTRACT_FIELDS.map((field) => [field, field === "Summary" ? "RPL-569 default fixture" : `Verified ${field}`]));
 const capabilities = {
@@ -56,6 +57,17 @@ function baseMetadata(liveOverrides = {}, overrides = {}) {
 }
 const begin = (metadata) => beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities, runtime_evidence });
 
+// 항목별로 실패를 모아 한 번에 보여준다.
+const failures = [];
+function check(name, run) {
+  const fail = (error) => { failures.push(name); console.error(`FAIL: ${name} — ${String(error.message).split("\n")[0]}`); };
+  try {
+    const result = run();
+    if (typeof result?.then === "function") return result.then(() => console.log(`PASS: ${name}`), fail);
+    console.log(`PASS: ${name}`);
+  } catch (error) { fail(error); }
+}
+
 function assertBlocked(metadata, pattern, label) {
   const step = begin(metadata);
   assert.equal(step.required_action, null, `${label}: Search 전 차단`);
@@ -76,11 +88,13 @@ assert.equal(approved.required_action?.type, "jira.create_required", "승인 후
 assert.deepEqual(approved.state.approved_snapshot.jira_filled_fields, ["customfield_10045", "reporter"], "승인 Snapshot에도 포함");
 assert.equal(Object.hasOwn(approved.required_action.request, "reporter"), false, "Create payload에 reporter를 직접 싣지 않는다");
 
-// 같은 내용에서 채움 필드 목록이 바뀌면 preview_id가 바뀐다(해시에 포함).
-const noFilledStep = begin(baseMetadata({ fields: taskFields({ reporter: { required: false, hasDefaultValue: false, defaultValue: null, ...base("user") } }) }));
-assert.ok(noFilledStep.required_action?.type === "jira.search_required", "기본값 필드 없는 변형도 진행");
-const noFilledPreview = applyJiraSearchResult(noFilledStep.state, searchNone);
-assert.notEqual(noFilledPreview.state.preview_id, previewWithFilled, "채움 필드 변경은 preview_id를 바꾼다");
+// 같은 state(같은 attempt_id)에서 메타데이터만 바뀌면 옛 승인은 거부된다. 바꾸지 않은 대조군은 위에서 통과했다.
+const changedStep = applyJiraSearchResult(begin(baseMetadata()).state, searchNone);
+const oldPreviewId = changedStep.state.preview_id;
+changedStep.state.metadata.create_metadata.fields.reporter = { required: false, hasDefaultValue: false, ...base("user") };
+const staleApproval = applyJiraPreviewApproval(changedStep.state, { status: "approved", preview_id: oldPreviewId });
+assert.equal(staleApproval.required_action, null, "메타데이터가 바뀌면 옛 승인으로 Create하지 않는다");
+assert.equal(staleApproval.report.approval_status, "stale_or_missing");
 
 // 2) 필수·기본값 없음 필드(Product 10108·Component 10109·시작 날짜 10015)는 여전히 차단하고 필드명을 알려준다.
 assertBlocked(baseMetadata({ fields: taskFields({ customfield_10108: { required: true, hasDefaultValue: false, defaultValue: null, ...base("option") } }) }), /customfield_10108/, "Product 미지원");
@@ -105,4 +119,73 @@ assert.equal(priorityGonePreview.required_action.preview.priority_on_create_scre
 const priorityGoneApproved = applyJiraPreviewApproval(priorityGonePreview.state, { status: "approved", preview_id: priorityGonePreview.state.preview_id });
 assert.equal(Object.hasOwn(priorityGoneApproved.required_action.request, "priority"), false, "Create payload에 priority 없음");
 
+// 5) hasDefaultValue=true인데 defaultValue 키가 있고 비어 있으면 차단한다. 키가 없으면 통과한다(실제 reporter 형태).
+const EMPTY_DEFAULTS = [null, "", []];
+for (const empty of EMPTY_DEFAULTS)
+  check(`Legacy 빈 기본값 ${JSON.stringify(empty)} 차단`, () => assertBlocked(baseMetadata({ fields: taskFields({ reporter: { required: true, hasDefaultValue: true, defaultValue: empty, ...base("user") } }) }), /reporter/, "빈 기본값"));
+check("Legacy defaultValue 키 없음 통과", () => assert.equal(
+  begin(baseMetadata({ fields: taskFields({ reporter: { required: true, hasDefaultValue: true, ...base("user") } }) })).required_action?.type, "jira.search_required"));
+
+// 6) §8.3: 실제 관측한 RPL 작업 형태(priority·assignee·labels가 화면에 없음).
+const task83Fixture = JSON.parse(fs.readFileSync(new URL("../fixtures/jira-ticket/task-83-path-fixtures.json", import.meta.url), "utf8"));
+let seq = 0;
+function observedTask83(fieldOverrides = {}, overrides = {}) {
+  const task_83 = structuredClone(task83Fixture.base_task_83);
+  task_83.request_id = `rpl569-observed-${process.pid}-${++seq}`;
+  task_83.create_metadata.observed_at = new Date().toISOString();
+  task_83.create_metadata.fields = { ...structuredClone(task83Fixture.observed_task_fields), ...fieldOverrides };
+  const metadata = { ...structuredClone(task83Fixture.base_metadata), task_83, ...overrides };
+  if (metadata.priority === undefined) delete metadata.priority;
+  return metadata;
+}
+const caps83 = { ...capabilities, "jira.read": { available: true, connection_verified: true } };
+const begin83 = (metadata) => beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata, capabilities: caps83, runtime_evidence });
+const OFF_SCREEN = ["assignee", "labels", "priority"];
+const strayMetadata = liveMetadata(taskFields({ priority: { required: true, hasDefaultValue: false, allowedValues: [{ id: "3", name: "High" }] } }));
+const assertPriorityless = (step) => {
+  assert.equal(step.required_action?.type, "jira.search_required", JSON.stringify(step.report.missing_metadata ?? step.report.allowed_next_step));
+  const shown = applyJiraSearchResult(step.state, searchNone);
+  assert.equal(shown.required_action?.type, "preview_required");
+  assert.equal(shown.required_action.preview.priority, null, "Preview Priority는 null");
+  assert.deepEqual(shown.required_action.preview.jira_filled_fields, ["customfield_10045", "reporter"]);
+  assert.deepEqual(shown.required_action.preview.fields_not_on_create_screen, OFF_SCREEN, "보내지 않는 필드를 승인자가 본다");
+  const done = applyJiraPreviewApproval(shown.state, { status: "approved", preview_id: shown.state.preview_id });
+  assert.equal(done.required_action?.type, "jira.create_required");
+  for (const field of OFF_SCREEN) assert.equal(Object.hasOwn(done.required_action.request, field), false, `요청에 ${field} 없음`);
+};
+check("§8.3 priority 미입력 통과", () => assertPriorityless(begin83(observedTask83({}, { priority: undefined }))));
+check("§8.3 priority를 줘도 요청에 없음", () => assertPriorityless(begin83(observedTask83())));
+check("§8.3 상위 create_metadata(priority 있음) 영향 없음", () =>
+  assertPriorityless(begin83(observedTask83({}, { priority: undefined, create_metadata: strayMetadata }))));
+check("§8.3 화면에 priority가 있으면 상위 create_metadata(priority 없음)와 무관하게 요구", () => {
+  const step = begin83(observedTask83({ priority: strayMetadata.fields.priority }, { priority: undefined, create_metadata: liveMetadata(taskFields()) }));
+  assert.equal(step.required_action, null);
+  assert.deepEqual(step.report.missing_metadata, ["Priority"]);
+});
+for (const empty of EMPTY_DEFAULTS) check(`§8.3 빈 기본값 ${JSON.stringify(empty)} 차단`, () => {
+  const step = begin83(observedTask83({ reporter: { required: true, hasDefaultValue: true, defaultValue: empty, ...base("user") } }));
+  assert.equal(step.required_action, null);
+  assert.match(step.report.allowed_next_step, /reporter/);
+});
+await check("§8.3 종단: search→preview→승인→create→재조회", async () => {
+  const calls = [];
+  let request;
+  const report = await runJiraTicketCreateWorkflow({
+    contract, metadata: observedTask83({}, { priority: undefined }), approval: { status: "approved", current: true },
+    adapter: {
+      runtime: "codex", capabilities: caps83, runtime_evidence,
+      async search() { calls.push("search"); return searchNone; },
+      async create(input) { calls.push("create"); request = input; return { tool_call_count: 1, ...task83Fixture.create_ok, summary: contract.Summary }; },
+      async read() { calls.push("read"); return { tool_call_count: 1, ...task83Fixture.read_ok }; },
+    },
+  });
+  assert.deepEqual(calls, ["search", "create", "read"]);
+  assert.equal(report.verification_status, "verified");
+  assert.equal(report.task_83_status, "created_and_read_back");
+  // 요청의 모든 필드가 실제 Create 화면에 있어야 한다.
+  const sent = [...Object.keys(request).filter((key) => key !== "fields").map((key) => (key === "issue_type" ? "issuetype" : key)), ...Object.keys(request.fields)];
+  assert.deepEqual(sent.filter((id) => !Object.hasOwn(task83Fixture.observed_task_fields, id)), [], "화면에 없는 필드를 보내지 않는다");
+});
+
+if (failures.length) { console.error(`FAILED ${failures.length}: ${failures.join(" / ")}`); process.exit(1); }
 console.log("OK: test-jira-ticket-create-jira-default");

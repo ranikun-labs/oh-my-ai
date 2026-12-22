@@ -264,4 +264,18 @@ const task = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, capabil
   metadata: { project: "RPL", issue_type: "Task", assignee: "Park", priority: "High", product: "Dev Harness",
     repository: "ranikun-labs/oh-my-ai", create_metadata: { source: "live_jira_create_metadata", project: "RPL", issue_type: "Task", issue_type_id: "10010", observed_at: new Date().toISOString(), can_create: true, fields: { summary: { required: true }, project: { required: true }, issuetype: { required: true }, priority: { required: false, allowedValues: [{ id: "3", name: "High" }] } } } } });
 assert.equal(task.required_action?.type, "jira.search_required", "ordinary Task without Area still searches");
+// RPL-569: Target은 상위 create_metadata(priority 없음)의 영향을 받지 않는다. Priority는 기존대로 필수이고 요청에 실린다.
+{
+  const stray = { fields: { summary: { required: true } } };
+  const start = (overrides) => beginJiraTicketCreateWorkflow({ runtime: "codex", contract, capabilities: CAPS, runtime_evidence: SITE,
+    metadata: { ...baseMetadata(epicConfig()), create_metadata: stray, ...overrides } });
+  assert.deepEqual(start({ priority: undefined }).report.missing_metadata, ["Priority"]);
+  const searched = applyJiraSearchResult(start({}).state, SEARCH_NONE);
+  assert.equal(searched.required_action.preview.priority, "High");
+  assert.equal(Object.hasOwn(searched.required_action.preview, "priority_on_create_screen"), false);
+  const approved = applyJiraPreviewApproval(searched.state, { status: "approved", preview_id: searched.state.preview_id });
+  assert.equal(approved.required_action.request.create_request.priority, "High");
+  console.log("PASS: target-ignores-unrelated-top-level-create-metadata");
+}
+
 console.log("PASS: ordinary-task-without-area-still-searches");

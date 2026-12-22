@@ -66,6 +66,7 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 (a)가 
 
 - 최소 입력은 SKILL.md E절 목록을 그대로 따른다.
 - 최소 입력 7종: Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository.
+- 단, 실제 Create Metadata에 `priority` 필드가 없으면 Priority는 요구하지 않고 요청에도 넣지 않는다(RPL-569).
 - Area는 최소 입력이 아니다.
 - Area가 없으면 Description에 Not Verifiable로 적고, Create를 차단하지 않는다.
 - 필수 필드 누락 시 Create 0이다.

@@ -227,7 +227,9 @@ Inputs go on `start` only: `approval_level` and `authority`.
 ## E. Create
 
 The minimum Create input is Project, Issue Type, Summary, Assignee, Priority,
-Product, and Primary Repository. A missing, whitespace-only, or `Not
+Product, and Primary Repository. On the Legacy and §8.3 paths, Priority is not
+required when the live Create Metadata `fields` has no `priority` (RPL-569): the
+Preview shows `null` and the request omits it. A missing, whitespace-only, or `Not
 Verifiable` value is a hard stop before Search or Create:
 
 ```text
@@ -280,7 +282,7 @@ Product and Repository remain required Description facts; Area is an optional
 Description fact. Generic Labels do not replace them. Append all 14 Contract fields to the Description. Record the
 actual invocation only in Write Evidence.
 
-**Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus `priority.allowedValues` containing the sent Priority. Any other required field the path does not fill blocks. A required field that this path does not fill blocks whether or not Jira gives it a default; a default alone never passes. Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
+**Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus, only when `priority` is on the Create screen, `priority.allowedValues` containing the sent Priority. A required field that this path does not fill passes only when `hasDefaultValue` is `true`: Jira fills it, and the Preview lists it in `jira_filled_fields`. It blocks when `hasDefaultValue` is `false`, missing, or not a boolean, or when `defaultValue` is present but empty (`null`, `""`, `[]`); an absent `defaultValue` key does not block. Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
 
 ## E.0 Ticket writing rules (RPL-198)
 
@@ -344,7 +346,7 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
 - **Effective mapping (runtime side):** the runtime sets `status=EFFECTIVE` only when the docs `main` frontmatter `effective_from` is non-null and at or before now. An accepted, "수락됨", or other non-effective state never maps to `EFFECTIVE`. Values on unmerged branches are never read.
 - **Trust assumption:** the Core trusts the runtime's mapping of `main` state. It does not read docs repos itself. A forged or stale `status` is outside this gate and must be caught by the trusted adapter.
 - **Source reference (required):** `effective.source_ref` = `{docs_main_sha, path}`. Missing or malformed values block. The `effective` block sits inside `task_83`, so the Preview hash covers it: a changed source reference invalidates the approval.
-- **Live metadata, checked at begin and again right before Create:** Product `customfield_10108` and Component `customfield_10109` are required, default-free, option-typed, and their selected `id`/`value` must appear in `allowedValues`. Concern `customfield_10110` is optional, default-free, and holds 0–3 distinct options. Legacy `customfield_10042`–`10044` must not be required and must have no default. Any other required field blocks; nothing is guessed or defaulted.
+- **Live metadata, checked at begin and again right before Create:** Product `customfield_10108` and Component `customfield_10109` are required, default-free, option-typed, and their selected `id`/`value` must appear in `allowedValues`. Concern `customfield_10110` is optional, default-free, and holds 0–3 distinct options. Legacy `customfield_10042`–`10044` must not be required and must have no default. Any other required field follows the default rule in "Legacy Create evidence" (section E): it passes only when Jira fills it by default; nothing is guessed. Assignee, Priority, and Labels that are not on the live Create screen are listed in the Preview as `fields_not_on_create_screen` and omitted from the request; the Assignee stays in the Description only.
 - **Authority and freshness:** the approval must be a registered request or an approved standing scope. Metadata older than 60 minutes, or with `can_create` not `true`, blocks.
 - **Flow:** duplicate Search and reuse as in E. One explicit `preview_id` approval; the Preview hash includes `task_83`. Standing scope (see above) may skip this approval. The `request_id` is reserved in a durable ledger before Create. A reused `request_id` blocks without calling Create.
 - **Create:** exactly once. Product, Component, and Concern go only in `fields`, never in Description. No pass-through of arbitrary custom fields. The 14-field Ticket Contract is kept in Description.

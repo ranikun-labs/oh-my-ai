@@ -60,10 +60,28 @@ function hasValidContract(contract) {
 
 // RPL-569: 실제 Create Metadata 필드 목록에 priority 키가 없으면 Priority는 Create 화면에 없다(필수로 요구하지 않고 payload에 넣지 않는다).
 // 필드 목록 자체가 없으면 판정할 근거가 없으므로 기존대로 '있음'으로 본다(다른 게이트가 차단한다).
+// 활성 경로가 실제로 쓰는 메타데이터만 본다: §8.3은 task_83.create_metadata, Legacy는 create_metadata.
+// G3 Target은 기존 계약(Priority 필수)을 유지하며 상위 create_metadata의 영향을 받지 않는다.
 function priorityOnCreateScreen(metadata) {
-  const fields = metadata?.create_metadata?.fields;
+  if (metadata?.target_create != null) return true;
+  const live = metadata?.task_83 != null ? metadata.task_83.create_metadata : metadata?.create_metadata;
+  const fields = live?.fields;
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return true;
   return Object.hasOwn(fields, "priority");
+}
+
+// RPL-569: §8.3은 실제 Create 화면에 있는 공통 필드만 보낸다. 없는 필드는 Preview에 드러내고 요청에서 뺀다.
+const SCREEN_DEPENDENT_FIELDS = ["assignee", "labels", "priority"];
+function task83OffScreenFields(task83) {
+  const fields = task83?.create_metadata?.fields ?? {};
+  return SCREEN_DEPENDENT_FIELDS.filter(id => !Object.hasOwn(fields, id));
+}
+
+// RPL-569: hasDefaultValue=true인데 defaultValue 키가 비어 있으면 증거가 모순이다. 키가 없으면(실제 reporter 형태) 모순이 아니다.
+function emptyDeclaredDefault(field) {
+  if (field?.hasDefaultValue !== true || !Object.hasOwn(field, "defaultValue")) return false;
+  const value = field.defaultValue;
+  return value == null || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
 }
 
 // RPL-569: 필수이고 기본값이 true인 필드는 Jira가 Create 때 채운다. 이 경로가 값을 보내지 않는 것만 모아 Preview·승인 해시에 드러낸다.
@@ -119,6 +137,8 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
     // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
     if (field.hasDefaultValue === false)
       return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
+    if (emptyDeclaredDefault(field))
+      return `필수 필드(${id})는 기본값이 있다고 하지만 defaultValue가 비어 있다 — 증거 모순, 차단`;
     // hasDefaultValue===true는 Jira가 Create 때 채운다. 어떤 필드인지는 Preview·승인 해시(jira_filled_fields)에 드러난다.
   }
   // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. Create 화면에 없으면 검사하지 않는다.
@@ -251,9 +271,9 @@ export function task83MetadataError(metadata, now = Date.now()) {
   if (concern && (concern.required === true || concern.hasDefaultValue !== false || concern.defaultValue != null))
     return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
   for (const [id, field] of Object.entries(fields)) {
-    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값 정보가 없거나 false면 추측하지 않고 차단한다.
+    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값 정보가 없거나 false이거나 빈 값이면 추측하지 않고 차단한다.
     if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id)
-      && (typeof field.hasDefaultValue !== "boolean" || field.hasDefaultValue === false))
+      && (typeof field.hasDefaultValue !== "boolean" || field.hasDefaultValue === false || emptyDeclaredDefault(field)))
       return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
   }
   const s = t.selection;
@@ -540,6 +560,8 @@ function previewPayload(state, search) {
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
+    ...(state.task83_mode && task83OffScreenFields(state.metadata.task_83).length
+      ? { fields_not_on_create_screen: task83OffScreenFields(state.metadata.task_83) } : {}),
     // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
     ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
     duplicate_search: search,
@@ -676,8 +698,10 @@ export function buildJiraTicketCreateRequest(snapshot) {
   const metadata = snapshot.target_create?.create_metadata;
   const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
     && metadata?.issue_type_id === "10010" && metadata.fields != null;
+  const offScreen = snapshot.task_83 ? task83OffScreenFields(snapshot.task_83) : [];
   const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
     .filter(field => !(field === "priority" && snapshot.priority_on_create_screen === false))
+    .filter(field => !offScreen.includes(field))
     .filter(field => !usesTaskMetadata || Object.hasOwn(metadata.fields, field))
     .map(field => [field, snapshot[field]]));
   return {
