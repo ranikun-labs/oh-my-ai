@@ -811,6 +811,97 @@ test("failed install is retried on the next session even when HEAD is already th
   assert.equal(readState(f).install_status, "running");
 });
 
+// RPL-481: 같은 SHA 의 확정된 실패는 다음 세션에서 한 번만 바로 재시도하고, 그 뒤에는 6시간 제한을 따른다.
+const FAILED_NOTE = /설치 실패, 최신 안전장치 미적용/;
+function failingSession(f, calls, now) {
+  const out = runDetached(f, { now, calls });
+  if (readState(f).install_status === "running") finishInstall({ env: f.env(), sha: head(f), exitCode: 2, now });
+  return out;
+}
+
+test("repeated install failure on the same SHA: one immediate retry, then only every 6 hours, and the failure stays visible", () => {
+  const f = manage(detachedFixture("failed-throttle"));
+  advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  assert.match(failingSession(f, calls, NOW + MINUTE).message, /설치 재시도/);
+  assert.equal(calls.length, 2);
+  for (const later of [2 * MINUTE, 3 * MINUTE, 6 * HOUR]) {
+    const out = failingSession(f, calls, NOW + later);
+    assert.equal(out.applied, false);
+    assert.match(out.message, FAILED_NOTE, "the failure must be shown in every session");
+    assert.equal(calls.length, 2, "no reinstall inside the 6 hour window");
+  }
+  failingSession(f, calls, NOW + MINUTE + 6 * HOUR);
+  assert.equal(calls.length, 3, "one attempt once the window has passed");
+  assert.match(failingSession(f, calls, NOW + 2 * MINUTE + 6 * HOUR).message, FAILED_NOTE);
+  assert.equal(calls.length, 3);
+});
+
+test("an interrupted install after repeated failures still recovers as before (the limit covers confirmed failures only)", () => {
+  const f = manage(detachedFixture("failed-then-interrupted"));
+  advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  failingSession(f, calls, NOW + MINUTE);
+  const later = NOW + MINUTE + 6 * HOUR;
+  runDetached(f, { now: later, calls });
+  assert.equal(readState(f).install_status, "running");
+  setLockMtime(f, later);
+  assert.match(runDetached(f, { now: later + 31 * MINUTE, calls }).message, /설치 재시도/);
+  assert.equal(calls.length, 4);
+});
+
+test("repeated install failure does not block a new version: the new SHA is installed at once and gets its own retry", () => {
+  const f = manage(detachedFixture("failed-new-sha"));
+  advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  failingSession(f, calls, NOW + MINUTE);
+  const next = advanceRemote(f);
+  const later = NOW + MINUTE + 6 * HOUR;
+  assert.equal(failingSession(f, calls, later).applied, true);
+  assert.equal(head(f), next);
+  assert.equal(calls.length, 3);
+  assert.match(failingSession(f, calls, later + MINUTE).message, /설치 재시도/, "the failure count starts over for a new SHA");
+  assert.equal(calls.length, 4);
+  assert.match(failingSession(f, calls, later + 2 * MINUTE).message, FAILED_NOTE);
+  assert.equal(calls.length, 4);
+});
+
+test("a success clears the failure count, so a later failure is retried at once again", () => {
+  const f = manage(detachedFixture("failed-reset"));
+  const sha = advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  runDetached(f, { now: NOW + MINUTE, calls });
+  assert.equal(finishInstall({ env: f.env(), sha, exitCode: 0, now: NOW + MINUTE }), true);
+  assert.equal(readState(f).failed_attempts, 0);
+});
+
+test("a failed state file written before the failure count existed: one immediate retry, then the 6 hour limit", () => {
+  const f = manage(detachedFixture("failed-old-state"));
+  advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  const { failed_attempts: _dropped, ...old } = readState(f);
+  fs.writeFileSync(stateFilePath(f), JSON.stringify(old));
+  assert.match(failingSession(f, calls, NOW + MINUTE).message, /설치 재시도/);
+  assert.match(failingSession(f, calls, NOW + 2 * MINUTE).message, FAILED_NOTE);
+  assert.equal(calls.length, 2);
+});
+
+test("repeated install failure on a checkout a human re-pinned stays silent and untouched", () => {
+  const f = manage(detachedFixture("failed-pinned"));
+  advanceRemote(f);
+  const calls = [];
+  failingSession(f, calls, NOW);
+  failingSession(f, calls, NOW + MINUTE);
+  git(f.clone, ["checkout", "-q", "--detach", "HEAD~1"]);
+  assert.deepEqual(runDetached(f, { now: NOW + 2 * MINUTE, calls }), { applied: false, message: "" });
+  assert.equal(calls.length, 2);
+});
+
 test("install interrupted by the SessionStart time limit: stale running state and stale lock recover on the next session", () => {
   // 훅이 5초 제한에 걸려 설치 기동 뒤 상태를 끝내지 못한 상황을 흉내 낸다. 프로세스는 끝났지만 finish 는 없다.
   const f = manage(detachedFixture("detached-interrupted"));
@@ -895,6 +986,19 @@ test("install: working tree dirtied during an install step is not succeeded (unk
   const state = readState(f);
   assert.equal(state.install_status, "unknown");
   assert.equal(state.installed_sha, null);
+});
+
+test("unverified install (unknown) does not loop: the tree or HEAD that caused it also stops the next session", () => {
+  for (const mode of ["dirty", "head"]) {
+    const f = manage(detachedFixture(`unknown-loop-${mode}`));
+    advanceRemote(f);
+    const calls = [];
+    runDetached(f, { calls });
+    runInstallScript(f, mode);
+    assert.equal(readState(f).install_status, "unknown");
+    for (const later of [MINUTE, 2 * MINUTE]) runDetached(f, { now: NOW + later, calls });
+    assert.equal(calls.length, 1, `${mode}: must not reinstall`);
+  }
 });
 
 test("install: clean tree and same HEAD through every step records succeeded (control)", () => {
@@ -1094,6 +1198,31 @@ test("real install: a failing install-shared stays failed, and the next session 
   assert.equal(recovered.installed_sha, head(f));
   assert.equal(installRuns(f), 2);
 });
+
+// 이 이름들은 겹치면 install-shared 자체가 실패한다(setup.sh 의 기존 계약). 실패는 알리되 세션마다 재설치하지 않아야 한다.
+for (const dir of [".agents/skills/work-start", ".agents/skills/work-assignment", ".agents/skills/ci-watch", ".claude/skills/work-start"]) {
+  test(`real install: a user Skill at ~/${dir} fails the install but is retried only once, kept, and recovers when moved`, () => {
+    const f = realInstallFixture("required-link-conflict");
+    const userSkill = path.join(f.home, dir);
+    fs.mkdirSync(userSkill, { recursive: true });
+    fs.writeFileSync(path.join(userSkill, "SKILL.md"), "mine\n");
+    const start = Date.now();
+    for (let session = 0; session < 4; session += 1) {
+      const out = realSession(f, start + session * MINUTE);
+      assert.equal(readState(f).install_status, "failed", installLog(f));
+      if (session >= 2) assert.match(out.message, FAILED_NOTE);
+    }
+    assert.equal(installRuns(f), 2, "first install plus one retry");
+    assert.deepEqual(fs.readdirSync(userSkill), ["SKILL.md"]);
+    assert.equal(fs.readFileSync(path.join(userSkill, "SKILL.md"), "utf8"), "mine\n");
+
+    fs.renameSync(userSkill, path.join(f.root, "moved-skill"));
+    realSession(f, start + MINUTE + 6 * HOUR);
+    assert.equal(readState(f).install_status, "succeeded", installLog(f));
+    assert.equal(readState(f).installed_sha, head(f));
+    assert.equal(installRuns(f), 3);
+  });
+}
 
 test("settings merge (install path): existing user keys and hooks survive merge-runtime-hooks", () => {
   // 설치 명령이 settings 를 덮어쓰지 않는지 확인한다. setup.sh 설치는 merge 모드의 merge-runtime-hooks.mjs 만 호출한다.
