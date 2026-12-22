@@ -31,11 +31,14 @@ import {
   resolveRule,
   userApiUrl,
 } from "./lib/git-identity-policy.mjs";
+import { redactGitError, sanitizeUrl } from "./lib/remote-redaction.mjs";
 
 export const HOOK_MARKER = "oh-my-ai git-identity guard";
 const LIMITS =
   "Limits: config and binding checks are not proof of authentication (use `prove` for that). Not covered: --no-verify, core.hooksPath overrides, other clients, web UI, other machines (server-side rules only).";
 const NETWORK_TIMEOUT_MS = 15000;
+const AMBIGUOUS_HELP =
+  "The remote URL has credentials that cannot be separated safely, so its repository is unknown. Remove them from the URL (use a credential helper) or percent-encode them.";
 
 const out = (line = "") => process.stdout.write(`${line}\n`);
 const err = (line = "") => process.stderr.write(`${line}\n`);
@@ -83,6 +86,7 @@ function reportLoadFailure(mapping, sink) {
 }
 
 function describeRemote(resolution) {
+  if (resolution.reason === "REMOTE_AMBIGUOUS") return "AMBIGUOUS_CREDENTIALS (URL not shown)";
   if (!resolution.remote) return "UNPARSEABLE (URL not shown)";
   const { host, owner, repo } = resolution.remote;
   return `${host}/${owner}/${repo}`;
@@ -199,9 +203,15 @@ function runPreCommit(env) {
   const remoteName = effectiveRemoteName(env, mapping);
   const url = gitTry(["remote", "get-url", remoteName]) ?? "";
   const resolution = resolveRule(url, mapping.config);
+  if (resolution.reason === "REMOTE_AMBIGUOUS") {
+    err("git-identity: BLOCKED AMBIGUOUS_REMOTE");
+    err(`Remote: ${sanitizeUrl(remoteName)} (${describeRemote(resolution)})`);
+    err(AMBIGUOUS_HELP);
+    return 1;
+  }
   if (!resolution.rule) {
     err(`git-identity: WARN UNMAPPED_REMOTE`);
-    err(`Remote: ${remoteName} (${describeRemote(resolution)})`);
+    err(`Remote: ${sanitizeUrl(remoteName)} (${describeRemote(resolution)})`);
     err("Commit identity not checked. Add a rule to the mapping file to enable the check.");
     return 0;
   }
@@ -320,9 +330,11 @@ function runPrePush(args, env) {
 
   const resolution = resolveRule(remoteUrl, mapping.config);
   if (!resolution.rule) {
-    err("git-identity: BLOCKED UNMAPPED_REMOTE");
-    err(`Remote: ${remoteName} (${describeRemote(resolution)})`);
-    err("Pushes to unmapped remotes are blocked (fail-closed). Add a rule to the mapping file.");
+    const ambiguous = resolution.reason === "REMOTE_AMBIGUOUS";
+    err(`git-identity: BLOCKED ${ambiguous ? "AMBIGUOUS_REMOTE" : "UNMAPPED_REMOTE"}`);
+    // `git push <url>` passes the URL itself as the remote name.
+    err(`Remote: ${sanitizeUrl(remoteName)} (${describeRemote(resolution)})`);
+    err(ambiguous ? AMBIGUOUS_HELP : "Pushes to unmapped remotes are blocked (fail-closed). Add a rule to the mapping file.");
     return 1;
   }
 
@@ -380,7 +392,9 @@ function runPrePush(args, env) {
     }
   } catch (error) {
     err("git-identity: BLOCKED GIT_ERROR");
-    err(`Could not enumerate pushed commits (${error?.message?.split("\n")[0] ?? "unknown"}). Fail-closed.`);
+    // The message repeats the git command line, which contains the remote name (a URL for `git push <url>`).
+    const detail = redactGitError(error?.message ?? "unknown", remoteName, error?.status ?? "unknown").split("\n")[0];
+    err(`Could not enumerate pushed commits (${detail}). Fail-closed.`);
     return 1;
   }
 

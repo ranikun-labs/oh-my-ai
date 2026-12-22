@@ -88,6 +88,9 @@ pre-push가 `/dev/tty`에 직접 묻고, 사용자가 규칙 match 문자열을 
 - 지원 형식: `https://`, `http://`, `ssh://`, scp형 `[user@]host:owner/repo`.
 - 정규화 결과는 `host/owner/repo` (소문자, 포트·사용자·자격증명·`.git` 제거). 자격증명은 저장하거나 출력하지 않는다.
 - 로컬 경로와 `file://`은 정규화되지 않는다 (UNMAPPED).
+- 비밀번호에 `@` `/` `?` `#`이 그대로 들어가 어디까지가 자격증명인지 알 수 없는 주소는 정규화하지 않는다 (`AMBIGUOUS_REMOTE`).
+  - 매핑된 저장소일 수 있으므로 "규칙 없음"과 달리 pre-commit·pre-push가 차단한다. 런타임 어댑터는 네이티브 hook이 꺼져 있으면 deny한다.
+  - 해결: 주소에서 자격증명을 빼고 credential helper를 쓰거나 percent-encoding한다.
 - **alias 해석**: ssh 형식의 remote host가 어떤 규칙의 `ssh_host_alias`와 같으면, 그 규칙들만 후보가 되고 canonical host는 규칙의 `match` host가 된다. 다른 규칙으로 떨어지지 않는다.
 - `git remote get-url`과 pre-push 인자는 `url.<base>.insteadOf`가 적용된 URL이다 (실험으로 확인). 그래서 네이티브 hook과 런타임 어댑터가 같은 URL을 본다.
 
@@ -114,6 +117,7 @@ deny면 `hookSpecificOutput.permissionDecision: "deny"`를 출력하고, 아니�
 | `GIT_AUTHOR_*`, `GIT_COMMITTER_*` override | `IDENTITY_ENV_OVERRIDE` | |
 | `GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS/GLOBAL` | `CONFIG_ENV_OVERRIDE` | config 우회 경로 |
 | 매핑된 repo에서 `git push`, `gh pr create|merge`, `gh api` 쓰기(POST/PATCH/PUT/DELETE, 또는 `-f`/`-F` 필드) | `NATIVE_GUARD_INACTIVE` | 네이티브 hook(pre-commit+pre-push)이 ACTIVE가 아니면 deny. fail-closed |
+| 자격증명을 가려낼 수 없는 remote + push/gh 쓰기 | `AMBIGUOUS_REMOTE` | 네이티브 hook이 ACTIVE가 아니면 deny |
 | 매핑 파일이 깨짐 + push/gh 쓰기 | `CONFIG_INVALID` | 매핑 파일이 **없으면** 가드 미사용으로 보고 통과 |
 | hook 입력 JSON 파싱 실패 | `HOOK_INPUT_UNPARSEABLE` | fail-closed |
 

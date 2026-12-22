@@ -239,9 +239,16 @@ function mappedRepoGate({ dir, env, kind, remoteName, remoteUrl }) {
   const url = remoteUrl ?? remoteUrlOf(remoteName ?? "origin", dir);
   if (!url) return null;
   const resolution = resolveRule(url, mapping.config);
-  if (!resolution.rule) return null;
+  const ambiguous = resolution.reason === "REMOTE_AMBIGUOUS"; // may be a mapped repo: gate it like one
+  if (!resolution.rule && !ambiguous) return null;
   const native = nativeGuardState(dir);
-  if (native.active) return null;
+  if (native.active) return null; // the native pre-push blocks an ambiguous remote itself
+  if (ambiguous) {
+    return deny(
+      "AMBIGUOUS_REMOTE",
+      `${kind} is blocked: the remote URL has credentials that cannot be separated safely, so its repository is unknown, and the identity hooks are not active for this repo. Remove the credentials from the URL, then retry.`,
+    );
+  }
   return deny(
     "NATIVE_GUARD_INACTIVE",
     `${kind} into mapped rule ${resolution.rule.match} is blocked: the identity hooks are not active for this repo (pre-commit ${native.preCommit}, pre-push ${native.prePush}). Install them, then retry.`,
