@@ -90,7 +90,7 @@ export function isolatedGitEnv(base = process.env) {
 // 정확한 ref 의 SHA(없으면 null). show-ref --verify 는 축약·DWIM 해석을 하지 않는다.
 export function exactRefSha(cwd, ref) {
   try {
-    const sha = execFileSync("git", ["-C", cwd, "show-ref", "--verify", "--hash", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() }).trim();
+    const sha = execFileSync("git", ["-C", cwd, "show-ref", "--verify", "--hash", ref], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), env: isolatedGitEnv() }).trim();
     return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
   } catch {
     return null;
@@ -103,7 +103,7 @@ export function harnessSnapshot(policyPath = DEFAULT_POLICY_PATH) {
   let expectedRoot;
   try {
     expectedRoot = fs.realpathSync(path.resolve(path.dirname(policyPath), ".."));
-    top = fs.realpathSync(execFileSync("git", ["-C", path.dirname(policyPath), "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() }).trim());
+    top = fs.realpathSync(execFileSync("git", ["-C", path.dirname(policyPath), "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), env: isolatedGitEnv() }).trim());
   } catch {
     throw new BoundaryError(BOUNDARY_REASON.policy, "하네스 저장소를 확인하지 못했습니다(fail-closed)");
   }
@@ -115,7 +115,7 @@ export function harnessSnapshot(policyPath = DEFAULT_POLICY_PATH) {
 // 고정 스냅샷의 파일 내용. 실패는 policy 거부다.
 export function readHarnessFileAt(snap) {
   try {
-    return execFileSync("git", ["-C", snap.top, "show", `${snap.sha}:${snap.rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv() });
+    return execFileSync("git", ["-C", snap.top, "show", `${snap.sha}:${snap.rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), env: isolatedGitEnv() });
   } catch {
     throw new BoundaryError(BOUNDARY_REASON.policy, `신뢰 기준(${BASE_REF})의 파일 ${snap.rel} 을 읽지 못했습니다(fail-closed)`);
   }
@@ -426,7 +426,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
 // GitHub 읽기 API 만 호출한다(PR 상세 → main 끝 → 비교 → 파일 목록 → PR 상세 재확인). 하나라도 실패하면 null.
 export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
   const gh = (args) => execFileSync("gh", ["api", ...args], {
-    cwd, env: processEnv, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
+    cwd, env: processEnv, encoding: "utf8", killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
   });
   try {
     const before = JSON.parse(gh([`repos/${repo}/pulls/${pr}`]));
@@ -447,6 +447,37 @@ export function prMergeFacts(repo, pr, cwd, processEnv = process.env) {
   }
 }
 
+// RPL-533 Delta N-3: 자식 프로세스(merge-boundary-reads.mjs)가 읽기를 동시에 수행한다. 필수 항목 실패·형식 이상이면 null(거부).
+// 코멘트·체크는 실패하면 undefined 로 두어 호출자가 기존 읽기 경로에서 다시 읽는다(그때도 실패하면 fail-closed).
+const READS_CHILD = fileURLToPath(new URL("./merge-boundary-reads.mjs", import.meta.url));
+const PREFETCH_CAP_MS = 15000;
+export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env) {
+  let parsed;
+  try {
+    const ms = budgetTimeout(PREFETCH_CAP_MS);
+    const out = execFileSync(process.execPath, [READS_CHILD, repo, String(pr), sha, String(Math.max(0, ms - 200))], {
+      cwd, env: processEnv, encoding: "utf8", killSignal: "SIGKILL", timeout: ms, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024,
+    });
+    parsed = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  if (!parsed || parsed.ok !== true) return null;
+  const facts = buildPrMergeFacts({
+    detailBefore: parsed.before, detailAfter: parsed.after, mainTipSha: parsed.mainTipSha, compareStatus: parsed.compareStatus, filesText: parsed.filesText,
+  });
+  if (!facts) return null;
+  facts.baseRepo = parsed.before.base?.repo?.full_name ?? null;
+  facts.headRepo = parsed.before.head?.repo?.full_name ?? null;
+  facts.mergeable = parsed.before.mergeable ?? null;
+  facts.mergeableState = parsed.before.mergeable_state ?? null;
+  return {
+    facts,
+    comments: Array.isArray(parsed.comments) ? parsed.comments : undefined,
+    checks: parsed.checks && typeof parsed.checks === "object" ? parsed.checks : undefined,
+  };
+}
+
 // 경로 허용 목록 판정. 목록이 없는 저장소는 null(검사 없음). 파일 목록이 없거나 비었으면 확인 불가(거부). 목록 밖 파일이 있으면 사유.
 export function globMatches(glob, file) {
   return globToRe(glob).test(file);
@@ -464,7 +495,7 @@ export function changedPathsBetween(cwd, base, head) {
   if (!SHA_RE.test(base) || !SHA_RE.test(head)) return null;
   try {
     const out = execFileSync("git", ["-c", "core.quotePath=false", "-c", "diff.relative=false", "diff", "--no-relative", "--no-renames", "--name-only", "-z", base, head], {
-      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: GIT_TIMEOUT_MS, env: isolatedGitEnv(),
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), env: isolatedGitEnv(),
     });
     return out.split("\0").filter(Boolean);
   } catch {
@@ -557,9 +588,15 @@ export function ownerApprovalDecision({ ownerPaths, reviews, headSha, prAuthor, 
 
 // RPL-533 #644 1a: 훅 프로세스 시작 기준 예산(4초). 각 gh 호출의 timeout 은 남은 시간으로 자른다.
 // 남은 시간이 거의 없으면 throw 한다. 호출자는 모두 거부(fail-closed)로 처리하므로 훅은 예산 안에 deny 를 낸다.
+// RPL-533 Delta N-1: 예산은 훅 진입점(enableHookBudget 을 호출한 프로세스)에서만 켠다. 켜지 않은 프로세스(pr-finish, CLI)는 원래 timeout 을 그대로 쓴다.
 export const HOOK_BUDGET_MS = 3800;
+let hookDeadlineMs = null;
+export function enableHookBudget() {
+  hookDeadlineMs = process.uptime() * 1000 + HOOK_BUDGET_MS;
+}
 export function budgetTimeout(ms) {
-  const left = Math.floor(HOOK_BUDGET_MS - process.uptime() * 1000);
+  if (hookDeadlineMs === null) return ms;
+  const left = Math.floor(hookDeadlineMs - process.uptime() * 1000);
   if (left < 200) throw new Error("훅 시간 예산이 다 되어 GitHub 읽기를 중단합니다");
   return Math.min(ms, left);
 }
@@ -570,7 +607,7 @@ function listPaged(endpoint, cwd, env) {
   for (let page = 1; page <= 100; page++) {
     const sep = endpoint.includes("?") ? "&" : "?";
     const text = execFileSync("gh", ["api", `${endpoint}${sep}per_page=100&page=${page}`], {
-      cwd, env, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
+      cwd, env, encoding: "utf8", killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
     });
     const batch = JSON.parse(text);
     if (!Array.isArray(batch)) throw new Error("응답 형식 오류");
@@ -618,16 +655,18 @@ export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = proce
   if (!Array.isArray(comments)) return "검수 기록(PR 코멘트) 응답 형식이 맞지 않아 거부합니다(fail-closed)";
   // 신뢰 작성자: GitHub 응답의 author_association 이 OWNER·MEMBER·COLLABORATOR 인 코멘트만 검수 기록으로 센다.
   // 외부인(NONE·CONTRIBUTOR 등)과 값 없음은 무시한다. 같은 계정이 검수 없이 쓴 기록은 막지 못한다(하네스 실행 정책 확인이지 위조 방지가 아니다).
+  // 코멘트는 시간 순서대로 본다. 같은 HEAD 의 전체 SHA 기록과 짧은 SHA 부정 기록 중 나중에 온 것이 이긴다(RPL-533 Delta N-5).
   let latest = null;
-  let shortStale = false;
-  for (const c of comments) {
-    if (!TRUSTED_ASSOCIATIONS.has(c?.author_association)) continue;
+  let latestIdx = -1;
+  let shortStaleIdx = -1;
+  comments.forEach((c, idx) => {
+    if (!TRUSTED_ASSOCIATIONS.has(c?.author_association)) return;
     const rec = parseReviewRecord(c?.body);
-    if (rec.HEAD === sha) latest = rec;
-    // 짧은 SHA(7자 이상 접두)로 쓴 신뢰 기록이 MERGE_READY 가 아니면 최신 판정을 가리는 것으로 보고 거부한다.
-    else if (typeof rec.HEAD === "string" && rec.HEAD.length >= 7 && rec.HEAD.length < 40 && sha.startsWith(rec.HEAD) && rec.Review !== "MERGE_READY") shortStale = true;
-  }
-  if (shortStale) return `${msg}. 짧은 SHA 로 쓴 신뢰 검수 기록이 MERGE_READY 가 아니어서 거부합니다(전체 SHA 기록만 인정)`;
+    if (rec.HEAD === sha) { latest = rec; latestIdx = idx; return; }
+    // 짧은 SHA(7자 이상 접두)로 쓴 신뢰 기록이 MERGE_READY 가 아니면 최신 판정을 가리는 것으로 보고 거부한다(전체 SHA 기록이 나중에 오면 해제).
+    if (typeof rec.HEAD === "string" && rec.HEAD.length >= 7 && rec.HEAD.length < 40 && sha.startsWith(rec.HEAD) && rec.Review !== "MERGE_READY") shortStaleIdx = idx;
+  });
+  if (shortStaleIdx > latestIdx) return `${msg}. 짧은 SHA 로 쓴 신뢰 검수 기록이 MERGE_READY 가 아니어서 거부합니다(전체 SHA 기록만 인정)`;
   const head = `PR #${pr} HEAD ${sha.slice(0, 12)}`;
   if (!latest) return `${msg}. ${head}에 같은 HEAD의 검수 기록이 없습니다`;
   if (latest.Review !== "MERGE_READY") return `${msg}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
@@ -643,7 +682,7 @@ export function listPrFiles(repo, pr, cwd, env = process.env) {
 // RPL-533 A: 같은 HEAD 의 체크 런(읽기 전용 GitHub API). 100개까지 읽는다(잘리면 checksProblem 이 거부한다).
 export function listCheckRuns(repo, sha, cwd, env = process.env) {
   const text = execFileSync("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?per_page=100`], {
-    cwd, env, encoding: "utf8", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
+    cwd, env, encoding: "utf8", killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS * 3), stdio: ["ignore", "pipe", "ignore"],
   });
   return JSON.parse(text);
 }

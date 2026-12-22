@@ -45,7 +45,7 @@ export function classifyRebaseMerge(command) {
 export function fetchPullWithGh(pr) {
   const out = execFileSync("gh", ["api", `repos/${REPO}/pulls/${pr}`], {
     encoding: "utf8",
-    timeout: budgetTimeout(FETCH_TIMEOUT_MS),
+    killSignal: "SIGKILL", timeout: budgetTimeout(FETCH_TIMEOUT_MS),
     stdio: ["ignore", "pipe", "ignore"],
   });
   return JSON.parse(out);
@@ -55,7 +55,7 @@ export function fetchPullWithGh(pr) {
 export function fetchFilesWithGh(pr) {
   const out = execFileSync("gh", ["api", `repos/${REPO}/pulls/${pr}/files?per_page=100`], {
     encoding: "utf8",
-    timeout: budgetTimeout(FETCH_TIMEOUT_MS),
+    killSignal: "SIGKILL", timeout: budgetTimeout(FETCH_TIMEOUT_MS),
     stdio: ["ignore", "pipe", "ignore"],
   });
   return JSON.parse(out);
