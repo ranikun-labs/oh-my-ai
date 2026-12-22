@@ -216,6 +216,30 @@ await check("platform-infra dev: .tf 는 검수 기록·체크가 없으면 거�
   expect({ ...infra, files: ["a.tf"], comments: [] }, "deny", /검수 기록이 없습니다/);
   for (const checks of [RED, PENDING, NONE]) expect({ ...infra, files: ["a.tf"], checks }, "deny", /체크/);
 });
+await check("platform-infra: 전용 키가 이전 값을 대체하고, 키가 없거나 깨지면 닫힌다", () => {
+  const doc = JSON.parse(fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  assert.deepEqual(doc.integration_branches.repos[INFRA], ["develop"], "갱신 전 설치본이 읽는 값은 바꾸지 않는다");
+  assert.deepEqual([...file.integration.repos[INFRA]], ["dev"]);
+  const set = (v) => (d) => { d.guarded_integration_branches = v; };
+  const closed = {
+    "키 없음": (d) => { delete d.guarded_integration_branches; },
+    "저장소 없음": set({ repos: {} }),
+    "null": set(null),
+    "repos 없음": set({}),
+    "모르는 키": set({ repos: { [INFRA]: ["dev"] }, default: ["dev"] }),
+    "빈 목록": set({ repos: { [INFRA]: [] } }),
+    "문자열": set({ repos: { [INFRA]: "dev" } }),
+    "승격 이름": set({ repos: { [INFRA]: ["dev", "main"] } }),
+    "다른 저장소": set({ repos: { [INFRA]: ["dev"], [SVC]: ["dev"] } }),
+    "통합 브랜치 표 없음": (d) => { delete d.integration_branches; },
+  };
+  for (const [name, mutate] of Object.entries(closed)) {
+    const bp = load(mutate);
+    assert.deepEqual([...bp.integration.repos[INFRA]], [], name);
+    for (const base of ["dev", "develop"]) expect({ bp, repo: INFRA, base, files: [DOC] }, "deny", /등록되지 않은 브랜치/);
+    if (name !== "통합 브랜치 표 없음") expect({ bp, base: "dev" }, "pass");
+  }
+});
 await check("platform-infra: develop 은 더 이상 대상이 아니다", () => expect({ repo: INFRA, base: "develop", files: [DOC] }, "deny", /등록되지 않은 브랜치/));
 await check("platform-infra: 파일 목록을 확인하지 못하면 확인 창 없이 거부", () => expect({ ...infra, files: [] }, "deny", /변경 파일 목록/));
 await check("확인 창을 쓸 수 없는 요청은 거부(권한 모드 없음·우회 모드·하위 에이전트·표준이 아닌 명령)", () => {

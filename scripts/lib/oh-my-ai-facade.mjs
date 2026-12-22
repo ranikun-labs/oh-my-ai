@@ -811,7 +811,7 @@ export function branchPolicyView() {
 }
 
 function branchPolicyLines(view) {
-  const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",")}`);
+  const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",") || "닫힘"}`);
   const integration = [`default: ${view.integration.default.join(",")}`, ...repos].join(" · ");
   const epics = Object.entries(view.epics?.repos ?? {}).map(([repo, spec]) => {
     const confirm = Object.keys(spec.overrides);
