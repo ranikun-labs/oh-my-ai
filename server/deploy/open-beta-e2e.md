@@ -24,14 +24,14 @@
 | 2 | 메일의 인증 코드를 입력 | 코드 확인 뒤 "승인 전 로그인"이 권한 없음으로 거부된다 | S3, S3b |
 | 3 | Claude에서 Dev AI 커넥터 연결 → 시험 계정으로 로그인 | **"아직 이용 승인 전이에요"**. Claude는 연결되지 않는다 | S3c |
 | 4 | 운영자가 이용 권한 부여 → 실행기에 `granted` 입력 | 실행기가 로그인·갱신·로그아웃을 끝까지 확인한다. 결과를 파일로 저장한다 | S3d~S9 |
+| 4a | 웹에 로그인한 뒤 브라우저 개발자 도구에서 저장소(localStorage·sessionStorage)를 본다 | access 토큰 값이 없다. 본 결과는 9번 `--merge` 때 `accessNotInBrowserStorage`로 적는다 | S4 브라우저 점검 |
 | 5 | Claude에서 다시 연결 → 로그인 → 동의 화면에서 허용 | Claude로 돌아와 **연결됨**, 도구 목록이 보인다 | S5 |
 | 6 | Claude 대화에서 Dev AI 도구를 한 번 사용 | **대화에 도구 결과가 나온다** | S6 |
 | 7 | 바로 이어서 웹 `/connect`의 "연결 해제 시작" → 로그인 | **"완료"**가 보인다 ("미완료"면 해제된 것이 아니다) | S10 |
 | 8 | 1분 안에 Claude에서 같은 도구를 다시 사용 | **실패하고 다시 연결하라고 한다.** 결과가 나오면 불합격 | S10 |
 | 9 | 본 것을 입력 파일에 적고 `--merge` 실행 | 단계별 합격·불합격·실행 안 함 표 | 5절 |
 
-- 실행기(`--execute`) 중에는 사람 단계(S3c·S5·S6·S10 등)와 S4 브라우저 점검이 PASS가 되지 않는다. 4번까지 끝난 뒤 본 것을 입력 파일에 적고 9번에서 `--merge`로 합칠 때만 PASS가 될 수 있다.
-- 자동 확인 단계도 HTTP만으로는 끝나지 않는다. S4 브라우저 점검은 `--merge` 때 적는다.
+- 실행기(`--execute`) 중에는 사람 단계(S3c·S5·S6·S10 등)와 S4 브라우저 점검이 PASS가 되지 않는다. HTTP 확인만으로는 S4가 끝나지 않는다. 4번·4a번까지 끝난 뒤 본 것을 입력 파일에 적고 9번에서 `--merge`로 합칠 때만 PASS가 될 수 있다.
 
 바로 멈출 때: 화면·로그에 토큰이나 인증 코드가 보임, 승인 전인데 연결됨, 해제 뒤에도 도구가 됨.
 
@@ -216,7 +216,6 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 {
   "loginId": "...", "email": "...", "password": "...",
   "deployedCommits": { "mcp": "<함수 설명에서 읽은 SHA>", "oauth": "<함수 설명에서 읽은 SHA>" },
-  "sesRealPathConfirmed": false,
   "prerequisites": { "disconnectEnabled": false, "chatgptClientRegistered": false, "operatorRevokeCli": false }
 }
 ```
@@ -226,7 +225,7 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 ```
 {
   "loginId": "...", "email": "...", "password": "...",
-  "prerequisites": { "disconnectEnabled": true, "chatgptClientRegistered": false, "operatorRevokeCli": false },
+  "prerequisites": { "disconnectEnabled": false, "chatgptClientRegistered": false, "operatorRevokeCli": false },
   "manual": {
     "S4": { "status": "NOT_RUN", "note": "", "observed": { "accessNotInBrowserStorage": false } },
     "S3c": { "status": "NOT_RUN", "note": "", "observed": { "approvalPendingShown": false, "appNotConnected": false } },
@@ -238,7 +237,7 @@ node server/deploy/scripts/open-beta-e2e.mjs --merge <결과.json> --inputs <입
 ```
 
 - 본 단계는 `status`를 `PASS`로, 본 항목은 `observed`를 `true`로 바꾼다. `disconnectEnabled`는 Identity와 OAuth 두 스위치를 모두 확인했을 때만 `true`다.
-- `sesRealPathConfirmed`는 인증 코드를 시험용 우회 경로가 아니라 실제 메일로 받았을 때만 `true`로 둔다. 기본은 `false`다.
+- 실제 메일 확인은 입력 파일이 아니라 실행 중 질문으로 받는다. 인증 코드를 입력하면 "실제 수신함의 메일로 받았습니까?"를 묻는다. `yes`만 서약으로 보고, 엔터(기본 아니오)면 코드를 제출하지 않고 S3은 실행 안 함이다.
 - 단계마다 필요한 `observed` 이름은 계획 출력의 `observe`에 나온다. 하나라도 `true`가 아니면 실행 안 함으로 남는다. 관찰 항목이 정의되지 않은 사람 단계는 메모만으로 PASS가 되지 않는다.
 - 합칠 때마다 입력 파일의 `manual` 전체를 다시 읽는다. 앞서 적은 단계를 지우지 않는다.
 - 입력 파일은 본인만 읽게 만든다(`chmod 600`). 넓은 권한이면 실행기가 읽지 않고 멈춘다.

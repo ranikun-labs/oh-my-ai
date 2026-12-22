@@ -117,8 +117,8 @@ const OBSERVATIONS = {
   S6: ["toolResultSeen"],
   "S7-M": ["mcpRefreshRotated"],
   "S8-M": ["reusedMcpRtRejected", "familyRtRejected"],
-  "S8a-W": ["concurrentSingleSuccess"],
-  "S8a-M": ["concurrentSingleSuccess"],
+  "S8a-W": ["concurrentSingleSuccess", "winnerRtRejectedAfter"],
+  "S8a-M": ["concurrentSingleSuccess", "winnerRtRejectedAfter"],
   S8b: ["webRtRejectedAtMcp", "mcpRtRejectedAtWeb"],
   S10a: ["revokeReturned200", "revokedRtInvalidGrant", "accessDiedAtExpiry"],
   S12: ["carelogDenied", "financeDenied"],
@@ -380,7 +380,7 @@ export function buildPlan(cfgResult) {
 
 /**
  * @param cfgResult validateConfig 결과(ok여야 한다)
- * @param deps { fetch, masker, getHumanInput("code"|"granted")->string|undefined, secrets:{loginId,email,password}, deployedCommits, attest, manual, prerequisites }
+ * @param deps { fetch, masker, getHumanInput("code"|"granted")->string|undefined, secrets:{loginId,email,password}, deployedCommits, manual, prerequisites }
  */
 export async function runE2E(cfgResult, deps) {
   const ctx = { cfg: cfgResult.config, fetch: deps.fetch ?? globalThis.fetch, masker: deps.masker ?? new Masker() };
@@ -429,7 +429,6 @@ export async function runE2E(cfgResult, deps) {
   // S3 사람 단계: 인증 메일 요청 → 코드 입력 → 확인. 가입 API는 메일을 보내지 않으므로 먼저 인증 메일을 요청한다(verifyRequest).
   // 코드와 실제 SES 경로 확인 서약이 모두 있어야 PASS 가능
   if (!guard("S3")) {
-    const attested = deps.attest?.sesRealPath === true;
     const sent = await call(ctx, "verifyRequest", { vars, origin: ctx.cfg.feOrigin });
     if (!ok(ctx, "verifyRequest", sent)) record("S3", fail("인증 메일 요청 응답이 기대 상태가 아님", ev(sent)));
     else if (sent.hasAccess || sent.cookies.some((c) => c.name === ctx.cfg.fields.refreshCookieName && c.value !== "")) record("S3", fail("인증 메일 요청만으로 세션이 발급됨", ev(sent)));
@@ -439,11 +438,16 @@ export async function runE2E(cfgResult, deps) {
       if (!code) record("S3", notRun("인증 코드 입력 없음(사람 단계)"));
       else {
         ctx.masker.add(code);
-        const r = await call(ctx, "verify", { vars: { ...vars, code }, origin: ctx.cfg.feOrigin });
-        if (!ok(ctx, "verify", r)) record("S3", fail("인증 응답이 기대 상태가 아님", ev(r)));
-        else if (r.hasAccess) record("S3", fail("이메일 인증만으로 토큰이 발급됨", ev(r)));
-        else if (!attested) record("S3", notRun("HTTP는 성공했으나 실제 SES 경로(시험 Adapter 아님) 확인 서약 없음"));
-        else record("S3", pass({ ...ev(r), requestedWith: ev(sent) }));
+        // 이 코드가 실제 수신함의 메일인지 사람에게 묻는다. 기본은 아니오이고, "yes"만 서약으로 본다.
+        // 아니오면 코드를 제출하지 않는다(시험용 우회 경로의 코드를 실제 경로 시험으로 세지 않는다).
+        const real = (await deps.getHumanInput?.("sesReal")) === "yes";
+        if (!real) record("S3", notRun("실제 SES 수신함 메일로 받았다는 서약이 없어(답이 yes가 아님) 코드를 제출하지 않음. 시험용 우회 경로는 S3 합격이 아니다"));
+        else {
+          const r = await call(ctx, "verify", { vars: { ...vars, code }, origin: ctx.cfg.feOrigin });
+          if (!ok(ctx, "verify", r)) record("S3", fail("인증 응답이 기대 상태가 아님", ev(r)));
+          else if (r.hasAccess) record("S3", fail("이메일 인증만으로 토큰이 발급됨", ev(r)));
+          else record("S3", pass({ ...ev(r), requestedWith: ev(sent), sesRealAnswer: "yes" }));
+        }
       }
     }
     mustPass("S3");
@@ -597,6 +601,7 @@ function promptLine(question) {
 const PROMPTS = {
   code: "\n[S3] 이메일로 받은 인증 코드를 입력하세요(화면에 표시되지 않습니다): ",
   granted: "\n[S3d] 먼저 Claude에서 연결을 시도해 승인 대기에서 멈추는지 확인하세요(S3c).\n그다음 운영자 부여를 마쳤으면 granted 를 입력하세요(화면에 표시되지 않습니다): ",
+  sesReal: "\n[S3] 이 코드를 실제 수신함의 메일로 받았습니까? yes 또는 엔터(아니오, 기본): ",
 };
 
 /** 출력 직전 문자열 값마다 마스킹을 거쳐 JSON 한 덩어리로 낸다(키는 고정 이름이라 그대로 둔다). */
@@ -647,7 +652,7 @@ export async function main(argv, env = process.env, io = { out: (s) => process.s
   try {
     result = await runE2E(cfgResult, {
       fetch: fetchImpl, masker, secrets: { loginId, email, password }, getHumanInput, deployedCommits: inputs.deployedCommits,
-      attest: { sesRealPath: inputs.sesRealPathConfirmed === true }, manual: inputs.manual ?? {}, prerequisites: inputs.prerequisites ?? {}, ...extraDeps,
+      manual: inputs.manual ?? {}, prerequisites: inputs.prerequisites ?? {}, ...extraDeps,
     });
   } catch { io.err("설정 오류 또는 실행 중 오류로 중단했다(상세 값은 출력하지 않는다)"); return 1; }
   io.out(render(result, masker));
