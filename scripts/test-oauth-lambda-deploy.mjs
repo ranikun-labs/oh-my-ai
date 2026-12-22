@@ -95,7 +95,15 @@ case "$SVC:$SUB" in
     : ;;
   lambda:create-function-url-config)
     touch "$S/url"; echo '{}' ;;
-  lambda:add-permission|lambda:put-function-concurrency)
+  lambda:get-function-concurrency)
+    n=$(cat "$S/conc-reads" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$S/conc-reads"
+    if [ "$FAKE_CONC_FAIL_READ" = "$n" ]; then fail AccessDeniedException; fi
+    if [ "$FAKE_CONC_STOP_READ" = "$n" ]; then echo 0 > "$S/conc"; fi
+    if [ -f "$S/conc" ]; then cat "$S/conc"; else echo None; fi ;;
+  lambda:put-function-concurrency)
+    if [ "$FAKE_CONC_PUT_FAIL" = "1" ]; then fail AccessDeniedException; fi
+    if [ "$FAKE_CONC_STICKY" != "1" ]; then for last in "$@"; do :; done; echo "$last" > "$S/conc"; fi ;;
+  lambda:add-permission)
     : ;;
   iam:get-role)
     if ! role_exists; then fail NoSuchEntity; fi
@@ -245,6 +253,63 @@ test("ON 재실행: 함수가 있으면 create 대신 update를 쓰고, 공개 U
   assert.match(r.calls, / lambda update-function-configuration .*--handler server\/oauth\/lambda-handler\.handler/);
   assert.doesNotMatch(r.calls, urlOrConcurrencyCall);
   assert.doesNotMatch(r.calls, iamWriteCall);
+});
+
+// ---------- 동시 실행 상한 (RPL-450) ----------
+const concWrites = (r) => r.calls.split("\n").filter((l) => / lambda (put|delete)-function-concurrency /.test(l));
+const withConc = (n, opts = {}, cur = null) => {
+  const ctx = setup();
+  if (cur !== null) fs.writeFileSync(path.join(ctx.state, "conc"), String(cur));
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, ...(n === null ? [] : ["--concurrency", String(n)])], { fnExists: 1, ...opts });
+  const now = fs.existsSync(path.join(ctx.state, "conc")) ? fs.readFileSync(path.join(ctx.state, "conc"), "utf8").trim() : "None";
+  return { r, now };
+};
+
+test("동시 실행: 값을 주지 않으면 상한이 없던 함수와 있던 함수 모두 읽지도 쓰지도 않는다", () => {
+  for (const [cur, expected] of [[null, "None"], [7, "7"], [0, "0"]]) {
+    const { r, now } = withConc(null, {}, cur);
+    assert.equal(r.status, 0, r.stderr); assert.equal(now, expected);
+    assert.doesNotMatch(r.calls, urlOrConcurrencyCall); assert.match(r.stderr, /동시 실행 상한: 바꾸지 않음/);
+  }
+});
+
+test("동시 실행: 값을 주면 배포 SHA 확인 뒤 한 번 쓰고 다시 읽으며, 이전 값을 알린다", () => {
+  for (const [opts, cur, before] of [[{}, null, "None -> 20"], [{}, 5, "5 -> 20"], [{ fnExists: 0 }, null, "새 함수에 20"]]) {
+    const { r, now } = withConc(20, opts, cur);
+    assert.equal(r.status, 0, r.stderr); assert.equal(now, "20"); assert.ok(r.stderr.includes(before), r.stderr);
+    const w = concWrites(r); assert.equal(w.length, 1);
+    assert.match(w[0], new RegExp(`--function-name ${NAME} --reserved-concurrent-executions 20$`));
+    assert.ok(r.calls.indexOf("put-function-concurrency") > r.calls.lastIndexOf("--query Description"), "SHA 확인 뒤에 쓴다");
+    assert.match(r.stderr, /동시 실행 상한 확인 통과: 20/);
+  }
+});
+
+test("동시 실행: 0·음수·소수·앞자리 0·빈 값·100 초과·값 누락은 AWS 호출 없이 거부한다", () => {
+  for (const bad of ["0", "00", "-1", "1.5", "010", "", " 5", "abc", "101", "1000", "99999999999999999999"]) {
+    const { r } = withConc(bad);
+    assert.notEqual(r.status, 0, bad); assert.equal(r.calls, "", bad); assert.match(r.stderr, /--concurrency는 1~100/);
+  }
+  const r = run(setup(), ["deploy", "--account", ACCOUNT, "--concurrency"]);
+  assert.notEqual(r.status, 0); assert.equal(r.calls, "");
+  for (const good of ["1", "100"]) assert.equal(withConc(good).now, good);
+});
+
+test("동시 실행: 정지(0)된 함수나 읽기 실패면 첫 쓰기 전에 중단한다", () => {
+  for (const [opts, cur, msg] of [[{}, 0, /정지\(동시 실행 0\) 상태/], [{ extraEnv: { FAKE_CONC_FAIL_READ: "1" } }, 5, /읽지 못했습니다/]]) {
+    const { r, now } = withConc(20, opts, cur);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, msg); assert.match(r.stderr, /아무것도 바꾸지 않았습니다/);
+    assert.doesNotMatch(r.calls, writeCalls); assert.equal(now, String(cur));
+  }
+});
+
+test("동시 실행: 배포 중 들어온 정지를 덮지 않고, 쓰기 실패·미반영은 배포가 끝났음을 알리며 실패한다", () => {
+  const stopped = withConc(20, { extraEnv: { FAKE_CONC_STOP_READ: "2" } }, 5);
+  assert.notEqual(stopped.r.status, 0); assert.equal(stopped.now, "0"); assert.equal(concWrites(stopped.r).length, 0);
+  const denied = withConc(20, { extraEnv: { FAKE_CONC_PUT_FAIL: "1" } }, 5);
+  assert.notEqual(denied.r.status, 0); assert.equal(denied.now, "5");
+  for (const x of [stopped, denied]) { assert.match(x.r.stderr, /배포는 이미 끝났습니다/); assert.doesNotMatch(x.r.stderr, /아무것도 바꾸지 않았습니다/); }
+  const sticky = withConc(20, { extraEnv: { FAKE_CONC_STICKY: "1" } }, 5);
+  assert.notEqual(sticky.r.status, 0); assert.match(sticky.r.stderr, /반영되지 않았습니다 \(현재 값: 5\)/);
 });
 
 test("ON: 함수에 공개 URL이 이미 있으면 아무것도 바꾸지 않고 중단한다", () => {

@@ -289,6 +289,30 @@ test("(f2) 스크립트 구조: deploy 안의 동시 실행 쓰기는 최초 생
   assert.equal(lines.filter((l) => /^\s*set_concurrency\s/.test(l)).length, 1, "deploy 안의 쓰기는 1곳뿐");
 });
 
+test("(f3) resume --concurrency: 준 값으로 바꾸고, 값 없는 resume은 올려 둔 상한을 낮추지 않는다 (RPL-450)", () => {
+  for (const [cur, extra, expected] of [[2, ["--concurrency", "10"], "10"], [0, ["--concurrency", "10"], "10"], [10, ["--concurrency", "2"], "2"], [null, [], "2"], [2, [], "2"]]) {
+    const ctx = setup(); seed(ctx, { conc: cur });
+    const r = run(ctx, [...resumeArgs, ...extra]);
+    assert.equal(r.status, 0, r.out); assert.equal(concFile(ctx), expected);
+    assert.equal(calls(ctx).filter(isConcWrite).length, 1);
+  }
+  const kept = setup(); seed(kept, { conc: 10 });
+  const r = run(kept, resumeArgs);
+  assert.notEqual(r.status, 0); assert.ok(r.out.includes("이미 10"), r.out);
+  assert.equal(concFile(kept), "10"); assert.equal(calls(kept).filter(isConcWrite).length, 0);
+});
+
+test("(f4) --concurrency: 잘못된 값과 resume이 아닌 명령은 AWS 호출 없이 거부하고, deploy는 올려 둔 값을 유지한다", () => {
+  for (const args of [...["0", "-1", "1.5", "010", "", "101"].map((v) => [...resumeArgs, "--concurrency", v]), [...deployArgs, "--concurrency", "10"], ["stop", ...resumeArgs.slice(1), "--concurrency", "10"]]) {
+    const ctx = setup(); seed(ctx, { conc: 2 });
+    const r = run(ctx, args);
+    assert.notEqual(r.status, 0, args.join(" ")); assert.ok(r.out.includes("--concurrency"), r.out); assert.equal(calls(ctx).length, 0, args.join(" "));
+  }
+  const ctx = setup(); seed(ctx, { conc: 10 });
+  const r = run(ctx, deployArgs);
+  assert.equal(r.status, 0, r.out); assert.equal(concFile(ctx), "10"); assert.equal(calls(ctx).filter(isConcWrite).length, 0);
+});
+
 test("(g) workflow push paths가 패키지 입력(PACKAGE_PATHS)을 모두 덮는다 (스크립트에서 읽어 대조)", (t) => {
   const text = fs.readFileSync(SCRIPT, "utf8");
   const m = text.match(/PACKAGE_PATHS=\(([\s\S]*?)\)/);

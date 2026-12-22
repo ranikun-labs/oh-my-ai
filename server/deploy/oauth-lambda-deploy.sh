@@ -9,7 +9,8 @@
 #   함수에 공개 URL이 이미 있으면 바꾸기 전에 중단한다. 커스텀 도메인 연결은 후속 PR이다.
 # - IAM 쓰기를 하지 않는다. 실행 역할은 미리 있어야 하고(소유 태그 RanikunRuntime=password-dev 고정, 함수 이름 dev-platform-oauth 고정. 환경변수로 바꿀 수 없고 거부한다),
 #   없으면 아무것도 바꾸지 않고 중단한다. 역할 정책은 server/deploy/OAUTH-LAMBDA.md의 Owner 게이트로 따로 적용한다.
-# - 동시 실행 상한을 쓰지 않는다(put-function-concurrency 없음). 정지 기능도 없다.
+# - 동시 실행 상한은 --concurrency N을 줄 때만 쓴다(RPL-450). 주지 않으면 읽지도 쓰지도 않아 함수의 현재 설정이 그대로 남는다.
+#   0(함수 정지)은 받지 않는다. 이미 0인 함수에는 값을 쓰지 않고 중단한다. 정지·정지 해제·상한 제거는 이 스크립트가 하지 않는다.
 # - 환경변수는 RPL-448 조립(server/oauth/assemble.mjs)이 읽는 이름만 넣는다. 필수 11개 + 선택(아래). 값은 출력하지 않는다.
 #   필수: OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM
 #         OAUTH_CONSENT_PATH(상호작용 주소 기준) OAUTH_IDENTITY_LOGIN_URL(Identity 로그인 주소, https, query 없음) OAUTH_HANDOFF_TABLE(Identity 핸드오프 테이블, RPL-447 G3)
@@ -44,6 +45,8 @@ readonly OAUTH_FUNCTION_NAME="dev-platform-oauth"
 TAG_COMPONENT="oauth-lambda"
 FUNCTION_TIMEOUT=10        # 초. lambda-entry.mjs의 응답 목표 10초와 맞춘다 (RESPONSE_DEADLINE_MS 9000)
 FUNCTION_MEMORY=256        # MB
+CONCURRENCY_IN=""          # --concurrency 입력. 비면 이 기능은 아무것도 하지 않는다
+CONCURRENCY_MAX=100        # 입력 실수(예: 1000)로 계정의 나머지 함수 몫을 다 잡지 않게 하는 상한 (RPL-450)
 RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 HANDLER="server/oauth/lambda-handler.handler"
@@ -105,6 +108,7 @@ usage() {
   --account A        AWS 계정 ID (또는 LAMBDA_PILOT_ACCOUNT)
   --region R         리전, 기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
+  --concurrency N    동시 실행 상한(1~100). 배포가 끝난 뒤 쓴다. 주지 않으면 함수의 현재 설정을 바꾸지 않는다. 0은 거부한다.
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
@@ -177,6 +181,11 @@ parse_options() {
       --account) need_value "$@"; ACCOUNT="$2"; shift 2 ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
       --profile) need_value "$@"; PROFILE="$2"; shift 2 ;;
+      --concurrency)
+        need_value "$@"
+        { [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le "$CONCURRENCY_MAX" ]; } \
+          || die "--concurrency는 1~$CONCURRENCY_MAX 정수여야 합니다. 0은 함수를 정지시키므로 받지 않습니다."
+        CONCURRENCY_IN="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
     esac
@@ -667,6 +676,38 @@ run_env_check() {
   ( cd "$1" && env -i PATH="$PATH" HOME="$TMP_DIR" CHECK_ENV_FILE="$ENV_FILE" CHECK_ASSEMBLE_URL="file://$1/server/oauth/assemble.mjs" node "$2" >&2 )
 }
 
+# 동시 실행 상한을 읽는다. 설정이 없으면 None이다. 정수도 None도 아니면 실패로 돌려준다.
+read_concurrency() {
+  local v
+  v="$(aws_cli lambda get-function-concurrency --function-name "$NAME" --query ReservedConcurrentExecutions --output text)" || return 1
+  [[ "$v" =~ ^(None|[0-9]+)$ ]] || return 1
+  printf '%s' "$v"
+}
+
+# 첫 쓰기 전에 현재 값을 확인한다. 정지(0)된 함수를 상한 설정으로 되살리지 않는다.
+check_concurrency_before() {
+  local cur
+  [ -n "$CONCURRENCY_IN" ] || return 0
+  function_exists || { log "동시 실행 상한: 새 함수에 $CONCURRENCY_IN 을(를) 넣는다"; return 0; }
+  cur="$(read_concurrency)" || die "동시 실행 상한을 읽지 못했습니다 (lambda:GetFunctionConcurrency 권한 확인). 아무것도 바꾸지 않았습니다."
+  [ "$cur" != 0 ] || die "함수가 정지(동시 실행 0) 상태입니다. --concurrency로 정지를 풀지 않습니다. 아무것도 바꾸지 않았습니다."
+  log "동시 실행 상한: $cur -> $CONCURRENCY_IN (None은 상한 없음). 되돌릴 때 필요하니 앞의 값을 적어 둔다."
+}
+
+# 배포가 확인된 뒤에 쓴다. 쓰기 직전에 다시 읽어 배포 중 들어온 정지(0)를 덮지 않는다.
+# 읽기와 쓰기 사이의 짧은 틈은 남는다(AWS에 조건부 쓰기가 없다).
+apply_concurrency() {
+  local cur
+  [ -n "$CONCURRENCY_IN" ] || return 0
+  cur="$(read_concurrency)" || die "동시 실행 상한을 읽지 못해 쓰지 않았습니다. 코드·설정 배포는 이미 끝났습니다."
+  [ "$cur" != 0 ] || die "배포 중 함수가 정지(동시 실행 0)됐습니다. 0을 그대로 둡니다. 코드·설정 배포는 이미 끝났습니다."
+  aws_cli lambda put-function-concurrency --function-name "$NAME" --reserved-concurrent-executions "$CONCURRENCY_IN" >/dev/null \
+    || die "동시 실행 상한 쓰기에 실패했습니다 (lambda:PutFunctionConcurrency 권한·계정 한도 확인). 코드·설정 배포는 이미 끝났습니다."
+  cur="$(read_concurrency)" || die "동시 실행 상한을 썼지만 다시 읽지 못했습니다. 값을 직접 확인하세요."
+  [ "$cur" = "$CONCURRENCY_IN" ] || die "동시 실행 상한이 반영되지 않았습니다 (현재 값: $cur)."
+  log "동시 실행 상한 확인 통과: $cur"
+}
+
 create_function() {
   aws_cli lambda create-function --function-name "$NAME" \
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
@@ -674,7 +715,7 @@ create_function() {
     --zip-file "fileb://$PKG_ZIP" --environment "file://$ENV_FILE" --description "src=$DEPLOY_SHA" \
     --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE,Component=$TAG_COMPONENT" >/dev/null \
     || die "함수 생성 실패. 자세한 오류는 위 AWS 출력을 보세요."
-  record "Lambda 함수 $NAME (공개 URL 없음, 동시 실행 상한 없음)"
+  record "Lambda 함수 $NAME (공개 URL 없음)"
   aws_cli lambda wait function-active --function-name "$NAME"
 }
 
@@ -704,6 +745,7 @@ cmd_deploy_oauth() {
   DEPLOY_SHA="$(deploy_source_sha)"
   check_package_inputs_clean
   preflight_oauth
+  check_concurrency_before
   read_inherited
   resolve_disconnect_env
   resolve_optional_env
@@ -721,10 +763,11 @@ cmd_deploy_oauth() {
     create_function
   fi
   verify_deploy_sha
+  apply_concurrency
   cat >&2 <<EOF
 배포 완료: 함수 $NAME, 핸들러 $HANDLER, 실행 역할 $ROLE.
 공개 URL: 만들지 않았다 (의도). 외부 노출은 후속 PR의 커스텀 도메인 경로에서 한다.
-동시 실행: 상한 없음 (의도). 실행 역할의 DynamoDB 권한은 아직 적용되지 않았다 (Owner 게이트, OAUTH-LAMBDA.md).
+동시 실행 상한: ${CONCURRENCY_IN:-바꾸지 않음 (--concurrency 없음)}. 실행 역할의 DynamoDB 권한은 아직 적용되지 않았다 (Owner 게이트, OAUTH-LAMBDA.md).
 EOF
 }
 

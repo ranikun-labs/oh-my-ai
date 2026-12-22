@@ -28,6 +28,8 @@ TAG_MANAGED="script"
 OAUTH_TF_TAG_KEY="RanikunRuntime"
 OAUTH_TF_TAG_VALUE="password-dev"
 RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (README 참고).
+CONCURRENCY_IN=""          # --concurrency 입력. 비면 이 기능은 아무것도 하지 않는다
+CONCURRENCY_MAX=100        # 입력 실수(예: 1000)로 계정의 나머지 함수 몫을 다 잡지 않게 하는 상한 (RPL-450)
 LOG_RETENTION_DAYS=7
 FUNCTION_TIMEOUT=10        # 초. 근거: Tech Hive 검사 Worker 시간 제한 2초 + 콜드 스타트·직렬화 여유 (런북 §13)
 FUNCTION_MEMORY=256        # MB
@@ -97,7 +99,8 @@ usage() {
   deploy        배포 (여러 번 실행해도 같은 상태). 정지(동시 실행 0) 중이면 중단한다. 동시 실행 값은 바꾸지 않는다
   status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
-  resume        정지 해제: 동시 실행 2
+  resume        정지 해제: 동시 실행 2. --concurrency N을 주면 N으로 바꾼다 (정지 상태가 아니어도 된다)
+                값을 주지 않았는데 이미 2가 아닌 양수면 바꾸지 않고 중단한다
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
@@ -116,6 +119,7 @@ usage() {
                      CI처럼 IAM 쓰기 권한이 없는 배포용. 기본은 꺼짐.
   --role-arn ARN     이미 있는 실행 역할 ARN(계정 일치). 지정하면 역할을 만들거나 정책을 쓰지 않고, destroy도 지우지 않는다.
                      OAuth 모드에서는 필수다 (DynamoDB 읽기 권한이 있는 역할, 예: U-10 mcp_resource 역할).
+  --concurrency N    resume 전용. 동시 실행 상한(1~100). 0은 거부한다 (정지는 stop으로만 한다)
   --yes              destroy 확인 문구를 생략한다
   --no-function-url  Function URL과 공개 호출 권한을 만들지 않는다 (API Gateway 뒤에 둘 때). --allowed-hosts가 필요하다.
                      Function URL이 이미 있으면 중단한다 (공개 URL을 남기지 않는다. 먼저 delete-url로 지운다).
@@ -636,7 +640,7 @@ update_function() {
 }
 
 # 동시 실행 쓰기 호출 지점은 이 함수 하나다. 호출처는 세 곳뿐이다:
-#   cmd_stop(0), cmd_resume(RESERVED_CONCURRENCY), cmd_deploy의 최초 생성 분기(RESERVED_CONCURRENCY).
+#   cmd_stop(0), cmd_resume(--concurrency 값 또는 RESERVED_CONCURRENCY), cmd_deploy의 최초 생성 분기(RESERVED_CONCURRENCY).
 # deploy의 기존 함수 경로는 여기를 부르지 않는다. 그래서 정지 값을 양수로 되돌리지 않는다.
 set_concurrency() {
   aws_cli lambda put-function-concurrency --function-name "$NAME" \
@@ -981,11 +985,17 @@ cmd_resume() {
   check_account
   function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요."
   assert_function_owned
-  set_concurrency "$RESERVED_CONCURRENCY"
-  local conc
+  local conc want="${CONCURRENCY_IN:-$RESERVED_CONCURRENCY}"
+  conc="$(read_concurrency)" || die "동시 실행 값을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+  # 값을 주지 않은 resume이 일부러 올려 둔 상한을 말없이 2로 낮추지 않게 한다 (RPL-450).
+  if [ -z "$CONCURRENCY_IN" ] && [[ "$conc" =~ ^[1-9][0-9]*$ ]] && [ "$conc" != "$RESERVED_CONCURRENCY" ]; then
+    die "정지 상태가 아니고 동시 실행이 이미 $conc 입니다. 바꾸려면 --concurrency로 값을 명시하세요. 아무것도 바꾸지 않았습니다."
+  fi
+  log "동시 실행: $conc -> $want (None은 상한 없음)"
+  set_concurrency "$want"
   conc="$(read_concurrency)"
-  [ "$conc" = "$RESERVED_CONCURRENCY" ] || die "정지 해제가 반영되지 않았습니다 (동시 실행 값: $conc)."
-  log "정지 해제 완료: 동시 실행 $RESERVED_CONCURRENCY"
+  [ "$conc" = "$want" ] || die "정지 해제가 반영되지 않았습니다 (동시 실행 값: $conc)."
+  log "정지 해제 완료: 동시 실행 $want"
 }
 
 # URL과 공개 권한 2개를 지운다. 호출 전에 함수 존재와 소유를 확인해야 한다.
@@ -1110,6 +1120,11 @@ parse_options() {
       --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
       --no-function-url) NO_FUNCTION_URL=1; shift ;;
       --allowed-hosts) need_value "$@"; ALLOWED_HOSTS_IN="$2"; shift 2 ;;
+      --concurrency)
+        need_value "$@"
+        { [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le "$CONCURRENCY_MAX" ]; } \
+          || die "--concurrency는 1~$CONCURRENCY_MAX 정수여야 합니다. 0은 함수를 정지시키므로 받지 않습니다."
+        CONCURRENCY_IN="$2"; shift 2 ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
@@ -1157,6 +1172,9 @@ main() {
   shift
   parse_options "$@"
   validate_common
+  if [ -n "$CONCURRENCY_IN" ] && [ "$COMMAND" != resume ]; then
+    die "--concurrency는 resume에서만 씁니다. deploy는 동시 실행 값을 바꾸지 않습니다. 아무것도 바꾸지 않았습니다."
+  fi
   set_names
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lambda-pilot.XXXXXX")"
   case "$COMMAND" in
