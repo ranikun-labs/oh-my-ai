@@ -79,6 +79,7 @@ function stripWrappers(words) {
   }
   const out = words.slice(i);
   out.envRepo = envRepo;
+  out.xargsInput = words.xargsInput === true && words.slice(0, i).some((w) => base(w) === "xargs");
   return out;
 }
 
@@ -216,6 +217,8 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     }
     if (prog !== "git") continue;
     const sub = gitSubcommandIndex(words);
+    // RPL-392: xargs는 입력을 인자로 바꾼다. 하위 명령이나 push 인자가 거기서 오면 알 수 없으므로 거부한다.
+    if (words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput("xargs가 입력에서 받는 push 인자를 확인할 수 없어 차단합니다. push 인자를 명령에 직접 쓰세요");
     if (sub < 0 || words[sub] !== "push") continue;
     const { flags, refspecs, plusRefspec, matching, destinations } = analyzePush(words.slice(sub + 1));
     if (flags.mirror || flags.all || matching) return denyOutput("`--mirror`·`--all`·`:`·glob refspec push는 보호 브랜치까지 덮어쓸 수 있어 차단합니다");

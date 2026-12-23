@@ -6,7 +6,6 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
-import { budgetTimeout } from "./merge-boundary.mjs";
 
 // Connector identity is matched by server-name pattern, never by a connector UUID: the UUID differs per account.
 // Claude Code treats a matcher with characters beyond letters, digits, "_" and "|" as a regex.
@@ -133,15 +132,18 @@ const WIDE_DESCRIPTOR = /(^|[\s;|&()"'`])(?:[0-9]{2,}|\{[A-Za-z_][A-Za-z0-9_]*(?
 
 // RPL-392: a judgement has a time limit. A hook that runs past its own limit is cancelled and the tool call goes on unjudged, so a
 // line too costly to judge is refused instead. The limit stops JavaScript anywhere (loops, regular expressions). A git query cannot
-// be stopped that way, so its own timeout is cut to the time left. In the hook process the limit also stays inside the shared hook
-// budget (budgetTimeout), with a small floor so that a slow start does not refuse ordinary commands.
+// be stopped that way, so its own timeout is cut to the time left. The hook entry point also passes its shared budget in
+// (limitJudgingBy), with a small floor so that a slow start does not refuse ordinary commands. It is passed in, not imported: other
+// hooks load this file on its own and must not depend on the merge boundary module.
 const JUDGE_LIMIT_MS = 2200;
 const JUDGE_FLOOR_MS = 300;
 let judgeDeadline = null;
+let withinHookBudget = ms => ms;
+export function limitJudgingBy(budget) { withinHookBudget = budget; }
 const judgeTimeout = () => Object.assign(new Error("judgement time limit"), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
 export function denyEitherReading(command, judge, { limitMs = JUDGE_LIMIT_MS, denyWith = deny } = {}) {
   let limit = JUDGE_FLOOR_MS;
-  try { limit = Math.max(JUDGE_FLOOR_MS, budgetTimeout(limitMs)); } catch { /* the hook budget is spent: keep the floor */ }
+  try { limit = Math.max(JUDGE_FLOOR_MS, withinHookBudget(limitMs)); } catch { /* the hook budget is spent: keep the floor */ }
   judgeDeadline = Date.now() + limit;
   try {
     return runInNewContext("run()", { run: () => judgeReadings(command, judge) }, { timeout: limit });
@@ -173,11 +175,12 @@ function judgeReadings(command, judge) {
 // terminators[k] is the operator that ended commands[k]: "&&", "||", ";", "|", "&", "(", ")", "\n", or "end" for the last.
 //
 // RPL-392: with `dropRedirects`, an unquoted redirection (output: `2>&1`, `> file`, `>> file`, `>| file`, `>& file`, `&> file`,
-// `&>> file`; input: `< file`, `<& fd`, `<<< text`, `<< end`, `<<- end`) and its file are left out of the words, because the shell never passes them to the program. A redirection this
-// parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
-// its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
-// redirections the same way: that combination was refused before, and leaving it out must not open it. An xargs command
-// keeps its input redirections (its input becomes arguments), and `<>` is kept. A here-document body is still read as commands.
+// `&>> file`; input: `< file`, `<& fd`, `<<< text`, `<< end`, `<<- end`) and its file are left out of the words, because
+// the shell never passes them to the program. A redirection this parser cannot settle (expansion in the file name, no file name,
+// process substitution) is kept as one extra word at the END of its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
+// redirections the same way: that combination was refused before, and leaving it out must not open it. `<>` is kept too. xargs turns
+// its input into arguments, so a command with xargs keeps an input redirection as separate words (operator, value) and is marked
+// `xargsInput`: both guards refuse a push whose arguments come from there. A here-document body is still read as commands.
 // push-guard uses the same option, so both guards judge the same words. It is off by default (ci-watch reads the plain words).
 export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
@@ -187,24 +190,27 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let words = [];
   let word = null;
   let redirect = null; // redirection still waiting for its file name, as text
-  let redirects = []; // finished redirections of the current command: { text, settled }
+  let redirects = []; // finished redirections of the current command: { op, value, settled, dynamic }
   const endWord = () => {
     if (word === null) return;
     if (redirect === null) words.push(word);
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
-    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN) && !redirect.endsWith("<>"), dynamic: word.includes(DYN) });
+    else redirects.push({ op: redirect, value: word.replaceAll(DYN, "$"), settled: !word.includes(DYN) && !redirect.endsWith("<>"), dynamic: word.includes(DYN) });
     redirect = null;
     word = null;
   };
-  const endRedirect = () => { endWord(); if (redirect !== null) { redirects.push({ text: redirect, settled: false }); redirect = null; } };
+  const endRedirect = () => { endWord(); if (redirect !== null) { redirects.push({ op: redirect, value: "", settled: false }); redirect = null; } };
   const endCommand = (how = "end") => {
     endRedirect();
     // git also accepts the shortened option name
     const keepAll = words.some(token => token.startsWith("--no-veri"));
-    const keepInput = redirects.length > 0 && words.some(token => baseName(token) === "xargs");
+    if (redirects.some(item => item.op.includes("<")) && words.some(isXargs)) words.xargsInput = true;
     // The kept text no longer carries the expansion mark, so the command itself records it (see the dynamic program name check).
     if (redirects.some(item => item.dynamic)) words.dynamicRedirect = true;
-    words.push(...redirects.filter(item => keepAll || !item.settled || (keepInput && item.text.includes("<"))).map(item => item.text));
+    for (const { op, value, settled } of redirects) {
+      if (words.xargsInput && op.includes("<")) words.push(op, value);
+      else if (keepAll || !settled) words.push(op + value);
+    }
     redirects = [];
     if (words.length) { commands.push(words); terminators.push(how); }
     words = [];
@@ -212,10 +218,10 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let i = 0;
   while (i < s.length) {
     const c = s[i];
-    // A `{name}>` prefix is not settled here: it stays a word, as before. Process substitution `<(` is not a redirection; an
-    // operator still waiting for its file in front of it (`< <(...)`) is closed as unsettled.
-    if (dropRedirects && c === "<" && s[i + 1] === "(" && redirect !== null) endRedirect();
-    if (dropRedirects && (c === ">" || (c === "<" && s[i + 1] !== "(") || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
+    // Process substitution (`<(...)`, `>(...)`) is one word of unknown value, like `$(...)`. It does not end the command.
+    if (dropRedirects && (c === "<" || c === ">") && s[i + 1] === "(") { const r = readSubstitution(s, i + 2); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
+    // A `{name}>` prefix is not settled here: it stays a word, as before.
+    if (dropRedirects && (c === ">" || c === "<" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
       const op = /^(?:&>>|&>|>>|>\||>&|>|<<<|<<-|<<|<&|<>|<)/u.exec(s.slice(i, i + 3))[0];
       // Only one bare digit, standing alone right before `>` or `<`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
       const isFd = c !== "&" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
@@ -275,6 +281,8 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
 function baseName(token) {
   return path.posix.basename(String(token));
 }
+
+const isXargs = token => baseName(token) === "xargs";
 
 function isAssignment(token) {
   return /^[A-Za-z_][A-Za-z0-9_]*=/u.test(token);
@@ -744,6 +752,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   }
   const cwdChanged = inheritedCwd || localCwd;
   const args = words.slice(i + 1);
+  const xargsInput = words.xargsInput === true && words.slice(0, i).some(isXargs);
   // A program name produced by expansion (`$CMD push`, `$GIT`) could be git: unknown unless it names no push or PR.
   if (words[i].includes(DYN)) {
     const risky = words.dynamicRedirect === true || args.some(token => token.includes(DYN) || token === "push" || token === "pr" || token === "api");
@@ -754,6 +763,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     const { subcommand, target, rest } = parseGitGlobals(args, cwd, env, cwdChanged);
     if (subcommand === null) return [];
     if (subcommand.includes(DYN)) return unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
+    if (subcommand === "push" && xargsInput) return cloudUnknownEvent(words.slice(i), cwd, "xargs가 입력에서 받는 push 인자를 확인할 수 없음");
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).

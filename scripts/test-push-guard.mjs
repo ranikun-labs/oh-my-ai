@@ -3,6 +3,7 @@
 // (RPL-185 댓글 10927·10951). 현재 브랜치 조회는 주입해 실제 git·원격에 닿지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
@@ -13,7 +14,11 @@ const onFeature = { resolveBranch: () => "feat/RPL-185-x" };
 const onMaster = { resolveBranch: () => "master" };
 const verdict = (command, opts = onFeature) => (evaluatePushGuard(ev(command), opts)?.hookSpecificOutput?.permissionDecision ?? "allow");
 
+// RPL-392: xargs는 입력을 인자로 바꾸므로 입력 연결이 붙은 push는 인자를 알 수 없다. Jira 가드 시험도 같은 목록을 쓴다.
+const xargsInput = JSON.parse(readFileSync(path.join(here, "fixtures", "push-guard-xargs-input.json"), "utf8"));
+
 const blocked = [
+  ...xargsInput,
   // 2026-12-02 실측 우회 3종
   "git push --dry-run origin HEAD:master",
   "git push --dry-run origin +HEAD:refs/heads/x",
@@ -136,6 +141,7 @@ const allowed = [
   ...["--force-w=feat/x:0123456", "--dry", "--ta", "--no-v", "--set-up", "--prog"].map((o) => `git push ${o} origin HEAD:feat/x`),
   ...["git push -u origin feat/x </dev/null", "</dev/null git push -u origin feat/x", "git push origin feat/x 2>&1 </dev/null | tail -3"],
   "echo '</dev/null git push --force origin dev'",
+  ...["xargs git push origin HEAD:feat/x 2>&1", "xargs git add < files.txt && git push origin feat/x", "xargs git push origin HEAD:feat/x >o", "git push origin HEAD:feat/xargs </dev/null", "git push origin xargs </dev/null"],
   "git commit -m '<x git push --forc origin dev'",
   "git push",                                            // 현재 브랜치 = 작업 브랜치
   "git status && git log -1",

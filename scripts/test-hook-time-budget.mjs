@@ -33,7 +33,7 @@ const elapsed = Date.now() - started;
 
 // RPL-401: 모듈을 읽는 데 1.6초가 걸려도(느린 디스크·CPU 경합) 예산은 프로세스 시작부터 세므로 같은 상한 안에 deny 가 나와야 한다.
 const bootDelay = path.join(stubDir, "boot-delay.mjs");
-fs.writeFileSync(bootDelay, 'if ((process.argv[1] ?? "").endsWith("oh-my-ai.mjs")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1600);\n');
+fs.writeFileSync(bootDelay, 'if ((process.argv[1] ?? "").endsWith("oh-my-ai.mjs")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.BOOT_DELAY_MS ?? 1600));\n');
 const slowBootStarted = Date.now();
 const slowBoot = spawnSync("node", ["--import", pathToFileURL(bootDelay).href, HOOK, "hook", "claude", "PreToolUse"], {
   input,
@@ -42,6 +42,16 @@ const slowBoot = spawnSync("node", ["--import", pathToFileURL(bootDelay).href, H
   timeout: 20000,
 });
 const slowBootElapsed = Date.now() - slowBootStarted;
+// RPL-392: push·Jira 가드의 판정 시간도 같은 훅 예산 안이어야 한다. 시작이 느리면 두 가드의 고정 상한을 더한 값이 훅 제한을 넘는다.
+const costly = JSON.stringify({ tool_name: "Bash", cwd: path.dirname(HERE), tool_input: { command: "git push origin HEAD:feat/RPL-1-x;".repeat(3000) } });
+const costlyStarted = Date.now();
+const costlyRun = spawnSync("node", ["--import", pathToFileURL(bootDelay).href, HOOK, "hook", "claude", "PreToolUse"], {
+  input: costly,
+  encoding: "utf8",
+  env: { ...process.env, CLAUDE_CODE_REMOTE: "true", BOOT_DELAY_MS: "2400" },
+  timeout: 20000,
+});
+const costlyElapsed = Date.now() - costlyStarted;
 fs.rmSync(stubDir, { recursive: true, force: true });
 
 assert.ok(elapsed < 4600, `훅이 ${elapsed}ms 걸렸다(상한 4600ms, 훅 제한 5초 안에서 deny 가 나와야 한다)`);
@@ -53,4 +63,7 @@ assert.ok(slowBootElapsed >= 1600, "시작 지연이 주입되지 않았다");
 assert.ok(slowBootElapsed < 4600, `모듈 읽기가 느릴 때 훅이 ${slowBootElapsed}ms 걸렸다(상한 4600ms)`);
 assert.equal(JSON.parse(slowBoot.stdout.trim() || "{}").hookSpecificOutput?.permissionDecision, "deny", "시작이 느려도 시간 예산을 넘기면 deny 여야 한다");
 console.log(`ok - 모듈 읽기가 1.6초 늦어도 훅이 ${slowBootElapsed}ms 안에 deny 를 낸다`);
-console.log("all 2 groups passed");
+assert.ok(costlyElapsed >= 2400 && costlyElapsed < 4600, `판정이 오래 걸리는 push 줄에 훅이 ${costlyElapsed}ms 걸렸다(상한 4600ms)`);
+assert.equal(JSON.parse(costlyRun.stdout.trim() || "{}").hookSpecificOutput?.permissionDecision, "deny", "판정 시간을 넘긴 push 줄은 deny 여야 한다");
+console.log(`ok - 판정이 오래 걸리는 push 줄도 훅이 ${costlyElapsed}ms 안에 deny 를 낸다`);
+console.log("all 3 groups passed");

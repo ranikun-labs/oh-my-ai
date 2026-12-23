@@ -1043,8 +1043,11 @@ const redirectDenied = [
   // An expansion in the destination made the git lookup throw, and the fault allowed the push (FAIL->PASS).
   "git push origin HEAD:feat/RPL-1-$X", "git push origin feat/RPL-1-`date`", "git push origin $X", "git push origin --delete feat/RPL-1-$X", "git push $REMOTE feat/x",
 ];
+// The same list as test-push-guard.mjs. Each guard must refuse it alone: one guard's refusal must not hide a gap in the other.
+const xargsInput = JSON.parse(readFileSync(path.join(root, "scripts", "fixtures", "push-guard-xargs-input.json"), "utf8"));
 for (const cloud of [false, true]) {
   const options = { branch: "feat/RPL-1-x", optedIn: true, cloud };
+  for (const command of xargsInput) if (!denied(jiraPreToolUsePayload(bash(command), { options }))) nameFailures.push(`xargs input (cloud=${cloud}) must be denied by this guard: ${command}`);
   // jiraPreToolUsePayload is the hook path: an internal fault there allows the call, so a throw counts as "not denied".
   const refused = command => denied(jiraPreToolUsePayload(bash(command), { options })) || denied(evaluatePushGuard(bash(command), { resolveBranch: () => "feat/RPL-1-x" }));
   // The refusal is a decision with guidance, not a guard fault.
