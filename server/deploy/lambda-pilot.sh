@@ -135,6 +135,7 @@ OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력
 
 문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐). 환경변수로 준다. 없으면 함수에 있던 값을 유지한다. 값은 출력하지 않는다.
   OAUTH_DOCUMENT_SCOPES=on|off             MCP 함수가 토큰의 문서 권한을 인정할지
+  OAUTH_DOCUMENT_SCOPES_SINCE=<epoch 초>   이 시각 뒤의 동의만 인정한다. 꺼짐에서 켤 때 필수이며 OAuth 함수와 같은 값을 준다.
   OHMYAI_DOCUMENT_HUB_TOOLS=on|off         문서 도구 6개를 보일지. on이면 위 권한과 아래 이름이 모두 있어야 한다.
   OHMYAI_DOCUMENT_HUB_FUNCTION=<이름>      허브 함수 이름 (ARN과 별칭 없이)
   OAuth가 꺼진 채 on이 남거나, 값이 빠지거나 틀리거나, 이 스크립트가 모르는 문서 허브 설정이 있으면 AWS 쓰기 전에 중단한다.
@@ -468,9 +469,11 @@ resolve_oauth_env() {
 # 새 설정이 생기면 DOCUMENT_ENV_NAMES와 아래 검사에 함께 넣는다. 그 전까지 그 설정이 있는 함수는 배포가 멈춘다.
 # 값은 출력하지 않는다. on·off와 함수 이름 형식만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
 # resolve_oauth_env 뒤에 부른다(OAUTH_ON을 본다). $1: 함수가 이미 있으면 1.
-DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
+DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
+# 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (oauth-lambda-deploy.sh의 since_ok와 같은 규칙).
+document_since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
 resolve_document_env() {
-  local exists="$1" names n scopes tools fn
+  local exists="$1" names n scopes tools fn since cur_scopes="" cur_since=""
   names="$(compgen -e)"
   if [ "$exists" = "1" ]; then
     # 이름만 읽는다. 값은 받지 않는다.
@@ -489,8 +492,11 @@ resolve_document_env() {
   done
 
   scopes="${OAUTH_DOCUMENT_SCOPES:-}"; tools="${OHMYAI_DOCUMENT_HUB_TOOLS:-}"; fn="${OHMYAI_DOCUMENT_HUB_FUNCTION:-}"
+  since="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"
   if [ "$exists" = "1" ]; then
-    [ -n "$scopes" ] || scopes="$(existing_var OAUTH_DOCUMENT_SCOPES)"
+    cur_scopes="$(existing_var OAUTH_DOCUMENT_SCOPES)"
+    cur_since="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+    [ -n "$scopes" ] || scopes="$cur_scopes"
     [ -n "$tools" ] || tools="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
     [ -n "$fn" ] || fn="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
   fi
@@ -499,6 +505,19 @@ resolve_document_env() {
   if [ -n "$fn" ]; then
     [[ "$fn" =~ ^[A-Za-z0-9_-]{1,64}$ ]] \
       || die "OHMYAI_DOCUMENT_HUB_FUNCTION이 함수 이름 형식이 아닙니다 (ARN과 별칭 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  fi
+  # 기준 시각 규칙은 OAuth 함수 배포와 같다. 껐다 켤 때 옛 동의가 되살아나지 않게 새 값을 받고, 켜진 동안 앞으로 되돌리지 않는다.
+  if [ "$scopes" != "on" ]; then
+    [ -z "$since" ] || die "OAUTH_DOCUMENT_SCOPES_SINCE는 OAUTH_DOCUMENT_SCOPES=on과 함께 줘야 합니다. 아무것도 바꾸지 않았습니다."
+  elif [ -n "$since" ]; then
+    document_since_ok "$since" || die "OAUTH_DOCUMENT_SCOPES_SINCE는 지금이거나 지난 시각의 epoch 초(숫자 10자리)여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    if [ "$cur_scopes" = "on" ] && document_since_ok "$cur_since" && [ "$since" -lt "$cur_since" ]; then
+      die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
+    fi
+  else
+    [ "$cur_scopes" = "on" ] || die "OAUTH_DOCUMENT_SCOPES를 켜려면 OAUTH_DOCUMENT_SCOPES_SINCE가 필요합니다. OAuth 함수에 준 값과 같은 값을 주세요. 아무것도 바꾸지 않았습니다."
+    document_since_ok "$cur_since" || die "함수에 있는 OAUTH_DOCUMENT_SCOPES_SINCE가 없거나 형식이 틀립니다. 올바른 값을 주거나 끄세요. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    since="$cur_since"
   fi
   if [ "$OAUTH_ON" -ne 1 ] && { [ "$scopes" = "on" ] || [ "$tools" = "on" ]; }; then
     die "OAuth 모드가 꺼져 있는데 문서 허브 설정이 켜져 있습니다. 함께 끄려면 OAUTH_DOCUMENT_SCOPES=off와 OHMYAI_DOCUMENT_HUB_TOOLS=off를 직접 주세요. 아무것도 바꾸지 않았습니다."
@@ -509,10 +528,10 @@ resolve_document_env() {
   fi
 
   DOCUMENT_EXTRA=""
-  if [ "$scopes" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\""; fi
+  if [ "$scopes" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\",\"OAUTH_DOCUMENT_SCOPES_SINCE\":\"$since\""; fi
   if [ "$tools" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_TOOLS\":\"on\""; fi
   if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; fi
-  log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름은 출력하지 않는다)"
+  log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름과 기준 시각은 출력하지 않는다)"
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
