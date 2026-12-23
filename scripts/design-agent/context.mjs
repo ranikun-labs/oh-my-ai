@@ -188,11 +188,11 @@ export function createBundle(reader) {
   const documents = new Map();
   const uses = [];
   return {
-    add(kind, source, { inject = true } = {}) {
+    add(kind, source, { inject = true, ranges = null } = {}) {
       const file = reader.read(source, kind);
       const use = { kind, file, injected: inject, note: typeof source.note === "string" ? source.note.slice(0, 100) : null, ranges: null };
       if (inject) {
-        use.ranges = source.sections === undefined ? null : cutSections(file, source.sections, kind);
+        use.ranges = ranges ?? (source.sections === undefined ? null : cutSections(file, source.sections, kind));
         const doc = documents.get(file.key) ?? { file, kinds: new Set(), notes: new Set(), ranges: [] };
         doc.kinds.add(kind);
         if (use.note) doc.notes.add(use.note);
@@ -412,7 +412,19 @@ const EXPRESSION_RULES = [
   { id: "emphasis", label: "강약 고르기", path: "docs/02-foundation.md", heading: "### 10.3 ", contains: "강약 고르기" },
 ];
 
-/** 두 절을 넣는다. 정본에 없거나 글자 수 상한을 넘으면 멈추지 않고 넣지 못한 이유를 남긴다. */
+/** 코드 블록 밖의 제목 줄만 찾는다. */
+function headingsOf(lines) {
+  let fence = null;
+  return lines.flatMap((line, index) => {
+    const mark = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) { if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && mark[2].trim() === "") fence = null; return []; }
+    if (mark) { fence = mark[1]; return []; }
+    const heading = line.match(/^(#{1,6})[ \t]/);
+    return heading ? [{ index, level: heading[1].length, line }] : [];
+  });
+}
+
+/** 두 절을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 넣지 못한 이유를 남긴다. */
 function addExpressionRules({ config, context, request }) {
   const { bundle } = context;
   return EXPRESSION_RULES.map(({ id, label, path: file, heading, contains }) => {
@@ -420,15 +432,20 @@ function addExpressionRules({ config, context, request }) {
     const absent = reason => ({ ...where, status: "NOT_RUN", reason });
     try {
       const source = { repo: "design-system", path: file };
-      const lines = linesOf(bundle.add(EXPRESSION_KIND, source, { inject: false }).text);
-      const start = lines.findIndex(line => line.startsWith(heading));
-      const end = lines.findIndex((line, index) => index > start && /^#{1,3} /.test(line));
-      const body = lines.slice(start, end).join("\n");
-      if (start === -1 || end === -1 || !body.includes(contains)) return absent("정본에 이 절이 없음");
-      const { chars } = measureInput({ context, request, limit: Infinity });
-      if (chars + body.length + lines[end].length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
-      bundle.add(EXPRESSION_KIND, { ...source, sections: [{ start: lines[start], end: lines[end] }] });
-      return { ...where, status: "PASS", reason: null };
+      const { text } = bundle.add(EXPRESSION_KIND, source, { inject: false });
+      const lines = linesOf(text), headings = headingsOf(lines);
+      // 다음 같은 단계 이상의 제목 전까지가 그 절이다. 뒤에 제목이 없으면 문서 끝까지다.
+      const endOf = from => headings.find(item => item.index > from.index && item.level <= from.level)?.index ?? lines.length;
+      const top = headings.find(item => item.line.startsWith(heading));
+      const own = top && headings.find(item => item.index >= top.index && item.index < endOf(top) && item.line.includes(contains));
+      if (!own) return absent("정본에 이 절이 없음");
+      if (!hasBody(lines.slice(own.index + 1, endOf(own)).join("\n"), "policy")) return absent("본문 없음");
+      const ranges = [[top.index, endOf(top) - 1]], body = lines.slice(top.index, endOf(top)).join("\n");
+      // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
+      const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${file}` && linesOf(doc.text).join("\n").includes(body));
+      if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
+      bundle.add(EXPRESSION_KIND, source, { ranges });
+      return { ...where, status: "PASS", reason: already ? "이미 자료에 있음" : null };
     } catch (error) {
       if (!(error instanceof BlockedError)) throw error;
       return absent("정본에서 읽지 못함");

@@ -67,13 +67,17 @@ function gapLines(run) {
 }
 
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
-const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? "넣음" : `없음(${rule.reason})`}`) : []);
+const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
+
+const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.reason}`.replace(/\s+/g, " ")) : []);
 
 function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
-    for (const defect of (run.open_defects ?? []).slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
+    // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
+    const open = run.open_defects ?? [];
+    for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
@@ -145,7 +149,7 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run)].join("\n"));
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run)].join("\n"));
     else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }

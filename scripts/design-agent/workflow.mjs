@@ -24,8 +24,8 @@ const find = (steps, spec, version) => steps.find(step => spec.split("|").includ
   && (SHARED.has(step.id) || step.version === version));
 const executed = step => Boolean(step) && (step.status === "PASS" || (step.status === "FAIL" && MAY_FAIL.has(step.id)));
 
-/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)는 판 비교에 넣지 않는다. */
-export const countDefects = defects => new Set(defects.filter(defect => defect.status !== "NOTICE").map(defect => defect.key)).size;
+/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)와 수정으로 풀 수 없는 결함(carry)은 판 비교에 넣지 않는다. */
+export const countDefects = defects => new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key)).size;
 
 /** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
 export function decideResult({ steps, finalVersion, openDefects, halt }) {
@@ -71,7 +71,7 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
   }
 
   /** 한 판을 렌더 → 기계 검사 → 평가까지 진행한다. */
-  async function inspect(version) {
+  async function inspect(version, earlier = null) {
     await step("render", version);
     const checks = await step("checks", version);
     const evaluation = await step("evaluate", version, { checks });
@@ -82,7 +82,10 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
     if (checks.status === "FAIL" && found.length > 0 && machine.length === 0) {
       Object.assign(checks.entry, { status: "PASS", reason: "exceptions_adopted_by_evaluator" });
     }
-    return { version, defects: [...machine, ...(evaluation.defects ?? [])] };
+    const own = [...machine, ...(evaluation.defects ?? [])];
+    // 사람이 정할 결함(carry)은 이번 평가가 말하지 않아도 앞선 판의 것을 이어 붙인다.
+    const carried = (earlier?.defects ?? []).filter(defect => defect.carry && !own.some(item => item.key === defect.key)).map(defect => ({ from_version: earlier.version, ...defect }));
+    return { version, defects: [...own, ...carried] };
   }
 
   await step("context");
@@ -101,7 +104,7 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
     const revised = await step("revise", version, { from: best.version, defects: best.defects });
     if (state.halt) break;
     if (revised.unchanged) { state.revisionNote = "revision_unchanged"; break; }
-    const next = await inspect(version);
+    const next = await inspect(version, best);
     if (!next) break;
     if (countDefects(next.defects) > countDefects(best.defects)) { state.revisionNote = "revision_worse_previous_kept"; break; }
     best = next;
