@@ -2,9 +2,11 @@
 // Pure decision functions. scripts/oh-my-ai.mjs wires them into `hook claude PreToolUse|PostToolUse`.
 // Scope: blocks untracked git push / gh pr create (incl. `gh api .../pulls` POST, RPL-303) / create_session and incomplete Jira creates.
 // Not a Jira writer: hooks cannot call MCP tools, so PR links are handed back as an instruction.
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
+import { budgetTimeout } from "./merge-boundary.mjs";
 
 // Connector identity is matched by server-name pattern, never by a connector UUID: the UUID differs per account.
 // Claude Code treats a matcher with characters beyond letters, digits, "_" and "|" as a regex.
@@ -127,8 +129,40 @@ function readBacktick(s, start) {
 // redirection; dash, and parseShellCommands below, take `10` as a word. A guard judges both readings and refuses when either one is
 // refused, so the added reading can only add refusals. The bash reading is the same text with each such descriptor written as `1`,
 // which the parser settles. Quoted text is rewritten too (`bash -c '10>x ...'`); the text as written is always judged as well.
-const WIDE_DESCRIPTOR = /(^|[\s;|&()"'`])(?:[0-9]{2,}|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]*\])?\})(?=>)/gu;
-export function denyEitherReading(command, judge) {
+const WIDE_DESCRIPTOR = /(^|[\s;|&()"'`])(?:[0-9]{2,}|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]*\])?\})(?=[<>])/gu;
+
+// RPL-392: a judgement has a time limit. A hook that runs past its own limit is cancelled and the tool call goes on unjudged, so a
+// line too costly to judge is refused instead. The limit stops JavaScript anywhere (loops, regular expressions). A git query cannot
+// be stopped that way, so its own timeout is cut to the time left. In the hook process the limit also stays inside the shared hook
+// budget (budgetTimeout), with a small floor so that a slow start does not refuse ordinary commands.
+const JUDGE_LIMIT_MS = 2200;
+const JUDGE_FLOOR_MS = 300;
+let judgeDeadline = null;
+const judgeTimeout = () => Object.assign(new Error("judgement time limit"), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+export function denyEitherReading(command, judge, { limitMs = JUDGE_LIMIT_MS, denyWith = deny } = {}) {
+  let limit = JUDGE_FLOOR_MS;
+  try { limit = Math.max(JUDGE_FLOOR_MS, budgetTimeout(limitMs)); } catch { /* the hook budget is spent: keep the floor */ }
+  judgeDeadline = Date.now() + limit;
+  try {
+    return runInNewContext("run()", { run: () => judgeReadings(command, judge) }, { timeout: limit });
+  } catch (error) {
+    if (error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+    return denyWith("명령이 너무 크거나 복잡해 제한 시간 안에 push 여부를 판정하지 못해 차단합니다 (RPL-392). 명령을 나눠 다시 실행하세요");
+  } finally {
+    judgeDeadline = null;
+  }
+}
+// spawnSync for a git query made while judging. A query cut short by the limit is "no time", never "no such value".
+export function judgeSpawn(argv, { timeout = 3000, ...options } = {}) {
+  if (judgeDeadline === null) return spawnSync("git", argv, { encoding: "utf8", timeout, ...options });
+  const left = judgeDeadline - Date.now();
+  if (left <= 0) throw judgeTimeout();
+  const result = spawnSync("git", argv, { encoding: "utf8", ...options, timeout: Math.min(timeout, left), killSignal: "SIGKILL" });
+  if (Date.now() >= judgeDeadline) throw judgeTimeout();
+  return result;
+}
+
+function judgeReadings(command, judge) {
   const asWritten = judge(command);
   if (asWritten?.hookSpecificOutput?.permissionDecision === "deny") return asWritten;
   const asBash = command.replace(WIDE_DESCRIPTOR, (_, before) => `${before}1`);
@@ -138,11 +172,12 @@ export function denyEitherReading(command, judge) {
 // Returns { commands: string[][], bodies: string[], terminators: string[] }. Words are dequoted.
 // terminators[k] is the operator that ended commands[k]: "&&", "||", ";", "|", "&", "(", ")", "\n", or "end" for the last.
 //
-// RPL-392: with `dropRedirects`, an unquoted output redirection (`2>&1`, `> file`, `>> file`, `>| file`, `>& file`, `&> file`,
-// `&>> file`) and its file are left out of the words, because the shell never passes them to the program. A redirection this
+// RPL-392: with `dropRedirects`, an unquoted redirection (output: `2>&1`, `> file`, `>> file`, `>| file`, `>& file`, `&> file`,
+// `&>> file`; input: `< file`, `<& fd`, `<<< text`, `<< end`, `<<- end`) and its file are left out of the words, because the shell never passes them to the program. A redirection this
 // parser cannot settle (expansion in the file name, no file name, process substitution) is kept as one extra word at the END of
 // its command, so a push still sees it as a refspec and is refused (fail closed). A command with --no-verify keeps all of its
-// redirections the same way: that combination was refused before, and leaving it out must not open it.
+// redirections the same way: that combination was refused before, and leaving it out must not open it. An xargs command
+// keeps its input redirections (its input becomes arguments), and `<>` is kept. A here-document body is still read as commands.
 // push-guard uses the same option, so both guards judge the same words. It is off by default (ci-watch reads the plain words).
 export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const s = String(input ?? "");
@@ -157,17 +192,19 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
     if (word === null) return;
     if (redirect === null) words.push(word);
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
-    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN), dynamic: word.includes(DYN) });
+    else redirects.push({ text: redirect + word.replaceAll(DYN, "$"), settled: !word.includes(DYN) && !redirect.endsWith("<>"), dynamic: word.includes(DYN) });
     redirect = null;
     word = null;
   };
   const endRedirect = () => { endWord(); if (redirect !== null) { redirects.push({ text: redirect, settled: false }); redirect = null; } };
   const endCommand = (how = "end") => {
     endRedirect();
-    const keepAll = words.some(token => token.startsWith("--no-veri")); // git also accepts the shortened option name
+    // git also accepts the shortened option name
+    const keepAll = words.some(token => token.startsWith("--no-veri"));
+    const keepInput = redirects.length > 0 && words.some(token => baseName(token) === "xargs");
     // The kept text no longer carries the expansion mark, so the command itself records it (see the dynamic program name check).
     if (redirects.some(item => item.dynamic)) words.dynamicRedirect = true;
-    words.push(...redirects.filter(item => keepAll || !item.settled).map(item => item.text));
+    words.push(...redirects.filter(item => keepAll || !item.settled || (keepInput && item.text.includes("<"))).map(item => item.text));
     redirects = [];
     if (words.length) { commands.push(words); terminators.push(how); }
     words = [];
@@ -175,11 +212,13 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   let i = 0;
   while (i < s.length) {
     const c = s[i];
-    // A `<`-led operator (`<>`) or a `{name}>` prefix is not settled here: it stays a word, as before.
-    if (dropRedirects && (c === ">" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
-      const op = /^(?:&>>|&>|>>|>\||>&|>)/u.exec(s.slice(i, i + 3))[0];
-      // Only one bare digit, standing alone right before `>`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
-      const isFd = c === ">" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
+    // A `{name}>` prefix is not settled here: it stays a word, as before. Process substitution `<(` is not a redirection; an
+    // operator still waiting for its file in front of it (`< <(...)`) is closed as unsettled.
+    if (dropRedirects && c === "<" && s[i + 1] === "(" && redirect !== null) endRedirect();
+    if (dropRedirects && (c === ">" || (c === "<" && s[i + 1] !== "(") || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
+      const op = /^(?:&>>|&>|>>|>\||>&|>|<<<|<<-|<<|<&|<>|<)/u.exec(s.slice(i, i + 3))[0];
+      // Only one bare digit, standing alone right before `>` or `<`, is a file descriptor. `x2>f` or `'2'>f` keeps its 2 as an argument.
+      const isFd = c !== "&" && redirect === null && /^[0-9]$/u.test(word ?? "") && /^(?:|[\s;|&()])[0-9]$/u.test(s.slice(Math.max(0, i - 2), i));
       const fd = isFd ? word : "";
       if (isFd) word = null;
       endRedirect();
@@ -248,6 +287,17 @@ const ALL_BRANCHES = "*";
 // `--git-dir` / `--work-tree` also resolve against the current target directory.
 // `git push` options that take a separate value: that value is not a remote or refspec.
 const PUSH_OPTS_WITH_VALUE = new Set(["-o", "--push-option", "--receive-pack", "--exec"]);
+// RPL-392: git accepts a shortened long option (`--mir`). The options that change what a push writes, or that take the next word,
+// are read by their full name here, for both guards. git refuses an ambiguous short form, so naming the first match (the most
+// dangerous one comes first) refuses no push that git would run. Other options are returned as written.
+const PUSH_LONG_OPTIONS = ["--force", "--mirror", "--all", "--branches", "--delete", "--push-option", "--receive-pack", "--exec", "--repo"];
+export function fullPushOption(token) {
+  if (!/^--[a-z]/u.test(token)) return token;
+  const eq = token.indexOf("=");
+  const name = eq === -1 ? token : token.slice(0, eq);
+  const full = PUSH_LONG_OPTIONS.find(option => option.startsWith(name));
+  return full === undefined ? token : full + (eq === -1 ? "" : token.slice(eq));
+}
 // `gh pr create` options that take a separate value; those values are not positional words.
 const GH_PR_CREATE_VALUE_OPTS = new Set(["-t", "--title", "-b", "--body", "-B", "--base", "-H", "--head", "-l", "--label", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "--project", "-T", "--template", "-F", "--body-file", "-R", "--repo"]);
 
@@ -270,15 +320,21 @@ function pushTarget(args) {
   const positional = [];
   let all = false;
   let deleteFlag = false;
+  let repoOption = null; // `--repo <repository>` names the repository when no positional word does
   for (let k = 0; k < args.length; k += 1) {
-    const token = args[k];
+    const token = fullPushOption(args[k]);
+    if (token.startsWith("--repo=")) repoOption = token.slice("--repo=".length);
+    if (token === "--repo") { k += 1; repoOption = args[k] ?? null; continue; }
     if (PUSH_OPTS_WITH_VALUE.has(token)) { k += 1; continue; }
     if (PUSH_ALL_FLAGS.has(token)) { all = true; continue; }
     if (token === "-d" || token === "--delete") { deleteFlag = true; continue; }
     if (token.startsWith("-")) continue;
     positional.push(token);
   }
-  const remote = positional[0] ?? null; // RPL-392: the remote name, for the remote-tracking check
+  // RPL-392: the remote name, for the remote-tracking check. git ignores --repo beside a positional repository. Two different names
+  // are an unclear target, so the repository counts as unknown rather than as either one.
+  const unclear = repoOption !== null && positional.length > 0 && positional[0] !== repoOption;
+  const remote = unclear ? DYN : (positional[0] ?? repoOption);
   if (all) return { remote, branches: [ALL_BRANCHES], deleted: [], srcs: null, implicit: false, multi: true };
   const refspecs = positional.slice(1); // positional[0] is the remote
   // RPL-392 (round 4): no refspec = an implicit push; its destination is decided by Git's @{push}, see resolvePushTarget.
@@ -780,12 +836,12 @@ export function isJiraTrackingOptedIn(cwd) {
     dir = parent;
   }
   if (!process.env.GIT_DIR) return false;
-  const top = spawnSync("git", ["-C", start, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 3000 });
+  const top = judgeSpawn(["-C", start, "rev-parse", "--show-toplevel"]);
   return top.status === 0 && isFile(path.join(top.stdout.trim(), OPT_IN_MARKER));
 }
 
 function gitQuery(argv, cwd) {
-  const result = spawnSync("git", argv, { cwd, encoding: "utf8", timeout: 3000 });
+  const result = judgeSpawn(argv, { cwd });
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
@@ -851,12 +907,27 @@ export function remoteOwnerOf(url) {
 
 // RPL-166 8차 (Codex review): `gh -R <owner/repo>` naming another repository is judged by that repository's own marker when its
 // local checkout sits beside the cwd repository. The branch context stays the cwd's (the branch gh pushes).
+// RPL-392: one git call per sibling is slow beside hundreds of repositories, so a sibling whose own config cannot name the slug is
+// skipped without it. The skip needs a plain config: no include, per-worktree config or URL rewrite (see plainUrls for shared rules).
+function cannotNameSlug(dir, slug) {
+  try {
+    const gitDir = path.join(dir, ".git");
+    if (statSync(gitDir).isDirectory() && !existsSync(path.join(gitDir, "HEAD"))) return true; // not a repository
+    const text = readFileSync(path.join(dir, ".git", "config"), "utf8").toLowerCase();
+    return !/include|worktreeconfig|insteadof|\\/u.test(text) && !text.includes(slug.split("/")[1]);
+  } catch { return false; } // a worktree's .git file, or unreadable: ask git
+}
 function findCheckoutBySlug(slug, repoRoot) {
   const parent = path.dirname(repoRoot);
   let siblings = [];
   try { siblings = readdirSync(parent).map(name => path.join(parent, name)); } catch { siblings = []; }
+  const rules = judgeSpawn(["config", "--name-only", "--get-regexp", "^url\\..*insteadof$"], { cwd: repoRoot });
+  // A rewrite rule that names only a host (`url.https://github.com/.insteadOf`) cannot add a repository name.
+  const plainUrls = rules.status === 1
+    || (rules.status === 0 && rules.stdout.trim().split(/\r?\n/u).every(name => /^url\.[a-z+]+:\/\/[^/]+\/?\.(?:push)?insteadof$/iu.test(name)));
   for (const dir of [repoRoot, ...siblings]) {
     if (!existsSync(path.join(dir, ".git"))) continue;
+    if (plainUrls && cannotNameSlug(dir, slug)) continue;
     if (slugFromRemoteUrl(gitQuery(["-C", dir, "remote", "get-url", "origin"], dir)) === slug) return dir;
   }
   return null;
@@ -909,6 +980,7 @@ function resolvePushTarget(where, target, headBranch) {
 // receives it). A name that does not resolve and is not a URL stays unknown (null), which cloud enforcement applies to.
 function pushOwnerOf(where, remote) {
   if (remote.includes(DYN)) return null; // RPL-392: an expanded remote is unknown, and git cannot be asked for it (NUL argument)
+  if (/^[0-9]*(?:[<>]|&>)/u.test(remote)) return null; // RPL-392: a kept redirection (see parseShellCommands) names no repository
   const url = gitQuery(["remote", "get-url", "--push", remote], where);
   if (url !== null) return remoteOwnerOf(url);
   return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
@@ -917,7 +989,7 @@ function pushOwnerOf(where, remote) {
 // RPL-392 (R10): the values of every url.<base>.insteadOf and url.<base>.pushInsteadOf rule. `git config --get-regexp` exits 1 when
 // nothing matches (no rule: []); any other failure returns null, which the caller treats as unknown.
 function insteadOfValues(where) {
-  const result = spawnSync("git", ["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], { cwd: where, encoding: "utf8", timeout: 3000 });
+  const result = judgeSpawn(["config", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], { cwd: where });
   if (result.status === 1) return [];
   if (result.status !== 0) return null;
   return result.stdout.split(/\r?\n/u).filter(Boolean).map(line => line.split(/\s+/u).slice(1).join(" ")).filter(Boolean);
@@ -1240,9 +1312,12 @@ function evaluateBashCommand(event, command, options) {
   for (const target of targets) {
     // RPL-392: an expansion in the remote or option place shifts the words, so the reason below may name the wrong word. Say why.
     const expansionNote = target.action === "git push" && target.remote?.includes(DYN)
-      ? " 원격·옵션 자리에 셸 변수·치환이 있어 대상을 확정할 수 없습니다. 변수 대신 값을 직접 적으세요." : "";
+      ? " 원격·옵션 자리에 셸 변수·치환이 있어 대상을 확정할 수 없습니다. 변수 대신 값을 직접 적으세요(--repo와 원격 이름을 함께 썼으면 하나만 쓰세요)." : "";
     // RPL-392: the branch-name rule runs first, in enforced repositories (opted in, or cloud in a Ranikun repository), before the key checks.
-    const nameCtx = target.unverified ? null : resolveCallContext(target, options);
+    let nameCtx = target.unverified ? null : resolveCallContext(target, options);
+    // RPL-392: a repository given as a variable can be a managed one, whatever the target directory is. Like an unverified target,
+    // it is enforced when the hook cwd is (cloud already treats its unknown owner as managed).
+    if (nameCtx && target.action === "git push" && target.remote?.includes(DYN) && hookEnforced()) nameCtx = { ...nameCtx, optedIn: true };
     // RPL-392 (R10): a context that cannot be fixed is refused in a cloud session, and in an enforced target. The hook's directory
     // (outside a managed repository) gives no exemption for it. Unknown targets have no target context, so cloud decides.
     if (target.cloudDeny && (cloud || (nameCtx && isEnforcedContext(nameCtx, cloud)))) {

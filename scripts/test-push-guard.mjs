@@ -94,6 +94,17 @@ const blocked = [
   // `--` 뒤 인용된 단어는 출력 연결이 아니다
   "git push -- '<x' +feat/RPL-1-x",
   "git push -- origin 'refs/heads/a>*:refs/heads/*'",
+  // RPL-392: 줄여 쓴 긴 옵션도 원래 옵션과 같게 본다
+  ...["--forc", "--fo", "--mir", "--m", "--al", "--b", "--bran"].map((o) => `git push ${o} origin feat/x`),
+  "git push --push-o v origin +feat/x",
+  // RPL-392: 입력 연결은 어디에 있어도 뒤 명령·옵션을 가리지 않는다
+  ...["</dev/null", "< /dev/null", "<<<x", "<<< 'a b'", "0<x", "10<x", "{fd}<x", "<&3", "<& 3", "<>x", "< $F", ">o <x"].map((r) => `${r} git push origin dev`),
+  "<<E git push -f origin feat/x\nE",
+  "</dev/null gh pr merge 1",
+  "env </dev/null git push -f origin feat/x",
+  "git </dev/null push -f origin feat/x",
+  "git push --force</dev/null origin feat/x",
+  "bash -c '<x git push origin dev'",
   // RPL-499: dev 는 통합 브랜치라 직접 push 도 차단한다(master·main과 같은 계약)
   "git push origin dev",
   "git push origin HEAD:dev",
@@ -121,6 +132,11 @@ const allowed = [
   "git push --force-with-lease=feat/x:0123456>|o origin HEAD:feat/x",
   ...["-4", "-6", "-q", "-v", "-u4", "-4of"].map((o) => `git push ${o} origin feat/x`), // RPL-392: `-4of`의 f는 push-option 값
   "10>o git push origin feat/x",
+  // RPL-392: 줄여 쓴 안전한 옵션, 입력 연결이 붙은 정상 push, 따옴표 안 글자
+  ...["--force-w=feat/x:0123456", "--dry", "--ta", "--no-v", "--set-up", "--prog"].map((o) => `git push ${o} origin HEAD:feat/x`),
+  ...["git push -u origin feat/x </dev/null", "</dev/null git push -u origin feat/x", "git push origin feat/x 2>&1 </dev/null | tail -3"],
+  "echo '</dev/null git push --force origin dev'",
+  "git commit -m '<x git push --forc origin dev'",
   "git push",                                            // 현재 브랜치 = 작업 브랜치
   "git status && git log -1",
   "echo 'git push origin master는 금지'",                 // 문자열 안 문구는 명령이 아님
@@ -182,6 +198,18 @@ assert.equal(denied.status, 0);
 assert.equal(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecision, "deny");
 assert.equal(runHook(JSON.stringify(ev("git status"))).stdout, "");
 assert.equal(runHook("{not json").stdout, "");
+
+// RPL-392: 큰 입력도 훅 시간(5초) 안에 끝나고, 시간을 넘긴 판정은 거부한다. 정상 크기의 반복 입력은 막지 않는다.
+const timed = (command, opts) => { const t = Date.now(); const v = verdict(command, opts); return { v, ms: Date.now() - t }; };
+for (const [label, command, expected] of [
+  ["별칭 조회가 많은 줄", "git zz;".repeat(4000) + "git push origin feat/x", "deny"],
+  ["위험 단어 검사", "git ".repeat(60000), "allow"],
+  ["되풀이되는 중괄호", "git push origin feat/x; echo " + '"{a['.repeat(60000), "deny"],
+  ["큰 일반 글자", "git commit -m '" + "git x ".repeat(20000) + "' && git push origin feat/x", "allow"],
+]) {
+  const { v, ms } = timed(command);
+  if (v !== expected || ms > 3000) { failures += 1; console.error(`큰 입력(${label}): 기대 ${expected}, 실제 ${v}, ${ms}ms`); }
+}
 
 assert.equal(failures, 0, `${failures}건 실패`);
 console.log(`push-guard: PASS (차단 ${blocked.length + 3} · 허용 ${allowed.length} · 셸 치환 ${substitution.length}×3 · 훅 진입점 3)`);
