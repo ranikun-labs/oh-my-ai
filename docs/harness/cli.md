@@ -91,7 +91,7 @@ ohmyai status
   skill files   14/14 Core present in this source
   discovery     NOT_VERIFIED (requires runtime E2E)
   hook entries  claude configured=incomplete enabled=enabled · codex configured=incomplete enabled=enabled (registration is not protection)
-  git-identity  not installed
+  git-identity  not installed [현재 폴더의 저장소 기준]
   checks        OK 6 · WARN 37 · FAIL 0
   next          ohmyai doctor  (details and fix hints)
 ```
@@ -104,8 +104,11 @@ ohmyai status
 - **설치 vs 이 소스**: 진입점과 Core 링크 대상이 이 체크아웃인지(`this`), 다른 체크아웃인지(`other`, 그 HEAD 포함) 보여 준다.
 - **native discovery**: Skill 파일이 소스에 있어도 런타임이 실제로 발견·호출하는지는 확인하지 않는다.
   항상 `NOT_VERIFIED (requires runtime E2E)` 로 출력한다.
-- **guard**: 훅 등록은 보호가 켜졌다는 뜻이 아니다. 이 소스에는 git-identity guard가 없으므로 `not installed` 로 출력한다.
-  guard가 생기면 그 guard 자체의 doctor로만 `ACTIVE` 를 판정한다.
+- **guard**: 훅 등록은 보호가 켜졌다는 뜻이 아니다. `git-identity` 는 현재 폴더의 저장소를 guard doctor와 같은 기준으로 읽는다(쓰기·네트워크 없음, 매핑 값 미출력).
+  - `active`: 두 훅(pre-commit·pre-push)이 guard이고 매핑이 유효하다. 인증된 계정의 증명은 아니다.
+  - `inactive`: 일부만 갖춰졌다. 괄호에 훅별 상태와 매핑 상태 코드를 적는다.
+  - `not installed`: 두 훅이 모두 없다.
+  - `확인 못 함`: 저장소 밖이거나 훅·매핑을 읽지 못했다. 함께 나오는 doctor 명령으로 확인한다.
 - `status --json` 에는 같은 내용이 `honesty` 객체로 들어 있다.
 
 - instruction drift: 원본 레포를 쓰지 않는다. 임시 디렉터리에 복사한 뒤 `render-instructions.sh`를 돌리고

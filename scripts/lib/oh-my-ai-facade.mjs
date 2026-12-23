@@ -23,6 +23,8 @@ import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
 import { moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
+import { nativeGuardState } from "../git-identity-guard.mjs";
+import { loadEffectiveMapping } from "./git-identity-policy.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
@@ -552,6 +554,40 @@ function bootstrapHint(localBin) {
   ].join("\n");
 }
 
+// guard doctor 와 같은 판정(nativeGuardState + 매핑 로드)을 현재 폴더의 저장소에 적용한다. 읽기 전용.
+// 매핑은 상태 코드만 싣는다. 경로·계정·이메일·규칙 값은 출력하지 않는다.
+function gitIdentityGuardState(repoRoot, env) {
+  const unknown = reason =>
+    `확인 못 함 (${reason}) → 확인할 저장소 안에서: node "${path.join(repoRoot, "scripts", "git-identity-guard.mjs")}" doctor`;
+  try {
+    const native = nativeGuardState(process.cwd());
+    if (!native.repo) return unknown("현재 폴더에서 git 저장소를 읽지 못함");
+    const states = { "pre-commit": native.preCommit, "pre-push": native.prePush };
+    // guard 는 읽기 실패도 MISSING 으로 보고한다. git 이 보는 위치에 훅이 있으면 "없음"으로 단정하지 않는다.
+    for (const [name, state] of Object.entries(states)) {
+      if (state === "MISSING" && !hookAbsent(native.repo, name)) return unknown(`${name} 훅을 읽지 못함`);
+    }
+    if (Object.values(states).every(state => state === "MISSING")) return "not installed";
+    const mapping = loadEffectiveMapping(env);
+    if (mapping.code === "CONFIG_UNREADABLE") return unknown("매핑 파일을 읽지 못함");
+    const active = native.active && mapping.ok;
+    return `${active ? "active" : "inactive"} (pre-commit ${native.preCommit}, pre-push ${native.prePush}, mapping ${mapping.ok ? "OK" : mapping.code})`;
+  } catch {
+    return unknown("상태를 읽는 중 오류");
+  }
+}
+
+function hookAbsent(repo, name) {
+  const located = git(repo, ["rev-parse", "--git-path", `hooks/${name}`]);
+  if (!located.ok) return false;
+  try {
+    fs.statSync(path.resolve(repo, located.out));
+    return false;
+  } catch (error) {
+    return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  }
+}
+
 function collectStatus(repoRoot, env) {
   const dirs = dirsFor(env);
   const git = gitState(repoRoot);
@@ -687,8 +723,7 @@ function collectStatus(repoRoot, env) {
     },
     guards: {
       hooks_registered: hooks,
-      // 이 소스에는 git-identity guard가 없다. guard가 생기면 그 자체 doctor로만 ACTIVE를 판정한다.
-      git_identity_guard: "not installed",
+      git_identity_guard: gitIdentityGuardState(repoRoot, env),
     },
   };
 
@@ -781,7 +816,7 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  skill files   ${h.discovery.core_skill_files_in_source} Core present in this source`,
     `  discovery     ${h.discovery.native_discovery}`,
     `  hook entries  claude configured=${h.guards.hooks_registered.claude.configured} enabled=${h.guards.hooks_registered.claude.enabled} · codex configured=${h.guards.hooks_registered.codex.configured} enabled=${h.guards.hooks_registered.codex.enabled} (registration is not protection)`,
-    `  git-identity  ${h.guards.git_identity_guard}`,
+    `  git-identity  ${h.guards.git_identity_guard} [현재 폴더의 저장소 기준]`,
     `  checks        OK ${s.summary.OK} · WARN ${s.summary.WARN} · FAIL ${s.summary.FAIL}`,
     `  next          ${BIN} doctor  (details and fix hints)`,
   ];
