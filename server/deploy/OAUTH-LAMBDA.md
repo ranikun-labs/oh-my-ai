@@ -20,7 +20,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 - 핸들러는 필수 환경변수(`OAUTH_*` 8개)가 모두 있으면 콜드 스타트에 한 번 `assembleOAuthLambda`로 서비스를 조립하고, 요청을 그 결과로 넘긴다. 하나라도 없거나 조립이 실패하면 `503 OAuthUnavailable`을 돌려주며, 값이나 오류 내용은 응답·로그에 남기지 않는다.
 - 조립 실패는 캐시하지 않으므로 다음 요청이 다시 조립을 시도한다.
-- Parameter Store 읽기는 `@aws-sdk/client-ssm`(3.1188.0 고정)으로 연결되어 있다(`lambda-handler.mjs`의 `defaultLoadGetParameter`). 시계 판독은 `clock-sync.mjs`가 맡는다. 역행, 요청 내 불연속, 보조 Date 헤더 차이(10초 초과)가 보이면 `unknown`으로 잠기고, 이 값에서는 동의·발급·해제 쓰기가 거부된다. 로그인 콜백은 핸드오프를 소비하기 전과 동의를 기록하기 직전에 판독을 확인한다. `synced`는 감지되지 않았다는 뜻이며 절대 시각 증명이 아니다. 요청 사이 벽시계 전진은 감지하지 않는다(Owner 결정 2026-12-16).
+- Parameter Store 읽기는 `@aws-sdk/client-ssm`(3.1188.0 고정)으로 연결되어 있다(`lambda-handler.mjs`의 `defaultLoadGetParameter`). 시계 판독은 `clock-sync.mjs`가 맡는다. 역행, 요청 내 불연속, 보조 Date 헤더 차이(10초 초과)가 보이면 `unknown`으로 잠기고, 이 값에서는 동의·발급·해제 쓰기가 거부된다. 로그인 콜백은 핸드오프를 소비하기 전과 동의를 기록하기 직전에 판독을 확인한다. 처음 이상을 감지하면 로그에 `{"event":"oauth_clock_unknown","reason":"reversed|discontinuity|read_error"}` 형식으로 인스턴스당 한 번 남는다. `synced`는 감지되지 않았다는 뜻이며 절대 시각 증명이 아니다. 요청 사이 벽시계 전진은 감지하지 않는다(Owner 결정 2026-12-16).
 - 따라서 이번 배포만으로 OAuth 기능이 동작하지는 않는다. 배포 경로·역할·패키지와 핸들러 연결이 준비되었다는 뜻이다. IAM 적용과 플래그 활성화는 별도 단계다. 이 문서의 IAM 초안(§3)과 env 목록(§5)은 그때 다시 맞춘다.
 
 ## 2. 근거 표 (파일과 함수)

@@ -279,10 +279,10 @@ describe("RPL-557 · 운영 진입점에서 로그인 콜백은 시계 판독을
     env: fullEnv, clock, loadDeps: () => buildOAuthDeps(clock, fullEnv, { sdk: { client: ddb.client, commands }, getParameter }),
   });
   /** 로그인 시작까지 진행하고 핸드오프를 넣는다. */
-  async function started() {
+  async function started(firstClock) {
     const ddb = tables();
     const getParameter = await parameterStore();
-    let current = instance(ddb, getParameter);
+    let current = instance(ddb, getParameter, firstClock);
     const c = client((event) => current(event, {}));
     const begin = await c.call("GET", "/authorize", { query: authQuery("clk") });
     assert.equal(begin.status, 303, "콜드 스타트 첫 요청이 통과한다");
@@ -311,6 +311,16 @@ describe("RPL-557 · 운영 진입점에서 로그인 콜백은 시계 판독을
       assert.ok(codeOf((await s.c.call("GET", pathOf(back.location))).location), "code가 나온다");
     });
   }
+
+  test("같은 인스턴스가 몇 시간 쉰 뒤(벽시계는 지금, monotonic은 멈춤) 첫 콜백이 통과한다", async () => {
+    let behind = 6 * 3_600_000; // 쉬기 전 벽시계는 6시간 앞선 때다. monotonic은 쉬는 동안 흐르지 않는다.
+    const clock = createClockMonitor({ now: () => Date.now() - behind });
+    const s = await started(clock);
+    behind = 0;
+    assert.equal((await s.callback()).status, 303);
+    assert.ok(s.row().consumedAt);
+    assert.equal(clock.state(), "synced");
+  });
 
   test("시계를 믿을 수 없는 인스턴스는 503이고 핸드오프가 남아, 다른 인스턴스에서 같은 요청이 통과한다", async () => {
     const s = await started();
