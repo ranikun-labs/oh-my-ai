@@ -117,9 +117,15 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
     if (!before.ok || !managesHead(state, before.stdout)) return NONE;
     if (!startup) return statusNote(state, now);
     channel = channelOf(repo, env);
-    if (channel.configError) return blocked(channelProblem({ repo, env, channel }), state, now);
+    const refused = (reason) => recordResult(stateDir, state, updateResult("channel_blocked", { now, from: before.stdout, to: before.stdout, reason }));
+    if (channel.configError) {
+      const problem = channelProblem({ repo, env, channel });
+      refused(problem);
+      return blocked(problem, state, now);
+    }
     // 채널을 정했으면 그 설정이 사용자의 선택이다. 미설정이면 예전에 따라간 브랜치를 말없이 바꾸지 않는다.
     if (!channel.channel && state.target_branch && state.target_branch !== targetBranch) {
+      refused(`설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다름`);
       return note(`oh-my-ai 자동 갱신 안 함: 설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다르다. ${SET_CHANNEL}`);
     }
   }
@@ -137,29 +143,46 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
 
   // 채널을 정했으면 설치본의 브랜치가 그 채널의 브랜치일 때만 갱신한다. 브랜치는 자동으로 바꾸지 않는다.
   channel = channelOf(repo, env);
-  if (channel.configError) return blocked(channelProblem({ repo, env, channel }), null, now);
+  const record = (result, reason, to = before.stdout) => recordResult(stateDir, state, updateResult(result, { now, from: before.stdout, to, channel: channel.channel, reason }));
+  const refuse = (problem) => {
+    record("channel_blocked", problem);
+    return blocked(problem, null, now);
+  };
+  if (channel.configError) return refuse(channelProblem({ repo, env, channel }));
   if (channel.channel && channel.branch !== branch) {
-    return blocked(`${channel.channel} 채널(${channel.ref})과 설치본의 브랜치(origin/${branch})가 다름. 브랜치는 자동으로 바꾸지 않는다`, null, now);
+    return refuse(`${channel.channel} 채널(${channel.ref})과 설치본의 브랜치(origin/${branch})가 다름. 브랜치는 자동으로 바꾸지 않는다`);
   }
 
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
   // 받는 범위는 갱신 대상 브랜치 하나뿐이다. 와일드카드(+refs/heads/*)로 받으면 single-branch 설정을 무시하고
   // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
   const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
-  if (!fetched.ok) return NONE;
+  if (!fetched.ok) {
+    record("remote_unknown", FETCH_FAILED);
+    return NONE;
+  }
   const problem = channelProblemNow({ repo, env, chosen: channel.channel });
-  if (problem) return blocked(problem, null, now);
+  if (problem) return refuse(problem);
   // 앞서 있거나 갈라졌으면 옮길 것이 없다. 뒤처졌을 때만 파일에 손댄다.
   const upstream = git(repo, ["rev-parse", "--verify", "--quiet", "@{u}^{commit}"], env, timeoutMs);
-  if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) return NONE;
-  if (!git(repo, ["merge-base", "--is-ancestor", "HEAD", upstream.stdout], env, timeoutMs).ok) return NONE;
+  if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) {
+    if (before.ok) record(...(upstream.ok ? ["already_latest"] : ["remote_unknown", FETCH_FAILED]));
+    return NONE;
+  }
+  const ancestor = git(repo, ["merge-base", "--is-ancestor", "HEAD", upstream.stdout], env, timeoutMs);
+  if (!ancestor.ok) {
+    record(...notAncestor(ancestor, branch));
+    return NONE;
+  }
   const move = () => git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "@{u}"], env, timeoutMs);
   if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) {
+    record("failed", "새 버전으로 옮기지 못함(고친 파일이 있거나 무시된 파일이 새 버전의 파일과 겹침)", upstream.stdout);
     return note("oh-my-ai 자동 갱신 건너뜀: 새 버전으로 옮기지 못함. 설치 저장소에 고친 파일이 있거나 무시된(ignored) 파일이 새 버전의 파일과 겹치는지 확인한다(ohmyai update --apply 로 이유를 볼 수 있다)");
   }
   const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   if (!before.ok || !after.ok || before.stdout === after.stdout) return NONE;
 
+  record("updated", "코드만 옮김. 새 Skill 연결 같은 설치 단계는 실행하지 않음", after.stdout);
   const from = before.stdout.slice(0, 7);
   const to = after.stdout.slice(0, 7);
   return {
@@ -215,7 +238,9 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
   try {
     // 잠금을 얻기 전에 다른 세션이 끝냈으면 그 결과를 따른다.
     const current = readState(stateDir);
-    if (JSON.stringify(current) !== JSON.stringify(state)) return statusNote(current, now);
+    if (!sameState(current, state)) return statusNote(current, now);
+    state = current;
+    const recordHere = (result, reason) => writeState(stateDir, { ...state, last_update_result: updateResult(result, { now, from: head, to: head, channel: chosen, reason }) });
     const crashed = state.install_status === "running";
     // 전환 뒤 끊긴 설치. 이미 시험을 통과한 버전이므로 설치만 다시 한다.
     const resume = crashed && targetOf(state) === head;
@@ -227,6 +252,8 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
     let next = null;
     let follows = false;
     let unsetNote = "";
+    // 원격을 본 결과([결과, 이유]). null 은 이번에 판정하지 못했다는 뜻이다. 기록에만 쓰고 갱신 판단에는 쓰지 않는다.
+    let checked = null;
     // 이어서 하는 설치는 버전을 옮기지 않지만, 채널을 정했으면 옛 ref 로 판정하지 않게 그때도 받는다.
     if (!resume || chosen) {
       // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
@@ -234,24 +261,37 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${targetBranch}:${ref}`], env, timeoutMs);
       const remote = fetched.ok ? git(repo, ["rev-parse", "--verify", "--quiet", ref], env, timeoutMs) : fetched;
       // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 옮기지 않는다.
-      follows = !resume && remote.ok && git(repo, ["merge-base", "--is-ancestor", head, remote.stdout], env, timeoutMs).ok;
+      const ancestor = !resume && remote.ok ? git(repo, ["merge-base", "--is-ancestor", head, remote.stdout], env, timeoutMs) : null;
+      follows = Boolean(ancestor?.ok);
+      if (!remote.ok) checked = ["remote_unknown", FETCH_FAILED];
+      else if (remote.stdout === head) checked = ["already_latest"];
+      else if (ancestor && !follows) checked = notAncestor(ancestor, targetBranch, chosen ? "" : SET_CHANNEL);
       if (follows) next = remote.stdout;
       else if (remote.ok && !chosen) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
     }
     // 막히면 지금 버전의 재설치도 하지 않는다.
     const problem = channelProblemNow({ repo, env, chosen });
-    if (problem) return blocked(problem, state, now);
+    if (problem) {
+      // 원격을 받지 못했으면 채널 판정도 옛 정보로 한 것이라 원격 확인 불가가 먼저다.
+      recordHere(...(checked?.[0] === "remote_unknown" ? [checked[0], `${checked[1]}. ${problem}`] : ["channel_blocked", problem]));
+      return blocked(problem, state, now);
+    }
     // 옮길 버전이 없어도 지금 버전의 설치가 확정되지 않았으면 그 설치만 다시 한다(네트워크 실패 포함).
     if (!next && targetOf(state) === head) next = head;
     if (!next || (next === head && !installNeeded(state, now))) {
+      if (checked) recordHere(...checked);
       const { message } = statusNote(state, now);
       return message || unsetNote ? note(`${message || "oh-my-ai 자동 갱신 안 함"}${unsetNote}`) : NONE;
     }
 
     const failures = next === targetOf(state) ? failedAttempts(state) : 0;
     if (throttled && failures >= MAX_IMMEDIATE_FAILURES) {
-      const failed = { ...state, checkout_sha: head, install_status: "failed", previous_sha: null, prior: undefined };
-      if (crashed) writeState(stateDir, failed);
+      const failed = { ...state, checkout_sha: head, install_status: "failed", previous_sha: null, prior: undefined, pending_check: undefined };
+      // 이미 실패로 남아 있으면 새로 시도한 것처럼 시각을 바꾸지 않는다.
+      if (crashed || state.last_update_result?.result !== "failed") {
+        failed.last_update_result = updateResult("failed", { now, from: head, to: next, channel: chosen, reason: "같은 버전의 설치가 거듭 실패함. 마지막 시도 6시간 뒤 다시 시도한다" });
+        writeState(stateDir, failed);
+      }
       return statusNote(failed, now);
     }
     if (throttled && !writeStamp(stampPath, now)) return NONE;
@@ -276,6 +316,8 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       failed_attempts: failures + 1,
       // 미루게 되면 되돌릴 시작 전 상태.
       prior: { ...state, prior: undefined },
+      // 버전을 옮기지 않는 재설치가 끝났을 때 남길 원격 확인 결과. last_update_result 는 끝날 때까지 비워 둔다.
+      pending_check: checked,
     };
     if (!writeState(stateDir, running)) return NONE;
     try {
@@ -286,7 +328,8 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
     const title = next === head ? `oh-my-ai 설치 재시도 (${head.slice(0, 7)})` : `oh-my-ai 갱신 준비 ${head.slice(0, 7)}→${next.slice(0, 7)}`;
     const basis = unsetNote || (next === head ? "" : `. 기준: origin/${targetBranch}(${chosen ? `채널 ${chosen}` : "채널 미설정"})`);
     if (!handedOff) {
-      writeState(stateDir, { ...running, install_status: "failed", previous_sha: null, prior: undefined, finished_at: iso(now) });
+      const last_update_result = updateResult("failed", { now, from: head, to: next, channel: chosen, reason: "설치를 시작하지 못함" });
+      writeState(stateDir, { ...running, install_status: "failed", previous_sha: null, prior: undefined, pending_check: undefined, finished_at: iso(now), last_update_result });
       return note(`${title}; 설치 시작 실패(failed), 최신 안전장치 미적용 — 이후 세션에 재시도 (log: ${logPath}); session not blocked`);
     }
     return note(`${title}; ${running.steps} running in background (설치 진행 중, 최신 안전장치 적용 미확정. 시험을 통과하면 이 세션의 훅·Skill 도 새 버전이 된다; log: ${logPath}); session not blocked${basis}`);
@@ -387,11 +430,13 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   const resume = start === target && state.prior?.install_status === "running";
   const ms = APPLY_GIT_TIMEOUT_MS;
   const headIs = (sha) => git(repo, ["rev-parse", "HEAD"], env, ms).stdout === sha;
+  let failure = "설치 명령이 실패함";
   const settle = (status, patch = {}) => {
     log(logPath, `result: ${status}`);
     // 잠금을 잃었으면 상태도 새 주인의 것이다.
     if (!ownsLock(stateDir, token)) return "";
-    writeState(stateDir, { ...state, install_status: status, previous_sha: null, prior: undefined, finished_at: iso(Date.now()), ...patch });
+    const last_update_result = settledResult(state, status, { now: Date.now(), reason: status === "halted" ? `${failure}. ${HALTED_REASON}` : failure });
+    writeState(stateDir, { ...state, install_status: status, previous_sha: null, prior: undefined, pending_check: undefined, finished_at: iso(Date.now()), ...patch, last_update_result });
     if (status !== "halted") fs.rmSync(path.join(stateDir, BACKUP_DIR), { recursive: true, force: true });
     releaseLock(stateDir, token);
     return status;
@@ -409,6 +454,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
     const problem = stage({ repo, target, env, stateDir, logPath });
     if (problem) {
       log(logPath, `stage failed: ${problem}`);
+      failure = `새 버전의 사전 시험 실패(${problem})`;
       return settle("failed");
     }
   }
@@ -423,6 +469,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
     // 이어서 하는 설치는 첫 시도의 백업을 남겨 둔다(사람이 복구할 때 쓴다).
     if (!resume) backup = takeBackup(repo, env, stateDir, previous);
   } catch {
+    failure = "설치 전 백업을 만들지 못함";
     return settle("failed");
   }
   if (!ownsLock(stateDir, token)) return "";
@@ -452,7 +499,10 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
     restored = false;
   }
   const reason = moved ? undefined : "체크아웃 전환이 거부됨. 설치 저장소의 무시된(ignored) 파일이 새 버전의 파일과 겹치는지 확인한다";
-  if (reason) log(logPath, reason);
+  if (reason) {
+    log(logPath, reason);
+    failure = reason;
+  }
   return settle(restored ? "failed" : "halted", { exit_code: moved ? exitCode : null, reason, ...(restored && { checkout_sha: previous }) });
 }
 
@@ -725,6 +775,7 @@ export function finishInstall({ env = process.env, sha, exitCode, verified = tru
       finished_at: iso(now),
       exit_code: exitCode,
       failed_attempts: status === "failed" ? failedAttempts(state) + 1 : status === "unknown" ? failedAttempts(state) : 0,
+      last_update_result: settledResult(state, status, { now, reason: "설치 명령이 실패함" }),
     });
     fs.rmSync(path.join(stateDir, LOCK_FILE), { force: true });
     return written && status === "succeeded";
@@ -839,7 +890,8 @@ function checkoutInterrupted(repo, env, timeoutMs, state, now) {
 }
 
 function halt(stateDir, state, now) {
-  const halted = { ...state, install_status: "halted", previous_sha: null, prior: undefined, finished_at: iso(now) };
+  const last_update_result = updateResult("failed", { now, from: state.previous_sha, to: targetOf(state), channel: state.channel, reason: HALTED_REASON });
+  const halted = { ...state, install_status: "halted", previous_sha: null, prior: undefined, pending_check: undefined, finished_at: iso(now), last_update_result };
   writeState(stateDir, halted);
   return statusNote(halted, now);
 }
@@ -888,6 +940,99 @@ function statusNote(state, now) {
         ? `설치는 끝났지만 완전한 설치를 확인하지 못함(warn) — ohmyai doctor 로 빠진 항목을 해결한 뒤 make install-shared (log: ${state.log_path})`
         : "설치 상태 불명확, 최신 안전장치 적용 미확정";
   return note(`oh-my-ai ${label}`);
+}
+
+// ---- 마지막 갱신 결과(last_update_result). 표시용이다. 갱신·재시도·잠금 판단에는 쓰지 않는다. ----
+const RESULT_TEXT = {
+  updated: "새 버전으로 갱신됨",
+  already_latest: "이미 최신",
+  channel_blocked: "채널이 맞지 않아 갱신 안 함",
+  remote_unknown: "원격을 확인하지 못함",
+  failed: "갱신·설치 실패",
+};
+const FETCH_FAILED = "원격에서 새 버전 정보를 받지 못함(네트워크·접근 권한·원격 브랜치 확인)";
+const HALTED_REASON = "이전 버전 복원을 끝내지 못해 자동 갱신을 멈춤";
+
+function updateResult(result, { now, from, to, channel, reason, reinstalled = false }) {
+  return { result, at: iso(now), from_sha: from ?? null, to_sha: to ?? null, channel: channel ?? null, reinstalled, reason: reason || null };
+}
+
+// 조상이 아니라고 확인된 것(1)과 확인하지 못한 것을 나눈다.
+function notAncestor({ status }, branch, hint = "") {
+  return status === 1
+    ? ["channel_blocked", `설치본이 origin/${branch} 의 이력에 없음${hint && `. ${hint}`}`]
+    : ["remote_unknown", `설치본이 origin/${branch} 의 이력에 있는지 확인하지 못함`];
+}
+
+// 끝난 설치의 결과. 판정할 수 없으면 undefined(필드를 남기지 않는다).
+function settledResult(state, status, { now, reason }) {
+  const to = targetOf(state);
+  const from = state.previous_sha;
+  const result = (name, why, reinstalled) => updateResult(name, { now, from, to, channel: state.channel, reason: why, reinstalled });
+  if (["failed", "halted"].includes(status)) return result("failed", reason);
+  if (status === "warn") return result("failed", "설치 명령은 끝났지만 완전한 설치를 확인하지 못함");
+  if (status !== "succeeded" || !from) return undefined;
+  if (from !== to) return result("updated");
+  // 같은 버전을 다시 설치했을 뿐이다. 최신인지는 원격을 본 결과를 따른다.
+  return state.pending_check ? result(state.pending_check[0], state.pending_check[1], true) : undefined;
+}
+
+function sameState(a, b) {
+  const [x, y] = [a, b].map((state) => JSON.stringify({ ...state, last_update_result: undefined }));
+  return x === y;
+}
+
+function readStateFile(stateDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(stateDir, STATE_FILE), "utf8"));
+  } catch (error) {
+    return error.code === "ENOENT" ? {} : null;
+  }
+}
+
+// 잠금 밖에서 결과만 덧붙인다. 다른 실행이 잠금을 쥐었거나(오래된 것도 뺏지 않는다) 상태를 바꿨으면 기록을 포기한다.
+// 관리 기록(checkout_sha)이 없으면 결과만 든 파일을 둔다. readState 는 그런 파일을 null 로 읽으므로 관리 대상이 되지 않는다.
+function recordResult(stateDir, state, last_update_result) {
+  try {
+    const token = randomUUID();
+    fs.writeFileSync(path.join(stateDir, LOCK_FILE), `${token}\n`, { flag: "wx" });
+    try {
+      const current = readStateFile(stateDir);
+      const untouched = state ? sameState(current, state) : current && Object.keys(current).every((key) => key === "last_update_result");
+      if (untouched) writeState(stateDir, { ...current, last_update_result });
+    } finally {
+      releaseLock(stateDir, token);
+    }
+  } catch {
+    // 결과를 남기지 못해도 세션과 갱신은 그대로 간다.
+  }
+}
+
+/**
+ * doctor 표시용 한 줄. 읽기만 하며 종료 코드에는 쓰지 않는다. 확정된 성공이 아니면 WARN 을 붙인다.
+ * @param {{env?: Record<string, string|undefined>, headSha?: string|null, now?: number}} [options]
+ */
+export function autoUpdateResultLine({ env = process.env, headSha = null, now = Date.now() } = {}) {
+  const line = (text) => `  자동 갱신 결과 ${text}`;
+  const short = (sha) => (isSha(sha) ? sha.slice(0, 12) : "없음");
+  const file = readStateFile(stateDirFor(env, env.HOME || os.homedir()));
+  if (!file || typeof file !== "object") return line("WARN 상태 파일을 읽지 못함");
+  const managed = isSha(file.checkout_sha);
+  const status = managed ? file.install_status : null;
+  const installed = managed ? ` · 설치 SHA ${short(file.installed_sha)}` : "";
+  const last = file.last_update_result;
+  if (!Object.hasOwn(RESULT_TEXT, last?.result ?? "")) {
+    if (!managed) return line("기록 없음(아직 확인한 적 없음)");
+    if (status === "running") return line(isStale(file.started_at, now) ? `WARN 설치가 중간에 끊김${installed}` : `진행 중, 결과 아직 없음${installed}`);
+    return line(`${status === "succeeded" ? "" : "WARN "}판정 기록 없음(설치 상태 ${status})${installed}`);
+  }
+  const good = ["updated", "already_latest"].includes(last.result);
+  const unsettled = good && managed && !(status === "succeeded" && file.installed_sha === file.checkout_sha);
+  const moved = good && headSha && last.to_sha !== headSha;
+  const what = `${RESULT_TEXT[last.result]}${last.reinstalled ? "(같은 버전을 다시 설치함)" : ""}${last.result === "updated" ? ` ${short(last.from_sha)}→${short(last.to_sha)}` : ""}`;
+  const reason = last.reason ? ` · ${good ? "참고" : "원인"}: ${String(last.reason).replace(/\s+/g, " ").slice(0, 300)}` : "";
+  const extra = `${unsettled ? ` · 설치가 확정되지 않음(상태 ${status})` : ""}${moved ? ` · 그 뒤 설치본이 바뀜(현재 ${short(headSha)})` : ""}`;
+  return line(`${good && !unsettled && !moved ? "" : "WARN "}${what} · ${last.at}${installed}${reason}${extra}`);
 }
 
 function isStale(startedAt, now) {

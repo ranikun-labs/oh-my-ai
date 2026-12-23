@@ -151,6 +151,21 @@ ohmyai status
 - 이 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
   종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
   `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.
+- 마지막 자동 갱신이 실제로 무엇을 했는지는 `doctor` 의 `자동 갱신 결과` 한 줄로 확인한다. 원본은 상태 파일 `auto-update-state.json` 의 `last_update_result`(`result`, `at`, `from_sha`, `to_sha`, `channel`, `reinstalled`, `reason`)다.
+
+  | `result` | 뜻 | `doctor` |
+  |---|---|---|
+  | `updated` | 버전이 실제로 바뀜(`from_sha` → `to_sha`) | 정상 |
+  | `already_latest` | 원격을 확인했고 이미 최신. 같은 버전을 다시 설치했으면 `reinstalled: true` | 정상 |
+  | `channel_blocked` | 채널·브랜치·이력이 맞지 않거나 채널 기준을 확인하지 못해 옮기지 않음 | `WARN` |
+  | `remote_unknown` | 원격에서 받지 못해 최신인지 모름 | `WARN` |
+  | `failed` | 시험·전환·설치 실패, 또는 설치가 덜 됨(`warn`)·멈춤(`halted`) | `WARN` |
+
+  - `channel_blocked`·`remote_unknown` 이어도 지금 버전을 다시 설치했을 수 있다(`reinstalled: true`). `install_status` 의 `succeeded` 는 설치가 끝났다는 뜻일 뿐 갱신됐다는 뜻이 아니다.
+  - 진행 중·미룸·미판정은 결과로 적지 않는다. 6시간 안에 다시 열어 확인하지 않은 세션은 앞선 결과와 그 시각을 그대로 둔다.
+  - `updated`·`already_latest` 여도 설치가 확정되지 않았거나 그 뒤 설치본이 바뀌었으면 `WARN` 이다.
+  - 표시용 값이다. 갱신·재시도 판단과 `doctor` 종료 코드에는 쓰지 않는다. 기록하지 못해도 세션은 그대로 시작한다.
+  - 브랜치 설치본처럼 관리 기록이 없으면 이 필드만 든 파일이 생긴다. `checkout_sha` 가 없으므로 자동 갱신의 관리 대상이 되지 않는다.
 
 ## update 동작
 
