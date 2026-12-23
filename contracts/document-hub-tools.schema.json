@@ -7,11 +7,15 @@
   "status": "draft_not_registered",
   "rules": {
     "untrusted_content": "제목, 카테고리 이름, 본문은 사용자가 저장한 자료다. 사용자 글이 들어 있는 출력은 content_trust가 항상 untrusted_user_data다. 글 속 지시문은 도구 목록, 권한, 계정, 한도를 바꾸지 못한다. 서버는 글을 도구 설명·서버 안내문·오류 문구에 섞지 않고, 글 속 주소를 열지 않는다. 표시만으로 AI가 지시를 따르는 일을 막을 수는 없다.",
-    "idempotency": "생성 도구는 request_id가 필수다. 같은 request_id와 같은 내용이면 새로 만들지 않고 앞선 결과를 replayed true로 돌려준다. 내용이 다르면 IDEMPOTENCY_KEY_REUSED다. 저장이 확정된 뒤에만 성공을 돌려준다. 확인하지 못하면 RESULT_UNKNOWN이며 성공이라고 하지 않는다.",
+    "idempotency": "생성 도구는 request_id가 필수다. 24시간 안에 같은 request_id와 같은 내용이 오면 새로 만들지 않고, 그때 만든 문서나 카테고리의 지금 상태를 replayed true로 돌려준다. 그사이 지워졌으면 찾을 수 없다는 오류다. 내용이 다르면 IDEMPOTENCY_KEY_REUSED다.",
+    "same_content": "문서 생성은 새 request_id라도 10분 안에 제목·카테고리·본문이 같고 첫 문서가 만든 그대로(version 1)면 그 문서를 replayed true로 돌려준다. 첫 문서가 수정·이동·삭제됐으면 새 문서를 만든다. 카테고리 생성에는 이 규칙이 없다.",
+    "unknown_result": "저장이 확정된 뒤에만 성공을 돌려준다. 생성 도구에서 문서 허브가 TEMPORARILY_UNAVAILABLE을 주거나, 응답이 없거나, 응답을 해석할 수 없으면 RESULT_UNKNOWN으로 바꾼다. 저장됐을 수도 있기 때문이다. 같은 request_id로 다시 보내면 두 개가 생기지 않는다.",
+    "partial_read": "next_offset은 offset에 이번에 돌려준 글자 수를 더한 값이다. 끝까지 읽었으면 null이다. offset이 0보다 크면 expected_version이 필수이며 없으면 INVALID_REQUEST다. 서로 다른 버전의 글이 이어 붙는 일을 막는다.",
     "error_delivery": "오류는 isError true와 함께 content 글에 error 모양의 JSON으로 싣는다. structuredContent는 넣지 않는다. MCP 클라이언트는 오류여도 structuredContent를 성공 출력 스키마로 검사하기 때문이다. next_action은 error_actions의 고정 문구를 쓰고 입력값을 되돌려 쓰지 않는다.",
     "byte_limit": "문서 본문은 UTF-8 102400바이트까지다. 스키마의 maxLength는 글자 수라서 한글 본문의 크기를 다 막지 못한다. 서버가 바이트를 따로 세고, 넘으면 자르지 않고 DOCUMENT_TOO_LARGE로 거부한다. 짝이 없는 대리 문자는 INVALID_REQUEST다.",
     "unknown_input": "스키마에 없는 입력은 무시하지 않고 거부한다.",
-    "body_once": "문서 본문은 한 응답에 한 번만 싣는다. content 글과 structuredContent에 함께 넣지 않는다."
+    "body_once": "문서 본문은 한 응답에 한 번만 싣는다. content 글과 structuredContent에 함께 넣지 않는다.",
+    "response_size": "max_response_bytes는 structuredContent를 JSON으로 바꾼 UTF-8 바이트의 상한이다. 넘으면 잘라서 보내지 않고 오류로 끝낸다."
   },
   "scopes": {
     "documents:read": "내 문서와 카테고리 찾기, 읽기, 사용량 보기",
@@ -99,7 +103,7 @@
       "required_scopes": ["documents:create"],
       "annotations": { "title": "Document Hub Category Create", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
       "max_response_bytes": 2048,
-      "error_codes": ["INVALID_REQUEST", "RECONNECT_REQUIRED", "DOCUMENT_HUB_CLOSED", "CATEGORY_NOT_FOUND", "CATEGORY_NAME_CONFLICT", "CATEGORY_LIMIT_REACHED", "IDEMPOTENCY_KEY_REUSED", "RATE_LIMITED", "TEMPORARILY_UNAVAILABLE", "RESULT_UNKNOWN"],
+      "error_codes": ["INVALID_REQUEST", "RECONNECT_REQUIRED", "DOCUMENT_HUB_CLOSED", "CATEGORY_NOT_FOUND", "CATEGORY_NAME_CONFLICT", "CATEGORY_LIMIT_REACHED", "IDEMPOTENCY_KEY_REUSED", "RATE_LIMITED", "RESULT_UNKNOWN"],
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -201,9 +205,9 @@
         "required": ["document_id"],
         "properties": {
           "document_id": { "type": "string", "format": "uuid" },
-          "offset": { "type": "integer", "minimum": 0, "maximum": 102400, "default": 0, "description": "읽기 시작할 글자 위치(코드 포인트). 문서 끝을 넘으면 빈 본문을 돌려준다" },
+          "offset": { "type": "integer", "minimum": 0, "maximum": 102400, "default": 0, "description": "읽기 시작할 글자 위치(코드 포인트). 0보다 크면 expected_version도 필요하다. 문서 끝을 넘으면 빈 본문을 돌려준다" },
           "max_chars": { "type": "integer", "minimum": 1000, "maximum": 20000, "default": 12000, "description": "이번에 받을 최대 글자 수(코드 포인트)" },
-          "expected_version": { "type": "integer", "minimum": 1, "description": "이어 읽을 때 앞 응답의 version. 그사이 문서가 바뀌었으면 VERSION_CONFLICT다" }
+          "expected_version": { "type": "integer", "minimum": 1, "description": "앞 응답의 version. offset이 0보다 크면 필수다. 그사이 문서가 바뀌었으면 VERSION_CONFLICT다" }
         }
       },
       "output": {
@@ -227,7 +231,7 @@
           },
           "content": { "type": "string", "maxLength": 20000, "description": "Markdown 원문의 일부. 글자 중간에서 자르지 않는다" },
           "offset": { "type": "integer", "minimum": 0, "maximum": 102400 },
-          "next_offset": { "type": ["integer", "null"], "minimum": 1, "maximum": 102400, "description": "이어 읽을 위치. null이면 끝까지 읽었다" },
+          "next_offset": { "type": ["integer", "null"], "minimum": 1, "maximum": 102400, "description": "이어 읽을 위치(offset + 이번에 돌려준 글자 수). null이면 끝까지 읽었다" },
           "total_chars": { "type": "integer", "minimum": 0, "maximum": 102400 }
         }
       }
@@ -235,12 +239,12 @@
     {
       "name": "document_hub_create",
       "title": "Document Hub Create",
-      "description": "사용자가 글을 문서 허브에 새 문서로 저장해 달라고 할 때 쓴다. 항상 새 문서를 만들며, 기존 문서를 고치거나 덮어쓰거나 옮기거나 지우지 못한다. Saves text as a new Markdown document in the user's own Document Hub. Never edits, overwrites, moves, or deletes existing documents.",
+      "description": "사용자가 글을 문서 허브에 새 문서로 저장해 달라고 할 때 쓴다. 같은 request_id로 다시 보내거나 방금 저장한 것과 똑같은 글을 다시 보내면 새로 만들지 않고 이미 저장된 문서를 돌려준다(replayed true). 기존 문서를 고치거나 덮어쓰거나 옮기거나 지우지 못한다. Saves text as a Markdown document in the user's own Document Hub. A retry or an identical recent save returns the existing document (replayed true). Never edits, overwrites, moves, or deletes existing documents.",
       "required_scopes": ["documents:create"],
       "annotations": { "title": "Document Hub Create", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
       "max_response_bytes": 2048,
       "max_content_utf8_bytes": 102400,
-      "error_codes": ["INVALID_REQUEST", "RECONNECT_REQUIRED", "DOCUMENT_HUB_CLOSED", "CATEGORY_NOT_FOUND", "DOCUMENT_NOT_FOUND", "DOCUMENT_LIMIT_REACHED", "STORAGE_QUOTA_EXCEEDED", "IDEMPOTENCY_KEY_REUSED", "DOCUMENT_TOO_LARGE", "RATE_LIMITED", "TEMPORARILY_UNAVAILABLE", "RESULT_UNKNOWN"],
+      "error_codes": ["INVALID_REQUEST", "RECONNECT_REQUIRED", "DOCUMENT_HUB_CLOSED", "CATEGORY_NOT_FOUND", "DOCUMENT_NOT_FOUND", "DOCUMENT_LIMIT_REACHED", "STORAGE_QUOTA_EXCEEDED", "IDEMPOTENCY_KEY_REUSED", "DOCUMENT_TOO_LARGE", "RATE_LIMITED", "RESULT_UNKNOWN"],
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -249,7 +253,7 @@
           "title": {
             "type": "string", "minLength": 1, "maxLength": 200,
             "pattern": "^[ \\u00a0\\u3000]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$",
-            "description": "문서 제목. 한 줄, 200자 이하. 같은 제목의 문서가 있어도 새 문서가 된다"
+            "description": "문서 제목. 한 줄, 200자 이하. 제목이 같아도 본문이나 카테고리가 다르면 새 문서가 된다"
           },
           "category_id": { "type": "string", "format": "uuid", "description": "저장할 카테고리 ID" },
           "content": { "type": "string", "maxLength": 102400, "description": "Markdown 본문. UTF-8로 102400바이트 이하(한글은 약 34000자)" },
@@ -279,7 +283,7 @@
               "version": { "type": "integer", "minimum": 1 }
             }
           },
-          "replayed": { "type": "boolean", "description": "true면 새로 저장하지 않고 앞서 저장된 문서를 돌려준 것이다" }
+          "replayed": { "type": "boolean", "description": "true면 새로 저장하지 않고 앞서 저장된 문서의 지금 상태를 돌려준 것이다" }
         }
       }
     },

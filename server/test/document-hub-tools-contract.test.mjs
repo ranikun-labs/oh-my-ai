@@ -1,6 +1,8 @@
 // RPL-633: 문서 허브 도구 계약을 실제 값과 MCP SDK로 확인한다. 저장소·네트워크 없음.
 // 도구는 아직 서버에 등록하지 않는다. 오류 전달 시험만 시험 안에서 임시 서버를 만든다.
-// 구조 시험(CI에서 도는 쪽)은 scripts/test-document-hub-tools-contract.mjs다.
+// 이 파일은 CI에서 돌지 않는다. server/package.json의 시험 목록에도 없다. 직접 실행한다:
+//   cd server && npm ci && node --test test/document-hub-tools-contract.test.mjs
+// CI에서는 scripts/test-document-hub-tools-contract.mjs의 구조 시험만 돈다.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { describe, test } from "node:test";
