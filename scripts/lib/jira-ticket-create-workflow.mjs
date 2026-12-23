@@ -93,6 +93,16 @@ function emptyDeclaredDefault(field) {
   return value == null || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
 }
 
+// RPL-569: 실제 Atlassian 조회 응답에는 기본값 키가 아예 없을 수 있다. 그때만 "unknown"이고, true·false로 바꿔 읽지 않는다.
+// 값이 이상하거나(문자열·null) 두 키가 서로 어긋나면 "conflict"로 두고 부르는 쪽이 막는다.
+function defaultState(field) {
+  const value = field?.defaultValue;
+  const empty = value == null || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
+  if (field?.hasDefaultValue === true) return emptyDeclaredDefault(field) ? "conflict" : "yes";
+  if (field?.hasDefaultValue === false) return empty ? "no" : "conflict";
+  return field && field.hasDefaultValue === undefined && value === undefined ? "unknown" : "conflict";
+}
+
 // RPL-569: 필수이고 기본값이 true인 필드는 Jira가 Create 때 채운다. 이 경로가 값을 보내지 않는 것만 모아 Preview·승인 해시에 드러낸다.
 // hasDefaultValue가 boolean이 아닌 필드는 여기서 세지 않는다(호출 전 게이트가 차단한다).
 function jiraFilledRequiredFields(liveFields, covered) {
@@ -149,13 +159,16 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
   for (const id of ["summary", "project", "issuetype"]) {
     if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
   }
+  // 유형 자체를 이 경로로 만들 수 없으면 기본값 문제보다 그 이유를 먼저 알린다.
+  for (const id of TARGET_ONLY_REQUIRED) {
+    if (fields[id]?.required === true && fields[id].hasDefaultValue !== true)
+      return `필수 필드(${id})는 Legacy·묶음으로 보낼 수 없다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
+  }
   for (const [id, field] of Object.entries(fields)) {
     if (field?.required !== true || LEGACY_COVERED_REQUIRED.has(id)) continue;
     if (typeof field.hasDefaultValue !== "boolean")
       return `필수 필드(${id})의 기본값 정보(hasDefaultValue)가 없거나 boolean이 아니다 — 추측하지 않고 차단`;
     // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
-    if (field.hasDefaultValue === false && TARGET_ONLY_REQUIRED.has(id))
-      return `필수 필드(${id})는 Legacy·묶음으로 보낼 수 없다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
     if (field.hasDefaultValue === false)
       return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
     if (emptyDeclaredDefault(field))
@@ -240,6 +253,9 @@ const TASK83_FIELD_IDS = { product: "customfield_10108", component: "customfield
 // 이 경로가 값을 채우는 필수 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
 const TASK83_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels",
   TASK83_FIELD_IDS.product, TASK83_FIELD_IDS.component]);
+// RPL-569: 담당자 필드는 입력받은 계정 id(task_83.assignee_account_id)만 보낸다. 이름에서 id를 만들지 않는다.
+const TASK83_ASSIGNEE_FIELD = "customfield_10045";
+const JIRA_ACCOUNT_ID = /^[A-Za-z0-9:_-]{16,128}$/;
 const TASK83_LEGACY_FIELDS = ["customfield_10042", "customfield_10043", "customfield_10044"];
 
 export function task83EffectiveError(effective, now = Date.now()) {
@@ -260,8 +276,32 @@ function task83OptionPicked(meta, option) {
     && meta.allowedValues.some(a => a.id === option.id && a.value === option.value);
 }
 
-function task83HasDefault(field) {
-  return field.defaultValue != null && !(Array.isArray(field.defaultValue) && field.defaultValue.length === 0);
+// 담당자 필드 문제. 계정 id가 있으면 도구가 보내므로 기본값을 몰라도 된다. 없으면 기본값이 확인된 때만 Jira에 맡긴다.
+function task83AssigneeError(field, accountId) {
+  const id = TASK83_ASSIGNEE_FIELD;
+  if (accountId !== undefined) {
+    if (typeof accountId !== "string" || !JIRA_ACCOUNT_ID.test(accountId))
+      return "task_83.assignee_account_id가 Jira 계정 id 형식이 아니다 — 이름을 넣지 말고 조회한 계정 id를 넣는다";
+    if (!field) return `담당자 필드(${id})가 Create 화면에 없어 계정 id를 보낼 수 없다 — 차단`;
+    if (field.schema?.type !== "array" || field.schema.items !== "user") return `담당자 필드(${id}) 타입이 사용자 목록이 아니다 — 차단`;
+    return defaultState(field) === "conflict" ? `담당자 필드(${id})의 기본값 정보가 서로 어긋난다 — 차단` : null;
+  }
+  if (field?.required !== true || defaultState(field) === "yes") return null;
+  return `담당자 필드(${id})는 필수인데 Jira가 채운다는 근거가 없다 — task_83.assignee_account_id에 조회한 Jira 계정 id를 넣는다. 추측하지 않고 차단`;
+}
+
+// reporter만 Jira가 로그인 계정으로 채우는 시스템 필드로 본다. 확인된 사실이 아니므로 Preview에 드러내고 재조회한다.
+function reporterFillExpected(id, field) {
+  return id === "reporter" && field?.schema?.type === "user" && defaultState(field) === "unknown";
+}
+
+/** 기본값을 모르는 필드와 처리 방법. Preview·승인 해시·실행 기록에 같은 목록을 쓴다. */
+function task83UnknownDefaults(t) {
+  return Object.entries(t?.create_metadata?.fields ?? {})
+    .filter(([id, field]) => (field?.required === true || id === TASK83_FIELD_IDS.concern) && defaultState(field) === "unknown")
+    .map(([id]) => ({ field: id, handling: id === "reporter" ? "expected_jira_fill_not_verified"
+      : id === TASK83_FIELD_IDS.concern && !t.selection?.concerns?.length ? "not_sent_read_back_must_be_empty" : "sent_explicitly" }))
+    .sort((a, b) => (a.field < b.field ? -1 : 1));
 }
 
 export function task83MetadataError(metadata, now = Date.now()) {
@@ -282,19 +322,21 @@ export function task83MetadataError(metadata, now = Date.now()) {
   const fields = live.fields;
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "Create Metadata 필드 목록 없음";
   // Legacy 분류 필드(Product/Component/custom Labels)는 필수가 아니고 기본값도 없어야 한다.
-  if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || fields[id].hasDefaultValue === true
-    || task83HasDefault(fields[id])))) return "Legacy 분류 필드가 필수이거나 기본값이 있음 — §8.3과 충돌";
+  if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || defaultState(fields[id]) !== "no")))
+    return "Legacy 분류 필드가 필수이거나 기본값이 있거나 기본값 여부를 알 수 없음 — §8.3과 충돌";
   const product = fields[TASK83_FIELD_IDS.product], component = fields[TASK83_FIELD_IDS.component];
   const concern = fields[TASK83_FIELD_IDS.concern];
-  const optionField = f => Boolean(f) && f.hasDefaultValue === false && f.defaultValue == null && f.schema?.type === "option";
+  const optionField = f => Boolean(f) && ["no", "unknown"].includes(defaultState(f)) && f.schema?.type === "option";
   if (product?.required !== true || !optionField(product)) return "Product(10108) 필수 옵션 필드 증거 부족";
   if (component?.required !== true || !optionField(component)) return "Component(10109) 필수 옵션 필드 증거 부족";
-  if (concern && (concern.required === true || concern.hasDefaultValue !== false || concern.defaultValue != null))
+  if (concern && (concern.required === true || !["no", "unknown"].includes(defaultState(concern))))
     return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
+  const assigneeProblem = task83AssigneeError(fields[TASK83_ASSIGNEE_FIELD], t.assignee_account_id);
+  if (assigneeProblem) return assigneeProblem;
   for (const [id, field] of Object.entries(fields)) {
-    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값 정보가 없거나 false이거나 빈 값이면 추측하지 않고 차단한다.
-    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id)
-      && (typeof field.hasDefaultValue !== "boolean" || field.hasDefaultValue === false || emptyDeclaredDefault(field)))
+    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값을 모르거나 없거나 어긋나면 추측하지 않고 차단한다(reporter의 "모름"만 예외).
+    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id) && id !== TASK83_ASSIGNEE_FIELD
+      && defaultState(field) !== "yes" && !reporterFillExpected(id, field))
       return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
   }
   const s = t.selection;
@@ -430,6 +472,7 @@ function task83CreateFields(t) {
     [TASK83_FIELD_IDS.product]: { id: s.product.id },
     [TASK83_FIELD_IDS.component]: { id: s.component.id },
     ...(s.concerns.length ? { [TASK83_FIELD_IDS.concern]: s.concerns.map(v => ({ id: v.id })) } : {}),
+    ...(t.assignee_account_id !== undefined ? { [TASK83_ASSIGNEE_FIELD]: [{ id: t.assignee_account_id }] } : {}),
   };
 }
 
@@ -584,6 +627,9 @@ function previewPayload(state, search) {
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
+    // RPL-569: 기본값 여부를 모르는 필드를 승인자에게 보인다. 없으면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(state.task83_mode && task83UnknownDefaults(state.metadata.task_83).length
+      ? { default_unknown_fields: task83UnknownDefaults(state.metadata.task_83) } : {}),
     ...(offScreenFields(state.metadata).length ? { fields_not_on_create_screen: offScreenFields(state.metadata) } : {}),
     // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
     ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
@@ -901,6 +947,9 @@ export function applyJiraSearchResult(state, search) {
   state.preview = previewPayload(state, search);
   state.preview_id = previewId(state.preview);
   state.report.preview_id = state.preview_id;
+  // 상시 범위로 건별 승인을 건너뛰어도 실행 기록에는 남긴다.
+  if (state.preview.default_unknown_fields) state.report.preview_evidence.push(
+    `Default unknown: ${state.preview.default_unknown_fields.map(f => `${f.field}=${f.handling}`).join(", ")}`);
   // 레거시 Preview 상태: published(사용자에게 보임) → consumed(Create 1회 허가에 사용됨). 재사용 금지.
   if (!state.target_mode) state.preview_status = "published";
   if (!hasCapability(state, "jira.create")) return terminal(state, {
@@ -1133,7 +1182,7 @@ export function applyJiraCreateResult(state, rawCreated) {
     state.created_issue = { key: created.key, url: created.url };
     state.stage = "task83_await_read";
     return { state, report: state.report, required_action: {
-      type: "jira.read_required", request: { key: created.key, fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS)] },
+      type: "jira.read_required", request: { key: created.key, fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS), ...task83ExtraReadFields(state.approved_snapshot)] },
     } };
   }
   if (state.target_mode) {
@@ -1176,6 +1225,14 @@ function task83Quarantine(state, reason) {
   });
 }
 
+/** 기본값을 몰라 직접 보냈거나 Jira에 맡긴 사용자 필드. 재조회에서만 확인할 수 있다. */
+function task83ExtraReadFields(snapshot) {
+  return [
+    ...(snapshot.task_83.assignee_account_id !== undefined ? [TASK83_ASSIGNEE_FIELD] : []),
+    ...(snapshot.default_unknown_fields?.some(f => f.field === "reporter") ? ["reporter"] : []),
+  ];
+}
+
 /** §8.3: Create 뒤 반환 키로 재조회해 실제 저장된 Product·Component·Concern 옵션 ID를 확인한다. */
 export function applyTask83ReadResult(state, result) {
   if (!state.task83_mode || state.stage !== "task83_await_read" || !state.created_issue?.key || task83SnapshotError(state))
@@ -1187,11 +1244,18 @@ export function applyTask83ReadResult(state, result) {
   const concernShape = concern === null || (Array.isArray(concern)
     && concern.every(v => typeof v?.id === "string" && /^\d+$/.test(v.id)));
   const actualConcern = Array.isArray(concern) ? concern.map(v => v.id).sort() : [];
+  const extra = task83ExtraReadFields(state.approved_snapshot);
+  const savedAssignee = f?.[TASK83_ASSIGNEE_FIELD];
+  const assigneeGood = !extra.includes(TASK83_ASSIGNEE_FIELD)
+    || (Array.isArray(savedAssignee) && savedAssignee.length === 1 && savedAssignee[0]?.accountId === t.assignee_account_id);
+  // reporter는 기대값을 모르므로 Jira가 실제로 채웠는지만 본다.
+  const reporterGood = !extra.includes("reporter") || normalizedText(f?.reporter?.accountId) !== "";
   const good = result?.tool_call_count === 1 && result?.key === state.created_issue.key
+    && assigneeGood && reporterGood
     && result?.issue_type_id === "10010" && concernPresent && concernShape
     && f?.[TASK83_FIELD_IDS.product]?.id === s.product.id && f?.[TASK83_FIELD_IDS.component]?.id === s.component.id
     && JSON.stringify(expectedConcern) === JSON.stringify(actualConcern);
-  if (!good) return task83Quarantine(state, "§8.3 재조회 Issue·옵션 ID 불일치 또는 응답 없음");
+  if (!good) return task83Quarantine(state, "§8.3 재조회 Issue·옵션 ID·담당자·보고자 불일치 또는 응답 없음");
   state.stage = "task83_completed";
   return terminal(state, {
     mutation_status: "applied", verification_status: "verified", automatic_retry: false,
