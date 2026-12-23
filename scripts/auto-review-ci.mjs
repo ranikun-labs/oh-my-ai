@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isProtectedAutoPath } from "./lib/auto-review.mjs";
-import { buildReviewRequest, classifyApiFailure, parseReviewResponse } from "./lib/auto-review-request.mjs";
+import { buildReviewRequest, classifyApiFailure, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
@@ -49,6 +49,9 @@ function base(extra) {
     verdict: null,
     findings: null,
     findings_count: null,
+    // RPL-541: 지적 내용(항목 목록과 보이지 않은 지적 수). 문장은 AI가 쓴 글이라 확인되지 않은 내용이다.
+    finding_details: null,
+    finding_details_omitted: null,
     model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
@@ -191,6 +194,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
     verdict: parsed.verdict,
     findings: c,
     findings_count: c.blocker + c.major + c.minor,
+    finding_details: parsed.findings,
+    finding_details_omitted: parsed.findingsOmitted,
     // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
     model: { requested: model, observed: parsed.model },
     effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
@@ -203,6 +208,25 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
 export const exitCodeFor = (result) => (result?.status === "ERROR" || result?.exchange_failed === true ? 1 : 0);
 
 const show = (v) => (v === null || v === undefined ? "UNKNOWN" : String(v));
+// 모델 글·파일 경로에서 온 값은 무력화 함수를 거친 뒤에만 코멘트에 싣는다. 값이 없으면 UNKNOWN이다.
+const shownText = (v) => (v === null || v === undefined ? "UNKNOWN" : neutralizeText(String(v)) || "UNKNOWN");
+
+// 지적 내용 부분. 지적도 표시할 누락 수도 없으면 아무것도 넣지 않는다.
+function renderFindings(r) {
+  const details = Array.isArray(r.finding_details) ? r.finding_details : [];
+  const omitted = Number.isInteger(r.finding_details_omitted) ? r.finding_details_omitted : 0;
+  if (details.length === 0 && omitted === 0) return [];
+  const lines = ["", "### 지적 내용 (AI가 쓴 글이며 확인되지 않음)"];
+  details.forEach((f, i) => {
+    const file = sanitizeField(f.file, 200);
+    const where = Number.isInteger(f.line) ? `\`${file}:${f.line}\`` : `\`${file}\` (줄 미상)`;
+    lines.push(`${i + 1}. **${show(f.severity)}** ${where}`);
+    lines.push(`   - 문제: \`${sanitizeField(f.problem, 200)}\``);
+    lines.push(`   - 고칠 방법: \`${sanitizeField(f.fix, 200)}\``);
+  });
+  if (omitted > 0) lines.push(`- 표시하지 못한 지적: ${omitted}건`);
+  return lines;
+}
 
 export function renderComment(r) {
   return [
@@ -210,15 +234,16 @@ export function renderComment(r) {
     `<!-- auto-review-advisory head=${show(r.head_sha)} -->`,
     ADVISORY_HEADLINE,
     "",
-    `- 상태: ${r.status}${r.reason ? ` (${r.reason})` : ""}`,
+    `- 상태: ${r.status}${r.reason ? ` (${shownText(r.reason)})` : ""}`,
     `- HEAD SHA: ${show(r.head_sha)}`,
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
-    `- 요청 모델: ${show(r.model?.requested)}`,
-    `- 관측 모델: ${show(r.model?.observed)}`,
+    `- 요청 모델: ${shownText(r.model?.requested)}`,
+    `- 관측 모델: ${shownText(r.model?.observed)}`,
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
     `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
     "- 비용 금액: UNKNOWN",
+    ...renderFindings(r),
     "",
   ].join("\n");
 }
