@@ -20,6 +20,8 @@ import { fileURLToPath } from "node:url";
 // 보호 규칙 파일 목록과 Owner APPROVED 판정은 병합 승인 검사기가 정본이다(이 모듈을 가져와도 부작용은 없다).
 import { PROTECTED_PATHS, evaluateApproval } from "../ci/check-rules-snapshot-approval.mjs";
 import { EPIC_NAME_RE, EPIC_SYNC_SOURCE, PR_FILES_JQ, applyEpicContent, mainRefEndpoint, parseMainTip } from "./merge-boundary-reads.mjs";
+// 우리 소유자 목록은 Jira 가드가 정본이다(목록을 두 곳에 두지 않는다).
+import { isRanikunRepoSlug } from "./jira-tracking-guard.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_POLICY_PATH = path.resolve(HERE, "..", "..", "config", "review-policy.json");
@@ -392,12 +394,14 @@ export function loadDeltaPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "bas
 export function loadActiveBranchPolicy(policyPath = DEFAULT_POLICY_PATH) {
   return loadBranchPolicy(policyPath, { trust: policyPath === DEFAULT_POLICY_PATH ? "base-ref" : "file" });
 }
+// 통합 브랜치 기본값(default)은 우리 소유 저장소에만 쓴다. 상시 병합 승인은 우리 저장소에 대한 것이라 다른 소유자에게 적용하지 않는다(RPL-629).
+const usesDefaultBases = (repo) => isValidRepo(repo) && isRanikunRepoSlug(repo);
 export function isIntegrationBase(repo, base, branchPolicy = null) {
   if (typeof repo !== "string" || typeof base !== "string") return false;
   if (isPromotionBranchName(base) && !baselineAllows(repo, base)) return false;
   const bp = branchPolicy ?? loadActiveBranchPolicy();
   if (PATH_GUARD_REQUIRED_REPOS.includes(repo) && !bp.pathGuard?.repos?.[repo]) return false;
-  const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : bp.integration.default;
+  const allowed = Object.hasOwn(bp.integration.repos, repo) ? bp.integration.repos[repo] : (usesDefaultBases(repo) ? bp.integration.default : []);
   return allowed.includes(base);
 }
 
@@ -409,6 +413,10 @@ export function classifyMergeBase(repo, base, branchPolicy = null) {
   if (isIntegrationBase(repo, base, bp)) return { kind: "integration", message: null };
   const refuse = (why) => ({ kind: null, message: `${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"}) — ${why}` });
   if (typeof repo !== "string" || typeof base !== "string") return refuse("대상 브랜치를 확인하지 못했습니다. PR 상태를 확인한 뒤 다시 실행하세요");
+  if (!isValidRepo(repo)) return refuse("저장소 이름이 owner/repo 형식이 아닙니다");
+  if (!usesDefaultBases(repo) && !Object.hasOwn(bp.integration.repos, repo) && !epicRepoSpec(repo, bp)) {
+    return { kind: null, message: `등록되지 않은 외부 저장소라 AI가 병합하지 않습니다(base: ${base}). 그 저장소의 담당자가 병합 방식을 정합니다. PR 링크를 담당자에게 전달하세요` };
+  }
   if (isPromotionBranchName(base)) return refuse("main 승격입니다. Owner 승인을 받은 승격 PR 로 Owner 가 처리합니다");
   if (/^epic\//i.test(base)) {
     if (bp?.epics?.open !== true) return refuse("에픽 정책을 읽지 못했거나 비상 기준이라 에픽을 닫았습니다. config/review-policy.json 의 epic_branches 와 정책 경고를 확인하세요");

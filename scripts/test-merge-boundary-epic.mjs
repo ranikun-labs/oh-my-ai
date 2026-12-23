@@ -146,6 +146,56 @@ await check("경로 허용 목록을 읽지 못하면 platform-infra 는 기본�
   ]) expect({ bp: load(mutate), repo: INFRA, base: "dev", files: [DOC] }, "deny", /등록되지 않은 브랜치/);
 });
 
+// ── 2-1. 우리 소유가 아닌 저장소 ──────────────────────────────────────
+const FOREIGN = "acme/payments";
+const FOREIGN_RE = /등록되지 않은 외부 저장소라 AI가 병합하지 않습니다/;
+await check("외부 저장소: 등록이 없으면 대상 브랜치·파일·정책 상태와 무관하게 거부하고 확인 창도 띄우지 않는다", () => {
+  const failsafe = loadBranchPolicy(path.join(tmp, "config", "none.json"), { trust: "base-ref" });
+  const fallback = load((d) => { delete d.integration_branches; });
+  for (const bp of [file, failsafe, fallback]) {
+    for (const base of ["dev", "develop", "main", EPIC]) {
+      for (const files of [[CODE], [PROTECTED]]) {
+        const r = expect({ bp, repo: FOREIGN, base, files }, "deny", FOREIGN_RE);
+        assert.doesNotMatch(r.why, /integration_branches|epic_branches|review-policy|Owner 가 처리/, "우리 정책에 등록하도록 유도하지 않는다");
+      }
+    }
+  }
+});
+await check("외부 저장소: 소유자가 비슷한 이름이어도 우리 저장소로 보지 않는다", () => {
+  for (const repo of ["ranikun-labs-x/platform-services", "x-ranikun-labs/platform-services", "ranikun/platform-services", "acme/ranikun-labs"]) expect({ repo, base: "dev" }, "deny", FOREIGN_RE);
+});
+await check("외부 저장소: pr-finish 가 쓰는 판정도 같은 이유로 거부한다", () => {
+  const r = verifyMergeBoundary({ repo: FOREIGN, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, branchPolicy: file, policy, checksByCaller: true, facts: { headSha: HEAD, baseRef: "dev", baseSha: BASE_SHA, headRepo: FOREIGN, baseRepo: FOREIGN, headRef: "feat/x", files: [CODE] } });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, undefined);
+  assert.match(r.message, FOREIGN_RE);
+});
+await check("외부 저장소: 명시 등록과 경로 허용 목록이 있으면 기존 계약대로 판정한다", () => {
+  const listed = (d) => { d.integration_branches.repos[FOREIGN] = ["develop"]; };
+  const bp = load((d) => { listed(d); d.integration_path_guard.repos[FOREIGN] = { allow_globs: ["docs/**"] }; });
+  expect({ bp, repo: FOREIGN, base: "develop", files: [DOC] }, "pass");
+  expect({ bp, repo: FOREIGN, base: "develop", files: [CODE] }, "ask");
+  expect({ bp, repo: FOREIGN, base: "dev", files: [DOC] }, "deny", /등록되지 않은 브랜치/);
+  expect({ bp: load(listed), repo: FOREIGN, base: "develop", files: [DOC] }, "deny", FOREIGN_RE);
+});
+await check("우리 저장소: 등록하지 않아도 dev 는 기본값으로 열리고 소유자 대소문자를 가리지 않는다", () => {
+  for (const repo of [SVC, "ranikun-labs/harness-foundation-docs", "ranikun-labs/not-listed", "aixion1506/ai-instructions", "Ranikun-Labs/not-listed", "AIXION1506/ai-instructions"]) {
+    expect({ repo, base: "dev", comments: [] }, "pass");
+    expect({ repo, base: "develop" }, "deny", /등록되지 않은 브랜치/);
+    expect({ repo, base: "main" }, "deny", /main 승격입니다/);
+  }
+});
+await check("우리 저장소: oh-my-ai·platform-infra 의 대상 브랜치는 그대로다", () => {
+  const table = { [HARNESS]: { dev: true, master: true, main: false, develop: false }, [INFRA]: { dev: true, master: false, main: false, develop: false } };
+  for (const [repo, bases] of Object.entries(table)) for (const [base, open] of Object.entries(bases)) assert.equal(boundary.isIntegrationBase(repo, base, file), open, `${repo} ${base}`);
+});
+await check("저장소 이름이 owner/repo 형식이 아니면 기본값을 쓰지 않는다", () => {
+  for (const repo of ["", "ranikun-labs", "ranikun-labs/", "/x", "ranikun-labs/a/b", "ranikun-labs/..", "ranikun-labs/a b", " ranikun-labs/a", "ranikun-labs/a\n", null, undefined]) {
+    assert.equal(boundary.isIntegrationBase(repo, "dev", file), false, JSON.stringify(repo));
+    assert.equal(boundary.classifyMergeBase(repo, "dev", file).kind, null, JSON.stringify(repo));
+  }
+});
+
 // ── 3. 통합 브랜치 대상 ─────────────────────────────────────────
 await check("일반 → dev: 검수 기록 없이도 체크가 통과하면 허용(advisory 유지)", () => expect({ base: "dev", comments: [] }, "pass"));
 await check("일반 → dev: 체크가 0개면 기존처럼 허용", () => expect({ base: "dev", checks: NONE }, "pass"));
