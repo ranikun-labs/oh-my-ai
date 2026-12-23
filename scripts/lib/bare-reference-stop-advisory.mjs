@@ -1,7 +1,7 @@
 // RPL-351: Stop 단계 bare-reference advisory. 보고에서 "🟡 RPL-348 병합"처럼 번호만 쓰고 무엇인지 설명하지 않은 줄을 찾아
 // systemMessage 로 경고한다. 표현 원칙("링크 + 한 줄 설명")을 Owner 가 읽는 답변에서 지키게 하려는 장치다.
 // advisory 전용이다: decision/block 을 절대 반환하지 않는다. 모든 오류는 fail-open(null)이다.
-// 연결(Stop 훅 등록)은 이 모듈 밖의 별도 PR에서 한다.
+// 연결은 scripts/oh-my-ai.mjs 에 있다: Stop 은 사람 화면에 경고하고, 다음 UserPromptSubmit 은 AI에게 알린다.
 //
 // 참조 토큰: RPL-숫자, #숫자, owner/repo#숫자, GitHub PR/issue URL, Jira browse URL.
 // "설명 없음" 판정(한 줄 기준): 아래를 빼고 남은 글자를 센다.
@@ -114,5 +114,40 @@ export function evaluateBareReferenceAdvisory(input, env = process.env) {
     };
   } catch {
     return null;
+  }
+}
+
+// 줄에서 참조 번호만 뽑는다. 주소는 번호(owner/repo#1, ABC-1)로 줄이고, 뒤에 붙은 글이나 쿼리는 버린다.
+function referenceIds(line) {
+  const ids = [];
+  const take = (id) => {
+    ids.push(id);
+    return " ";
+  };
+  let s = line.replace(CODE_SPAN, " ");
+  // 링크 글자에 번호가 있으면 주소는 세지 않는다(같은 참조가 두 번 나오는 것을 막는다).
+  s = s.replace(MD_LINK, (link, label) => (hasReference(label) ? label : link));
+  s = s.replace(/https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)\S*/g, (_, repo, n) => take(`${repo}#${n}`));
+  s = s.replace(/https?:\/\/\S+?\/browse\/([A-Z][A-Z0-9]+-\d+)\S*/g, (_, key) => take(key));
+  s = s.replace(URL_ANY, " ");
+  for (const re of REF_PATTERNS.slice(2)) s = s.replace(re, take);
+  return ids;
+}
+
+// 다음 사용자 입력(UserPromptSubmit) 때 AI에게 줄 한 줄 알림. 알릴 것이 없으면 ""를 돌려준다.
+// Stop 의 systemMessage 는 사람 화면에만 보이므로, 직전 답변을 transcript 에서 다시 읽어 AI 문맥으로 전달한다.
+// 사용자 프롬프트는 보지 않는다. 답변 본문은 옮기지 않고 참조 번호만 최대 3개 적는다. 모든 오류는 fail-open("")이다.
+export function bareReferenceNextTurnNotice(input, env = process.env) {
+  try {
+    if (env.HARNESS_BARE_REF_ADVISORY === "off") return "";
+    const event = typeof input === "string" ? JSON.parse(input) : input;
+    if (typeof event?.transcript_path !== "string" || !event.transcript_path) return "";
+    const lines = findBareReferences(lastAssistantTextFromTranscript(event.transcript_path));
+    const ids = [...new Set(lines.flatMap(referenceIds))];
+    if (!ids.length) return "";
+    const more = ids.length > 3 ? ` 외 ${ids.length - 3}개` : "";
+    return `${BARE_REF_PREFIX} 직전 답변에 설명 없이 번호만 쓴 참조가 있습니다: ${ids.slice(0, 3).join(", ")}${more}. 이번 답변부터 '링크 + 한 줄 설명'으로 쓰세요. 이 알림에 따로 답하지는 마세요.`;
+  } catch {
+    return "";
   }
 }
