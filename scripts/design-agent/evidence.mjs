@@ -1,0 +1,106 @@
+// 범용 후보: 실행 기록 저장, 결과 파일 봉인, 다시 확인. 디자인 전용: 측정 결과 대조.
+// 같은 사용자가 고칠 수 있는 로컬 기록이다. 보안 증명이 아니라 절차 확인용이다.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
+import { sha256 } from "./context.mjs";
+import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
+import { WORKFLOW, decideResult } from "./workflow.mjs";
+
+export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+export function createRunRecord({ stateRoot, protectedRepos = [], now = new Date() }) {
+  const id = `${now.toISOString().replace(/[-:]/g, "").replace(/\..*/, "Z")}-${crypto.randomBytes(4).toString("hex")}`;
+  const options = { stateRootOverride: stateRoot, protectedRepositoryCwds: protectedRepos };
+  const location = resolveUserLocalStateLocation(REPO_ROOT, `design-agent/runs/${id}/run.json`, options);
+  const sealLocation = resolveUserLocalStateLocation(REPO_ROOT, `design-agent/seals/${id}.json`, options);
+  const run = {
+    schema: 1, run_id: id, workflow: { ...WORKFLOW }, started_at: now.toISOString(), finished_at: null,
+    steps: [], ai_calls: [], files: [], result: null, product_applied: false,
+  };
+  const save = () => publishUserLocalStateAtomically(location, `${JSON.stringify(run, null, 2)}\n`);
+  save();
+  const dir = location.directoryPath;
+  const track = relative => {
+    const bytes = readRegular(path.join(dir, relative));
+    const entry = { path: relative, sha256: sha256(bytes), bytes: bytes.length };
+    if (!run.files.some(file => file.path === relative)) run.files.push(entry);
+    return entry;
+  };
+  return {
+    id, dir, run, save, track,
+    path: relative => path.join(dir, relative),
+    write(relative, contents) {
+      const file = path.join(dir, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, contents, { mode: 0o600, flag: "wx" });
+      return track(relative);
+    },
+    /** 기록 자체의 해시를 실행 폴더 밖에 따로 둔다. */
+    seal() {
+      run.finished_at = new Date().toISOString();
+      save();
+      publishUserLocalStateAtomically(sealLocation, `${JSON.stringify({ schema: 1, run_id: id, run_sha256: sha256(fs.readFileSync(location.filePath)) })}\n`);
+    },
+  };
+}
+
+function listFiles(dir, base = "") {
+  return fs.readdirSync(path.join(dir, base), { withFileTypes: true }).flatMap(entry => {
+    const relative = path.posix.join(base, entry.name);
+    return entry.isDirectory() ? listFiles(dir, relative) : [relative];
+  });
+}
+
+/** 기록된 파일이 모두 그대로인지, 측정 결과와 이미지가 그 HTML에서 나온 것인지 다시 계산한다. */
+export function checkFiles(dir, run) {
+  const reasons = [];
+  const known = new Map(run.files.map(file => [file.path, file]));
+  for (const file of run.files) {
+    try {
+      if (sha256(readRegular(path.join(dir, file.path))) !== file.sha256) reasons.push(`file_changed:${file.path}`);
+    } catch { reasons.push(`file_missing:${file.path}`); }
+  }
+  for (const file of listFiles(dir)) if (file !== "run.json" && !known.has(file)) reasons.push(`file_unrecorded:${file}`);
+  for (const step of run.steps.filter(item => item.id === "checks" && item.defects_sha256)) {
+    const base = `render/v${step.version}`;
+    const tool = run.steps.find(item => item.id === "render" && item.version === step.version)?.tool;
+    const measured = readMeasurement({
+      dir: path.join(dir, base), configPath: path.join(dir, `${base}.config.json`), toolSha256: tool?.sha256,
+      htmlSha256: known.get(`versions/v${step.version}/index.html`)?.sha256,
+    });
+    if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
+    const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
+    if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
+  }
+  return reasons;
+}
+
+export function readRun(dir) {
+  const bytes = readRegular(path.join(dir, "run.json"));
+  const run = JSON.parse(bytes);
+  if (run?.schema !== 1 || run.workflow?.id !== WORKFLOW.id || !Array.isArray(run.steps) || !Array.isArray(run.files)) throw new Error("run.json format");
+  return { run, bytes };
+}
+
+/** 하나라도 어긋나면 INVALIDATED. 끝나지 않은 실행은 INCOMPLETE다. */
+export function verifyRun(runDir) {
+  const invalid = (reasons, run = null) => ({ status: "INVALIDATED", reasons, run });
+  let dir, run, bytes;
+  try { dir = fs.realpathSync(runDir); ({ run, bytes } = readRun(dir)); } catch { return invalid(["run_record_unreadable"]); }
+  try {
+    if (run.result === null || run.finished_at === null) return { status: "INCOMPLETE", reasons: ["run_not_finished"], run };
+    const reasons = [];
+    if (run.run_id !== path.basename(dir)) reasons.push("run_id_mismatch");
+    try {
+      const seal = JSON.parse(readRegular(path.join(dir, "..", "..", "seals", `${path.basename(dir)}.json`)));
+      if (seal.run_sha256 !== sha256(bytes)) reasons.push("run_record_changed");
+    } catch { reasons.push("seal_missing"); }
+    reasons.push(...checkFiles(dir, run));
+    if (run.product_applied !== false) reasons.push("product_applied_changed");
+    if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt }) !== run.result) reasons.push("result_mismatch");
+    return reasons.length > 0 ? invalid(reasons, run) : { status: run.result, reasons: [], run };
+  } catch { return invalid(["run_record_malformed"], run); }
+}

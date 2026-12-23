@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// 디자인 시안 1건을 정해진 순서로 만들고 검사한다. 제품 저장소는 읽기만 한다.
+import fs from "node:fs";
+import path from "node:path";
+import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
+import { BlockedError } from "./context.mjs";
+import { previewContext, runDesign } from "./design-steps.mjs";
+import { verifyRun } from "./evidence.mjs";
+import { killActiveProcesses } from "./process.mjs";
+
+const USAGE = `사용법
+  node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--json]
+  node scripts/design-agent/cli.mjs context --product <id> --screen <id> --config <비공개 설정> [--request-file <파일>] [--json]   (AI를 부르지 않고 자료만 확인)
+  node scripts/design-agent/cli.mjs verify <실행 폴더> [--json]
+  node scripts/design-agent/cli.mjs status <실행 폴더> [--json]
+모델은 --model 또는 OH_MY_AI_DESIGN_MODEL, 강도는 --effort 또는 OH_MY_AI_DESIGN_EFFORT로 정한다.
+종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수, 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
+1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
+const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
+const LABEL = {
+  DELIVERED: "완료: 필수 단계와 검사를 모두 통과한 시안입니다.",
+  DELIVERED_WITH_LIMITS: "남은 결함이 있는 시안입니다. 검수 통과가 아닙니다.",
+  INCOMPLETE: "미검수: 필수 단계가 끝나지 않았습니다. 시안이 있어도 검수된 결과가 아닙니다.",
+  BLOCKED: "멈춤: 필요한 조건이 없어 진행하지 않았습니다.",
+  FAILED: "실패: 이 실행의 결과를 쓰지 마세요.",
+  INVALIDATED: "기록 무효: 파일이나 기록이 바뀌어 미검수로 봅니다.",
+};
+class UsageError extends Error {}
+
+const FLAGS = { run: ["product", "screen", "request-file", "config", "model", "effort", "out", "tier"], context: ["product", "screen", "request-file", "config"], verify: [], status: [] };
+
+function parse(argv) {
+  const [command, ...rest] = argv;
+  if (!Object.hasOwn(FLAGS, command ?? "")) throw new UsageError(command ? `모르는 명령: ${command}` : "명령이 없습니다.");
+  const options = { command, json: false, paths: [] };
+  for (let i = 0; i < rest.length; i += 1) {
+    const item = rest[i];
+    if (item === "--json") options.json = true;
+    else if (item.startsWith("--")) {
+      const name = item.slice(2);
+      if (["resume", "approve", "classify", "runtime"].includes(name)) throw new UsageError(`--${name}은(는) 1차에서 지원하지 않습니다.`);
+      if (!FLAGS[command].includes(name)) throw new UsageError(`모르는 옵션: ${item}`);
+      if (rest[i + 1] === undefined || rest[i + 1].startsWith("--")) throw new UsageError(`${item} 값이 없습니다.`);
+      if (options[name] !== undefined) throw new UsageError(`${item}을(를) 두 번 적었습니다.`);
+      options[name] = rest[i += 1];
+    } else options.paths.push(item);
+  }
+  if (options.tier !== undefined && options.tier !== "STANDARD") throw new UsageError(`${options.tier}은(는) 지원하지 않습니다. 1차는 STANDARD만 됩니다.`);
+  const needed = { run: ["product", "screen", "request-file"], context: ["product", "screen"] }[command] ?? [];
+  for (const name of needed) if (!options[name]) throw new UsageError(`--${name}이(가) 필요합니다.`);
+  if (options.paths.length !== (["verify", "status"].includes(command) ? 1 : 0)) throw new UsageError("실행 폴더 인자가 맞지 않습니다.");
+  return options;
+}
+
+const readRequestFile = file => {
+  try { return fs.readFileSync(file, "utf8"); } catch { throw new UsageError(`요청 파일을 읽을 수 없습니다: ${file}`); }
+};
+
+function summarize({ status, run, runDir, reasons = [] }) {
+  const lines = [LABEL[status] ?? status];
+  if (run) {
+    for (const defect of (run.open_defects ?? []).slice(0, 10)) {
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
+    }
+    if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
+    if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
+    else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
+    if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
+    if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
+    lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));
+    if (run.ai_calls.length > 0) {
+      lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);
+      for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초`);
+    }
+    if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}`).join(", ") || `쓰지 않음(${run.experience.reason})`}`);
+    lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).map(item => item.reason).join(" / ")}`);
+  }
+  if (reasons.length > 0) lines.push(`확인 결과: ${reasons.slice(0, 10).join(", ")}`);
+  if (runDir) lines.push(`실행 기록: ${runDir}`);
+  return lines.join("\n");
+}
+
+function printContext(info) {
+  return [
+    `자료 확인 통과: ${info.product}/${info.screen}, AI 호출 0회`,
+    `이름 ${info.name.join(" / ")}, 모드 ${info.modes.join(", ")}, 상태 ${info.states.join(", ")}`,
+    `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
+    `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
+    `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
+    ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
+    `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${item.matched.join("; ")})`).join(", ")}`.trimEnd(),
+    "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
+  ].join("\n");
+}
+
+async function main(argv) {
+  const options = parse(argv);
+  const print = (value, human) => process.stdout.write(`${options.json ? JSON.stringify(value, null, 2) : human}\n`);
+  if (["verify", "status"].includes(options.command)) {
+    const runDir = path.resolve(options.paths[0]);
+    const { status, reasons, run } = verifyRun(runDir);
+    if (options.command === "verify") print({ status, reasons, run_dir: runDir }, summarize({ status, reasons, runDir }));
+    else print({ status, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
+    return EXIT[status];
+  }
+  const common = { configPath: options.config, productId: options.product, screenId: options.screen };
+  if (options.command === "context") {
+    try {
+      const info = previewContext({ ...common, request: options["request-file"] ? readRequestFile(options["request-file"]) : "" });
+      print({ status: "PASS", ...info }, printContext(info));
+      return 0;
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      print({ status: "BLOCKED", code: error.code, message: error.message, input: error.detail }, [`멈춤: ${error.message}`, ...(error.detail?.files ?? []).map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}`)].join("\n"));
+      return EXIT.BLOCKED;
+    }
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => { void killActiveProcesses().finally(() => process.exit(signal === "SIGINT" ? 130 : 143)); });
+  }
+  const { runDir, run } = await runDesign({
+    ...common, request: readRequestFile(options["request-file"]), adapter: createClaudeCliAdapter(),
+    model: options.model ?? process.env.OH_MY_AI_DESIGN_MODEL, effort: options.effort ?? process.env.OH_MY_AI_DESIGN_EFFORT,
+    stateRoot: options.out ? path.resolve(options.out) : undefined,
+    onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
+  });
+  const checked = verifyRun(runDir);
+  print({ status: checked.status, reasons: checked.reasons, run_dir: runDir, run }, summarize({ ...checked, runDir }));
+  return EXIT[checked.status];
+}
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  if (error instanceof UsageError) { process.stderr.write(`${error.message}\n\n${USAGE}\n`); process.exitCode = 2; }
+  else { process.stderr.write(`실패: ${error.code ?? error.name}: ${error.message}\n`); process.exitCode = 1; }
+}
