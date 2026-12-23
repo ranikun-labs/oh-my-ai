@@ -219,7 +219,13 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   while (i < s.length) {
     const c = s[i];
     // Process substitution (`<(...)`, `>(...)`) is one word of unknown value, like `$(...)`. It does not end the command.
-    if (dropRedirects && (c === "<" || c === ">") && s[i + 1] === "(") { const r = readSubstitution(s, i + 2); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
+    // One that is never closed (text in a here-document) is not a substitution: `<` is a plain character and `(` ends the command.
+    if (dropRedirects && (c === "<" || c === ">") && s[i + 1] === "(") {
+      let closed = null;
+      try { closed = readSubstitution(s, i + 2); } catch { /* not closed */ }
+      if (closed !== null) { bodies.push(closed.body); word = (word ?? "") + DYN; i = closed.end; continue; }
+      if (c === "<") { if (redirect !== null) endRedirect(); word = (word ?? "") + c; i += 1; continue; }
+    }
     // A `{name}>` prefix is not settled here: it stays a word, as before.
     if (dropRedirects && (c === ">" || c === "<" || (c === "&" && s[i + 1] === ">")) && !/<$|^\{.*\}$/u.test(word ?? "")) {
       const op = /^(?:&>>|&>|>>|>\||>&|>|<<<|<<-|<<|<&|<>|<)/u.exec(s.slice(i, i + 3))[0];
@@ -722,12 +728,15 @@ function ghTargetRepo(flagValue, env) {
   return { value: flagValue ?? envValue, unverified: false, reason: null };
 }
 
-function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = false) {
+// RPL-392: every event of a push this analyser has found carries `pushArgs` (the words after `push`), also when the event is reported
+// as unknown. push-guard judges those words, so a wrapper option neither guard knows cannot hide them. `xargsInput` marks a call
+// whose arguments also come from the input. `from` skips words already reported as unknown.
+function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = false, from = 0) {
   const env = {};
   const collect = token => {
     env[nameOf(token)] = token.slice(token.indexOf("=") + 1);
   };
-  let i = 0;
+  let i = from;
   while (i < words.length && (isAssignment(words[i]) || RESERVED.has(words[i]))) {
     if (isAssignment(words[i])) collect(words[i]);
     i += 1;
@@ -735,11 +744,12 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   if (i >= words.length) return [];
   let program = baseName(words[i]);
   let localCwd = false;
+  const wrapped = WRAPPERS.has(program);
   if (program === "env") {
     const split = envSplitString(words.slice(i + 1));
     if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified, inheritedCwd);
   }
-  if (WRAPPERS.has(program)) {
+  if (wrapped) {
     const next = words.findIndex((token, index) => index > i && (GUARD_PROGRAMS.has(baseName(token)) || token.includes(DYN)));
     if (next === -1) return [];
     // `env GIT_DIR=... git push`: assignments between the wrapper and the guarded program feed the same target resolution.
@@ -756,14 +766,22 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   // A program name produced by expansion (`$CMD push`, `$GIT`) could be git: unknown unless it names no push or PR.
   if (words[i].includes(DYN)) {
     const risky = words.dynamicRedirect === true || args.some(token => token.includes(DYN) || token === "push" || token === "pr" || token === "api");
-    if (depth > 0 || risky) return unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음");
-    return [];
+    const unknown = depth > 0 || risky ? unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음") : [];
+    // Behind a wrapper the expansion may be an option value, so a guarded program after it is still judged.
+    const after = wrapped ? words.findIndex((token, index) => index > i && GUARD_PROGRAMS.has(baseName(token))) : -1;
+    return after === -1 ? unknown : [...unknown, ...analyzeWords(words, depth, cwd, inheritedUnverified, cwdChanged, after)];
   }
   if (program === "git") {
     const { subcommand, target, rest } = parseGitGlobals(args, cwd, env, cwdChanged);
+    if (xargsInput && (subcommand === null || subcommand.includes("<"))) return [{ program, action: null, xargsInput }]; // the subcommand itself is input
     if (subcommand === null) return [];
-    if (subcommand.includes(DYN)) return unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
-    if (subcommand === "push" && xargsInput) return cloudUnknownEvent(words.slice(i), cwd, "xargs가 입력에서 받는 push 인자를 확인할 수 없음");
+    if (subcommand.includes(DYN)) {
+      const events = unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
+      return rest[0] === "push" ? events.map(event => ({ ...event, pushArgs: rest.slice(1) })) : events; // `git $OPTION push`
+    }
+    if (subcommand === "push" && xargsInput) {
+      return cloudUnknownEvent(words.slice(i), cwd, "xargs가 입력에서 받는 push 인자를 확인할 수 없음").map(event => ({ ...event, xargsInput, pushArgs: rest }));
+    }
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).
@@ -777,11 +795,12 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
       const alias = gitAliasPush(target, subcommand, 0);
       if (alias === null) return [];
       if (alias.unverified) return cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
-      return [{ program, action: "git push", ...target, unverified: inheritedUnverified, ...pushTarget([...alias.rest, ...rest]), via: subcommand }];
+      const pushArgs = [...alias.rest, ...rest];
+      return [{ program, action: "git push", ...target, unverified: inheritedUnverified, xargsInput, pushArgs, ...pushTarget(pushArgs), via: subcommand }];
     }
     // RPL-392 (R10): a push under a changed line environment (export, source, HOME) has no fixed context: a cloud session refuses it.
     return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, cloudDeny: inheritedUnverified,
-      cloudDenyReason: "export·source·HOME 등으로 환경이 바뀐 줄의 push라 실행 문맥을 확정할 수 없음", ...pushTarget(rest) }];
+      cloudDenyReason: "export·source·HOME 등으로 환경이 바뀐 줄의 push라 실행 문맥을 확정할 수 없음", pushArgs: rest, ...pushTarget(rest) }];
   }
   if (program === "gh") {
     const create = ghPrCreateHead(args);
@@ -792,15 +811,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   }
   // RPL-392 (R9): the command-line environment of a shell or eval is not passed into the nested script. A git or gh call inside
   // such a script under a changed environment has an unknown configuration, so it is unknown rather than judged in the hook's.
-  if ((SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))) {
-    return cloudUnknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음");
-  }
-  if (SHELLS.has(program)) {
-    const script = shellScript(args);
-    return script === null ? [] : commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged);
-  }
-  if (program === "eval") return commandEvents(args.join(" "), cwd, depth + 1, inheritedUnverified, cwdChanged);
-  return [];
+  // The calls inside are still reported after it, so what they push is not lost.
+  const outer = (SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))
+    ? cloudUnknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음") : [];
+  const script = SHELLS.has(program) ? shellScript(args) : (program === "eval" ? args.join(" ") : null);
+  return script === null ? outer : [...outer, ...commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged)];
 }
 
 // `inheritedUnverified`: the caller's command line already changed its environment (export/source) or is unverified.

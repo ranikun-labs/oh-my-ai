@@ -189,6 +189,30 @@ for (const c of ["git push 10>o origin", "git push {fd}>o origin", "git push -- 
 }
 if (verdict("git push origin feat/x2>/dev/null") !== "allow") { failures += 1; console.error("브랜치 이름 끝 숫자 오절단"); }
 if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; console.error("master2는 보호 브랜치가 아님"); }
+// RPL-392: 감싸는 명령·옵션 × 연결 × 위험한 push를 조합해 push 가드 혼자 모두 거부하는지 본다. 가드가 모르는 옵션(--unknown-opt)도 넣어,
+// 옵션 목록이 아니라 구조로 막는지 확인한다. 같은 조합의 안전한 push는 입력을 인자로 바꾸는 xargs가 아니면 허용돼야 한다.
+{
+  const wrappers = ["", "env A=1 ", "command ", "nohup ", "exec -a n ", "exec -a $N ", "sudo --unknown-opt v ", "nice --unknown-opt v ", "timeout --unknown-opt v 5 ", "stdbuf --unknown-opt v ", "HOME=/h bash -c '", "bash -c 'exec -a n "];
+  const feeders = ["", "xargs ", "xargs -n1 ", "xargs --unknown-opt v ", "xargs --unknown-opt $V "];
+  const joins = ["", "</dev/null", "< f", "<<< v", "<&3", "<> f", "< $F", "< <(cat f)", "10<f", ">o", "2>&1", "> >(tee o)"];
+  const dangerous = ["origin dev", "origin HEAD:refs/heads/master", "origin :main", "--force origin feat/x", "-f origin feat/x", "origin +feat/x", "--mirror origin", "--all origin", "--mir origin"];
+  let combos = 0;
+  for (const w of wrappers) for (const f of feeders) for (const j of joins) {
+    const quote = w.includes("'") ? "'" : "";
+    const lines = (args) => [`${w}${f}git push ${args} ${j}${quote}`, `${w}${f}git ${j} push ${args}${quote}`, ...(quote ? [] : [`${j} ${w}${f}git push ${args}`])];
+    for (const args of dangerous) for (const c of lines(args)) { combos += 1; if (verdict(c) !== "deny") { failures += 1; console.error(`조합: 차단돼야 함: ${c}`); } }
+    if (f && /</u.test(j)) for (const c of lines("origin HEAD:feat/x")) { combos += 1; if (verdict(c) !== "deny" && !j.startsWith("> ")) { failures += 1; console.error(`조합(xargs 입력): 차단돼야 함: ${c}`); } }
+    else for (const c of lines("origin HEAD:feat/x")) { combos += 1; if (verdict(c) !== "allow") { failures += 1; console.error(`조합: 허용돼야 함: ${c}`); } }
+  }
+  assert.ok(combos > 15000, `조합 수 ${combos}`);
+}
+// 감싼 명령의 인자 없는 push도 현재 브랜치로 판정한다.
+assert.equal(verdict("exec -a n git push", onMaster), "deny");
+assert.equal(verdict("exec -a n git push", onFeature), "allow");
+// heredoc 본문의 닫히지 않은 `<(`는 글자다. 오류로 막지 않고, 뒤의 위험한 push는 계속 본다.
+assert.equal(verdict("cat <<E\na <( b\nE\ngit push origin feat/x"), "allow");
+assert.equal(verdict("cat <<E\na >( b\nE\ngit push origin feat/x"), "allow");
+assert.equal(verdict("cat <<E\na <( b\nE\ngit push origin dev"), "deny");
 // 인자 없는 push: 현재 브랜치가 master면 차단, 확인 불가면 차단
 assert.equal(verdict("git push", onMaster), "deny");
 assert.equal(verdict("git push origin HEAD", onMaster), "deny");

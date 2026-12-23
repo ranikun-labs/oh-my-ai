@@ -35,6 +35,7 @@ const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
 // parseShellCommands는 `$(...)`·백틱 치환 자리를 NUL로 남긴다.
 const SUBSTITUTION = "\u0000";
 const MAX_DEPTH = 8;
+const XARGS_INPUT_REASON = "xargs가 입력에서 받는 push 인자를 확인할 수 없어 차단합니다. push 인자를 명령에 직접 쓰세요";
 // RPL-392: 같은 훅에서 뒤에 도는 Jira 가드의 시간을 남기려고 공용 기본값보다 짧게 둔다. 넘으면 거부한다.
 const JUDGE_LIMIT_MS = 1500;
 
@@ -183,6 +184,30 @@ export function evaluatePushGuard(event, options = {}) {
   return denyEitherReading(String(event?.tool_input?.command ?? ""), (command) => evaluateReading(command, event, options), { limitMs: JUDGE_LIMIT_MS, denyWith: denyOutput });
 }
 
+// 대상 브랜치가 명시되지 않아 "어느 저장소의 어느 브랜치인가"에 기대는 push인지.
+const usesCurrentBranch = (args) => { const { refspecs, destinations } = analyzePush(args); return !refspecs.length || destinations.includes("HEAD"); };
+
+// push 하나의 판정. 인자 목록과 대상 위치(모르면 null)만 보므로, 명령을 어느 경로로 찾았든 같은 규칙을 쓴다.
+function judgePush(args, dir, branchOf) {
+  const { flags, refspecs, plusRefspec, matching, destinations } = analyzePush(args);
+  if (flags.mirror || flags.all || matching) return denyOutput("`--mirror`·`--all`·`:`·glob refspec push는 보호 브랜치까지 덮어쓸 수 있어 차단합니다");
+  if (flags.force || plusRefspec) return denyOutput("강제 push(`--force`·`-f`·`+refspec`)는 차단합니다. 작업 브랜치는 `--force-with-lease`(가능하면 `--force-if-includes` 함께)를 쓰세요");
+  const targets = refspecs.length ? destinations : ["HEAD"];
+  if (targets.includes("HEAD")) {
+    // 인자 없는 push·`HEAD`·치환 자리는 현재 브랜치로 판정한다. 확인할 수 없으면 차단(fail-closed).
+    if (dir === null) return denyOutput("push 대상 저장소(--git-dir·--work-tree·GIT_DIR·셸 확장)를 확정할 수 없어 현재 브랜치를 판정할 수 없습니다. 대상 브랜치를 이름으로 명시하세요");
+    const branch = branchOf(dir);
+    if (!branch) return denyOutput("push 대상(현재 브랜치)을 확인할 수 없어 차단합니다. 대상 브랜치를 이름으로 명시하세요");
+    if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다`);
+  }
+  const hit = targets.find((t) => PROTECTED_BRANCHES.has(t));
+  if (hit) {
+    const what = flags.del || refspecs.some((r) => r.replace(/^\+/u, "").startsWith(":")) ? "보호 브랜치 원격 삭제" : "보호 브랜치 직접 push";
+    return denyOutput(`${what}(${hit})는 차단합니다`);
+  }
+  return null;
+}
+
 function evaluateReading(command, event, { resolveBranch = currentBranch }) {
   const cwd = event?.cwd || process.cwd();
   // RPL-392: 한 정규식으로 이으면 긴 입력에서 제곱 시간이 걸린다. 첫 단어를 찾고 그 뒤만 본다.
@@ -198,8 +223,8 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     return denyOutput(`명령을 해석할 수 없어 차단합니다: ${String(error?.message ?? error).slice(0, 80)}`);
   }
 
-  // 대상 브랜치가 명시되지 않아 "어느 저장소의 어느 브랜치인가"에 기대는 push가 있었는지.
-  let needsRepo = false;
+  const branches = new Map();
+  const branchOf = (dir) => { if (!branches.has(dir)) branches.set(dir, resolveBranch(dir)); return branches.get(dir); };
   for (const words of commands) {
     const prog = base(words[0]);
     if (prog === "gh") {
@@ -218,34 +243,23 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     if (prog !== "git") continue;
     const sub = gitSubcommandIndex(words);
     // RPL-392: xargs는 입력을 인자로 바꾼다. 하위 명령이나 push 인자가 거기서 오면 알 수 없으므로 거부한다.
-    if (words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput("xargs가 입력에서 받는 push 인자를 확인할 수 없어 차단합니다. push 인자를 명령에 직접 쓰세요");
+    if (words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput(XARGS_INPUT_REASON);
     if (sub < 0 || words[sub] !== "push") continue;
-    const { flags, refspecs, plusRefspec, matching, destinations } = analyzePush(words.slice(sub + 1));
-    if (flags.mirror || flags.all || matching) return denyOutput("`--mirror`·`--all`·`:`·glob refspec push는 보호 브랜치까지 덮어쓸 수 있어 차단합니다");
-    if (flags.force || plusRefspec) return denyOutput("강제 push(`--force`·`-f`·`+refspec`)는 차단합니다. 작업 브랜치는 `--force-with-lease`(가능하면 `--force-if-includes` 함께)를 쓰세요");
-    const targets = refspecs.length ? destinations : ["HEAD"];
-    if (targets.includes("HEAD")) {
-      // 인자 없는 push·`HEAD`·치환 자리는 현재 브랜치로 판정한다. 확인할 수 없으면 차단(fail-closed).
-      needsRepo = true;
-      const dir = gitTargetDir(words, cwd);
-      if (dir === null) return denyOutput("push 대상 저장소(--git-dir·--work-tree·GIT_DIR·셸 확장)를 확정할 수 없어 현재 브랜치를 판정할 수 없습니다. 대상 브랜치를 이름으로 명시하세요");
-      const branch = resolveBranch(dir);
-      if (!branch) return denyOutput("push 대상(현재 브랜치)을 확인할 수 없어 차단합니다. 대상 브랜치를 이름으로 명시하세요");
-      if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다`);
-    }
-    const hit = targets.find((t) => PROTECTED_BRANCHES.has(t));
-    if (hit) {
-      const what = flags.del || refspecs.some((r) => r.replace(/^\+/u, "").startsWith(":")) ? "보호 브랜치 원격 삭제" : "보호 브랜치 직접 push";
-      return denyOutput(`${what}(${hit})는 차단합니다`);
-    }
+    const denied = judgePush(words.slice(sub + 1), gitTargetDir(words, cwd), branchOf);
+    if (denied) return denied;
   }
 
+  // RPL-392: 공용 분석기가 찾은 push를 다시 판정한다. 위 경로가 감싸는 명령의 옵션을 몰라 git을 못 찾아도 여기서 막는다.
+  // 분석기가 '미확인 실행'으로 바꾼 이벤트도 찾은 push 인자를 그대로 싣고 있으므로 이벤트 이름으로 거르지 않는다.
   for (const ev of events) {
-    if (ev.action !== "git push") continue;
+    if (ev.xargsInput) return denyOutput(XARGS_INPUT_REASON);
+    if (!ev.pushArgs) continue;
+    const denied = judgePush(ev.pushArgs, ev.gitDir || ev.workTree ? null : ev.cwd, branchOf);
+    if (denied) return denied;
     if ((ev.branches ?? []).some((b) => PROTECTED_BRANCHES.has(b))) return denyOutput("보호 브랜치 직접 push는 차단합니다");
     // 대상 저장소를 확정하지 못했을 때는 현재 브랜치에 기대는 push만 차단한다.
     // 브랜치가 이름으로 명시됐고 보호 브랜치가 아니면 저장소를 몰라도 판정에 지장이 없다 (검수 MINOR 4).
-    if (ev.unverified && needsRepo) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
+    if (ev.unverified && usesCurrentBranch(ev.pushArgs)) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
   }
   return null;
 }
