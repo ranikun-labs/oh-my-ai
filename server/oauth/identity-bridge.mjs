@@ -200,7 +200,7 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
   if (typeof loadInteraction !== "function") throw new Error("서버 interaction 읽기 주입이 없다");
   // 세션 완료 전에는 2단계(동의 세대·interaction 원자 쓰기)가 반드시 있어야 한다. 없이 세션을 만들면 계약 G1을 건너뛴다(fail-closed).
-  if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function")) {
+  if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function" || typeof step2.clockReady !== "function")) {
     throw new Error("2단계(step2) 주입 없이 세션 완료를 연결할 수 없다");
   }
   // failureHtml: 브라우저 요청이면 재연결 안내 화면으로 바꾸는 표식이다. 바깥 경계(loginInteraction 래퍼)가 떼고 바꾼다.
@@ -233,6 +233,8 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     const claimed = params.get("bindingHash");
     if (claimed !== null && claimed !== serverBinding) return denied();
     const nonce = params.get(nonceParam) ?? undefined;
+    // 핸드오프는 1회용이다. 시계 판독이 synced가 아니면 소비하지 않고 503으로 닫아, 같은 요청을 다시 쓸 수 있게 한다.
+    if (typeof finishInteraction === "function" && step2.clockReady() !== true) return storageUnavailableResponse();
     let result;
     try {
       result = await consumer.consume({ nonce, bindingHash: serverBinding, clientId: rec.clientId });

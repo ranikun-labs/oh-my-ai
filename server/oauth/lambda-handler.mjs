@@ -63,9 +63,10 @@ export async function defaultLoadDeps(clock, env = {}) {
 // env + SDK + Parameter 읽기 → 조립 의존성. defaultLoadDeps와 시험이 같은 함수를 쓴다(운영 조립 경로 한 곳).
 export async function buildOAuthDeps(clock, env = {}, { sdk, getParameter }) {
   const { loginDepsFromEnv, disconnectDepsFromEnv } = await import("./assemble.mjs");
-  const login = loginDepsFromEnv(env, { client: sdk.client, commands: sdk.commands });
+  const syncState = () => clock.state();
+  const login = loginDepsFromEnv(env, { client: sdk.client, commands: sdk.commands, syncState });
   const disconnect = disconnectDepsFromEnv(env, { client: sdk.client, commands: sdk.commands });
-  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState: () => clock.state(), ...login, ...disconnect };
+  return { dynamoClient: sdk.client, commands: sdk.commands, getParameter, syncState, ...login, ...disconnect };
 }
 
 // 콜드 스타트에 한 번 만든다. 요청마다 beginInvocation으로 기준점을 다시 잡는다(동결된 실행 환경의 시간 공백을 역행·불연속으로 오판하지 않도록).

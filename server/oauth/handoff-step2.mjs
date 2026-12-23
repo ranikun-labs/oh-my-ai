@@ -34,11 +34,15 @@ const isStr = (v) => typeof v === "string" && v !== "";
  * @param {string} options.consentTable 동의 테이블(AuthTx, ClientEpoch, Consent#)
  * @param {(uid: string) => string} [options.interactionKey] interaction 행의 pk. 기본은 oidc-provider 어댑터 키 Interaction#uid다.
  *   로그인 콜백이 읽는 행과 같은 키여야 한다(주입 계약). 다르면 2단계는 거부한다(행을 찾지 못한다).
+ * @param {() => string} options.syncState 시계 판독(clock-sync.mjs). "synced"일 때만 기록한다. 던지거나 다른 값이면 거부한다.
  */
-export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now() }) {
+export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState }) {
   if (typeof interactionKey !== "function") throw new Error("interaction 키 함수가 없다");
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
+
+  // 동의 기록도 동의 저장소·백링크와 같은 시계 판독을 거친다. 판독기가 없으면 만들지 않는다(fail-closed).
+  if (typeof syncState !== "function") throw new Error("2단계에는 시계 판독기(syncState)가 필요하다");
 
   async function read(table, pk) {
     const out = await client.send(new commands.GetCommand({ TableName: table, Key: { pk }, ConsistentRead: true }));
@@ -46,6 +50,11 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
   }
 
   const api = {
+    /** 시계 판독이 synced인지. 콜백은 핸드오프를 소비하기 전에 이 값을 본다. */
+    clockReady() {
+      try { return syncState() === "synced"; } catch { return false; }
+    },
+
     /**
      * @param {object} p
      * @param {string|undefined} p.cookieUid _interaction 쿠키의 uid(없으면 undefined)
@@ -240,6 +249,8 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         try { at = clock(); } catch { throw new Step2RejectedError(); }
         if (!isNum(at) || !(consentedAt > at - CONSENT_FRESHNESS_SECONDS)) throw new Step2RejectedError();
       }
+      // 전송 직전 시계 판독. synced가 아니면 아무것도 쓰지 않는다.
+      if (!api.clockReady()) throw new Step2RejectedError();
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
       } catch (err) {

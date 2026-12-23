@@ -33,7 +33,7 @@ function setup({ aConsentedAt = NOW - 100 } = {}) {
     pk: consentKey("acct-a", CLIENT), accountId: "acct-a", clientId: CLIENT, resource: RES, scope: "mcp:read",
     consentRef: "ref-a-old", consentedAt: aConsentedAt, consentVersion: "v-a-old",
   });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 
@@ -86,7 +86,7 @@ function callbackHarness({ detach } = {}) {
   const handler = createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => ({ purpose: "login", uid: CB_UID, cid: TX_B, clientId: CLIENT, resource: RES, scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 }),
-    step2: { commit: async () => { order.push("step2"); return { ok: true }; } },
+    step2: { clockReady: () => true, commit: async () => { order.push("step2"); return { ok: true }; } },
     detachBrowserSession: detach ?? (async ({ uid }) => { order.push(`detach:${uid}`); }),
     finishInteraction: async ({ accountId }) => { order.push(`finish:${accountId}`); return { statusCode: 303, headers: { location: "/resume" }, cookies: ["_session=NEW; Path=/"] }; },
     now: () => NOW,
@@ -198,7 +198,7 @@ describe("실패 안내 · 브라우저에는 재연결 안내 화면, 그 밖�
   test("login_denied: 쿠키가 없을 때 브라우저에는 같은 403 안내 화면, 그 밖에는 기존 JSON", async () => {
     const h = createLoginInteractionHandler({
       consumer: { consume: async () => ({ ok: false }) }, callbackPath: CB, nonceParam: "bridge",
-      loadInteraction: async () => undefined, step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+      loadInteraction: async () => undefined, step2: { clockReady: () => true, commit: async () => ({ ok: true }) }, now: () => NOW,
     });
     const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html" }, invokeNode: undefined });
     assert.equal(page.statusCode, 403);
@@ -213,7 +213,7 @@ describe("실패 안내 · 브라우저에는 재연결 안내 화면, 그 밖�
     const h = createLoginInteractionHandler({
       consumer: { consume: async () => { throw new StorageUnavailableError(new Error("throttled")); } }, callbackPath: CB, nonceParam: "bridge",
       loadInteraction: async () => ({ purpose: "login", uid: CB_UID, cid: TX_B, clientId: CLIENT, resource: RES, scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 }),
-      step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+      step2: { clockReady: () => true, commit: async () => ({ ok: true }) }, now: () => NOW,
     });
     const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html", cookie: `_interaction=${CB_UID}; __Host-devai_bind=${BIND_SECRET}` }, invokeNode: undefined });
     assert.equal(page.statusCode, 503);

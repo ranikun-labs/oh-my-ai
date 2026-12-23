@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { assembleOAuthLambda, loginDepsFromEnv, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES } from "../oauth/assemble.mjs";
+import { createClockMonitor } from "../oauth/clock-sync.mjs";
+import { buildOAuthDeps, createOAuthLambdaEntry } from "../oauth/lambda-handler.mjs";
 import { LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
 import { BIND_COOKIE_NAME, bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
@@ -64,7 +66,7 @@ async function setup({ drop = [] } = {}) {
   for (const k of drop) delete env[k];
   const deps = {
     getParameter: await parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
-    ...loginDepsFromEnv(env, { client: ddb.client, commands, now }),
+    ...loginDepsFromEnv(env, { client: ddb.client, commands, now, syncState: () => "synced" }),
   };
   const { handler, consentStore } = await assembleOAuthLambda(env, deps);
   return { ddb, handler, consentStore };
@@ -264,4 +266,66 @@ describe("G3 로그인 시작: 필수 설정이 하나라도 없으면 503이고
       assert.equal(rec, undefined, "LoginInteraction 레코드를 만들지 않는다");
     });
   }
+});
+
+describe("RPL-557 · 운영 진입점에서 로그인 콜백은 시계 판독을 거친다", () => {
+  const tables = () => {
+    const ddb = createFakeDynamo({ schemas: { [TOKEN]: Object.freeze(["pk"]), [STATUS]: Object.freeze(["accountId"]), [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
+    ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+    return ddb;
+  };
+  /** 콜드 스타트한 인스턴스 하나. 운영과 같은 조립(buildOAuthDeps)과 실제 시계 판독기를 쓴다. */
+  const instance = (ddb, getParameter, clock = createClockMonitor()) => createOAuthLambdaEntry({
+    env: fullEnv, clock, loadDeps: () => buildOAuthDeps(clock, fullEnv, { sdk: { client: ddb.client, commands }, getParameter }),
+  });
+  /** 로그인 시작까지 진행하고 핸드오프를 넣는다. */
+  async function started() {
+    const ddb = tables();
+    const getParameter = await parameterStore();
+    let current = instance(ddb, getParameter);
+    const c = client((event) => current(event, {}));
+    const begin = await c.call("GET", "/authorize", { query: authQuery("clk") });
+    assert.equal(begin.status, 303, "콜드 스타트 첫 요청이 통과한다");
+    await c.call("GET", pathOf(begin.location));
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(c.cookieValue(BIND_COOKIE_NAME), uidOf(begin.location)),
+      createdAt: now() - 1, expiresAt: now() + 600, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
+    });
+    return {
+      c, use: (h) => { current = h; }, fresh: (clock) => instance(ddb, getParameter, clock),
+      callback: () => c.call("GET", LOGIN_CB, { query: `?nonce=${nonce}` }), row: () => ddb.rawGet(HANDOFF, { nonceHash: sha256Hex(nonce) }),
+    };
+  }
+
+  for (const prepared of [false, true]) {
+    test(`새 인스턴스의 첫 요청이 콜백이어도 code까지 이어진다(${prepared ? "INIT 단계에서 미리 조립" : "첫 요청에서 조립"})`, async () => {
+      const s = await started();
+      const cold = s.fresh();
+      if (prepared) await cold.prepare();
+      s.use(cold);
+      const login = await s.callback();
+      assert.equal(login.status, 303);
+      const resumed = await s.c.call("GET", pathOf(login.location));
+      const back = await s.c.call("GET", pathOf(resumed.location));
+      assert.ok(codeOf((await s.c.call("GET", pathOf(back.location))).location), "code가 나온다");
+    });
+  }
+
+  test("시계를 믿을 수 없는 인스턴스는 503이고 핸드오프가 남아, 다른 인스턴스에서 같은 요청이 통과한다", async () => {
+    const s = await started();
+    let shift = 0;
+    const clock = createClockMonitor({ now: () => Date.now() + shift });
+    const bad = s.fresh(clock);
+    await bad.prepare();
+    clock.beginInvocation();
+    shift = -60_000;
+    s.use(bad);
+    const refused = await s.callback();
+    assert.equal(refused.status, 503);
+    assert.equal(s.row().consumedAt, undefined);
+    s.use(s.fresh());
+    assert.equal((await s.callback()).status, 303);
+    assert.ok(s.row().consumedAt);
+  });
 });

@@ -32,7 +32,7 @@ function setup() {
     pk: consentKey("acct-conc-a", CLIENT), accountId: "acct-conc-a", clientId: CLIENT, resource: RES, scope: "mcp:read",
     consentRef: "ref-conc-a-old", consentedAt: NOW - 9 * HOUR, consentVersion: "v-conc-a-old",
   });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 
