@@ -290,17 +290,25 @@ function task83AssigneeError(field, accountId) {
   return `담당자 필드(${id})는 필수인데 Jira가 채운다는 근거가 없다 — task_83.assignee_account_id에 조회한 Jira 계정 id를 넣는다. 추측하지 않고 차단`;
 }
 
-// reporter만 Jira가 로그인 계정으로 채우는 시스템 필드로 본다. 확인된 사실이 아니므로 Preview에 드러내고 재조회한다.
-function reporterFillExpected(id, field) {
+// reporter의 기본값을 모르면 조회한 로그인 계정 id(task_83.reporter_account_id)로 기대값을 확정한다.
+// Create에는 보내지 않는다(보고자 변경 권한이 따로 필요할 수 있다). 저장된 계정이 같은지는 재조회로 확인한다.
+const REPORTER_NOTE = "보고자: 로그인 계정으로 Jira가 채움, 생성 뒤 같은 계정인지 확인";
+function reporterUnknown(id, field) {
   return id === "reporter" && field?.schema?.type === "user" && defaultState(field) === "unknown";
+}
+function task83ReporterError(field, accountId) {
+  if (accountId !== undefined) return typeof accountId === "string" && JIRA_ACCOUNT_ID.test(accountId) ? null
+    : "task_83.reporter_account_id가 Jira 계정 id 형식이 아니다 — 이름을 넣지 말고 조회한 로그인 계정 id를 넣는다";
+  return field?.required === true && reporterUnknown("reporter", field)
+    ? "보고자(reporter)의 기본값을 알 수 없다 — task_83.reporter_account_id에 조회한 로그인 계정 id를 넣는다. 추측하지 않고 차단" : null;
 }
 
 /** 기본값을 모르는 필드와 처리 방법. Preview·승인 해시·실행 기록에 같은 목록을 쓴다. */
 function task83UnknownDefaults(t) {
   return Object.entries(t?.create_metadata?.fields ?? {})
     .filter(([id, field]) => (field?.required === true || id === TASK83_FIELD_IDS.concern) && defaultState(field) === "unknown")
-    .map(([id]) => ({ field: id, handling: id === "reporter" ? "expected_jira_fill_not_verified"
-      : id === TASK83_FIELD_IDS.concern && !t.selection?.concerns?.length ? "not_sent_read_back_must_be_empty" : "sent_explicitly" }))
+    .map(([id]) => ({ field: id, ...(id === "reporter" ? { note: REPORTER_NOTE } : {}),
+      handling: id === "reporter" ? "jira_fills_login_account_read_back_must_match" : id === TASK83_FIELD_IDS.concern && !t.selection?.concerns?.length ? "not_sent_read_back_must_be_empty" : "sent_explicitly" }))
     .sort((a, b) => (a.field < b.field ? -1 : 1));
 }
 
@@ -333,10 +341,12 @@ export function task83MetadataError(metadata, now = Date.now()) {
     return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
   const assigneeProblem = task83AssigneeError(fields[TASK83_ASSIGNEE_FIELD], t.assignee_account_id);
   if (assigneeProblem) return assigneeProblem;
+  const reporterProblem = task83ReporterError(fields.reporter, t.reporter_account_id);
+  if (reporterProblem) return reporterProblem;
   for (const [id, field] of Object.entries(fields)) {
-    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값을 모르거나 없거나 어긋나면 추측하지 않고 차단한다(reporter의 "모름"만 예외).
+    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값을 모르거나 없거나 어긋나면 추측하지 않고 차단한다(모르는 reporter는 위에서 계정 id로 확정했다).
     if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id) && id !== TASK83_ASSIGNEE_FIELD
-      && defaultState(field) !== "yes" && !reporterFillExpected(id, field))
+      && defaultState(field) !== "yes" && !reporterUnknown(id, field))
       return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
   }
   const s = t.selection;
@@ -1225,11 +1235,11 @@ function task83Quarantine(state, reason) {
   });
 }
 
-/** 기본값을 몰라 직접 보냈거나 Jira에 맡긴 사용자 필드. 재조회에서만 확인할 수 있다. */
+/** 승인된 계정 id와 저장값을 비교할 사용자 필드. */
 function task83ExtraReadFields(snapshot) {
   return [
     ...(snapshot.task_83.assignee_account_id !== undefined ? [TASK83_ASSIGNEE_FIELD] : []),
-    ...(snapshot.default_unknown_fields?.some(f => f.field === "reporter") ? ["reporter"] : []),
+    ...(snapshot.task_83.reporter_account_id !== undefined ? ["reporter"] : []),
   ];
 }
 
@@ -1248,8 +1258,7 @@ export function applyTask83ReadResult(state, result) {
   const savedAssignee = f?.[TASK83_ASSIGNEE_FIELD];
   const assigneeGood = !extra.includes(TASK83_ASSIGNEE_FIELD)
     || (Array.isArray(savedAssignee) && savedAssignee.length === 1 && savedAssignee[0]?.accountId === t.assignee_account_id);
-  // reporter는 기대값을 모르므로 Jira가 실제로 채웠는지만 본다.
-  const reporterGood = !extra.includes("reporter") || normalizedText(f?.reporter?.accountId) !== "";
+  const reporterGood = !extra.includes("reporter") || f?.reporter?.accountId === t.reporter_account_id;
   const good = result?.tool_call_count === 1 && result?.key === state.created_issue.key
     && assigneeGood && reporterGood
     && result?.issue_type_id === "10010" && concernPresent && concernShape
