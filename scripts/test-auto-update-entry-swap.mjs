@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { applyUpdate, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
+import { applyUpdate, moveTo, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 
 const ENTRY = "scripts/oh-my-ai.mjs";
 const NOW = Date.parse("2026-12-01T00:00:00Z");
@@ -51,10 +51,13 @@ function fixture(label, { detached = true } = {}) {
   fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
   fs.mkdirSync(bin);
   // 버전을 옮기는 명령의 앞뒤에서 진입 파일의 inode·권한·내용을 남긴다.
+  // after-fetch·before-move 스크립트가 있으면 그 시점에 실행해 사용자가 동시에 고친 상황을 만든다.
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = fetch ] && [ -f '${root}/after-fetch' ]; then '${realGit}' "$@"; code=$?; sh '${root}/after-fetch'; exit $code; fi
 case " $* " in *' checkout --detach '*|*' merge --ff-only '*) ;; *) exec '${realGit}' "$@";; esac
 look() { echo "$1 $(ls -i '${f.entry}' | cut -d' ' -f1) $(test -x '${f.entry}' && echo x) $(cat '${f.entry}')" >> '${f.log}'; }
 look before
+if [ -f '${root}/before-move' ]; then sh '${root}/before-move'; fi
 '${realGit}' "$@"
 code=$?
 look after
@@ -140,6 +143,77 @@ test("브랜치 설치본: fast-forward 할 때도 한 번에 바꾼다", () => 
   assert.equal(session(f).applied, true);
   assert.equal(f.head(), target);
   assertSwapped(f, ["new entry"]);
+});
+
+// 진입 파일·인덱스·HEAD 를 함께 본다.
+const snapshot = (f) => ({ head: f.head(), body: fs.readFileSync(f.entry, "utf8"), mode: fs.statSync(f.entry).mode & 0o777, index: git(f.clone, "ls-files", "--stage", "--", ENTRY), status: git(f.clone, "status", "--porcelain") });
+
+for (const [name, diverged] of [["앞선", false], ["갈라진", true]]) {
+  test(`브랜치 설치본: 원격보다 ${name} 로컬 커밋이 있으면 아무것도 바꾸지 않는다`, () => {
+    const f = fixture("local-commit", { detached: false });
+    fs.writeFileSync(f.entry, "local entry\n");
+    git(f.clone, "commit", "-q", "-am", "local");
+    if (diverged) f.commit({ [ENTRY]: "new entry\n" });
+    const before = snapshot(f);
+    assert.equal(session(f).applied, false);
+    assert.deepEqual(snapshot(f), before);
+    assert.equal(before.status, "");
+  });
+}
+
+for (const [name, script, status] of [
+  ["작업 트리에서 고친", (f) => `echo 'my edit' > '${f.entry}'`, "M"],
+  ["스테이징한", (f) => `echo 'my edit' > '${f.entry}'; '${realGit}' -C '${f.clone}' add ${ENTRY}`, "M "],
+  ["스테이징만 다른", (f) => `echo 'my edit' > '${f.entry}'; '${realGit}' -C '${f.clone}' add ${ENTRY}; echo 'old entry' > '${f.entry}'`, "MM"],
+  ["권한을 바꾼", (f) => `chmod 644 '${f.entry}'`, "M"],
+  ["git 이 변경을 무시하게 표시하고 고친", (f) => `'${realGit}' -C '${f.clone}' update-index --assume-unchanged ${ENTRY}; echo 'my edit' > '${f.entry}'`, ""],
+]) {
+  test(`깨끗함을 확인한 뒤 사용자가 ${name} 진입 파일은 덮어쓰지 않는다`, () => {
+    const f = fixture("user-edit", { detached: false });
+    f.commit({ [ENTRY]: "new entry\n" });
+    fs.writeFileSync(path.join(f.root, "after-fetch"), script(f));
+    const expected = fixture("user-edit-expected", { detached: false });
+    spawnSync("sh", ["-c", script(expected)]);
+    assert.equal(session(f).applied, false);
+    const after = snapshot(f);
+    assert.deepEqual({ ...after, head: "" }, { ...snapshot(expected), head: "" });
+    assert.equal(after.status.split(ENTRY)[0].trimEnd(), status.trimEnd());
+    assert.equal(git(f.clone, "ls-files", "--others"), "", "임시 파일이 남으면 안 된다");
+  });
+}
+
+test("git 이 거부한 뒤 되돌릴 때도 그 사이 사용자가 고친 진입 파일은 덮어쓰지 않는다", () => {
+  const f = fixture("edit-refused");
+  const before = snapshot(f);
+  f.commit({ [ENTRY]: "new entry\n", "local.txt": "tracked\n" });
+  fs.writeFileSync(path.join(f.clone, "local.txt"), "mine\n");
+  fs.writeFileSync(path.join(f.root, "before-move"), `echo 'my edit' > '${f.entry}'`);
+  session(f);
+  const after = snapshot(f);
+  assert.deepEqual([after.head, after.body, after.index], [before.head, "my edit\n", before.index]);
+});
+
+test("줄바꿈 변환을 켠 설치본에서도 git 이 꺼낸 것과 같은 내용을 놓는다", () => {
+  const f = fixture("crlf");
+  git(f.clone, "config", "core.autocrlf", "true");
+  fs.rmSync(f.entry);
+  git(f.clone, "checkout", "--", ENTRY);
+  assert.equal(fs.readFileSync(f.entry, "utf8"), "old entry\r\n");
+  const target = f.commit({ [ENTRY]: "new entry\n" });
+  assert.equal(session(f).status, "succeeded");
+  assert.equal(f.head(), target);
+  assert.equal(fs.readFileSync(f.entry, "utf8"), "new entry\r\n");
+  assert.equal(git(f.clone, "status", "--porcelain"), "");
+});
+
+test("이동 명령이 0으로 끝나도 HEAD 가 대상이 아니면 옮긴 것으로 보지 않고 되돌린다", () => {
+  const f = fixture("no-move");
+  const before = snapshot(f);
+  const target = f.commit({ [ENTRY]: "new entry\n" });
+  git(f.clone, "fetch", "-q", "origin");
+  const result = moveTo(f.clone, target, () => ({ ok: true }), f.env, 5000);
+  assert.equal(result.ok, false);
+  assert.deepEqual(snapshot(f), before);
 });
 
 test("수동 갱신(update --apply): fast-forward 할 때도 한 번에 바꾼다", () => {
