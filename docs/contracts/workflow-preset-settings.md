@@ -38,7 +38,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 병합 판정은 신뢰 기준 `origin/dev`의 버전을 읽는다(`BASE_REF`, `scripts/lib/merge-boundary.mjs`). PR head의 수정본은 병합 판정에 쓰지 않는다.
 정책 파일 자체가 `owner_confirm_paths` 대상이므로, 정책 값을 바꾸는 PR도 Owner 확인을 거친다.
 
-- `integration_branches`: 저장소별 통합 브랜치 목록. 기본값 `["dev"]`는 이 목록에 따로 적지 않은 우리 소유 저장소(`ranikun-labs`, `aixion1506`)에만 적용된다. 다른 소유자의 저장소는 정책에 등록되지 않았으면 base가 `dev`여도 병합 가드가 거부한다(RPL-629). 근거: `scripts/lib/merge-boundary.mjs` `usesDefaultBases`, `classifyMergeBase`.
+- `integration_branches`: 저장소별 통합 브랜치 목록. 기본값 `["dev"]`는 이 목록에 따로 적지 않은 우리 소유 저장소(소유자 목록은 `scripts/lib/jira-tracking-guard.mjs` `isRanikunRepoSlug`)에만 적용된다. 다른 소유자의 저장소는 정책에 등록되지 않았으면 base가 `dev`여도 병합 가드가 거부한다(RPL-629). 근거: `scripts/lib/merge-boundary.mjs` `usesDefaultBases`, `classifyMergeBase`.
 - `guarded_integration_branches.repos.<repo>`: 경로 허용 목록이 필수인 저장소(`platform-infra`)의 실제 통합 브랜치. `integration_branches`의 같은 저장소 값을 대체하며, 없거나 형식이 틀리면 그 저장소를 닫는다.
   - 값이 두 곳인 이유: 정책 파일은 아직 갱신하지 않은 설치본도 읽는다. `integration_branches`의 `develop`은 그 설치본의 판정을 그대로 두기 위한 이전 값이고, 갱신한 설치본은 쓰지 않는다. 소스 병합과 정책 활성화를 나누기 위해서다.
   - 합치는 시점: 모든 설치본이 이 키를 읽는 버전으로 갱신된 것을 확인한 뒤, `integration_branches`를 `dev`로 바꾸고 이 키를 없애는 별도 PR로 한다.
