@@ -65,6 +65,9 @@ const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const GUARD_PROGRAMS = new Set(["git", "gh", "eval", ...SHELLS]);
 // Wrappers: skip forward to the first guarded program, so their own options need no parsing.
 const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "builtin", "nice", "timeout", "sudo", "xargs", "stdbuf"]);
+// RPL-392: programs whose arguments are text or file names, never a command to run. Any other program may run its arguments.
+const TEXT_PROGRAMS = new Set(["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "echo", "printf", "cat", "tee", "ls", "sed", "awk", "gawk", "jq", "tr", "cut", "head", "tail", "wc", "sort", "uniq", "diff",
+  "cp", "mv", "rm", "mkdir", "touch", "test", "[", "[[", ":", "true", "false", "which", "whereis", "type", "hash", "man", "help", "set", "read", "for", "select", "case", "function", "alias", "export", "declare", "typeset", "readonly", "local"]);
 const RESERVED = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"]);
 // git global options that take a separate value (`-C <path>`). The `--opt=value` forms are single tokens.
 const GIT_OPTS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"]);
@@ -196,15 +199,40 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   const bodies = [];
   let words = [];
   let word = null;
+  let i = 0;
   let redirect = null; // redirection still waiting for its file name, as text
+  // RPL-392: here-documents whose text starts at the next line end, and the offset up to which the input is such text. Its lines are
+  // still read as commands, but marked `hereText`, so that a sentence naming a push is not read as a program given that push to run.
+  let hereDocs = [];
+  let hereTextEnd = -1;
+  let lineStart = 0;
   let redirects = []; // finished redirections of the current command: { op, value, settled, dynamic }
   const endWord = () => {
     if (word === null) return;
     if (redirect === null) words.push(word);
     // The expansion mark is shown as "$": a NUL in a branch name makes the later git lookup throw, and a guard fault allows the call.
     else redirects.push({ op: redirect, value: word.replaceAll(DYN, "$"), settled: !word.includes(DYN) && !redirect.endsWith("<>"), dynamic: word.includes(DYN) });
+    if (redirect !== null && /<<-?$/u.test(redirect) && word !== "") hereDocs.push({ end: word, tabs: redirect.endsWith("-") });
     redirect = null;
     word = null;
+  };
+  // Text read by a shell on the same line is a script, and text without its end line is not a here-document: neither is marked.
+  const startHereText = at => {
+    const toShell = commands.slice(lineStart).some(items => items.some(token => SHELLS.has(baseName(token))));
+    let from = at;
+    for (const { end, tabs } of hereDocs) {
+      let found = -1;
+      for (let start = from; found === -1 && start < s.length;) {
+        const stop = s.indexOf("\n", start) === -1 ? s.length : s.indexOf("\n", start);
+        const line = s.slice(start, stop);
+        if ((tabs ? line.replace(/^\t+/u, "") : line) === end) found = stop;
+        start = stop + 1;
+      }
+      if (found === -1) break;
+      from = found + 1;
+      if (!toShell) hereTextEnd = found;
+    }
+    hereDocs = [];
   };
   const endRedirect = () => { endWord(); if (redirect !== null) { redirects.push({ op: redirect, value: "", settled: false }); redirect = null; } };
   const endCommand = (how = "end") => {
@@ -219,10 +247,10 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
       else if (keepAll || !settled) words.push(op + value);
     }
     redirects = [];
+    if (i <= hereTextEnd) words.hereText = true;
     if (words.length) { commands.push(words); terminators.push(how); }
     words = [];
   };
-  let i = 0;
   while (i < s.length) {
     const c = s[i];
     // Process substitution (`<(...)`, `>(...)`) is one word of unknown value, like `$(...)`. It does not end the command.
@@ -248,7 +276,9 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
     if (c === " " || c === "\t" || c === "\r") { endWord(); i += 1; continue; }
     if (c === "\n" || c === ";" || c === "|" || c === "(" || c === ")") {
       const how = c === "|" && s[i + 1] === "|" ? "||" : c;
-      endCommand(how); i += how.length; continue;
+      endCommand(how); i += how.length;
+      if (c === "\n") { if (hereDocs.length) startHereText(i); lineStart = commands.length; }
+      continue;
     }
     if (c === "&") {
       // "&>", ">&", "<&" are redirections, not command separators.
@@ -336,6 +366,8 @@ function shellScript(args) {
 
 // Branches a push writes: the destination of each refspec ("+src:dst", "dst", "refs/heads/dst"), or HEAD when none is named.
 // RPL-166 8차: `--all`, `--branches`, `--mirror` push every local branch, not only HEAD. Each is judged on its own.
+// RPL-392: the branch a push destination names, for both guards. git reads `@` as HEAD and `heads/x` as refs/heads/x.
+export const pushBranchName = dst => (dst === "@" ? HEAD_REF : dst.replace(/^(?:refs\/)?heads\//u, ""));
 const PUSH_ALL_FLAGS = new Set(["--all", "--branches", "--mirror"]);
 function pushTarget(args) {
   const positional = [];
@@ -367,7 +399,7 @@ function pushTarget(args) {
     const bare = spec.replace(/^\+/u, "");
     const colon = bare.lastIndexOf(":");
     const dst = bare.slice(colon + 1);
-    const name = !dst || dst === HEAD_REF ? HEAD_REF : dst.replace(/^refs\/heads\//u, "");
+    const name = !dst ? HEAD_REF : pushBranchName(dst);
     branches.push(name);
     const isDelete = deleteFlag || spec.startsWith(":") || spec.startsWith("+:");
     // RPL-392 (round 4): the source stays exactly as written (a full ref when given). It is resolved to a SHA later, never stripped.
@@ -379,13 +411,88 @@ function pushTarget(args) {
   return { remote, branches, deleted, srcs, implicit: false, multi: refspecs.some(spec => spec.includes("*")) };
 }
 
+// RPL-392: a command-line setting that can make a push write other branches than its words say. Returns null for one that cannot,
+// else when it matters: "always", or "implicit" for a push that names no refspec.
+function wideningConfig(configArg, fromEnv) {
+  const at = configArg.indexOf("=");
+  const key = (at === -1 ? configArg : configArg.slice(0, at)).toLowerCase();
+  const value = fromEnv ? DYN : (at === -1 ? "true" : configArg.slice(at + 1).toLowerCase());
+  if (key.includes(DYN)) return "always";
+  if (/^remote\..*\.mirror$/u.test(key)) return /^(?:false|no|off|0|)$/u.test(value) ? null : "always";
+  if (key === "push.default") return /^(?:simple|current|nothing)$/u.test(value) ? null : "implicit";
+  if (/^include(?:if\..*)?\.path$/u.test(key)) return "always";
+  return /^(?:remote\..*\.push|branch\..*\.merge)$/u.test(key) ? "implicit" : null;
+}
+
+// `git subtree [options] push <repository> <refspec>`: the words of the push it makes, or null when it is another subtree command.
+const SUBTREE_OPTS_WITH_VALUE = new Set(["-P", "--prefix", "-m", "--message", "-b", "--branch", "--annotate", "--onto"]);
+function subtreePushArgs(rest) {
+  const words = [];
+  for (let k = 0; k < rest.length; k += 1) {
+    if (SUBTREE_OPTS_WITH_VALUE.has(rest[k])) k += 1;
+    else if (!rest[k].startsWith("-")) words.push(rest[k]);
+  }
+  return words[0] === "push" ? words.slice(1) : null;
+}
+
+// RPL-392: the branch `git switch` / `git checkout` moves to, or null when it moves to none. DYN = unknown (`-`, detached, an
+// expansion). `certain`: when the command succeeds, HEAD is on that branch. `git checkout x` may restore a file named x instead.
+function switchedBranch(subcommand, rest) {
+  const letters = subcommand === "switch" ? /^-[A-Za-z]*?[cC](.*)$/u : /^-[A-Za-z]*?[bB](.*)$/u;
+  const positional = [];
+  let track = false;
+  const unknown = name => name === undefined || name === "" || name === "-" || name.includes(DYN) || name.includes("@{");
+  const to = (name, certain = true) => ({ branch: unknown(name) ? DYN : pushBranchName(name), certain });
+  for (let k = 0; k < rest.length; k += 1) {
+    const token = rest[k];
+    if (token === "--") {
+      if (subcommand === "checkout" && k + 1 < rest.length) return null;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const name = eq === -1 ? token : token.slice(0, eq);
+      const creates = (name.length > 4 && ["--create", "--orphan"].some(option => option.startsWith(name))) || (name.length > 7 && "--force-create".startsWith(name));
+      if (creates) return to(eq === -1 ? rest[k + 1] : token.slice(eq + 1));
+      if (name.length > 3 && "--detach".startsWith(name)) return to(DYN);
+      if (name.length > 3 && "--track".startsWith(name)) track = true;
+      if (token === "--conflict" || token === "--pathspec-from-file") k += 1;
+      continue;
+    }
+    if (token.startsWith("-") && token !== "-") {
+      const created = letters.exec(token);
+      if (created) return to(created[1] || rest[k + 1]);
+      if (token.includes("d")) return to(DYN);
+      if (token.includes("t")) track = true;
+      continue;
+    }
+    positional.push(token);
+  }
+  const [name] = positional;
+  if (name === undefined || name === HEAD_REF || name === "@" || (subcommand === "checkout" && positional.length > 1)) return null;
+  if (track) return to(name.replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//u, ""));
+  return to(name, subcommand === "switch");
+}
+
+// RPL-392: the branches HEAD may be on when a push runs, from the branch moves of its command line. `moves.all` has every move so
+// far; `moves.chain` only those that must have succeeded for this command to run (joined with `&&`). null = the branch before the line.
+function possibleHeads(moves, where) {
+  const same = move => move.cwd === where.cwd && move.gitDir === where.gitDir && move.workTree === where.workTree;
+  // A directory inside the other one is probably the same repository. A move in an unknown repository may be in this one.
+  const near = move => move.unverified || same(move) || `${where.cwd}/`.startsWith(`${move.cwd}/`) || `${move.cwd}/`.startsWith(`${where.cwd}/`);
+  const last = moves.chain.findLastIndex(move => move.certain && !move.unverified && same(move));
+  const names = (last === -1 ? moves.all : moves.chain.slice(last + 1)).filter(near).map(move => move.branch);
+  if (last === -1 && !names.length) return undefined;
+  return [...new Set([last === -1 ? null : moves.chain[last].branch, ...names])];
+}
+
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
 // `-C` takes effect at once, so later relative paths resolve against it. `--git-dir` / `--work-tree` and the GIT_DIR /
 // GIT_WORK_TREE environment are resolved after the loop, from the final directory, as git does. A command-line option
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
 function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, aliases: null, configOverride: false, aliasOverride: false, envOverride: false };
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, aliases: null, configOverride: false, aliasOverride: false, envOverride: false, pushConfig: [] };
   let gitDirOpt = null;
   let workTreeOpt = null;
   const cwdOpts = [];
@@ -400,6 +507,8 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
         : token.startsWith("-c") ? token.slice(2) : null;
     if (configArg !== null) {
       target.configOverride = true;
+      const widens = wideningConfig(configArg, token.startsWith("--config-env"));
+      if (widens !== null) target.pushConfig.push(widens);
       if (/^alias\./iu.test(configArg)) {
         target.aliasOverride = true;
         const at = configArg.indexOf("=");
@@ -733,13 +842,17 @@ function gitAliasPush(target, subcommand, depth = 0) {
 // the repository itself is known. `pushUnknown` marks an alias that may push, but whose words cannot be read.
 function aliasPushEvents(alias, rest, target, depth, settledRepo, xargsInput, report) {
   if (alias === null) return [];
-  const carry = extra => report().map(event => ({ ...event, cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, settledRepo, xargsInput, ...extra }));
+  const carry = extra => report().map(event => ({ ...event, cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, settledRepo, xargsInput, ...extra,
+    pushConfig: [...target.pushConfig, ...(extra.pushConfig ?? [])] }));
   if (alias.rest) return carry({ pushArgs: [...alias.rest, ...rest] });
   if (alias.body === null) return carry({ pushUnknown: true });
   let inner;
-  try { inner = commandEvents(alias.body, target.cwd, depth + 1); } catch { return /\bpush\b/u.test(alias.body) ? carry({ pushUnknown: true }) : []; }
+  try { inner = commandEvents(alias.body, target.cwd, depth + 1); } catch (error) {
+    if (error?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error; // no time left is not "no push"
+    return /\bpush\b/u.test(alias.body) ? carry({ pushUnknown: true }) : [];
+  }
   return inner.flatMap(event => {
-    if (event.pushArgs) return carry({ pushArgs: [...event.pushArgs, ...alias.after, ...rest] });
+    if (event.pushArgs) return carry({ pushArgs: [...event.pushArgs, ...alias.after, ...rest], pushConfig: event.pushConfig });
     return event.pushUnknown || event.xargsInput ? carry({ pushUnknown: true }) : [];
   });
 }
@@ -764,8 +877,8 @@ function ghTargetRepo(flagValue, env) {
 
 // RPL-392: every event of a push this analyser has found carries `pushArgs` (the words after `push`), also when the event is reported
 // as unknown. push-guard judges those words, so a wrapper option neither guard knows cannot hide them. `xargsInput` marks a call
-// whose arguments also come from the input. `from` skips words already reported as unknown.
-function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = false, from = 0) {
+// whose arguments also come from the input. `from` skips words already reported as unknown. `line`: see commandEvents.
+function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from, line) {
   const env = {};
   const collect = token => {
     env[nameOf(token)] = token.slice(token.indexOf("=") + 1);
@@ -781,11 +894,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   const wrapped = WRAPPERS.has(program);
   if (program === "env") {
     const split = envSplitString(words.slice(i + 1));
-    if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified, inheritedCwd);
+    if (split !== null) return commandEvents(split, cwd, depth + 1, inheritedUnverified, inheritedCwd, line);
   }
   if (wrapped) {
     const next = words.findIndex((token, index) => index > i && (GUARD_PROGRAMS.has(baseName(token)) || token.includes(DYN)));
-    if (next === -1) return [];
+    if (next === -1) return carriedPushEvents(words, i + 1, true, depth, cwd, inheritedUnverified, inheritedCwd, line);
     // `env GIT_DIR=... git push`: assignments between the wrapper and the guarded program feed the same target resolution.
     for (let k = i + 1; k < next; k += 1) {
       if (isAssignment(words[k])) collect(words[k]);
@@ -803,7 +916,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     const unknown = depth > 0 || risky ? unknownEvent(words.slice(i), cwd, "실행할 명령 이름이 셸 변수·치환이라 git push·gh pr create 여부를 확인할 수 없음") : [];
     // Behind a wrapper the expansion may be an option value, so a guarded program after it is still judged.
     const after = wrapped ? words.findIndex((token, index) => index > i && GUARD_PROGRAMS.has(baseName(token))) : -1;
-    return after === -1 ? unknown : [...unknown, ...analyzeWords(words, depth, cwd, inheritedUnverified, cwdChanged, after)];
+    return after === -1 ? unknown : [...unknown, ...analyzeWords(words, depth, cwd, inheritedUnverified, cwdChanged, after, line)];
   }
   if (program === "git") {
     const { subcommand, target, rest } = parseGitGlobals(args, cwd, env, cwdChanged);
@@ -813,8 +926,22 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
       const events = unknownEvent(words.slice(i), cwd, "git 서브커맨드가 셸 변수·치환이라 push 여부를 확인할 수 없음");
       return rest[0] === "push" ? events.map(event => ({ ...event, pushArgs: rest.slice(1) })) : events; // `git $OPTION push`
     }
-    if (subcommand === "push" && xargsInput) {
-      return cloudUnknownEvent(words.slice(i), cwd, "xargs가 입력에서 받는 push 인자를 확인할 수 없음").map(event => ({ ...event, xargsInput, pushArgs: rest }));
+    // Without a refspec here, xargs is there to supply the destination.
+    if (subcommand === "push" && (xargsInput || (words.slice(0, i).some(isXargs) && pushTarget(rest).implicit))) {
+      return cloudUnknownEvent(words.slice(i), cwd, "xargs가 입력에서 받는 push 인자를 확인할 수 없음").map(event => ({ ...event, xargsInput: true, pushArgs: rest }));
+    }
+    const subtree = subcommand === "subtree" ? subtreePushArgs(rest) : null;
+    if (subtree !== null) {
+      return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, xargsInput, pushArgs: subtree, ...pushTarget(subtree) }];
+    }
+    if (subcommand === "switch" || subcommand === "checkout") {
+      const move = switchedBranch(subcommand, rest);
+      if (move !== null) {
+        const certain = move.certain && !line.skippable && !words.slice(0, i).includes("!");
+        const note = { cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, unverified: target.unverified || inheritedUnverified, branch: move.branch, certain };
+        line.moves.all.push(note);
+        line.moves.chain.push(note);
+      }
     }
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
@@ -856,20 +983,86 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
   // The calls inside are still reported after it, so what they push is not lost.
   const outer = (SHELLS.has(program) || program === "eval") && Object.keys(env).some(isChangingEnv) && /\b(?:git|gh)\b/u.test(args.join(" "))
     ? cloudUnknownEvent(words.slice(i), cwd, "환경 변수를 바꾼 셸·eval 안의 git 호출은 설정을 확인할 수 없음") : [];
+  if (program === "trap") {
+    const body = args.find(token => token !== "--");
+    return body === undefined || body.startsWith("-") ? [] : commandEvents(body, cwd, depth + 1, inheritedUnverified, cwdChanged, line);
+  }
+  if (!GUARD_PROGRAMS.has(program)) return TEXT_PROGRAMS.has(program) ? [] : carriedPushEvents(words, i + 1, false, depth, cwd, inheritedUnverified, cwdChanged, line);
   const script = SHELLS.has(program) ? shellScript(args) : (program === "eval" ? args.join(" ") : null);
-  return script === null ? outer : [...outer, ...commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged)];
+  return script === null ? outer : [...outer, ...commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged, line)];
+}
+
+// RPL-392: a program this guard does not know may run its arguments: the words of a push, or one argument holding a whole command.
+// A push found there is judged like any other. `carried` tells push-guard that the program may run it elsewhere, so the current
+// branch here says nothing about it. An argument with spaces is a command only when it reads as one from its first word; after `-c`
+// it is a script. Other events of such an argument are dropped: text that merely names git is not a guarded call.
+const PROSE_OPTION = /^--(?:title|body|message|subject|description|comment|summary|notes?|text)(?:=|$)/u; // its value is a sentence
+// A word that is no git global option between `git` and `push` means the two are separate values, not one git call.
+function hasGitOptionsOnly(words) {
+  for (let k = 0; k < words.length && words[k].startsWith("-"); k += 1) {
+    if (GIT_OPTS_WITH_VALUE.has(words[k])) k += 1;
+    else if (!/^(?:--|-[cC]|-[pP]$)/u.test(words[k])) return false;
+  }
+  return true;
+}
+function carriedPushEvents(words, from, wrapped, depth, cwd, inheritedUnverified, cwdChanged, line) {
+  if (line.plainText || words.hereText) return [];
+  const pushes = events => events.filter(event => event.pushArgs || event.pushUnknown).map(event => ({ ...event, carried: true }));
+  const found = [];
+  for (let k = from; k < words.length; k += 1) {
+    const name = baseName(words[k]);
+    if (wrapped && TEXT_PROGRAMS.has(name)) break;
+    if (name === "git" && hasGitOptionsOnly(words.slice(k + 1))) {
+      const { subcommand, rest } = parseGitGlobals(words.slice(k + 1), cwd);
+      if (subcommand === "push" || (subcommand === "subtree" && subtreePushArgs(rest)) || (subcommand?.includes(DYN) && rest[0] === "push")) {
+        return [...found, ...pushes(analyzeWords(words, depth, cwd, inheritedUnverified, cwdChanged, k, line))];
+      }
+    }
+    const script = SHELLS.has(name) ? shellScript(words.slice(k + 1)) : null;
+    if (script !== null) return [...found, ...pushes(commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged, line))];
+    if (PROSE_OPTION.test(words[k]) || PROSE_OPTION.test(words[k - 1])) continue;
+    if (/\s/u.test(words[k]) && /\bgit\b/u.test(words[k]) && /\bpush\b/u.test(words[k])) {
+      const isScript = /^(?:-[A-Za-z]*c|--command)$/u.test(words[k - 1]) || words[k].startsWith("--command=");
+      found.push(...pushes(commandEvents(words[k].replace(/^--[\w-]+=/u, ""), cwd, depth + 1, inheritedUnverified, cwdChanged, { ...line, plainText: !isScript })));
+    }
+  }
+  return found;
+}
+
+// `xargs` options that read the arguments from a file, or put the input in place of a word.
+const XARGS_INPUT_OPTION = /^(?:-[aIi]|--arg-file|--replace)/u;
+function xargsReadsInput(words, at) {
+  for (let k = at + 1; k < words.length && !GUARD_PROGRAMS.has(baseName(words[k])); k += 1) if (XARGS_INPUT_OPTION.test(words[k])) return true;
+  return false;
 }
 
 // `inheritedUnverified`: the caller's command line already changed its environment (export/source) or is unverified.
-export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false, inheritedCwd = false) {
+// `line` is what a nested script shares with the line around it: the branch moves so far, and whether a pipe feeds it.
+export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false, inheritedCwd = false, outerLine = null) {
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
-  const { commands, bodies } = parseShellCommands(command, { dropRedirects: true });
+  const { commands, bodies, terminators } = parseShellCommands(command, { dropRedirects: true });
+  const line = { moves: { all: [], chain: [] }, piped: false, plainText: false, ...outerLine, skippable: false };
   // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
   const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));
   const events = [];
-  for (const words of commands) events.push(...analyzeWords(words, depth, cwd, unverified, cwdChanged));
-  for (const body of bodies) events.push(...commandEvents(body, cwd, depth + 1, unverified, cwdChanged));
+  const judgeBody = body => commandEvents(body, cwd, depth + 1, unverified, cwdChanged, { ...line, plainText: false });
+  // A substitution runs before the command that holds it, so a branch it moves to is known before the commands are read.
+  for (const body of bodies) if (/\b(?:switch|checkout)\b/u.test(body)) judgeBody(body);
+  line.moves.chain = [];
+  commands.forEach((words, k) => {
+    const joint = k === 0 ? "" : terminators[k - 1];
+    if (joint !== "&&") line.moves.chain = [];
+    if (joint !== "&&") line.skippable = joint === "||"; // after `a || b &&`, b may not have run
+    if (joint === "|") line.piped = true;
+    const xargsAt = words.findIndex(isXargs);
+    if (xargsAt !== -1 && (line.piped || xargsReadsInput(words, xargsAt))) words.xargsInput = true;
+    for (const event of analyzeWords(words, depth, cwd, unverified, cwdChanged, 0, line)) {
+      events.push(event.pushArgs && !event.heads ? { ...event, heads: possibleHeads(line.moves, event) } : event);
+    }
+  });
+  line.moves.chain = [];
+  for (const body of bodies) events.push(...judgeBody(body));
   return events;
 }
 
