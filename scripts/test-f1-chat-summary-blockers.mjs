@@ -207,4 +207,35 @@ for (const c of cases5) {
   }
 }
 
-console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example + 회귀(f)(g)(h) + 괄호 인용(i)(j))`);
+// (k) 오탐 금지(RPL-119): 실제 요약에서 동작 설명·과거 판정에 쓴 "실패"는 불합격이 아니라 참고 지적으로만 남긴다.
+const failureWordLines = [
+  "- 앞으로만 당기는 병합(`--ff-only`)만 하며, 실패하면 바꾸지 않고 끝납니다.",
+  "- 스킬을 연결할 자리에 사용자 파일이 있으면 보존하고, 실패로 보고하며 종료 코드 1로 끝납니다.",
+  "> Owner가 가독성 실패로 판정한 채팅 보고를 고치도록, 검사기가 문제 줄을 짚어 줍니다.",
+];
+for (const line of failureWordLines) {
+  const md = cleanNone.replace("- 없음", line);
+  const result = validateChatSummary(md);
+  assert.equal(result.valid, true, `정상(k): ${line}: ${JSON.stringify(result.errors)}`);
+  assert.deepEqual(result.advisories.map((a) => [a.line, a.kind]), [[md.split("\n").indexOf(line) + 1, "FAILURE_WORD"]], `참고 지적 1건: ${line}`);
+}
+// (l) 범위 고정: 표의 칸, "실패"와 함께 있는 다른 막힘 표지, 🔴 절 안의 "실패"는 계속 불합격이다.
+const stillBlocked = [
+  cleanNone.replace("PASS · Main 직접 확인", "CI 실패"),
+  ...["CI 실패로 BLOCKED", "테스트 실패, FAIL 2건", "실패로 배포가 막힘", "실패해서 배포 차단", "실패 후 작업 중단", "실패 원인 미확인", "CI 실패, 재실행 필요"].map((text) => cleanNone.replace("- 없음", `- ${text}`)),
+  cleanNone.replace("지금 정하실 것은 0개입니다.\n", "- CI 실패로 배포를 못 합니다.\n"),
+];
+for (const md of stillBlocked) {
+  assert.notEqual(md, cleanNone, "시험 자료 치환이 실제로 일어나야 한다");
+  assert.equal(validateChatSummary(md).valid, false, `회귀(l): 막힘이 통과하면 안 된다:\n${md}`);
+}
+// CLI: 참고 지적은 출력하되 종료 코드는 0이다.
+const wordDir = fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "f1-word-"));
+const wordFile = path.join(wordDir, "word.md");
+fs.writeFileSync(wordFile, cleanNone.replace("- 없음", failureWordLines.join("\n")));
+const wordCli = spawnSync(process.execPath, [path.join(scriptsDir, "f1-report-advisory.mjs"), "--chat-summary", wordFile], { encoding: "utf8" });
+fs.rmSync(wordDir, { recursive: true, force: true });
+assert.equal(wordCli.status, 0, `참고 지적만으로 종료 코드가 바뀌면 안 된다: ${wordCli.stdout}${wordCli.stderr}`);
+assert.equal((wordCli.stdout.match(/^advisory_blocker_wording: line \d+: FAILURE_WORD/gmu) ?? []).length, 3, wordCli.stdout);
+
+console.log(`f1-chat-summary-blockers: PASS (${cases.length + cases2.length} fixture + mixed-option CLI + example + 회귀(f)(g)(h) + 괄호 인용(i)(j) + 실패 문장(k)(l))`);

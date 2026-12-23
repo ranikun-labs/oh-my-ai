@@ -1678,19 +1678,29 @@ const stripChatEmphasis = (text) => String(text).replace(/[*_`]/gu, "").trim();
 // 범위는 한글 글자 바로 뒤(공백 허용)의 괄호 안 단일 상태 원어로 한정한다. 괄호 앞 쉬운 말이 없는 "(BLOCKED)" 단독 칸이나 괄호 밖 원어는 그대로 막힘이다.
 const CHAT_QUOTED_STATUS = /(?<=[가-힣][ \t]*)[(（]\s*(?:FAIL(?:ED|URE|S)?|BLOCKED|blocker|fail(?:ed|ure)?)\s*[)）]/giu;
 // 줄에 막힘 표지가 남는지: 막힘 없음 서술은 먼저 걷고, PASS 근거가 붙은 "수정 완료"만 해결된 실패로 본다.
-function blockerIn(line) {
+function withoutClearedMarkers(line) {
   let scanned = String(line).replace(CHAT_QUOTED_STATUS, "").replace(CHAT_NEGATED_BLOCKER, " ");
   if (/\bPASS\b/u.test(line)) scanned = scanned.replace(CHAT_RESOLVED_FAILURE, " ");
-  return CHAT_BLOCKER_MARKER.test(scanned);
+  return scanned;
+}
+function blockerIn(line) {
+  return CHAT_BLOCKER_MARKER.test(withoutClearedMarkers(line));
+}
+// 표가 아닌 문장에 남은 표지가 한글 "실패"뿐인지: 동작 설명·과거 판정에도 쓰는 말이라 이것만으로는 막힘이라고 단정하지 않는다.
+// 알려진 한계: "CI 실패"처럼 현재 실패로 읽히는 짧은 문장도 표 밖이면 참고 지적으로만 남는다.
+function onlyFailureWordInProse(line) {
+  return !line.includes("|") && !CHAT_BLOCKER_MARKER.test(withoutClearedMarkers(line).replace(/실패/gu, " "));
 }
 
 function validateChatSummary(markdown) {
   const errors = [];
+  // 참고 지적: valid 판정과 종료 코드를 바꾸지 않는다.
+  const advisories = [];
   const lines = String(markdown).split(/\r?\n/u);
   const redIndex = lines.findIndex((line) => CHAT_RED_HEADING.test(line));
   if (redIndex === -1) {
     errors.push("chat summary must have a 🔴 section (막힌 것/Owner 결정)");
-    return { valid: false, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+    return { valid: false, errors, advisories, scope: "CHAT_SUMMARY_BLOCKERS" };
   }
   let redEnd = lines.length;
   for (let index = redIndex + 1; index < lines.length; index += 1) {
@@ -1718,12 +1728,19 @@ function validateChatSummary(markdown) {
     });
     lines.forEach((line, index) => {
       if (index >= redIndex && index < redEnd) return;
-      if (blockerIn(line)) {
+      if (!blockerIn(line)) return;
+      if (onlyFailureWordInProse(line)) {
+        advisories.push({
+          line: index + 1,
+          kind: "FAILURE_WORD",
+          detail: `"실패"가 문장에 있음: ${line.trim()} — 지금 막힌 일이면 🔴에 1줄로 올린다`,
+        });
+      } else {
         errors.push(`🔴 is 없음 but a blocker is outside 🔴 (line ${index + 1}): ${line.trim()} — 막힌 항목은 🔴에 1줄로 올린다`);
       }
     });
   }
-  return { valid: errors.length === 0, errors, scope: "CHAT_SUMMARY_BLOCKERS" };
+  return { valid: errors.length === 0, errors, advisories, scope: "CHAT_SUMMARY_BLOCKERS" };
 }
 
 // 쉬운 말 advisory(RPL-119): 채팅 요약의 문구를 본다. 정본 규칙(소통 규격 §1.1)을 문구로 확인할 뿐이며
@@ -1792,7 +1809,7 @@ export function checkChatPlainLanguage(markdown) {
 /**
  * 문자열 입력 순수 판정 함수 (CLI와 MCP harness_check가 같이 쓴다). 파일·표준입력을 읽지 않는다.
  * options.aiStatusOnly: AI 실행 현황 절만 검사. chatSummary: 채팅 요약의 🔴 막힘 표지 검사.
- * 반환: { valid, errors, scope } (scope는 chatSummary일 때만 있다).
+ * 반환: { valid, errors, scope, advisories } (scope·advisories는 chatSummary일 때만 있다).
  */
 export function checkF1Report(markdown, { aiStatusOnly = false, chatSummary = false, options = {} } = {}) {
   if (chatSummary) return validateChatSummary(markdown);
@@ -1907,6 +1924,7 @@ function main() {
   if (parsed.chatSummary) {
     const chat = validateChatSummary(markdown);
     const plain = checkChatPlainLanguage(markdown);
+    for (const advisory of chat.advisories) console.log(`advisory_blocker_wording: line ${advisory.line}: ${advisory.kind} — ${advisory.detail}`);
     if (!chat.valid) {
       for (const error of chat.errors) console.error(`invalid: ${error}`);
       for (const advisory of plain.advisories) console.log(`advisory_plain_language: line ${advisory.line}: ${advisory.kind} — ${advisory.detail}`);
