@@ -9,13 +9,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext, remoteOwnerOf } from "./lib/jira-tracking-guard.mjs";
+import { redactGitError, sanitizeUrl } from "./lib/remote-redaction.mjs";
 
 const ZERO_SHA = /^0+$/u;
 const LOG_CHUNK = 200;
+const ERROR_LIMIT = 300;
 
 function git(args, cwd) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 20000, maxBuffer: 64 * 1024 * 1024 });
-  if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${String(result.stderr ?? "").trim().slice(0, 200)}`);
+  // Not shortened here: the caller redacts the whole message first. A cut address can no longer be recognised as one.
+  if (result.status !== 0) throw Object.assign(new Error(`git ${args[0]} failed: ${String(result.stderr ?? "").trim()}`), { status: result.status });
   return result.stdout;
 }
 
@@ -115,12 +118,14 @@ export function runPrePushCli(argv, stdinText, { cwd = process.cwd(), run = git 
     const details = blocked.map(item => `  - ${item.ref}: ${item.reason}`).join("\n");
     return {
       status: 1,
-      stderr: `Jira 추적 키 없음 또는 브랜치 이름 규칙 위반으로 push를 차단합니다 (RPL-166·RPL-392 pre-push, 원격 ${remoteName || "(이름 없음)"}).\n${details}\n`
+      stderr: `Jira 추적 키 없음 또는 브랜치 이름 규칙 위반으로 push를 차단합니다 (RPL-166·RPL-392 pre-push, 원격 ${sanitizeUrl(remoteName) || "(이름 없음)"}).\n${details}\n`
         + "해결: 브랜치를 `<type>/RPL-<번호>-<설명>`으로 만들고, 필요하면 모든 새 커밋 메시지에 RPL-<번호> 키를 넣으세요. 기존 RPL 이슈에 연결할지 새 티켓을 만들지 사용자가 고르게 하세요.\n"
         + warnings,
     };
   } catch (error) {
-    return { status: 1, stderr: `Jira 추적 검사 실패로 push를 차단합니다 (RPL-166 pre-push, fail-closed): ${error.message}\n` };
+    // `git push <url>` passes the URL itself as the remote name, so it can appear in git's own error text.
+    const detail = redactGitError(error?.message ?? "unknown", remoteName, error?.status ?? "unknown").slice(0, ERROR_LIMIT);
+    return { status: 1, stderr: `Jira 추적 검사 실패로 push를 차단합니다 (RPL-166 pre-push, fail-closed): ${detail}\n` };
   }
 }
 
