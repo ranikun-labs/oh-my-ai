@@ -118,7 +118,9 @@ const SECRET_PATTERNS = Object.freeze([
   /Bearer\s+\S+/gi,
   // 키워드 뒤에 단어(AWS_SECRET_ACCESS_KEY 의 _ACCESS_KEY)나 따옴표("password": "값")가 끼는 형태도 가린다.
   // 앞뒤 단어 길이는 30자로 묶어 긴 입력에서 되돌아가기(백트래킹)가 커지지 않게 한다.
-  /(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]{0,30}["']?\s*[:=]\s*["']?[^\s"',;}]+/gi,
+  // 값은 따옴표로 시작하면 닫는 따옴표(없으면 끝)까지, 아니면 공백 전까지 가리고, 이어지는 공백 아닌 글자도 가린다(RPL-541 R2).
+  // 과하게 가리는 것은 허용하고 뒷부분을 남기는 것만 막는다. JSON 이스케이프(\") 형태도 값 앞의 역슬래시를 허용해 같이 가린다.
+  /(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]{0,30}\\?["']?\s*[:=]\s*(?:\\?"[^"]*"?|'[^']*'?|[^\s"'])\S*/gi,
 ]);
 
 // 한 줄짜리 안전한 문자열로 만든다. 입력이 문자열이 아니면 빈 문자열이다.

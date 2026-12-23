@@ -590,6 +590,56 @@ await check("R1 MINOR-2: 30만 자 입력에서도 비밀값 가리기 정규식
   }
 });
 
+// ---- RPL-541 R2: 따옴표·쉼표·세미콜론·} 가 든 비밀값의 뒷부분이 남지 않게 한다 ----
+
+const QUOTED_LEAK_CASES = [
+  ["쉼표 뒤 뒷부분", "password=ab,TAILLEAK"],
+  ["세미콜론 뒤 뒷부분", "password=ab;TAILLEAK"],
+  ["닫는 중괄호 뒤 뒷부분", "token=ab}TAILLEAK"],
+  ["값이 쉼표로 시작", "password=,TAILLEAK"],
+  ["빈 따옴표 뒤 뒷부분", 'password=""TAILLEAK'],
+  ["JSON 문자열 안 쉼표", '"password": "ab,TAILLEAK"'],
+  ["큰따옴표 안 공백", 'password="ab TAILLEAK"'],
+  ["작은따옴표 안 공백", "password='ab TAILLEAK'"],
+  ["닫히지 않은 큰따옴표", 'password="ab TAILLEAK'],
+  ["이스케이프된 JSON 문자열", '\\"password\\": \\"ab,TAILLEAK\\"'],
+];
+for (const [label, input] of QUOTED_LEAK_CASES) {
+  await check(`R2: 비밀값 뒷부분을 남기지 않는다 — ${label}`, () => {
+    const out = neutralizeText(input);
+    assert.ok(!out.includes("TAILLEAK"), `뒷부분이 남음: ${JSON.stringify(out)}`);
+  });
+}
+
+await check("R2: 기존 가리기 형태는 계속 가린다(키=값, 키: 값)", () => {
+  assert.ok(!neutralizeText("password=HIDDENA1").includes("HIDDENA1"));
+  assert.ok(!neutralizeText("token: HIDDENA2").includes("HIDDENA2"));
+  assert.ok(!neutralizeText('"api_key": "HIDDENA3"').includes("HIDDENA3"));
+});
+
+await check("R2: 공백 뒤 글자는 가리지 않는다(과하게 가리는 것은 허용, 남기는 것만 문제)", () => {
+  const out = neutralizeText('password="ab" OTHERWORD');
+  assert.ok(out.includes("OTHERWORD"), out);
+});
+
+await check("R2: 30만 자 악성 입력(token 반복·긴 공백·token=\" 반복·역슬래시·따옴표)이 각각 1초 미만이다", () => {
+  const cases = [
+    "token".repeat(60000),
+    "token" + " ".repeat(300000) + "x",
+    'token="'.repeat(42857),
+    "\\".repeat(300000),
+    '"'.repeat(300000),
+    "password=".repeat(37500),
+    "token=\"".repeat(20000) + "\\".repeat(100000),
+  ];
+  for (const c of cases) {
+    const start = Date.now();
+    neutralizeText(c);
+    const ms = Date.now() - start;
+    assert.ok(ms < 1000, `느림: ${ms}ms (입력 길이 ${c.length})`);
+  }
+});
+
 // ---- 정책 로드(fail-closed 입력) ----
 
 await check("정책 로드: 기본 경로의 config/review-policy.json 을 읽는다", () => {
