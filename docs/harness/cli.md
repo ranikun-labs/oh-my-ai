@@ -202,6 +202,8 @@ ohmyai status
 
 **지금은 저장과 표시만 한다.** `ohmyai update` 와 자동 갱신의 대상은 이 값으로 바뀌지 않는다. 문서 유효 판정(`knowledge resolve`)과 모델 정책도 채널과 무관하다.
 
+**`dev`에서 달라지는 것은 문서 조회의 "검토 중" 표시 하나다(RPL-608).** 문서 저장소 `dev`에만 있거나 `dev`에서 바뀐 문서의 개수를 `knowledge resolve` 끝에 한 줄로 알리고, 목록은 `--include-draft`일 때 보여 준다. `knowledge show`는 main 본문만 보여 주고 `dev` 변경은 있다고만 알린다. json에는 `in_review` 필드가 더해진다. `dev`를 읽지 못하면 "확인 못 함"으로 쓰고 main 결과는 그대로다. 채널이 미설정·`prod`이거나 `doctor`에서 `확인 못 함`이면 출력이 바뀌지 않는다.
+
 | 상황 | `doctor` 표시 |
 |---|---|
 | 미설정 | `채널 미설정` 과 설치 SHA. 브랜치 이름으로 채널을 추측하지 않는다 |
