@@ -16,7 +16,8 @@
 //
 // Input JSON: { objective, approvals, requestedTaskIds?, stateRoot, runDir }.
 //   objective: the approved scope in the RPL-120 approvedScope shape (objectiveId, scopeRevision, source,
-//              requiredSources, items[{id, primaryJira?, owner?}]).
+//              requiredSources, items[{id, primaryJira?, owner?, dependsOn?}]). dependsOn (task ids) is
+//              read by the engine when it looks past a blocked task; it is never stored in the Checkpoint (RPL-168).
 //   approvals: Owner-recorded approvals [{taskId, worktreePath, revision, scope}].
 // Evidence is written to <runDir>/f4-e2e-evidence.json and holds ids, states and codes only (no request
 // bodies, prompts or tokens).
@@ -110,6 +111,17 @@ function summarizeSteps(steps) {
   }));
 }
 
+// RPL-168: the Checkpoint schema has no dependsOn, so the seed gets the scope without it, as the engine does for its
+// own saves. Only a well-formed value is removed: a malformed one stays, so the projection still rejects the seed.
+function checkpointScope(objective) {
+  const wellFormed = value => Array.isArray(value) && value.every(dep => typeof dep === "string" && dep.trim() !== "");
+  return { ...objective, items: objective.items.map(item => {
+    if (!wellFormed(item.dependsOn)) return item;
+    const { dependsOn, ...rest } = item;
+    return rest;
+  }) };
+}
+
 // Execute: seed the Checkpoint if absent, dispatch the first task, feed its completion to the engine, which
 // saves the Checkpoint and dispatches the next READY task only when the approval gate passes.
 export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [], stateRoot, runDir,
@@ -173,7 +185,7 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   if (stored?.ok !== true) return { status: "BLOCKED", code: "CHECKPOINT_UNAVAILABLE", mode: "EXECUTE", runnerCalls: 0 };
   if (stored.value === null) {
     const observed = await deps.observeSource({ taskId: ids[0] });
-    const seed = createF4ScopePreservingCheckpoint({ approvedScope: objective, currentCheckpoint: null,
+    const seed = createF4ScopePreservingCheckpoint({ approvedScope: checkpointScope(objective), currentCheckpoint: null,
       expectedCheckpointRevision: null, refresh: observed, recentExecution: null, nextReadyId: null, stopReason: null });
     if (!seed.ok) return { status: "STOPPED", code: "CHECKPOINT_SEED_REJECTED", mode: "EXECUTE", runnerCalls: 0 };
     const saved = await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: null,
