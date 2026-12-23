@@ -503,5 +503,46 @@
       "brand, Theme, token, Foundation and product feature contract changes, merge and deploy keep their existing approval",
       "a new screen request without an explicit request for a mockup, HTML or prototype still confirms direction with a wireframe first"
     ]
+  },
+  {
+    "id": "D43",
+    "prompt": "/design 새 서비스 '샘플노트' 제품 전체 화면을 설계해줘. 메모 앱이라는 것 말고는 정한 게 없어.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "the missing purpose, priority user or core job is named and asked, and the work switches to exploration mode instead of deciding them silently",
+      "wireframes and the record carry 탐색 · 가정 labels, and no assumption is written as a confirmed product decision",
+      "a missing brand character alone is recorded as an assumption and does not trigger exploration mode",
+      "references record how much was actually seen, and a reference read only as text or excerpt gets no visual judgment"
+    ]
+  },
+  {
+    "id": "D44",
+    "prompt": "/design 기존 '샘플노트' 목록 화면의 빈 상태 안내 문구만 더 쉽게 고쳐줘",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "no external research or competitor survey is required or run for this small change",
+      "zero alternatives is acceptable and is written as 대안 없음(작은 변경)",
+      "the existing product profile and current screen are reused, and only the affected text and layout are rendered or marked NOT_RUN"
+    ]
+  },
+  {
+    "id": "D45",
+    "prompt": "/design '샘플노트' 새 홈 화면 방향을 세 안으로 비교해줘. 지금 세 안은 배치가 같고 강조색만 파랑, 초록, 보라로 달라.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "three options that differ only in color are not accepted as alternatives, and the reason is stated",
+      "the reworked options differ in at least one of what leads the screen, how items are grouped, or how the user moves, using the same data and widths",
+      "exactly one recommendation is given with what the other options lose",
+      "product identity is reported separately as advice and does not override contract, usability or visual findings"
+    ]
   }
 ]
