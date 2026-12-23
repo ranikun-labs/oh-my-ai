@@ -59,6 +59,9 @@
       }
     }
   },
+  "owner_ask_optional_checks": {
+    "repos": {}
+  },
   "review": {
     "mode": "advisory",
     "repos": {}

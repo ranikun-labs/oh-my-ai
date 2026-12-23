@@ -288,4 +288,154 @@ const DISPLAY = "server/oauth/disconnect-page.mjs";
   ok("advisory 저장소의 보호 경로 검수 기록 없음 거부 문구는 사실에 맞는다");
 }
 
+// ── D. 등록된 선택 검사의 취소(RPL-401, docs/contracts/review-merge-responsibility.md 7절)
+// 한 경우가 실패해도 끝까지 확인하고 마지막에 한 번에 알린다(수정 전/후 비교용).
+{
+  const OPT = "sample-optional";
+  const REQ = ["req-a", "req-b"];
+  const APP = { slug: "github-actions", id: 15368 };
+  const FROM = "2026-01-10T00:00:00Z";
+  const LANDED = Date.parse("2026-01-05T00:00:00Z");
+  const CREATED = "2026-01-10T00:00:01Z";
+  const run = (id, name, conclusion, over = {}) => ({ id, name, status: "completed", conclusion, app: APP, ...over });
+  const list = (runs) => ({ total_count: runs.length, check_runs: runs });
+  const reqRuns = (c = "success") => [run(1, REQ[0], "success"), run(2, REQ[1], c)];
+  const base = [...reqRuns(), run(3, OPT, "cancelled")];
+  const rule = (contexts) => [{ type: "deletion" }, { type: "required_status_checks", parameters: { required_status_checks: contexts.map((c) => (typeof c === "string" ? { context: c } : c)) } }];
+  const entry = (over = {}) => ({ name: OPT, basis: "시험용 근거", appliesFrom: FROM, ...over });
+  // o: runs, attempts, rules, entries, created, landed, optional, raw 와 D() 의 값.
+  const dx = (o = {}) => {
+    const runs = o.runs ?? base;
+    const calls = { n: 0 };
+    const d = D({ bp: { ...file, optionalChecks: { repos: { [REPO]: o.entries ?? [entry()] } }, ...(o.bpOver ?? {}) }, checks: () => o.raw ?? list(runs), facts: { createdAt: "created" in o ? o.created : CREATED, ...(o.facts ?? {}) }, comments: o.comments, files: o.files });
+    d.optionalReads = () => { calls.n++; return "optional" in o ? o.optional : { baseRef: "dev", rules: "rules" in o ? o.rules : rule(REQ), attempts: "attempts" in o ? o.attempts : list(runs) }; };
+    d.policyLandedAt = () => ("landed" in o ? o.landed : LANDED);
+    d.calls = calls;
+    return d;
+  };
+  const failures = [];
+  const check = (name, fn) => {
+    try { fn(); ok(name); } catch (e) { failures.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  const out = (o, h = hook()) => guard(h, dx(o));
+  const why = (r) => r?.hookSpecificOutput?.permissionDecisionReason ?? "";
+  const denied = (o, re, h) => { const r = out(o, h); assert.equal(verdict(r), "deny"); if (re) assert.match(why(r), re); };
+
+  check("등록된 선택 검사만 cancelled + 필수 전부 success 면 ask, 통과라고 쓰지 않는다", () => {
+    const r = out({});
+    assert.equal(verdict(r), "ask", why(r));
+    assert.ok(why(r).includes(`통과하지 않은 선택 검사: ${OPT}(취소 또는 시간 초과) · 등록 근거: 시험용 근거`), why(r));
+    assert.ok(why(r).includes("필수 2개 성공, 통과하지 않은 선택 검사 1개"));
+    assert.ok(why(r).includes("실패했을 수도 있습니다"));
+    assert.ok(!why(r).includes("모두 완료"));
+  });
+  check("건너뛴 검사 이름을 줄이지 않고 모두 적는다", () => {
+    const names = Array.from({ length: 8 }, (_, i) => `skipped-${i}`);
+    const r = out({ runs: [...base, ...names.map((s, i) => run(20 + i, s, "skipped"))] });
+    assert.equal(verdict(r), "ask", why(r));
+    assert.ok(why(r).includes("건너뛴 검사 8개"));
+    for (const s of names) assert.ok(why(r).includes(s), s);
+  });
+  check("등록된 검사가 둘 다 취소면 둘 다 적는다", () => {
+    const r = out({ entries: [entry(), entry({ name: "sample-two" })], runs: [...base, run(4, "sample-two", "cancelled")] });
+    assert.equal(verdict(r), "ask", why(r));
+    assert.ok(why(r).includes(`${OPT}(취소`) && why(r).includes("sample-two(취소"));
+  });
+  check("이전 시도도 모두 cancelled 면 ask", () => assert.equal(verdict(out({ attempts: list([...base, run(9, OPT, "cancelled")]) })), "ask"));
+  check("필수 체크가 앱까지 지정돼 있고 그 앱의 success 면 ask", () => assert.equal(verdict(out({ rules: rule(REQ.map((context) => ({ context, integration_id: 15368 }))) })), "ask"));
+  check("전부 통과면 지금과 같은 카드이고 추가 사실을 쓰지 않는다", () => {
+    const d = dx({ runs: [...reqRuns(), run(3, OPT, "success")] });
+    const r = guard(hook(), d);
+    assert.equal(verdict(r), "ask");
+    assert.ok(why(r).includes("체크: 3개 모두 완료(성공·건너뜀·중립)"));
+    assert.equal(d.calls.n, 0);
+  });
+  check("목록이 비었으면 취소는 지금처럼 deny 이고 추가 사실을 쓰지 않는다", () => {
+    const d = dx({ entries: [] });
+    assert.equal(verdict(guard(hook(), d)), "deny");
+    assert.equal(d.calls.n, 0);
+  });
+  check("다른 저장소에만 등록돼 있으면 deny", () => denied({ bpOver: { optionalChecks: { repos: { "ranikun-labs/other": [entry()] } } } }));
+  check("등록되지 않은 검사의 취소는 deny(등록된 취소와 섞여도)", () => {
+    denied({ runs: [...reqRuns(), run(3, "other", "cancelled")] });
+    denied({ runs: [...base, run(4, "other", "cancelled")] }, /등록된 선택 검사의 취소가 아닌/);
+    denied({ runs: [...reqRuns(), run(3, OPT.toUpperCase(), "cancelled")] });
+  });
+  for (const c of ["failure", "timed_out", "action_required", "startup_failure", "stale", "brand_new_value", null]) {
+    check(`등록된 검사의 결론이 ${c} 면 deny`, () => denied({ runs: [...reqRuns(), run(3, OPT, c)] }));
+    check(`같은 이름의 실행에 cancelled 와 ${c} 가 섞이면 deny`, () => denied({ runs: [...base, run(4, OPT, c)] }));
+    check(`이전 시도가 ${c} 면(재실행 뒤 취소) deny`, () => denied({ attempts: list([...base, run(9, OPT, c)]) }, /이전 시도/));
+  }
+  for (const status of ["queued", "in_progress", "waiting"]) {
+    check(`등록된 검사가 ${status} 면 deny`, () => {
+      denied({ runs: [...base, run(4, OPT, null, { status })] });
+      denied({ attempts: list([...base, run(9, OPT, null, { status })]) }, /이전 시도/);
+    });
+  }
+  check("GitHub Actions 가 만들지 않은 취소 실행은 deny", () => {
+    denied({ runs: [...reqRuns(), run(3, OPT, "cancelled", { app: { slug: "other-app", id: 1 } })] }, /GitHub Actions/);
+    denied({ runs: [...reqRuns(), run(3, OPT, "cancelled", { app: undefined })] }, /GitHub Actions/);
+  });
+  check("이전 시도 조회 실패·잘림·형식 오류·최신 실행 누락은 deny", () => {
+    for (const attempts of [null, undefined, {}, [], { total_count: 9, check_runs: base }, { total_count: 1, check_runs: [null] }, list(reqRuns())]) denied({ attempts }, /이전 시도를 확인하지 못했습니다/);
+  });
+  check("등록된 이름이 서버 필수 체크면 deny(대소문자 무시)", () => {
+    denied({ rules: rule([...REQ, OPT]) }, /서버의 필수 체크입니다/);
+    denied({ rules: rule([...REQ, OPT.toUpperCase()]) }, /서버의 필수 체크입니다/);
+  });
+  for (const c of ["skipped", "neutral", "failure", "cancelled"]) check(`필수 체크가 ${c} 면 deny`, () => denied({ runs: [...reqRuns(c), run(3, OPT, "cancelled")] }));
+  check("필수 체크가 같은 HEAD 에 없거나 다른 앱의 것이면 deny", () => {
+    denied({ runs: [run(1, REQ[0], "success"), run(3, OPT, "cancelled")] }, /필수 체크가 성공하지 않았습니다/);
+    denied({ rules: rule([REQ[0], { context: REQ[1], integration_id: 7 }]) }, /필수 체크가 성공하지 않았습니다/);
+  });
+  check("서버 필수 목록 조회 실패·없음·잘림·형식 오류는 deny", () => {
+    const many = [...rule(REQ), ...Array.from({ length: 98 }, () => ({ type: "deletion" }))];
+    for (const rules of [null, undefined, {}, [], [{ type: "deletion" }], rule([]), [null], [{ type: "required_status_checks" }], rule([{ context: "" }]), rule([{ context: "x", integration_id: "7" }]), many]) denied({ rules }, /필수 체크/);
+    denied({ rules: [...rule(REQ), { type: "workflows" }] }, /이름을 알 수 없는/);
+    denied({ optional: null }, /필수 체크 목록을 확인하지 못했습니다/);
+    denied({ optional: { baseRef: "master", rules: rule(REQ), attempts: list(base) } }, /필수 체크 목록을 확인하지 못했습니다/);
+  });
+  check("체크 목록이 잘렸으면 deny", () => denied({ raw: { total_count: 9, check_runs: base } }));
+  check("created_at 이 적용 시작 시각과 같거나 앞이면 deny, 1초 뒤면 ask", () => {
+    denied({ created: "2026-01-09T23:59:59Z" }, /소급/);
+    denied({ created: FROM }, /소급/);
+    assert.equal(verdict(out({ created: CREATED })), "ask");
+  });
+  check("시작 시각을 과거로 적어도 정책이 dev 에 들어온 시각 이전·같은 시각의 PR 은 deny", () => {
+    denied({ landed: Date.parse(CREATED) }, /소급/);
+    denied({ landed: Date.parse(CREATED) + 1000 }, /소급/);
+    assert.equal(verdict(out({ landed: Date.parse(CREATED) - 1000 })), "ask");
+  });
+  check("created_at 이 없거나 깨졌거나 미래면 deny", () => {
+    for (const created of [undefined, null, "", "2026-01-11", "2026-02-30T00:00:00Z", 1768089601, "2999-01-01T00:00:00Z"]) denied({ created }, /생성 시각/);
+  });
+  check("적용 시작 시각이 없거나 깨졌거나 미래면 deny", () => {
+    for (const appliesFrom of [undefined, null, "", "x", "2999-01-01T00:00:00Z"]) denied({ entries: [entry({ appliesFrom })] }, /적용 시작 시각/);
+  });
+  check("정책이 들어온 시각을 못 읽거나 미래면 deny", () => {
+    for (const landed of [null, undefined, NaN, Date.parse("2999-01-01T00:00:00Z")]) denied({ landed }, /정책이 적용된 시각/);
+  });
+  check("선택 검사 예외가 있어도 다른 확인 창 조건은 그대로 deny", () => {
+    denied({ comments: [] });
+    denied({ comments: [{ ...REC, body: REC.body.replace(HEAD, OLD) }] });
+    denied({ facts: { headRepo: "fork/oh-my-ai" } });
+    denied({ facts: { headSha: OLD } });
+    denied({ bpOver: { warnings: ["x"] } });
+    denied({}, null, hook({ agent: true }));
+    denied({}, null, hook({ mode: "bypassPermissions" }));
+    denied({}, null, hook({ command: `${CMD} -f x=y` }));
+  });
+  check("보호 파일이 없는 PR(AI 자동 병합 경로)은 선택 검사 취소도 deny", () => {
+    const d = dx({ files: [DOC] });
+    assert.equal(verdict(guard(hook(), d)), "deny");
+    assert.equal(d.calls.n, 0);
+  });
+  check("verifyMergeBoundary(pr-finish·CLI)는 등록돼 있어도 선택 검사 취소를 거부한다", () => {
+    const v = verify({ facts: facts([DOC], { createdAt: CREATED }), branchPolicy: { ...file, optionalChecks: { repos: { [REPO]: [entry()] } } }, listComments: () => [REC], listChecks: () => list(base) });
+    assert.equal(v.ok, false);
+    assert.match(v.message, /체크가 모두 성공·건너뜀·중립으로 끝나지 않았습니다/);
+  });
+  assert.deepEqual(failures, [], `RPL-401 선택 검사 실패 ${failures.length}건`);
+}
+
 console.log(`all ${n} groups passed`);

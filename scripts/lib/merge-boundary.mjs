@@ -215,6 +215,44 @@ function parseOwnerApproval(value) {
   return { value: Object.freeze({ repos: Object.freeze(repos) }) };
 }
 
+// RPL-401: 확인 창에서만 쓰는 선택 검사 목록. 정확한 이름·근거·적용 시작 시각(UTC)이 모두 있어야 한다. 하나라도 틀리면 전체를 버린다.
+// 안전·승인·규칙·보안·권한·비밀값·마이그레이션 검사와 알려진 필수 체크는 정책으로 등록할 수 없다(코드 고정).
+const OPTIONAL_CHECK_FORBIDDEN_NAMES = Object.freeze(["rules-snapshot-owner-approval", "rules-snapshot-owner-approval-pr", "validate-source"]);
+const OPTIONAL_CHECK_FORBIDDEN_RE = /approval|rules|snapshot|secur|codeql|auth|permission|secret|migration|guard|gate/i;
+const UTC_SECONDS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+// UTC 초 단위 시각을 ms 로. 형식이 다르거나 없는 날짜면 null.
+export function utcMs(value) {
+  if (typeof value !== "string" || !UTC_SECONDS_RE.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace("Z", ".000Z") ? ms : null;
+}
+function parseOptionalChecks(value) {
+  const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  const onlyKeys = (v, keys) => Object.keys(v).every((k) => keys.includes(k));
+  if (!isObj(value) || !isObj(value.repos) || !onlyKeys(value, ["repos"])) return { error: "repos 객체 하나만 있어야 합니다" };
+  const repos = {};
+  for (const [repo, list] of Object.entries(value.repos)) {
+    if (!isValidRepo(repo) || !Array.isArray(list)) return { error: `repos.${repo} 는 올바른 저장소 이름의 배열이어야 합니다` };
+    const seen = new Set();
+    for (const e of list) {
+      if (!isObj(e) || !onlyKeys(e, ["name", "basis", "applies_from"]) || !isNonEmptyString(e.name) || !isNonEmptyString(e.basis) || utcMs(e.applies_from) === null) {
+        return { error: `repos.${repo} 항목에는 name, basis, applies_from(YYYY-MM-DDTHH:MM:SSZ)만 모두 있어야 합니다` };
+      }
+      if (e.name !== e.name.trim() || e.name.length > 100 || /[*?\p{Cc}\p{Cf}]/u.test(e.name)) return { error: `repos.${repo} 의 검사 이름은 100자 이하의 정확한 이름이어야 합니다(와일드카드 불가)` };
+      if (OPTIONAL_CHECK_FORBIDDEN_NAMES.includes(e.name.toLowerCase()) || OPTIONAL_CHECK_FORBIDDEN_RE.test(e.name)) return { error: `repos.${repo} 에 선택 검사로 등록할 수 없는 이름이 있습니다: ${e.name}` };
+      if (seen.has(e.name)) return { error: `repos.${repo} 에 같은 이름이 두 번 있습니다: ${e.name}` };
+      seen.add(e.name);
+    }
+    repos[repo] = Object.freeze(list.map((e) => Object.freeze({ name: e.name, basis: e.basis, appliesFrom: e.applies_from })));
+  }
+  return { value: Object.freeze({ repos: Object.freeze(repos) }) };
+}
+const NO_OPTIONAL_CHECKS = Object.freeze({ repos: Object.freeze({}) });
+export function optionalCheckEntries(branchPolicy, repo) {
+  const repos = branchPolicy?.optionalChecks?.repos;
+  return repos && Object.hasOwn(repos, repo) ? repos[repo] : [];
+}
+
 // integration_path_guard: 저장소별 통합 브랜치 병합의 변경 파일이 모두 allow_globs 안에 있어야 한다.
 function parseIntegrationPathGuard(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "객체여야 합니다" };
@@ -256,6 +294,7 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     epics: CLOSED_EPICS,
     ownerApproval: Object.freeze({ repos: Object.freeze({}) }),
     reviewMode: FALLBACK_REVIEW_MODE,
+    optionalChecks: NO_OPTIONAL_CHECKS,
     sources: { integration: "default", mergeMethod: "default", reviewMode: "default" },
     path: policyPath,
     trust: trust === "base-ref" ? BASE_REF : "file",
@@ -315,6 +354,11 @@ export function loadBranchPolicy(policyPath = DEFAULT_POLICY_PATH, { trust = "fi
     const oa = parseOwnerApproval(raw.owner_approval);
     if (oa.error) out.warnings.push(`owner_approval: ${oa.error} → Owner 승인 병합을 끕니다(fail-closed)`);
     else out.ownerApproval = oa.value;
+  }
+  if (raw?.owner_ask_optional_checks !== undefined) {
+    const oc = parseOptionalChecks(raw.owner_ask_optional_checks);
+    if (oc.error) out.warnings.push(`owner_ask_optional_checks: ${oc.error} → 선택 검사 예외를 모두 끕니다(fail-closed)`);
+    else out.optionalChecks = oc.value;
   }
   // 정책에 명시한 저장소의 통합 브랜치는 경로 허용 목록이 반드시 있어야 한다(하네스 저장소는 기존 계약을 따른다).
   if (out.sources.integration === "policy-file") {
@@ -560,6 +604,7 @@ export function buildPrMergeFacts({ detailBefore, detailAfter, mainTipSha, compa
     compareStatus: compareStatus || null,
     prAuthor: a.user?.login ?? null,
     title: a.title ?? null,
+    createdAt: a.created_at ?? null,
     files,
     epicSync: epicSync ?? null,
     epicHistory: applyEpicContent(epicHistory, filesText),
@@ -609,11 +654,11 @@ export function prMergeFacts(repo, pr, cwd, processEnv = process.env, { epics = 
 // 코멘트·체크는 실패하면 undefined 로 두어 호출자가 기존 읽기 경로에서 다시 읽는다(그때도 실패하면 fail-closed).
 const READS_CHILD = fileURLToPath(new URL("./merge-boundary-reads.mjs", import.meta.url));
 const PREFETCH_CAP_MS = 15000;
-export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env, { epics = [] } = {}) {
+export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env, { epics = [], optionalNames = [] } = {}) {
   let parsed;
   try {
     const ms = budgetTimeout(PREFETCH_CAP_MS);
-    const out = execFileSync(process.execPath, [READS_CHILD, repo, String(pr), sha, String(Math.max(0, ms - 200)), epics.join(",")], {
+    const out = execFileSync(process.execPath, [READS_CHILD, repo, String(pr), sha, String(Math.max(0, ms - 200)), epics.join(","), JSON.stringify(optionalNames)], {
       cwd, env: processEnv, encoding: "utf8", killSignal: "SIGKILL", timeout: ms, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024,
     });
     parsed = JSON.parse(out);
@@ -635,6 +680,7 @@ export function prefetchMergeFacts(repo, pr, sha, cwd, processEnv = process.env,
     facts,
     comments: Array.isArray(parsed.comments) ? parsed.comments : undefined,
     checks: parsed.checks && typeof parsed.checks === "object" ? parsed.checks : undefined,
+    optional: parsed.optional && typeof parsed.optional === "object" ? parsed.optional : null,
   };
 }
 
@@ -841,6 +887,77 @@ export function checksProblem(raw, { allowEmpty = false } = {}) {
   const bad = raw.check_runs.filter((c) => c?.status !== "completed" || !CHECK_OK_CONCLUSIONS.has(c?.conclusion));
   if (bad.length > 0) return `체크가 모두 성공·건너뜀·중립으로 끝나지 않았습니다(${bad.slice(0, 3).map((c) => String(c?.name ?? "?")).join(", ")})`;
   return null;
+}
+
+// RPL-401: 정책 파일이 신뢰 기준(origin/dev)에서 마지막으로 바뀐 커밋의 시각(ms). 못 읽으면 null.
+// rebase 병합은 커밋 시각이 병합 시각이 되고, --first-parent 는 merge commit 으로 들어온 변경도 들어온 시점으로 센다.
+// 얕은 복제에서는 경계 커밋의 시각이 나올 수 있는데, 실제보다 늦은 값이라 더 엄격해질 뿐이다.
+export function policyLandedAtMs(snap) {
+  if (!snap) return null;
+  try {
+    const text = execFileSync("git", ["-C", snap.top, "log", "-1", "--first-parent", "--format=%ct", snap.sha, "--", snap.rel], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], killSignal: "SIGKILL", timeout: budgetTimeout(GIT_TIMEOUT_MS), env: isolatedGitEnv() }).trim();
+    return /^\d+$/.test(text) ? Number(text) * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+// RPL-401: 등록된 선택 검사의 취소만 남았을 때 Owner 확인 창을 열어도 되는지 본다. askGate 만 부른다.
+// AI 자동 병합·pr-finish·CLI 는 checksProblem 만 쓰므로 이 예외가 닿지 않는다. 확인하지 못한 것은 모두 거부다.
+// 반환: { ok: true, unpassed: [{ name, basis }], skipped: [이름], requiredCount } 또는 { ok: false, message }.
+const REQUIRED_RULE_TYPES_NOT_LISTED = new Set(["workflows", "code_scanning", "code_quality"]); // 체크 이름을 주지 않는 필수 검사 규칙
+export function optionalCheckVerdict({ raw, optional, entries, base, createdAt, landedAtMs, nowMs = Date.now() }) {
+  const no = (message) => ({ ok: false, message });
+  const complete = (r) => Array.isArray(r?.check_runs) && Number.isInteger(r.total_count) && r.total_count === r.check_runs.length && r.check_runs.every((c) => c && typeof c === "object" && isNonEmptyString(c.name));
+  if (!complete(raw) || raw.check_runs.length === 0) return no("체크 목록을 끝까지 확인하지 못했습니다");
+  const byActions = (c) => c.app?.slug === "github-actions";
+  const passed = (c) => c.status === "completed" && CHECK_OK_CONCLUSIONS.has(c.conclusion);
+  const cancelled = (c) => c.status === "completed" && c.conclusion === "cancelled";
+  const notPassed = raw.check_runs.filter((c) => !passed(c));
+  const used = entries.filter((e) => notPassed.some((c) => c.name === e.name));
+  const usedNames = new Set(used.map((e) => e.name));
+  if (notPassed.length === 0 || notPassed.some((c) => !cancelled(c) || !usedNames.has(c.name))) return no("등록된 선택 검사의 취소가 아닌 미통과 체크가 있습니다");
+
+  // 소급 금지: PR 은 적용 시작 시각과 정책이 dev 에 들어온 시각보다 모두 뒤에 만들어졌어야 한다.
+  const created = utcMs(createdAt);
+  if (created === null || created > nowMs) return no("PR 생성 시각을 확인하지 못했습니다");
+  if (!Number.isFinite(landedAtMs) || landedAtMs > nowMs) return no("정책이 적용된 시각을 확인하지 못했습니다");
+  for (const e of used) {
+    const from = utcMs(e.appliesFrom);
+    if (from === null || from > nowMs) return no("선택 검사 예외의 적용 시작 시각 전이거나 시각을 확인하지 못했습니다");
+    if (created <= from || created <= landedAtMs) return no("예외가 적용되기 전에 만든 PR 입니다(소급 적용 안 함)");
+  }
+
+  // 서버 규칙의 필수 체크: 같은 HEAD 에 모두 있고 success 여야 한다. 등록된 이름이 필수면 예외가 아니다.
+  const rules = optional?.rules;
+  if (!optional || optional.baseRef !== base || !Array.isArray(rules) || rules.length === 0 || rules.length >= 100 || rules.some((r) => !isNonEmptyString(r?.type))) return no("서버의 필수 체크 목록을 확인하지 못했습니다");
+  if (rules.some((r) => REQUIRED_RULE_TYPES_NOT_LISTED.has(r.type))) return no("이름을 알 수 없는 서버 필수 검사가 있습니다");
+  const lists = rules.filter((r) => r.type === "required_status_checks").map((r) => r.parameters?.required_status_checks);
+  if (lists.some((l) => !Array.isArray(l))) return no("서버의 필수 체크 목록 형식이 올바르지 않습니다");
+  const required = lists.flat();
+  if (required.length === 0) return no("서버의 필수 체크가 없어 예외를 쓰지 않습니다");
+  if (required.some((r) => !isNonEmptyString(r?.context) || (r.integration_id !== undefined && r.integration_id !== null && !Number.isInteger(r.integration_id)))) return no("서버의 필수 체크 목록 형식이 올바르지 않습니다");
+  const lower = (v) => v.toLowerCase();
+  if (required.some((r) => used.some((e) => lower(e.name) === lower(r.context)))) return no("취소된 검사가 서버의 필수 체크입니다");
+  for (const r of required) {
+    const runs = raw.check_runs.filter((c) => c.name === r.context && (!Number.isInteger(r.integration_id) || c.app?.id === r.integration_id));
+    if (runs.length === 0 || runs.some((c) => c.status !== "completed" || c.conclusion !== "success")) return no(`서버의 필수 체크가 성공하지 않았습니다(${r.context})`);
+  }
+
+  // 이전 시도까지: 기본 조회는 최신 시도만 주므로, 재실행 뒤 취소로 가려진 실패를 여기서 막는다.
+  const attempts = optional.attempts;
+  if (!complete(attempts)) return no("취소된 검사의 이전 시도를 확인하지 못했습니다");
+  const ids = new Set(attempts.check_runs.map((c) => c.id));
+  if (notPassed.some((c) => !Number.isInteger(c.id) || !ids.has(c.id))) return no("취소된 검사의 이전 시도를 확인하지 못했습니다");
+  const history = [...raw.check_runs, ...attempts.check_runs].filter((c) => usedNames.has(c.name));
+  if (history.some((c) => !byActions(c) || !(passed(c) || cancelled(c)))) return no("취소된 검사의 이전 시도에 실패·미완료가 있거나 GitHub Actions 실행이 아닙니다");
+
+  return {
+    ok: true,
+    unpassed: used.map((e) => ({ name: e.name, basis: e.basis })),
+    skipped: [...new Set(raw.check_runs.filter((c) => c.conclusion === "skipped").map((c) => c.name))],
+    requiredCount: new Set(required.map((r) => r.context)).size,
+  };
 }
 
 // 병합 경계 판정 한 번. 통과면 { ok: true, mergeMethod }, 거부면 { ok: false, stopped_reason, message }.
