@@ -125,6 +125,21 @@ ohmyai status
 | missing | 아직 설치되지 않음 | `ohmyai install --apply` (프로필은 `make init-profile PROFILE=<name>`) |
 | incomplete | 구성 요소 미완성 | `ohmyai install --apply` 재실행 |
 
+### 성공·경고·실패 판정 (RPL-205)
+
+| 명령 | 상태 | 끝에 나오는 내용 | 종료 코드 |
+|------|------|------------------|-----------|
+| `install --apply`, `update --apply` | 필수 Skill 모두 연결 (정책상 일부러 뺀 Codex Skill은 `skip:`) | `OK (...)` | 0 |
+| `install --apply`, `update --apply` | 단계는 끝났지만 필수 Skill 원본이 체크아웃에 없음 (또는 확인 불가) | `WARN (...)` 에 빠진 이름과 다음 행동 | 0 |
+| `install --apply`, `update --apply` | 단계 실패. 같은 이름의 사용자 파일이 있어 연결하지 못한 경우와 `work-start`·`work-assignment`·`ci-watch` 원본 누락 포함 | stderr 에 `PARTIAL` 과 실패 사유 목록 | 1 |
+| `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
+| `doctor` | 누락·충돌이 있어도 보고만 함 | `doctor exit: ...` 와 위쪽의 상태별 안내 | 0. 단 Codex 쪽 `dev-main-flow`·`adaptive-goal-closure`·`engineering-communication-ko` 가 연결되지 않았으면 1 |
+| `doctor --strict` | 누락·충돌·CLI 미준비 | `doctor exit: ... (strict)` | 1 |
+
+- `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
+- Cloud 세션 자동 갱신은 `make install-shared` 의 종료 코드만 본다. 0 이면 `succeeded`, 0 이 아니면 `failed`, 설치 중 체크아웃이 바뀌었으면 `unknown` 으로 기록한다.
+  그래서 필수 Skill 일부가 빠져도 `succeeded` 로 남는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인한다.
+
 ## update 동작
 
 - CHECK(기본): fetch 후 `ahead / behind / dirty` 를 보고한다. 아무것도 바꾸지 않는다.
@@ -204,7 +219,7 @@ Tier 는 `scripts/lib/skill-discovery.mjs` 가 Skill마다 계산한다. 우선�
 예외: 명시 전용(`disable-model-invocation: true`) Skill 은 `agents/openai.yaml` 에 `allow_implicit_invocation: false` 가 있을 때만 Codex 루트에 링크한다. 없으면 `skip:` 사유를 출력하고 링크하지 않는다 (Codex 암묵 호출 방지). 정책 파일을 추가한 뒤 다시 install 하면 링크된다.
 이미 있는 사용자 파일·디렉터리·옛 링크는 덮어쓰지 않고 `FAIL` 로 보고하며 `PARTIAL` 요약과 exit 1 이 된다. Skill 루트가 옛 디렉터리 링크이거나 디렉터리가 아니면 그 런타임 전체가 `FAIL` 이다.
 Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. `ohmyai update --apply` 는 fast-forward 뒤 render → shared → Core 링크 → doctor 를 같은 방식으로 판정한다.
-`batch-report` 처럼 소스가 없는 Core id 는 `missing-source` 로 표시되고 링크되지 않는다.
+`batch-report` 처럼 소스가 없는 Core id 는 `missing-source` 로 표시되고 링크되지 않는다. 이때 install·update 의 마지막 줄은 `WARN` 이다.
 
 ## 안전 경계
 
@@ -225,7 +240,7 @@ Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. 
 ## 테스트
 
 ```bash
-make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli*.mjs 2개 (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음; doctor·install·update 케이스는 파일을 나눠 러너 300초 제한에 여유를 둠)
+make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli*.mjs (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음; doctor·install·update 케이스는 파일을 나눠 러너 300초 제한에 여유를 둠)
 make test-skill-discovery
 make test-routing-fixtures
 make test-work-start-fixtures
