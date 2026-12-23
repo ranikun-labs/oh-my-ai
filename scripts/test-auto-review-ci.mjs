@@ -627,4 +627,55 @@ await t("결과 JSON 의 reason 원문은 바뀌지 않는다(위험 이름 포�
   assert.ok(r.reason.includes(name), "결과 reason 원문이 바뀜");
 });
 
+// ---- RPL-541 R1 수정: 예외 없이 마커 남김, 파싱 예외 처리, 비밀값 형태 ----
+const firstLine = (r) => renderComment(r).split("\n")[0];
+
+for (const [label, sev] of [["객체 toString", { toString: null }], ["객체 valueOf", { toString: 1, valueOf: 1 }], ["배열", ["MAJOR"]]]) {
+  await t(`R1 MAJOR-1: severity 가 ${label}이어도 예외 없이 결과·코멘트 첫 줄 마커가 남는다`, async () => {
+    const h = harness(fakeCompleted([item({ severity: sev })], { blocker: 0, major: 0, minor: 0 }));
+    const r = await h.run();
+    assert.ok(firstLine(r).startsWith(`<!-- auto-review-advisory head=${HEAD} -->`), firstLine(r));
+    assert.equal(h.messages().length, 1);
+  });
+}
+
+await t("R1 MINOR-1: 심각도 표기가 틀린 지적이 개수 0과 함께 오면 ERROR 이고 마커가 남는다", async () => {
+  for (const sev of ["BLOCKER ", "major", "CRITICAL"]) {
+    const r = await harness(fakeCompleted([item({ severity: sev })], { blocker: 0, major: 0, minor: 0 })).run();
+    assert.equal(r.status, "ERROR", sev);
+    assert.ok(firstLine(r).includes(HEAD), sev);
+  }
+});
+
+await t("R1 R1-추가: 파싱 중 예외(응답 getter 가 던짐)는 ERROR, 고정 사유, 마커 유지, 호출 1회", async () => {
+  const payload = {
+    get content() {
+      throw new Error("GETTER-SECRET-0007");
+    },
+    model: "claude-observed-model",
+    usage: { input_tokens: 77, output_tokens: 8 },
+  };
+  const h = harness({ ok: true, status: 200, json: async () => payload });
+  const r = await h.run();
+  assert.equal(r.status, "ERROR");
+  assert.equal(h.messages().length, 1);
+  assert.equal(r.api_calls, 1);
+  assert.ok(!JSON.stringify(r).includes("GETTER-SECRET-0007"), "예외 원문이 결과에 있다");
+  assert.ok(!renderComment(r).includes("GETTER-SECRET-0007"), "예외 원문이 코멘트에 있다");
+  assert.ok(firstLine(r).includes(HEAD), "마커가 없다");
+});
+
+await t("R1 MINOR-2: 비밀값 3형태(JSON 표기, AWS_SECRET_ACCESS_KEY=, 백틱으로 끊은 sk-)가 결과와 코멘트 어디에도 없다", async () => {
+  const text = [
+    '{"password": "JSONFORMSECRET0008"}',
+    "AWS_SECRET_ACCESS_KEY=AWSFORMSECRET0009",
+    "sk-ant-api03-AB`CDLEAKMARKVALUE0042",
+  ].join(" ");
+  const r = await harness(fakeCompleted([item({ problem: text })], { blocker: 0, major: 1, minor: 0 })).run();
+  for (const s of ["JSONFORMSECRET0008", "AWSFORMSECRET0009", "LEAKMARKVALUE0042"]) {
+    assert.ok(!JSON.stringify(r).includes(s), `결과에 잔존: ${s}`);
+    assert.ok(!renderComment(r).includes(s), `코멘트에 잔존: ${s}`);
+  }
+});
+
 console.log(`OK ${passed} tests`);

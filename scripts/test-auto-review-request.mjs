@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReviewRequest, parseReviewResponse, classifyApiFailure } from "./lib/auto-review-request.mjs";
+import { buildReviewRequest, parseReviewResponse, classifyApiFailure, neutralizeText } from "./lib/auto-review-request.mjs";
 import { loadAutoReviewPolicy, DEFAULT_REVIEW_POLICY_PATH } from "./lib/auto-review.mjs";
 
 const HEAD = "a".repeat(40);
@@ -419,7 +419,8 @@ await check("지적: 형식이 틀린 항목은 그 항목만 버리고 나머�
     finding({ fix: 3 }),
     finding({ problem: "살아남음", fix: "F" }),
   ];
-  const r = parseReviewResponse(apiResponse(withFindings(items, { major: 4 })), CHANGED);
+  // 항목 6개를 모두 실었으므로 개수 필드 합도 6이어야 한다(항목 수가 합보다 많으면 ERROR, RPL-541 MINOR-1). 기존 값 4 → 6.
+  const r = parseReviewResponse(apiResponse(withFindings(items, { major: 6 })), CHANGED);
   assert.equal(r.status, "OK");
   assert.equal(r.findings.length, 1);
   assert.equal(r.findings[0].problem, "살아남음");
@@ -527,6 +528,66 @@ await check("지적 무력화: 긴 악성 입력도 빠르게 끝난다(정규�
   const evil = "password".repeat(20000) + "-----BEGIN ".repeat(5000) + " ".repeat(50000) + "Bearer ".repeat(5000);
   parseReviewResponse(apiResponse(withFindings([finding({ problem: evil })], { major: 1 })), CHANGED);
   assert.ok(Date.now() - start < 2000, `느림: ${Date.now() - start}ms`);
+});
+
+// ---- RPL-541 R1 수정: 심각도 타입·개수 상한·비밀값 형태 ----
+
+const ERR_SEV = [{ toString: null }, { toString: 1, valueOf: 1 }, ["MAJOR"]];
+for (const sev of ERR_SEV) {
+  await check(`R1 MAJOR-1: severity 가 객체·배열(${JSON.stringify(sev)})이어도 예외 없이 항목만 버린다`, () => {
+    // 문자열이 아닌 심각도는 유효 항목이 아니므로 세지 않고 버린다. 개수 1과 항목 1개는 모순이 아니다.
+    const r = parseReviewResponse(apiResponse(withFindings([finding({ severity: sev })], { major: 1 })), CHANGED);
+    assert.equal(r.status, "OK");
+    assert.deepEqual(r.findings, []);
+  });
+}
+
+await check("R1 MINOR-1: 심각도 표기가 틀린 지적(\"BLOCKER \", \"major\", \"CRITICAL\")이 개수 0과 함께 오면 ERROR", () => {
+  for (const sev of ["BLOCKER ", "major", "CRITICAL"]) {
+    const r = parseReviewResponse(apiResponse(withFindings([finding({ severity: sev })])), CHANGED);
+    assert.equal(r.status, "ERROR", sev);
+  }
+});
+
+await check("R1 MINOR-1: 개수 0 이고 심각도가 유효한 항목이 있으면 ERROR(항목 수가 합보다 많음)", () => {
+  const r = parseReviewResponse(apiResponse(withFindings([finding({ severity: "MAJOR" })])), CHANGED);
+  assert.equal(r.status, "ERROR");
+});
+
+await check("R1 MINOR-1: 개수가 안전 정수가 아니면(1e308 두 개 → 합 Infinity) ERROR", () => {
+  const r = parseReviewResponse(apiResponse(verdict({ verdict: "CHANGES_REQUIRED", blocker: 1e308, major: 1e308 })), CHANGED);
+  assert.equal(r.status, "ERROR");
+});
+
+await check("R1 MINOR-1: 개수가 안전 정수 범위를 넘으면 ERROR(Number.isSafeInteger)", () => {
+  const r = parseReviewResponse(apiResponse(verdict({ verdict: "CHANGES_REQUIRED", minor: 2 ** 60 })), CHANGED);
+  assert.equal(r.status, "ERROR");
+});
+
+await check("R1 MINOR-2: JSON 표기 \"password\": \"값\"과 AWS_SECRET_ACCESS_KEY=값도 가린다", () => {
+  const out1 = neutralizeText('{"password": "JSONFORMSECRET0008"}');
+  const out2 = neutralizeText("AWS_SECRET_ACCESS_KEY=AWSFORMSECRET0009 끝");
+  assert.ok(!out1.includes("JSONFORMSECRET0008"), out1);
+  assert.ok(!out2.includes("AWSFORMSECRET0009"), out2);
+});
+
+await check("R1 MINOR-2: 백틱으로 끊은 비밀값은 백틱을 먼저 지운 뒤 가린다(키가 복원되지 않음)", () => {
+  const out = neutralizeText("sk-ant-api03-AB`CDLEAKMARKVALUE0042");
+  assert.ok(!out.includes("LEAKMARKVALUE0042"), out);
+});
+
+await check("R1 MINOR-2: 30만 자 입력에서도 비밀값 가리기 정규식이 느려지지 않는다", () => {
+  const cases = [
+    "password" + " ".repeat(300000) + "x",
+    "AWS_SECRET_ACCESS_KEY".repeat(15000),
+    '"password":'.repeat(30000),
+    "a".repeat(300000),
+  ];
+  for (const c of cases) {
+    const start = Date.now();
+    neutralizeText(c);
+    assert.ok(Date.now() - start < 2000, `느림: ${Date.now() - start}ms`);
+  }
 });
 
 // ---- 정책 로드(fail-closed 입력) ----

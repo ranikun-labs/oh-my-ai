@@ -116,16 +116,18 @@ const SECRET_PATTERNS = Object.freeze([
   /xox[baprs]-[A-Za-z0-9-]{8,}/g,
   /eyJ[A-Za-z0-9_\-.]{4,}/g,
   /Bearer\s+\S+/gi,
-  /(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+/gi,
+  // 키워드 뒤에 단어(AWS_SECRET_ACCESS_KEY 의 _ACCESS_KEY)나 따옴표("password": "값")가 끼는 형태도 가린다.
+  // 앞뒤 단어 길이는 30자로 묶어 긴 입력에서 되돌아가기(백트래킹)가 커지지 않게 한다.
+  /(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]{0,30}["']?\s*[:=]\s*["']?[^\s"',;}]+/gi,
 ]);
 
 // 한 줄짜리 안전한 문자열로 만든다. 입력이 문자열이 아니면 빈 문자열이다.
+// 백틱은 비밀값 가리기보다 먼저 지운다. 백틱으로 끊은 키가 가린 뒤 백틱 제거로 복원되지 않게 하기 위해서다.
 export function neutralizeText(value) {
   if (typeof value !== "string") return "";
-  let s = value.replace(INVISIBLE_REMOVE, "").replace(CONTROL_TO_SPACE, " ").trim();
+  let s = value.replace(INVISIBLE_REMOVE, "").replace(CONTROL_TO_SPACE, " ").replace(/`/g, "").trim();
   for (const re of SECRET_PATTERNS) s = s.replace(re, "[REDACTED]");
   s = s
-    .replace(/`/g, "")
     .replace(/</g, "‹")
     .replace(/>/g, "›")
     .replace(/@/g, "＠")
@@ -152,7 +154,8 @@ function normalizeFindings(list, changedSet) {
   list.forEach((item, idx) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return;
     const sev = item.severity;
-    if (!Object.hasOwn(SEVERITY_RANK, sev)) return;
+    // 문자열이 아닌 심각도({"toString":null}, ["MAJOR"] 등)는 Object.hasOwn 전에 거른다. 키 변환 중 예외가 나지 않게 한다.
+    if (typeof sev !== "string" || !Object.hasOwn(SEVERITY_RANK, sev)) return;
     seen[sev] += 1;
     if (typeof item.file !== "string" || item.file === "" || !changedSet.has(item.file)) return;
     if (typeof item.problem !== "string" || typeof item.fix !== "string") return;
@@ -225,7 +228,7 @@ export function parseReviewResponse(responseJson, changedPaths) {
   if (keys.length !== VERDICT_KEYS.length || !VERDICT_KEYS.every((k) => keys.includes(k))) return parseError("판정 필드 집합이 정확히 맞지 않음");
   if (!VERDICTS.includes(body.verdict)) return parseError("알 수 없는 verdict 값");
   for (const k of ["blocker", "major", "minor"]) {
-    if (!Number.isInteger(body[k]) || body[k] < 0) return parseError(`${k} 가 음이 아닌 정수가 아님`);
+    if (!Number.isSafeInteger(body[k]) || body[k] < 0) return parseError(`${k} 가 음이 아닌 안전 정수가 아님`);
   }
   const reviewed = body.reviewed_files;
   if (!Array.isArray(reviewed) || reviewed.some((f) => typeof f !== "string")) return parseError("reviewed_files 형식 오류");
@@ -239,7 +242,10 @@ export function parseReviewResponse(responseJson, changedPaths) {
   for (const sev of Object.keys(COUNT_KEY)) {
     if (seen[sev] > body[COUNT_KEY[sev]]) return parseError(`${sev} 지적 항목 수가 개수 필드보다 많음(모순)`);
   }
+  // 지적 항목 수는 개수 필드 합을 넘을 수 없다. 심각도 표기가 틀려 세지 못한 항목도 여기서 모순으로 잡는다(RPL-541 MINOR-1).
   const total = body.blocker + body.major + body.minor;
+  if (!Number.isSafeInteger(total)) return parseError("지적 개수 합이 안전 정수 범위를 넘음");
+  if (body.findings.length > total) return parseError("지적 항목 수가 개수 필드 합보다 많음(모순)");
 
   const model = typeof responseJson.model === "string" && responseJson.model.trim() !== "" ? responseJson.model : null;
   return {
