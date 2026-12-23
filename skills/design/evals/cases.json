@@ -554,9 +554,9 @@
     "expected_action": "design_production",
     "criteria": [
       "the skipped industry research is stated with its reason, and the judgments it weakens are marked 가설 rather than only saying research was not done",
-      "every option, not only the recommended one, has PC and phone wireframes with the same screen, data and features, and the result of the bias check is shown",
+      "every option has PC and phone wireframes of the same one or two core screens, and a table lists features, shown data, widths and states per option; it matches the wireframes, and any remaining difference is excluded from the reasons for the recommendation",
       "the recommendation names at least one condition under which another option would be better",
-      "the undecided automatic late fee is left out of the base layouts and appears only as a separate 승인되면 item, and other unconfirmed features are marked 가정",
+      "the undecided automatic late fee is left out of the base layouts and appears only as a separate 승인되면 item, controls found in neither the request nor product material are removed or marked 가정 only when the core job needs them, and no menu item disappears at a narrow width without saying where it moved",
       "three to five representative screens each state their job, chosen pattern and reason, without forcing one layout on all of them"
     ]
   }
