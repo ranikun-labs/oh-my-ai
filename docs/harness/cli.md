@@ -190,10 +190,32 @@ ohmyai status
 | 키 | 값 | 기본 |
 |----|----|------|
 | `update.policy` | `OFF` \| `CHECK` \| `AUTO` | `CHECK` |
+| `update.channel` | `dev` \| `prod` | 미설정 (`get` 은 `null`, `list` 에는 나오지 않음) |
 | `context.inject` | `on` \| `off` | `on` |
 | `context.preload` | Core skill id 목록 (`set`은 쉼표 구분, 빈 문자열은 빈 목록) | `[]` |
 
 - 알 수 없는 키나 섹션, 잘못된 값은 거부한다. 깨진 파일은 읽기 단계에서 보고하며 덮어쓰지 않는다.
+
+### 설치 채널 `update.channel` (RPL-481)
+
+설치본이 DEV인지 PROD인지 정하고 확인한다. 정하기: `ohmyai config set update.channel dev`. 확인: `ohmyai doctor` 의 `=== 업데이트 채널 ... ===` 절.
+
+**지금은 저장과 표시만 한다.** `ohmyai update` 와 자동 갱신의 대상은 이 값으로 바뀌지 않는다. 문서 유효 판정(`knowledge resolve`)과 모델 정책도 채널과 무관하다.
+
+| 상황 | `doctor` 표시 |
+|---|---|
+| 미설정 | `채널 미설정` 과 설치 SHA. 브랜치 이름으로 채널을 추측하지 않는다 |
+| `dev` | 기준은 `origin/dev` |
+| `prod`, `origin/main` 에 채널 기능이 있음 | 기준은 `origin/main` |
+| `prod`, `origin/main` 에 채널 기능이 없음 | `WARN` PROD는 아직 준비되지 않음 |
+| 기준 ref 가 로컬에 없거나 읽지 못함 | `WARN` 확인 못 함. 준비됨으로 보지 않는다 |
+| 설치 커밋이 기준 브랜치 이력에 없음 | `WARN` 과 두 SHA. 로컬에서 만든 커밋이나 작업 브랜치도 여기에 든다 |
+| 설정 파일이 깨짐(직접 적은 잘못된 채널 값 포함) | 미설정과 같게 보고 `WARN` |
+
+- PROD 준비 여부는 `origin/main` 에 `scripts/lib/update-channel.mjs` 가 있는지로 판단한다.
+- 로컬에 이미 받아 둔 ref 만 본다. `doctor` 가 새로 받지 않으므로 기준 SHA 는 최신이 아닐 수 있다.
+- 채널 `WARN` 은 `doctor` 와 `doctor --strict` 의 종료 코드를 바꾸지 않는다.
+- 이 키를 모르는 옛 버전은 키가 든 설정 파일 전체를 거부하고 기본값으로 동작한다. 옛 버전으로 되돌릴 때는 `config.json` 에서 `update.channel` 항목을 먼저 지운다. 미설정으로 되돌리는 방법도 같다.
 
 ### 런타임 동작 (Hook 경로)
 
