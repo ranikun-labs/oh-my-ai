@@ -1,7 +1,7 @@
 // 문서 허브 도구 6개의 처리기 (RPL-633). 계약: contracts/document-hub-tools.schema.json.
-// 아직 어디에도 등록하지 않았다. 배포 묶음에 들어가지 않도록 server/src 밖에 둔다.
+// 발효 전 계약이며 기본은 꺼짐이다. 스위치(server/src/document-hub-switch.mjs)가 켜졌을 때만 서버가 이 파일을 읽는다.
 //
-// 허브 연결(hub)은 밖에서 넣는다. 실제 전송 방식은 여기서 정하지 않는다.
+// 허브 연결(hub)은 밖에서 넣는다. 실제 연결은 lambda-hub.mjs다.
 //   hub.call({ contractVersion, operation, caller, requestId?, body }, { signal })
 //     성공: { ok: true, result }   실패: { ok: false, error, field?, retryAfterSeconds? }
 //   전송 실패는 예외로 던진다. 자동 재시도를 하면 안 된다. 생성 결과를 모르는 채 두 번 부를 수 있다.
@@ -15,6 +15,11 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 export const HUB_TIMEOUT_MS = 5000;
 
 const contract = JSON.parse(fs.readFileSync(new URL("../../contracts/document-hub-tools.schema.json", import.meta.url), "utf8"));
+
+/** tools/list에 싣는 정의. 계약 파일의 고정 글만 쓴다. */
+export const DOCUMENT_HUB_TOOL_DEFINITIONS = contract.tools.map(({ name, title, description, input, output, annotations }) => (
+  { name, title, description, inputSchema: input, outputSchema: output, annotations }));
+
 const TRUST = { content_trust: "untrusted_user_data" };
 
 // 허브 입력 이름 → 도구 입력 이름. 허브가 알려 준 문제 항목을 바꿔 줄 때도 쓴다.
@@ -119,6 +124,7 @@ function checkInput(args, tool, validate) {
 }
 
 async function callHub(hub, request, timeoutMs) {
+  if (!(timeoutMs > 0)) throw new Error("no time left"); // 답을 받을 시간이 없으면 보내지 않는다
   const abort = new AbortController();
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -156,8 +162,10 @@ function errorResult(code, extra) {
 
 /**
  * @param {{hub: {call: Function}, timeoutMs?: number}} options
- * @returns {Map<string, (args: object, caller: {accountId: string, scope: string, clientId?: string, grantId?: string}) => Promise<object>>}
+ * @returns {Map<string, (args: object, caller: {accountId: string, scope: string, clientId?: string, grantId?: string}, remainingMs?: number) => Promise<object>>}
  *   도구 이름 → 처리기. 처리기는 MCP 도구 결과를 돌려주고 예외를 던지지 않는다.
+ *   여러 이용자의 요청이 처리기를 함께 쓰므로 caller는 부를 때마다 받고 보관하지 않는다.
+ *   remainingMs는 이 요청에 남은 시간이다. timeoutMs보다 짧으면 이 값까지만 기다린다.
  */
 export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
   if (typeof hub?.call !== "function") throw new Error("문서 허브 연결이 없다");
@@ -167,7 +175,7 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
     const validateInput = ajv.getValidator(tool.input);
     const validateOutput = ajv.getValidator(tool.output);
 
-    const run = async (args, caller) => {
+    const run = async (args, caller, remainingMs) => {
       checkCaller(caller, tool);
       checkInput(args, tool, validateInput);
       const reply = await callHub(hub, {
@@ -176,7 +184,7 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
         caller: { accountId: caller.accountId, clientId: caller.clientId, grantId: caller.grantId, scope: caller.scope },
         ...(spec.creates ? { requestId: args.request_id } : {}),
         body: spec.body(args),
-      }, timeoutMs);
+      }, Math.min(timeoutMs, remainingMs));
       if (reply?.ok !== true) throw hubError(reply, tool);
       const output = { tool_schema_version: contract.tool_schema_version, status: "ok", ...spec.output(reply.result, args) };
       const text = JSON.stringify(output);
@@ -184,9 +192,9 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
       return { content: [{ type: "text", text: spec.summarize ? spec.summarize(output) : text }], structuredContent: output };
     };
 
-    return [tool.name, async (args, caller) => {
+    return [tool.name, async (args, caller, remainingMs = Infinity) => {
       try {
-        return await run(args, caller);
+        return await run(args, caller, remainingMs);
       } catch (error) {
         const known = error instanceof ToolError ? error : new ToolError("TEMPORARILY_UNAVAILABLE");
         // 생성은 저장됐을 수도 있으므로 "일시 오류"라고 하지 않는다.

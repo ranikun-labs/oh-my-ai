@@ -38,11 +38,11 @@ HANDLER="server/src/lambda.handler"
 PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionUrlAuthType NONE)
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
-PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
+PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json server/package-lock.json scripts/lib \
   scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
   contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
-  contracts/harness-procedures.v1.json \
+  contracts/harness-procedures.v1.json contracts/document-hub-tools.schema.json \
   skills/skill-index.json capabilities/runtime-capabilities.json \
   config/knowledge-repos.json)
 
