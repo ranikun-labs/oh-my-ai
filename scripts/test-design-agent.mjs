@@ -150,6 +150,7 @@ test("제작 입력: 색은 표만, 이름 파일은 제외, 같은 색 파일�
   assert.ok(!produce.includes("MARK-CSS-BODY") && !produce.includes("MARK-NAME-ONLY"));
   assert.ok(produce.includes("@utility title {\n  font: inherit;\n}"));
   assert.ok(produce.includes("주의: 초안 문서") && evaluate.includes("주의: 초안 문서"));
+  assert.ok(produce.includes("반응형은 CSS로만") && produce.includes("2초 안에"));
   assert.ok(produce.includes("추천안 1개의 완성 HTML만") && produce.includes("사례 본문 A") && !produce.includes("사례 본문 B"));
   assert.ok(!evaluate.includes("사례 본문 A") && !evaluate.includes("끝난다. 설명은"), "평가에는 제품 계약만 준다");
 });
