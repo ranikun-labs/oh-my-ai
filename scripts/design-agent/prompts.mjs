@@ -141,7 +141,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     `<측정 결과>\n${measured || "불합격·알림 없음"}\n</측정 결과>`,
     `<예외 제안>\n${exceptions.length ? JSON.stringify(exceptions, null, 1) : "없음"}\n</예외 제안>`,
-    `<근거 알림>\n${claimNotices.map(item => `- ${JSON.stringify({ id: item.id, 질문: item.question })}`).join("\n") || "없음"}\n</근거 알림>`,
+    `<근거 알림>\n${claimNotices.map(item => `- ${JSON.stringify({ id: item.id, 질문: item.question }).replace(/</g, "\\u003c")}`).join("\n") || "없음"}\n</근거 알림>`,
     ...(withRequired ? [MISSING_RULES, `<빠진 항목>\n${missing.map(missingLine).join("\n") || "없음. missing은 빈 목록이다."}\n</빠진 항목>`] : []),
     DATA_NOTICE, renderDocuments(context.bundle.documents(PRODUCT_KINDS)),
   ].join("\n\n");
