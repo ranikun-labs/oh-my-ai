@@ -24,8 +24,8 @@ const find = (steps, spec, version) => steps.find(step => spec.split("|").includ
   && (SHARED.has(step.id) || step.version === version));
 const executed = step => Boolean(step) && (step.status === "PASS" || (step.status === "FAIL" && MAY_FAIL.has(step.id)));
 
-/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. */
-export const countDefects = defects => new Set(defects.map(defect => defect.key)).size;
+/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)는 판 비교에 넣지 않는다. */
+export const countDefects = defects => new Set(defects.filter(defect => defect.status !== "NOTICE").map(defect => defect.key)).size;
 
 /** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
 export function decideResult({ steps, finalVersion, openDefects, halt }) {

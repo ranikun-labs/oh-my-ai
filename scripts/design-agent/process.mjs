@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { defaultKillTree } from "../lib/cross-runtime-codex-runner.mjs";
 
-const MAX_OUTPUT = 16 * 1024 * 1024;
+const MAX_OUTPUT = 64 * 1024 * 1024; // 읽은 이미지가 출력에 함께 실려 온다.
 const active = new Set();
 
 /** 중단 신호를 받았을 때 살아 있는 하위 프로세스 그룹을 모두 끝낸다. */

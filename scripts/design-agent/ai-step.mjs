@@ -1,10 +1,13 @@
 // 범용 후보: 실행 환경에 묶이지 않은 AI 호출 계약, 예산 확인, 형식 오류 1회 재시도. 디자인 지식 없음.
 // 요청: {step, prompt, workDir, allowedTools, schema?, maxUsd, timeoutMs, maxOutputTokens?, model, effort}
-// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials}
+// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null}
+// readFiles: AI가 실제로 끝까지 열어 본 작업 폴더 안 이미지의 상대 이름. 도구 기록을 읽지 못했으면 null이다.
 export const AI_STATUSES = ["OK", "FORMAT_ERROR", "UNKNOWN", "DENIED", "BUDGET", "FAILED"];
 
 /** AI 결과물이 약속한 형식이 아닐 때만 던진다. 이 오류만 새 폴더에서 1회 다시 시도한다. */
 export class FormatError extends Error {}
+/** 답은 왔지만 그 답을 믿을 근거를 확인할 수 없을 때 던진다. 다시 부르지 않는다. */
+export class UnverifiedError extends Error {}
 
 export function createBudget({ totalUsd, totalMs, now = Date.now }) {
   const startedAt = now();
@@ -24,7 +27,7 @@ const finiteCost = value => typeof value === "number" && Number.isFinite(value) 
 export async function callOnce({ adapter, budget, request, onRecord = () => {} }) {
   const entry = {
     step: request.step, attempt: request.attempt ?? 1, runtime: adapter.id, requested_model: request.model, effort: request.effort ?? null,
-    served_models: [], cap_usd: request.maxUsd, cost_usd: null, overrun_usd: 0, ms: 0, denials: 0, status: "NOT_RUN", reason: null,
+    served_models: [], cap_usd: request.maxUsd, cost_usd: null, overrun_usd: 0, ms: 0, denials: 0, read_files: null, status: "NOT_RUN", reason: null,
   };
   const refuse = reason => {
     onRecord(Object.assign(entry, { reason }));
@@ -50,6 +53,7 @@ export async function callOnce({ adapter, budget, request, onRecord = () => {} }
   budget.charge(costUsd, request.maxUsd);
   Object.assign(entry, {
     status, reason, denials, cost_usd: costUsd, ms: result.ms ?? 0, served_models: result.servedModels ?? [],
+    read_files: Array.isArray(result.readFiles) ? result.readFiles : null,
     overrun_usd: costUsd === null ? 0 : Math.max(0, costUsd - request.maxUsd),
   });
   onRecord(entry);
@@ -70,7 +74,8 @@ export async function callWithFormatRetry({ adapter, budget, request, prepare, a
       try {
         return { status: "OK", value: accept(last, workDir), attempt };
       } catch (error) {
-        last = { ...last, status: error instanceof FormatError ? "FORMAT_ERROR" : "FAILED", reason: error.message };
+        const status = error instanceof FormatError ? "FORMAT_ERROR" : error instanceof UnverifiedError ? "UNKNOWN" : "FAILED";
+        last = { ...last, status, reason: error.message };
         onRecord(Object.assign(entry, { status: last.status, reason: last.reason }));
       }
     }

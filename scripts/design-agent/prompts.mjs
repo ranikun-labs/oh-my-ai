@@ -1,5 +1,5 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
-import { FormatError } from "./ai-step.mjs";
+import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { PRODUCT_KINDS, colorTable } from "./context.mjs";
 
 const KIND_LABEL = {
@@ -62,7 +62,7 @@ export function revisePrompt({ context, request, defects, images }) {
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
     images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
-    `<결함>\n${defects.filter(defect => defect.fixable !== false).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
+    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN").slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
     ROLE_LIMITS, HTML_RULES, `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, renderDocuments(context.bundle.documents()), "고친 index.html을 저장하면 끝난다.",
   ].filter(Boolean).join("\n\n");
@@ -100,14 +100,14 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
     ...notices.map(item => `- [알림 ${item.check}] 화면 ${item.view}, ${item.status === "NOT_RUN" ? `재지 못함(${item.reason})` : `${item.count}건`} ${item.findings.map(row => `${row.selector} ${row.detail}`).join(" / ").slice(0, 600)}`),
   ].join("\n").slice(0, 40000);
   return [
-    "너는 시안을 만든 사람과 별개인 독립 디자인 평가자다. 작업 폴더의 화면 이미지를 모두 직접 열어 보고 판정한다. 파일은 읽기만 한다.",
+    "너는 시안을 만든 사람과 별개인 독립 디자인 평가자다. 작업 폴더의 화면 이미지를 하나도 빠짐없이 직접 전체로 열어 보고 판정한다. 파일은 읽기만 한다. 실행기가 실제로 연 이미지를 확인하며, 하나라도 열지 않으면 평가 전체가 무효다.",
     `이미지: ${images.map(image => `${image.file}(폭 ${image.width}, 글자 ${image.textScale}배, ${image.hash})`).join(", ")}`,
     `<판정 항목>\n${Object.entries(GATES).map(([id, label]) => `${id} ${label}`).join("\n")}\n</판정 항목>`,
     `판정 규칙
 - gates에는 여섯 항목을 정확히 한 번씩 적는다. 이미지와 제품 자료로 알 수 없으면 UNKNOWN이다. 보이지 않는 것을 PASS로 하지 않는다.
 - evidence에는 근거가 된 이미지 파일 이름을 하나 이상 적는다. 위 목록에 있는 이름만 쓴다.
 - issues에는 디자인 지적을 적는다. 이대로 전달하면 안 되는 문제(색·정렬·위계·문구가 제품 자료나 요청과 어긋남, 읽거나 쓰기 어려움)는 must, 더 좋아질 점은 should다. 취향은 must가 아니다. fix에는 고칠 점을 구체적으로 적는다.
-- notices에는 측정 알림이 의도한 디자인(ok)인지 문제(issue)인지 적는다. 문제가 커서 고쳐야 하면 issues에도 must로 적는다.
+- notices에는 측정 알림이 의도한 디자인(ok)인지 문제(issue)인지 적는다. issue는 남은 결함으로 전달된다. 문제가 커서 고쳐야 하면 issues에도 must로 적는다.
 - exceptions에는 예외 제안마다 이미지를 보고 채택 여부를 적는다. 읽어야 할 정보가 잘렸으면 채택하지 않는다. 제안이 없으면 빈 목록이다.
 - 화면에 있어야 하는 "시안"·"가상 데이터" 표시줄은 결함이 아니다.
 - 작업 폴더의 이미지 말고 다른 파일은 열지 않는다. 바깥 경로를 열면 실행이 중단된다.`,
@@ -132,7 +132,11 @@ function schemaErrors(value, schema, where) {
 }
 
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(output, { images, exceptions }) {
+export function acceptEvaluation(output, { images, exceptions, readFiles }) {
+  // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
+  if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
+  const unread = images.filter(image => !readFiles.includes(image));
+  if (unread.length > 0) throw new FormatError(`evaluation_images_not_read:${unread.join(",")}`);
   const errors = schemaErrors(output, EVALUATION_SCHEMA, "evaluation");
   if (errors.length > 0) throw new FormatError(`evaluation_schema:${errors.slice(0, 5).join(",")}`);
   if (output.gates.map(gate => gate.id).sort().join() !== Object.keys(GATES).sort().join()) throw new FormatError("evaluation_gates_incomplete");
@@ -148,6 +152,8 @@ export function acceptEvaluation(output, { images, exceptions }) {
   const defects = [
     ...output.gates.filter(gate => gate.status !== "PASS").map(gate => ({ id: gate.id, status: gate.status, area: "", reason: gate.reason, evidence: gate.evidence, key: gate.id, fixable: gate.status === "FAIL" })),
     ...output.issues.filter(issue => issue.severity === "must").map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),
+    // 평가자가 문제라고 한 측정 알림은 다른 항목이 PASS여도 남은 결함으로 전달한다. 이것만으로 수정을 시작하지는 않는다.
+    ...output.notices.filter(notice => notice.verdict === "issue").map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
   ];
   return { adopted, defects, output };
 }

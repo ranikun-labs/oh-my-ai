@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
 import { BlockedError } from "./context.mjs";
-import { previewContext, runDesign } from "./design-steps.mjs";
+import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
 
@@ -60,7 +60,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
     for (const defect of (run.open_defects ?? []).slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${defect.id === "notice" ? "알림 문제" : defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
@@ -115,8 +115,13 @@ async function main(argv) {
       return EXIT.BLOCKED;
     }
   }
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, () => { void killActiveProcesses().finally(() => process.exit(signal === "SIGINT" ? 130 : 143)); });
+  let stopping = false;
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) {
+    process.on(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      void killActiveProcesses().finally(() => { removeActiveScratch(); process.exit(code); });
+    });
   }
   const { runDir, run } = await runDesign({
     ...common, request: readRequestFile(options["request-file"]), adapter: createClaudeCliAdapter(),
