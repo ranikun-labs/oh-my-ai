@@ -640,6 +640,51 @@ await check("R2: 30만 자 악성 입력(token 반복·긴 공백·token=\" 반�
   }
 });
 
+// ---- RPL-541 R3: 뒤따르는 다음 필드(키+구분자)를 삼키지 않고, 따옴표 안의 이스케이프를 닫는 따옴표로 보지 않는다 ----
+
+const R3_CASES = [
+  ["값 뒤 쉼표로 다음 키", "password=ab,token: TAILLEAK"],
+  ["JSON 두 필드(쉼표 뒤 따옴표 키)", '{"password":"ab","token": "TAILLEAK"}'],
+  ["JSON 빈 값 뒤 다음 필드", '{"password":"","token": "TAILLEAK"}'],
+  ["따옴표 값 뒤 다음 키 띄어쓰기", 'password="ab",token = "TAILLEAK"'],
+  ["중괄호 안 키 없는 따옴표 형태", "{password: ab,token: TAILLEAK}"],
+  ["따옴표 값 뒤 쉼표와 공백 뒤 JSON 키", 'password="ab, "token": TAILLEAK'],
+  ["함수 인자 다음 키와 공백 값", 'connect(password="a",api_key= "TAILLEAK")'],
+  ["세미콜론 뒤 다음 키", "password=ab;token: TAILLEAK"],
+  ["쉼표 뒤 Authorization 키", "password=ab,Authorization: TAILLEAK"],
+  ["이스케이프된 큰따옴표 뒤 공백 값", 'password="ab\\" TAILLEAK"'],
+  ["이스케이프된 작은따옴표 뒤 공백 값", "password='ab\\' TAILLEAK'"],
+];
+for (const [label, input] of R3_CASES) {
+  await check(`R3: 다음 필드·이스케이프 뒤 값을 남기지 않는다 — ${label}`, () => {
+    const out = neutralizeText(input);
+    assert.ok(!out.includes("TAILLEAK"), `뒷부분이 남음: ${JSON.stringify(out)}`);
+  });
+}
+
+await check("R3: 이스케이프된 JSON 문자열 전체를 계속 가린다(\\\"password\\\": \\\"ab,TAILLEAK\\\")", () => {
+  const out = neutralizeText('\\"password\\": \\"ab,TAILLEAK\\"');
+  assert.ok(!out.includes("TAILLEAK"), `뒷부분이 남음: ${JSON.stringify(out)}`);
+});
+
+await check("R3: 다음 필드 키 자체는 가려지고 그 뒤 값이 가려진다(키 뒤 구분자 포함)", () => {
+  const out = neutralizeText('{"password":"ab","token": "TAILLEAK"}');
+  assert.ok(!out.includes("token"), `키가 남음: ${JSON.stringify(out)}`);
+});
+
+await check("R3: 30만 자 악성 입력(password=a,token 반복, password=\"\\\\ 반복)이 각각 1초 미만이다", () => {
+  const cases = [
+    "password=a,token".repeat(18750),
+    'password="\\\\'.repeat(25000),
+  ];
+  for (const c of cases) {
+    const start = Date.now();
+    neutralizeText(c);
+    const ms = Date.now() - start;
+    assert.ok(ms < 1000, `느림: ${ms}ms (입력 길이 ${c.length})`);
+  }
+});
+
 // ---- 정책 로드(fail-closed 입력) ----
 
 await check("정책 로드: 기본 경로의 config/review-policy.json 을 읽는다", () => {
