@@ -111,9 +111,45 @@ function sessionStart(f, runtime, input, env = f.env) {
   return { stdout: result.stdout, message: result.stdout ? JSON.parse(result.stdout).systemMessage ?? "" : "", ms: Date.now() - started };
 }
 
+// 끝나지 않으면 느린 것인지 멈춘 것인지 가릴 수 있게 상태·잠금·살아 있는 프로세스·단계별 시각이 든 로그를 남긴다.
+function diagnose(f) {
+  const read = (name) => {
+    try {
+      return fs.readFileSync(path.join(f.stateDir, name), "utf8");
+    } catch (error) {
+      return `(${error.code})`;
+    }
+  };
+  const processes = spawnSync("ps", ["-axww", "-o", "pid=,ppid=,stat=,etime=,args="], { encoding: "utf8" }).stdout || "";
+  return [
+    `now: ${new Date().toISOString()}`,
+    `state: ${read("auto-update-state.json")}`,
+    `lock: ${read("auto-update.lock")}`,
+    `processes:\n${processes.split("\n").filter((line) => line.includes(tempRoot)).join("\n")}`,
+    // 전체 로그는 길어 CI 출력에서 앞부분이 잘린다. 단계별 시각과 마지막 출력만 남긴다.
+    `install log steps:\n${read("auto-update-install.log").split("\n").filter((line) => line.startsWith("[20")).join("\n")}`,
+    `install log tail:\n${read("auto-update-install.log").split("\n").slice(-15).join("\n")}`,
+  ].join("\n");
+}
+
+// 속도는 컴퓨터마다 다르다(시험 설치·실제 설치·doctor 두 번). 그래서 짧은 고정 시간이 아니라 살아 있는지로 판정한다.
+// 잠금을 남기고 죽었으면 바로 실패하고, 살아 있으면 CI 의 파일당 제한(300초) 전까지만 기다린다.
+const DEADLINE = Date.now() + 240 * 1000;
 function waitForBackground(f) {
-  for (let i = 0; i < 600 && fs.existsSync(lock(f)); i += 1) spawnSync("sleep", ["0.1"]);
-  assert.equal(fs.existsSync(lock(f)), false, "the background update must finish");
+  const marker = path.join(path.basename(tempRoot), path.basename(path.dirname(f.clone)), "clone");
+  const alive = () => {
+    const ps = spawnSync("ps", ["-axww", "-o", "stat=,args="], { encoding: "utf8" });
+    assert.equal(ps.status, 0, "ps must work to watch the background update");
+    return ps.stdout.split("\n").some((line) => !line.startsWith("Z") && line.includes(" apply-update ") && line.includes(marker));
+  };
+  const started = Date.now();
+  while (fs.existsSync(lock(f))) {
+    // 잠금을 풀고 막 끝난 경우와 구분하려고, 프로세스가 없으면 잠금을 한 번 더 본다.
+    if (!alive() && fs.existsSync(lock(f))) assert.fail(`the background update died and left its lock\n${diagnose(f)}`);
+    if (Date.now() > DEADLINE) assert.fail(`the background update is still running after ${Date.now() - started}ms\n${diagnose(f)}`);
+    spawnSync("sleep", ["0.2"]);
+  }
+  return Date.now() - started;
 }
 
 const event = (source) => ({ hook_event_name: "SessionStart", session_id: "wiring", source });
@@ -149,11 +185,11 @@ try {
     withoutNote.systemMessage = out.message.split("\n").filter((line) => line !== note).join("\n") || undefined;
     assert.deepEqual(JSON.parse(JSON.stringify(withoutNote)), plain.stdout ? JSON.parse(plain.stdout) : {});
 
-    waitForBackground(f);
+    const background = waitForBackground(f);
     assert.equal(state(f).install_status, "succeeded", log(f));
     assert.equal(head(f), f.target);
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, ".claude", "settings.json"), "utf8")).mine, true);
-    return `startup hook ${out.ms}ms, opted out ${plain.ms}ms`;
+    return `startup hook ${out.ms}ms, opted out ${plain.ms}ms, background ${background}ms`;
   });
 
   test("codex: startup is passed through, other sources are not; a version that fails its trial is not applied", () => {
