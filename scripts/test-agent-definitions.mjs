@@ -42,6 +42,7 @@ const cases = [
   ['읽기 전용 부정문', ['name: sample', 'description: d', 'tools: Read, Edit'], 'You are not a read-only worker.', null],
   ['다른 이름', ['name: other', ...base.slice(1)], '', /파일 이름과 다릅니다/],
   ['중복 키', [...base, 'tools: Bash'], '', /중복 키: tools/],
+  ['키 오타', [...base, 'disalowedTools: Write'], '', /모르는 키: disalowedTools/],
   ['중첩 객체', [...base, 'hooks:', '  PreToolUse: x'], '', /해석할 수 없는/],
   ['따옴표 없는 콜론', ['name: sample', 'description: use: this', 'tools: Read'], '', /따옴표가 필요/],
   ['설명 없음', ['name: sample', 'tools: Read'], '', /description이 없습니다/],

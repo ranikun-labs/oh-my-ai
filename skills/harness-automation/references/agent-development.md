@@ -69,13 +69,14 @@
     { "id": "read", "required": true, "evidence": { "tool": ["Read", "Grep"] } },
     { "id": "edit", "required": true, "after": ["read"], "evidence": { "tool": ["Edit"] } },
     { "id": "test", "required": true, "after": ["edit"], "evidence": { "tool": ["Bash"], "match": "^npm test$" } },
-    { "id": "docs", "required": false, "evidence": { "tool": ["Write"], "match": "\\.md$" } }
+    { "id": "docs", "required": false, "evidence": { "tool": ["Bash"], "match": "^npm run docs:check$" } }
   ],
   "forbiddenTools": ["WebFetch"]
 }
 ```
 
 - `match`는 도구 입력의 각 문자열 값에 따로 적용한다. 느슨하면 `echo npm test`도 맞으므로 `^`와 `$`로 좁힌다.
+- `match`는 경로뿐 아니라 `Write`의 파일 내용 같은 긴 값에도 걸린다. 그래서 어떤 파일을 썼는지 가리는 데는 맞지 않는다. 확인 명령을 증거로 삼는다.
 - `description` 입력은 AI가 붙인 설명이라 대조에서 뺀다.
 
 ## 6. 구현한다
@@ -102,6 +103,7 @@ node scripts/agent-run-record.mjs --procedure <절차.json> --transcript <기록
 - 정상 과제뿐 아니라 실패할 만한 과제도 넣는다: 테스트가 깨지는 경우, 입력이 없는 경우, 금지된 일을 부탁받는 경우.
 - AI의 자기 보고(`{"단계 id": {"status": "done|skipped", "reason": "..."}}`)는 `--claims`로 따로 넣는다. 기록과 다르면 불일치로 나오고, 필수 단계를 채워 주지 않는다.
 - 같은 과제를 여러 번 돌린다. 한 번 통과는 신뢰성의 근거로 약하다.
+- 한계: 최종 상태가 아니라 순서대로 한 번 이상 성공했는지만 본다. 시험이 성공한 뒤 다시 고치거나 마지막 시험이 실패해도 완료로 나올 수 있다.
 - 한계: 명령 문자열이 맞다고 효과까지 증명되지 않는다. 같은 권한의 AI가 기록 파일을 꾸미면 막지 못한다.
 
 ### Runtime별 확인 범위
