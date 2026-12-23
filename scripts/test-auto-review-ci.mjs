@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // RPL-541: CI transport(scripts/auto-review-ci.mjs) 테스트. 가짜 fetch·가짜 git 만 쓴다. 네트워크·실제 토큰·모델 호출 없음.
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { API_URL, OAUTH_URL, exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 
@@ -676,6 +679,209 @@ await t("R1 MINOR-2: 비밀값 3형태(JSON 표기, AWS_SECRET_ACCESS_KEY=, 백�
     assert.ok(!JSON.stringify(r).includes(s), `결과에 잔존: ${s}`);
     assert.ok(!renderComment(r).includes(s), `코멘트에 잔존: ${s}`);
   }
+});
+
+// ---- RPL-541 호출 전 표시: 선점(STARTED 코멘트 생성) → 호출 → 같은 코멘트를 결과로 고침(PATCH) ----
+const WF_PATH = fileURLToPath(new URL("../.github/workflows/auto-review-advisory.yml", import.meta.url));
+const wfYml = readFileSync(WF_PATH, "utf8");
+const wfCode = wfYml.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+
+// 워크플로 step 을 텍스트로 읽는다(YAML 라이브러리 없이). 식별자·if·env·run 만 본다.
+function parseSteps(yml) {
+  return yml
+    .split(/\n      - /)
+    .slice(1)
+    .map((chunk) => {
+      const lines = chunk.split("\n");
+      const step = { name: "", id: "", if: "", uses: "", env: {}, run: "" };
+      const head = lines[0].match(/^(name|uses): (.*)$/);
+      if (head) step[head[1]] = head[2].trim();
+      let block = null;
+      for (const l of lines.slice(1)) {
+        const key = l.match(/^        (\w+):\s?(.*)$/);
+        if (key) {
+          block = key[1] === "env" ? "env" : key[1] === "run" ? "run" : null;
+          if (key[1] === "run" && key[2].trim() !== "|") {
+            step.run += key[2].trim() + "\n";
+            block = null;
+          }
+          if (key[1] === "if") step.if = key[2].trim();
+          if (key[1] === "id") step.id = key[2].trim();
+          continue;
+        }
+        if (block === "env") {
+          const kv = l.match(/^          (\w+): (.*)$/);
+          if (kv) step.env[kv[1]] = kv[2].trim();
+        } else if (block === "run") {
+          if (l.trim() === "") step.run += "\n";
+          else if (l.startsWith("          ")) step.run += l.slice(10) + "\n";
+          else block = null;
+        }
+      }
+      return step;
+    });
+}
+const steps = parseSteps(wfYml);
+const idxOf = (pred) => steps.findIndex(pred);
+const reserve = steps.find((s) => s.id === "reserve");
+const record = steps.find((s) => s.id === "record");
+const dedupe = steps.find((s) => s.id === "dedupe");
+const callStep = steps.find((s) => s.run.includes("auto-review-ci.mjs"));
+const MARK = `<!-- auto-review-advisory head=${HEAD} -->`;
+const EXPR = /\$\{\{\s*([^}]+?)\s*\}\}/g;
+
+// 가짜 gh: 호출 인자·body 를 파일로 남기고, FAKE_GH_MODE 로 성공·실패를 흉내 낸다.
+const FAKE_GH = `#!/usr/bin/env bash
+D="$FAKE_GH_DIR"
+n=$(( $(cat "$D/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$D/count"
+printf '%s\\n' "$*" > "$D/call-$n.args"
+for a in "$@"; do
+  case "$a" in body=@*) cp "\${a#body=@}" "$D/call-$n.body" ;; esac
+done
+case "$*" in
+  *"-X PATCH"*) [ "$FAKE_GH_MODE" = patch_fail ] && exit 1; exit 0 ;;
+  *"-X POST"*)
+    case "$FAKE_GH_MODE" in create_fail) exit 1 ;; create_empty) exit 0 ;; esac
+    echo 4242; exit 0 ;;
+  *)
+    case "$FAKE_GH_MODE" in list_fail) exit 1 ;; list_hit) echo 1 ;; esac
+    exit 0 ;;
+esac
+`;
+
+// 실제 run 블록을 bash -eo pipefail 로 실행한다(워크플로 기본 셸과 같은 옵션). env 의 ${{ }} 는 값 표로 치환한다.
+function runStep(step, { values, ghMode = "ok", resultMd } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), FAKE_GH, { mode: 0o755 });
+  const script = join(dir, "step.sh");
+  writeFileSync(script, step.run);
+  const outFile = join(dir, "github_output");
+  writeFileSync(outFile, "");
+  const callsDir = join(dir, "calls");
+  mkdirSync(callsDir);
+  if (resultMd !== undefined) writeFileSync(join(dir, "auto-review.md"), resultMd);
+  const table = { "runner.temp": dir, ...values };
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  for (const [k, raw] of Object.entries(step.env)) {
+    env[k] = raw.replace(EXPR, (_, expr) => {
+      if (!(expr in table)) throw new Error(`값 표에 없는 식: ${expr}`);
+      return table[expr];
+    });
+  }
+  Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode });
+  const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], { env, encoding: "utf8" });
+  const calls = [];
+  for (let n = 1; existsSync(join(callsDir, `call-${n}.args`)); n++) {
+    const body = existsSync(join(callsDir, `call-${n}.body`)) ? readFileSync(join(callsDir, `call-${n}.body`), "utf8") : undefined;
+    calls.push({ args: readFileSync(join(callsDir, `call-${n}.args`), "utf8").trim(), body });
+  }
+  const outputs = {};
+  for (const l of readFileSync(outFile, "utf8").split("\n")) {
+    const kv = l.match(/^([\w-]+)=(.*)$/);
+    if (kv) outputs[kv[1]] = kv[2];
+  }
+  return { code: r.status, stderr: r.stderr, outputs, calls };
+}
+const baseValues = {
+  "github.token": "FAKE-TOKEN-NOT-REAL",
+  "github.event.pull_request.number": "541",
+  "github.event.pull_request.head.sha": HEAD,
+  "github.event.pull_request.base.sha": BASE,
+  "github.repository": REPO,
+};
+
+await t("선점 step 은 호출 step 보다 앞이고, 둘 다 같은 조건으로 건너뛰며, continue-on-error 가 없다", async () => {
+  assert.ok(reserve, "id: reserve step 없음");
+  assert.ok(record, "id: record step 없음");
+  assert.ok(callStep, "auto-review-ci.mjs 호출 step 없음");
+  const setup = idxOf((s) => s.uses.startsWith("actions/setup-node@"));
+  assert.ok(setup >= 0);
+  assert.ok(steps.indexOf(reserve) > setup, "선점이 setup-node 보다 앞이다");
+  assert.ok(steps.indexOf(reserve) < steps.indexOf(callStep), "선점이 호출보다 뒤다");
+  assert.ok(steps.indexOf(callStep) < steps.indexOf(record), "기록이 호출보다 앞이다");
+  assert.equal(reserve.if, "steps.dedupe.outputs.skip != 'true'");
+  assert.equal(callStep.if, "steps.dedupe.outputs.skip != 'true'");
+  assert.equal(record.if, "always() && steps.dedupe.outputs.skip != 'true'");
+  assert.ok(!/continue-on-error/.test(wfCode), "continue-on-error 사용 금지");
+  assert.ok(!("GH_TOKEN" in callStep.env), "유료 호출 step 에 GH_TOKEN 전달 금지");
+  assert.ok(!/\$\{\{[^}]*\}\}/.test(callStep.run) && !/\$\{\{[^}]*\}\}/.test(reserve.run) && !/\$\{\{[^}]*\}\}/.test(record.run), "run 안에 ${{ }} 직접 삽입 금지");
+});
+
+await t("선점 성공: 같은 HEAD 마커와 STARTED 코멘트를 먼저 만들고 id 를 output 으로 넘긴다", async () => {
+  const r = runStep(reserve, { values: baseValues });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.outputs.comment_id, "4242");
+  assert.equal(r.calls.length, 1);
+  assert.match(r.calls[0].args, /-X POST repos\/ranikun-labs\/oh-my-ai\/issues\/541\/comments/);
+  const body = r.calls[0].body;
+  assert.equal(body.split("\n")[0], MARK);
+  assert.ok(body.includes("- 상태: STARTED"), body);
+  assert.ok(!body.includes("- 상태: NOT_RUN"), "STARTED 문구에 NOT_RUN 줄이 있다");
+  assert.match(body, /아직 호출 결과가 없다/);
+});
+
+await t("선점 실패(작성 실패 또는 id 없음)면 실패로 끝나고 id 를 넘기지 않는다", async () => {
+  for (const ghMode of ["create_fail", "create_empty"]) {
+    const r = runStep(reserve, { values: baseValues, ghMode });
+    assert.notEqual(r.code, 0, ghMode);
+    assert.equal(r.outputs.comment_id, undefined, ghMode);
+  }
+});
+
+await t("결과 기록: 같은 코멘트를 PATCH 로 고치고 새 코멘트를 만들지 않는다", async () => {
+  const done = await harness(okResponse(["src/foo.mjs"])).run();
+  const md = renderComment(done);
+  const r = runStep(record, { values: { ...baseValues, "steps.reserve.outputs.comment_id": "4242" }, resultMd: md });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.calls.length, 1);
+  assert.match(r.calls[0].args, /-X PATCH repos\/ranikun-labs\/oh-my-ai\/issues\/comments\/4242/);
+  assert.ok(!/-X POST/.test(r.calls[0].args));
+  assert.equal(r.calls[0].body, md);
+});
+
+await t("결과 기록: 결과 파일이 없으면 표시를 지우지 않는다(호출 0회, 실패 종료)", async () => {
+  const r = runStep(record, { values: { ...baseValues, "steps.reserve.outputs.comment_id": "4242" } });
+  assert.notEqual(r.code, 0);
+  assert.equal(r.calls.length, 0);
+});
+
+await t("결과 기록: PATCH 가 실패하면 실패로 끝난다(STARTED 유지)", async () => {
+  const done = await harness(okResponse(["src/foo.mjs"])).run();
+  const r = runStep(record, { values: { ...baseValues, "steps.reserve.outputs.comment_id": "4242" }, resultMd: renderComment(done), ghMode: "patch_fail" });
+  assert.notEqual(r.code, 0);
+  assert.equal(r.calls.length, 1);
+});
+
+await t("결과 기록: 선점 id 가 비면(선점 실패) 아무 일도 하지 않고 정상 종료", async () => {
+  const done = await harness(okResponse(["src/foo.mjs"])).run();
+  const r = runStep(record, { values: { ...baseValues, "steps.reserve.outputs.comment_id": "" }, resultMd: renderComment(done) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.calls.length, 0);
+});
+
+await t("중복 확인: 표시가 있으면 skip=true, 없으면 false, 조회 실패면 실패 종료(진행하지 않음)", async () => {
+  const hit = runStep(dedupe, { values: baseValues, ghMode: "list_hit" });
+  assert.equal(hit.outputs.skip, "true");
+  const none = runStep(dedupe, { values: baseValues, ghMode: "ok" });
+  assert.equal(none.outputs.skip, "false");
+  const fail = runStep(dedupe, { values: baseValues, ghMode: "list_fail" });
+  assert.notEqual(fail.code, 0);
+  assert.equal(fail.outputs.skip, undefined, "조회 실패인데 skip 이 정해졌다");
+});
+
+await t("중복 기준: STARTED 표시와 완료 표시는 걸리고 NOT_RUN 은 걸리지 않는다(조회 조건 문자열 기준)", async () => {
+  assert.ok(dedupe.run.includes('contains(\\"- 상태: NOT_RUN\\")) | not'), "중복 조건이 바뀌었다");
+  const hits = (body) => body.includes(MARK) && !body.includes("- 상태: NOT_RUN");
+  const started = runStep(reserve, { values: baseValues }).calls[0].body;
+  assert.equal(hits(started), true, "STARTED 가 중복으로 안 걸린다");
+  const done = renderComment(await harness(okResponse(["src/foo.mjs"])).run());
+  assert.equal(hits(done), true);
+  const notRun = renderComment(await harness(okResponse(["src/foo.mjs"])).run(withoutKey(WIF_ENV, "ANTHROPIC_FEDERATION_RULE_ID")));
+  assert.match(notRun, /- 상태: NOT_RUN/);
+  assert.equal(hits(notRun), false, "NOT_RUN 이 중복으로 걸린다");
 });
 
 console.log(`OK ${passed} tests`);

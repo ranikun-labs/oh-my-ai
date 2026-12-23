@@ -61,6 +61,23 @@ jobs:
         if: steps.dedupe.outputs.skip != 'true'
         with:
           node-version: 22
+      # RPL-541: 유료 호출 전에 같은 HEAD 표시 코멘트(STARTED)를 먼저 남긴다. 남기지 못하면 실패해서 아래 호출 step 이 실행되지 않는다(continue-on-error 금지).
+      - name: 호출 전 표시 남기기
+        id: reserve
+        if: steps.dedupe.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OUT_DIR: ${{ runner.temp }}
+        run: |
+          body="$OUT_DIR/auto-review-started.md"
+          printf '%s\n' "<!-- auto-review-advisory head=${HEAD_SHA} -->" "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님" "" "- 상태: STARTED (AI 검수 호출을 시작했고 아직 호출 결과가 없다. 결과가 기록되지 않으면 이 표시가 남아 같은 HEAD 는 다시 호출되지 않는다.)" "- HEAD SHA: ${HEAD_SHA}" > "$body"
+          created=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@"$body" --jq .id) || { echo "표시 코멘트 작성 실패: 유료 호출하지 않는다" >&2; exit 1; }
+          case "$created" in
+            ''|*[!0-9]*) echo "표시 코멘트 id 없음: 유료 호출하지 않는다" >&2; exit 1 ;;
+          esac
+          echo "comment_id=${created}" >> "$GITHUB_OUTPUT"
       - name: AI 검수 1회 실행
         if: steps.dedupe.outputs.skip != 'true'
         env:
@@ -76,13 +93,25 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           OUT_DIR: ${{ runner.temp }}
         run: node scripts/auto-review-ci.mjs --repo "$REPO" --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --out-json "$OUT_DIR/auto-review.json" --out-md "$OUT_DIR/auto-review.md" > /dev/null
-      - name: PR 코멘트
+      # RPL-541: 새 코멘트를 만들지 않고, 선점 때 만든 같은 코멘트를 결과로 고친다(PATCH). NOT_RUN 결과면 중복 확인 규칙대로 재실행이 가능하다.
+      - name: 검수 결과 기록
+        id: record
         if: always() && steps.dedupe.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_ID: ${{ steps.reserve.outputs.comment_id }}
           OUT_DIR: ${{ runner.temp }}
         run: |
-          if [ -f "$OUT_DIR/auto-review.md" ]; then
-            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$OUT_DIR/auto-review.md"
+          # 선점 id 가 없으면(선점 실패) 표시를 만든 적이 없으므로 할 일이 없다.
+          if [ -z "$COMMENT_ID" ]; then
+            exit 0
           fi
+          case "$COMMENT_ID" in
+            *[!0-9]*) echo "선점 id 형식 오류" >&2; exit 1 ;;
+          esac
+          # 결과 파일이 없으면 표시(STARTED)를 지우지 않고 남겨 같은 HEAD 재호출을 막는다.
+          if [ ! -f "$OUT_DIR/auto-review.md" ]; then
+            echo "결과 파일 없음: 표시(STARTED)를 남긴다" >&2
+            exit 1
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" -F body=@"$OUT_DIR/auto-review.md" > /dev/null
