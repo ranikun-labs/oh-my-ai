@@ -427,8 +427,9 @@ test("RPL-151 status: git-identity 가드의 실제 상태를 읽기만으로 �
     schema_version: 1,
     rules: [{ match: "github.com/leak-org/*", author_email: "leak@example.invalid", author_name: "leak-name", github_user: "leak-user" }],
   }));
+  git(repo, ["remote", "add", "origin", "https://github.com/leak-org/leak-repo.git"]);
   const before = snapshot(sb.base);
-  assert.equal(guardOf(repo), "active (pre-commit ACTIVE, pre-push ACTIVE, mapping OK)");
+  assert.equal(guardOf(repo), "active (pre-commit ACTIVE, pre-push ACTIVE, mapping OK, origin 규칙 있음)");
   const text = cli(sb, ["status"], {}, { cwd: repo });
   assert.match(text.stdout, /git-identity {2}active \(/);
   assert.doesNotMatch(text.stdout, /leak/, "매핑 값은 출력하지 않는다");
@@ -454,6 +455,45 @@ test("RPL-151 status: git-identity 가드의 실제 상태를 읽기만으로 �
   for (const name of ["pre-commit", "pre-push"]) fs.writeFileSync(path.join(sb.home, "h", name), hook, { mode: 0o755 });
   git(repo, ["config", "core.hooksPath", "~/h"]);
   assert.match(guardOf(repo), unknown);
+});
+
+test("RPL-151 status: 현재 저장소에 맞는 규칙이 없으면 git-identity 를 active 로 보이지 않는다", () => {
+  const sb = makeFixture("status-git-identity-rule");
+  const repo = path.join(sb.base, "work");
+  fs.mkdirSync(repo);
+  git(repo, ["init", "-q"]);
+  const hooks = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  for (const name of ["pre-commit", "pre-push"]) {
+    fs.writeFileSync(path.join(hooks, name), "#!/bin/sh\n# oh-my-ai git-identity guard\n", { mode: 0o755 });
+  }
+  const mapping = path.join(sb.cfg, "oh-my-ai", "git-identity.json");
+  fs.mkdirSync(path.dirname(mapping), { recursive: true });
+  const rule = { match: "github.com/leak-org/*", author_email: "leak@example.invalid", author_name: "leak-name", github_user: "leak-user" };
+  const setRules = rules => fs.writeFileSync(mapping, JSON.stringify({ schema_version: 1, rules }));
+  const setOrigin = url => {
+    spawnSync("git", ["remote", "remove", "origin"], { cwd: repo });
+    if (url) git(repo, ["remote", "add", "origin", url]);
+  };
+  const matching = "https://github.com/leak-org/leak-repo.git";
+  const cases = [
+    ["규칙 있음", [rule], matching, /^active \(.*mapping OK, origin 규칙 있음\)$/],
+    ["rules 빈 배열", [], matching, /^규칙 없음 \(.*mapping OK, origin 규칙 없음\)/],
+    ["origin 불일치", [rule], "https://github.com/leak-other/leak-repo.git", /^규칙 없음 \(.*origin 규칙 없음\)/],
+    ["origin 없음", [rule], null, /^규칙 확인 못 함 \(.*origin 규칙 확인 못 함\).* doctor$/],
+    ["해석할 수 없는 origin", [rule], "/leak/local/path", /^규칙 확인 못 함 \(/],
+  ];
+  const failures = [];
+  for (const [label, rules, origin, expected] of cases) {
+    setRules(rules);
+    setOrigin(origin);
+    const r = cli(sb, ["status", "--json"], {}, { cwd: repo });
+    assert.equal(r.status, 0, r.stderr);
+    const state = JSON.parse(r.stdout).honesty.guards.git_identity_guard;
+    if (!expected.test(state)) failures.push(`${label}: ${state}`);
+    assert.doesNotMatch(r.stdout + r.stderr, /leak/, `${label}: 규칙·원격·계정 값은 출력하지 않는다`);
+  }
+  assert.deepEqual(failures, []);
 });
 
 test("status: context.inject is effective only when the installed hook points to this source", () => {

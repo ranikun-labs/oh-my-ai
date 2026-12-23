@@ -105,8 +105,10 @@ ohmyai status
 - **native discovery**: Skill 파일이 소스에 있어도 런타임이 실제로 발견·호출하는지는 확인하지 않는다.
   항상 `NOT_VERIFIED (requires runtime E2E)` 로 출력한다.
 - **guard**: 훅 등록은 보호가 켜졌다는 뜻이 아니다. `git-identity` 는 현재 폴더의 저장소를 guard doctor와 같은 기준으로 읽는다(쓰기·네트워크 없음, 매핑 값 미출력).
-  - `active`: 두 훅(pre-commit·pre-push)이 guard이고 매핑이 유효하다. 인증된 계정의 증명은 아니다.
-  - `inactive`: 일부만 갖춰졌다. 괄호에 훅별 상태와 매핑 상태 코드를 적는다.
+  - `active`: 두 훅(pre-commit·pre-push)이 guard이고 매핑이 유효하며 `origin`에 맞는 규칙이 있다. 인증된 계정의 증명은 아니다.
+  - `규칙 없음`: 훅과 매핑은 갖춰졌지만 `origin`에 맞는 규칙이 없다. 커밋은 경고만 하고 통과하며 push는 막힌다.
+  - `규칙 확인 못 함`: 훅과 매핑은 갖춰졌지만 `origin`이 없거나 주소를 해석할 수 없다.
+  - `inactive`: 일부만 갖춰졌거나 다른 도구의 훅이다. 괄호에 훅별 상태와 매핑 상태 코드를 적는다.
   - `not installed`: 두 훅이 모두 없다.
   - `확인 못 함`: 저장소 밖이거나 훅·매핑을 읽지 못했다. 함께 나오는 doctor 명령으로 확인한다.
 - `status --json` 에는 같은 내용이 `honesty` 객체로 들어 있다.
