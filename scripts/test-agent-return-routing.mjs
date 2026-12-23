@@ -22,6 +22,7 @@ const files = [
   "scripts/lib/skill-discovery.mjs",
   "scripts/lib/jira-first-development-intent.mjs",
   "scripts/lib/jira-tracking-guard.mjs",
+  "scripts/lib/remote-redaction.mjs",
   "scripts/lib/work-start-execution-state.mjs",
   "scripts/lib/user-local-state.mjs",
 ];
