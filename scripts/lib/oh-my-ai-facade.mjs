@@ -21,6 +21,7 @@ import {
 import { runKnowledge } from "./knowledge.mjs";
 import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
+import { moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
@@ -1377,7 +1378,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     return 1;
   }
   if (state === "behind") {
-    const ff = git(repoRoot, ["merge", "--ff-only", ref]);
+    const ff = moveTo(repoRoot, ref, () => git(repoRoot, ["merge", "--ff-only", ref]), process.env);
     if (!ff.ok) {
       err(`fast-forward failed: ${reason(ff)} (nothing applied)`);
       return 1;
