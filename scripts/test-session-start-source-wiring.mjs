@@ -123,10 +123,10 @@ function diagnose(f) {
   const processes = spawnSync("ps", ["-axww", "-o", "pid=,ppid=,stat=,etime=,args="], { encoding: "utf8" }).stdout || "";
   return [
     `now: ${new Date().toISOString()}`,
-    `state: ${read("auto-update-state.json")}`,
+    `state: ${read("auto-update-state.json").replace(/\s+/g, " ")}`,
     `lock: ${read("auto-update.lock")}`,
     `processes:\n${processes.split("\n").filter((line) => line.includes(tempRoot)).join("\n")}`,
-    // 전체 로그는 길어 CI 출력에서 앞부분이 잘린다. 단계별 시각과 마지막 출력만 남긴다.
+    // CI 는 마지막 60줄만 보여 준다. 실패 이유까지 보이게 상태는 한 줄로, 로그는 단계별 시각과 마지막 출력만 남긴다.
     `install log steps:\n${read("auto-update-install.log").split("\n").filter((line) => line.startsWith("[20")).join("\n")}`,
     `install log tail:\n${read("auto-update-install.log").split("\n").slice(-15).join("\n")}`,
   ].join("\n");
