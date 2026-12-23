@@ -243,7 +243,7 @@ function createRunHistory(anchor, objectiveId, env) {
     return record.attempts;
   };
   return {
-    rootPath: location.rootPath,
+    filePath: location.filePath,
     read: () => withPhysicalStateLock(location, load),
     // Written before the runner is called. A value that changed since `expected` was read means another run started
     // this task (for example from a second worktree), so this one must not.
@@ -310,7 +310,7 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
   let history;
   try { history = createRunHistory(anchor, objective.objectiveId, env); } catch { return finish("BLOCKED", "RUN_HISTORY_UNAVAILABLE"); }
   // Inside the state root, the history would disappear together with the records it backs up.
-  if (isInside(physicalPath(stateRoot), history.rootPath)) return finish("BLOCKED", "STATE_ROOT_HOLDS_RUN_HISTORY");
+  if (isInside(physicalPath(stateRoot), physicalPath(history.filePath))) return finish("BLOCKED", "STATE_ROOT_HOLDS_RUN_HISTORY");
 
   const email = env[JIRA_EMAIL_ENV];
   const token = env[JIRA_TOKEN_ENV];
