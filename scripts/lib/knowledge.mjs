@@ -11,6 +11,7 @@ import path from "node:path";
 import { MANIFEST_FILE, UNLISTED_REASONS, buildManifestFromSource, coverageLine, serializeManifest } from "./knowledge-core.mjs";
 import { createLocalSource } from "./knowledge-local.mjs";
 import { INIT_PROBE_PATHS, planInitFromSnapshot } from "./knowledge-init-plan.mjs";
+import { createInReview } from "./knowledge-in-review.mjs";
 import { runKnowledgeResolve } from "./knowledge-resolve.mjs";
 import { runKnowledgeShow } from "./knowledge-show.mjs";
 
@@ -215,12 +216,14 @@ const USAGE = [
   "       ohmyai knowledge check <docs-repo>                목록이 원본과 다르거나 구조 오류면 exit 1",
 ];
 
-export function runKnowledge(args, { out, err, cwd = process.cwd() }) {
+// repoRoot: 하네스 설치본. DEV 채널인지 확인할 때만 쓴다. 없으면 "검토 중" 확인을 하지 않는다.
+export function runKnowledge(args, { out, err, cwd = process.cwd(), env = process.env, repoRoot = null }) {
   const [sub, ...rest] = args;
+  const inReview = repoRoot && (sub === "resolve" || sub === "show") ? createInReview({ repoRoot, env }) : null;
   // RPL-319: resolve 는 docs 레포 positional 이 없고 설정 파일의 레포 목록을 읽는다. 로직은 knowledge-resolve.mjs.
-  if (sub === "resolve") return runKnowledgeResolve(rest, { out, err, cwd });
+  if (sub === "resolve") return runKnowledgeResolve(rest, { out, err, cwd, env, inReview });
   // RPL-608: show 는 resolve 와 같은 판정으로 본문 하나를 읽는다. 로직은 knowledge-show.mjs.
-  if (sub === "show") return runKnowledgeShow(rest, { out, err, cwd });
+  if (sub === "show") return runKnowledgeShow(rest, { out, err, cwd, env, inReview });
   let apply = false;
   const positional = [];
   for (const a of rest) {

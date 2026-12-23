@@ -60,6 +60,12 @@ coverage 상태(레포별, `ok`가 정상):
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
 
+검토 중(DEV 채널 설치본에서만 나온다. json은 `in_review`):
+
+- 문서 저장소 dev에만 있거나 dev에서 바뀐, 승인 전 문서다. dev에서 `accepted`여도 유효가 아니며 근거로 인용하지 않는다.
+- `검토 중 N개`가 나오면 답에 "바뀔 수 있음"으로만 알린다. 목록은 `--include-draft`로 본다. `show`는 main 본문만 보여 준다.
+- `검토 중 문서 확인 못 함`은 "없음"이 아니다. main 결과는 그대로 쓴다.
+
 ## 지난 검수 교훈 찾기
 
 1. 조회: `ohmyai knowledge resolve --topic "검수 교훈" --types spec,adr,decision,history --format text`

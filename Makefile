@@ -94,6 +94,7 @@ test-oh-my-ai-cli:
 	node ./scripts/test-oh-my-ai-cli-doctor-install.mjs
 	node ./scripts/test-oh-my-ai-cli-update-models.mjs
 	node ./scripts/test-update-channel.mjs
+	node ./scripts/test-knowledge-in-review.mjs
 
 # Skill 문서 크기·중복·사용 기록 읽기 전용 보고 (파일을 쓰지 않음, 종료 코드는 읽기 실패일 때만 1).
 #   make skill-report                         Markdown 화면 출력

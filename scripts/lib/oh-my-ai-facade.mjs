@@ -89,7 +89,7 @@ export function runFacade(command, args, ctx) {
       return cmdModels(repoRoot, env, args, io);
     case "knowledge":
       // RPL-295: 대상은 oh-my-ai 가 아니라 인자로 받은 docs 레포다. 로직은 knowledge.mjs 에 있다.
-      return runKnowledge(args, io);
+      return runKnowledge(args, { ...io, env, repoRoot });
     case "help":
     case "--help":
     case "-h":

@@ -92,7 +92,7 @@ function nextCommand(doc, o, nextOffset) {
   return parts.join(" ");
 }
 
-function renderText(doc, guide) {
+function renderText(doc, guide, reviewLines) {
   const lines = [];
   const h = doc.header;
   lines.push(`knowledge show: ${doc.id}`);
@@ -106,6 +106,7 @@ function renderText(doc, guide) {
   if (doc.eligibility === "partial") lines.push(`남은 범위: ${doc.effective_scope.join("; ")} (대체된 범위는 대체자 문서로 확인)`);
   if (doc.eligibility === "uncertain") lines.push("불확실: 현재 유효하다고 단정하지 않는다. Owner나 docs 레포에 확인한다.");
   for (const e of doc.errors) lines.push(`오류: ${e}`);
+  lines.push(...reviewLines);
   if (guide) lines.push(guide);
   // 잘림 안내와 다음 명령은 본문 앞 머리에만 낸다. 본문 안의 문구가 안내를 흉내 내지 못하도록 본문 뒤에는 아무것도 붙이지 않는다.
   if (doc.body !== null && doc.truncated) {
@@ -129,7 +130,7 @@ function renderText(doc, guide) {
   return lines.join("\n");
 }
 
-export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = process.env, readBody = readBlob }) {
+export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = process.env, readBody = readBlob, inReview = null }) {
   let o;
   let repos;
   try {
@@ -159,6 +160,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
 
   const coverage = {};
   const candidates = [];
+  const checked = [];
   const failedRepos = [];
   const missing = [];
   const warnings = [];
@@ -172,6 +174,7 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
       return EXIT_TMP_UNWRITABLE;
     }
     coverage[repo.id] = r.coverage;
+    checked.push([repo, r]);
     warnings.push(...r.warnings);
     if (r.missingClone) missing.push(repo);
     if (!r.judged) {
@@ -187,7 +190,15 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
 
   const base = { schema_version: 1, id: o.id, coverage, warnings, failed_repos: failedRepos, searched_types: o.types };
   const finish = (doc, code, guide = null) => {
-    out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
+    let reviewLines = [];
+    if (inReview) {
+      // DEV 채널: main 에서 찾은 문서는 그 저장소만, 못 찾았으면 조회한 저장소 모두에서 dev 를 확인한다. dev 본문은 싣지 않는다.
+      const repoIds = candidates.map(c => c.repo);
+      for (const [repo, r] of checked) if (!repoIds.length || repoIds.includes(repo.id)) inReview.check(repo, root, opts, [], r);
+      doc.in_review = inReview.report({ withDocuments: true, only: o.id });
+      reviewLines = inReview.showLines(doc.in_review, doc.body !== null);
+    }
+    out(o.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide, reviewLines));
     if (guide && o.format === "json") err(guide);
     return code;
   };
