@@ -23,13 +23,6 @@ function failureCode(error) {
   return Object.hasOwn(SDK_ERROR_CODES, error?.name ?? "") ? SDK_ERROR_CODES[error.name] : "HUB_CALL_FAILED";
 }
 
-/** 허브 호출 실패 기록. 동작 이름, 고정 코드, 걸린 시간뿐이다. 이용자 글, 계정, 요청과 응답은 받지 않는다. */
-export function logHubFailure({ operation, code, durationMs }) {
-  try {
-    console.log(JSON.stringify({ level: "error", event: "document_hub_call_failed", operation, code, durationMs }));
-  } catch { /* 기록 실패가 응답을 바꾸지 않는다 */ }
-}
-
 const loadSdk = () => import("@aws-sdk/client-lambda");
 
 /** 여러 요청이 함께 쓴다. 이용자 정보를 보관하지 않는다. */

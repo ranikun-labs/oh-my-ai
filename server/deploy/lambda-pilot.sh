@@ -528,7 +528,10 @@ resolve_document_env() {
   fi
 
   DOCUMENT_EXTRA=""
-  if [ "$scopes" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\",\"OAUTH_DOCUMENT_SCOPES_SINCE\":\"$since\""; fi
+  if [ "$scopes" = "on" ]; then
+    log "문서 허브: 기준 시각은 OAuth 함수의 값과 같아야 한다. 값을 출력하지 않고 비교하는 방법은 server/deploy/README.md에 있다"
+    DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\",\"OAUTH_DOCUMENT_SCOPES_SINCE\":\"$since\""
+  fi
   if [ "$tools" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_TOOLS\":\"on\""; fi
   if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; fi
   log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름과 기준 시각은 출력하지 않는다)"

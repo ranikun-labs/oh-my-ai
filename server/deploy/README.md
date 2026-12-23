@@ -140,6 +140,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 공개로 읽을 `owner/repo` 목록, 쉼표로 구분.
   - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(허용 목록 3개(`BETA_TOOL_NAMES`: `harness_route`, `harness_procedure`, `harness_check`)만 노출). `harness_check`는 요청마다 Worker를 실행한다. 그 밖의 켜진 값도 켠 것으로 본다.
   - `OHMYAI_KNOWLEDGE_TOOL` (RPL-357, 노출 게이트): 값이 정확히 `on`일 때만 `knowledge_resolve`를 등록한다. 베타 배포에는 설정하지 않는다. 현재 `lambda-pilot.sh`와 workflow는 이 값을 함수에 넘기지 않는다. 넘기는 것은 운영 설정 변경이므로 Owner Gate다.
+  - 문서 허브 도구는 별도 스위치로 정한다(`OHMYAI_DOCUMENT_HUB_TOOLS`, RPL-633, 기본 꺼짐). 켜면 Beta 모드에서도 보인다.
 - 전달 경로: 워크플로 job `env`의 `vars.*` → `lambda-pilot.sh deploy`가 함수 환경변수로 넣는다. 배포마다 값을 다시 쓰므로, 실행 환경 값이 비면 함수에 이미 있는 값을 유지한다. 그래서 배포해도 설정이 사라지지 않는다.
 - 빈 허용 목록 거부: 실행 환경 값과 함수 값이 모두 없으면 배포를 AWS 쓰기 전에 중단한다. 빈 목록이면 `knowledge_resolve`가 모든 레포를 거부하기 때문이다(조용한 전면 거부 방지).
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.
@@ -203,6 +204,16 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
   - 기준 시각: 꺼짐에서 켤 때 필수이고 OAuth 함수와 같은 값을 준다. 켜진 동안 앞으로 되돌릴 수 없다. 권한을 끄면 함께 지운다.
   - OAuth를 끌 때 문서 허브가 켜져 있으면 두 스위치를 `off`로 함께 준다.
   - 끄는 순서는 MCP 함수가 먼저, 켜는 순서는 OAuth 함수가 먼저다.
+  - 두 함수의 값이 같은지 확인: 배포 스크립트는 다른 함수를 읽지 않으므로 켠 뒤 아래를 직접 실행한다. 읽기만 하고 값은 출력하지 않는다. 둘 다 `같음`일 때만 켜진 것으로 본다.
+
+    ```bash
+    # OAUTH_FUNCTION, MCP_FUNCTION에 함수 이름을 넣는다
+    doc_var() { aws lambda get-function-configuration --function-name "$1" --query "Environment.Variables.$2" --output text; }
+    for n in OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE; do
+      a="$(doc_var "$OAUTH_FUNCTION" "$n")" && b="$(doc_var "$MCP_FUNCTION" "$n")" || { echo "$n: 읽지 못함"; continue; }
+      if [ "$a" != "$b" ]; then echo "$n: 다름"; elif [ -z "$a" ] || [ "$a" = None ]; then echo "$n: 없음"; else echo "$n: 같음"; fi
+    done
+    ```
 - 꺼진 기본 경로: 환경 파일은 기존과 같다(토큰·허용 호스트·허용 목록만). 시험이 이를 확인한다.
 - Terraform이 미리 만든 로그 그룹(`RanikunRuntime=password-dev` 태그)은 OAuth 모드에서만 소유로 인정한다. 이 로그 그룹의 보관 기간은 스크립트가 바꾸지 않는다. 기본(OAuth 꺼짐) 경로는 `Project`·`ManagedBy` 태그가 맞는 로그 그룹만 쓴다.
 - API Gateway 뒤에 둘 때: `--no-function-url --allowed-hosts <호스트 목록>`(또는 `LAMBDA_PILOT_ALLOWED_HOSTS`)으로 배포한다. Function URL과 공개 호출 권한을 만들지 않고, 허용 호스트는 입력 값을 그대로 쓴다(커스텀 도메인 Host 헤더 통과용). 이미 Function URL이 있으면 중단한다(먼저 delete-url). Function URL을 함께 쓰면 그 호스트도 --allowed-hosts에 넣는다.

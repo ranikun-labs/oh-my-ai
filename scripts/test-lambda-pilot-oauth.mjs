@@ -350,6 +350,30 @@ test("문서 허브: 빠지거나 틀린 설정은 쓰기 전에 중단하고 �
   }
 });
 
+test("문서 허브: README의 비교 명령은 값을 출력하지 않고 같음, 다름, 없음, 읽지 못함을 구분한다", () => {
+  const readme = fs.readFileSync(path.join(ROOT, "server", "deploy", "README.md"), "utf8");
+  const snippet = /```bash\n([^`]*doc_var\(\)[^`]*)```/.exec(readme)[1];
+  const compare = (oauth, mcp) => {
+    const { dir, bin } = setup();
+    fs.writeFileSync(path.join(bin, "aws"), `#!/usr/bin/env bash
+key="$4_\${6##*.}"
+v="$(printenv "$key")" || { echo None; exit 0; }
+[ "$v" != fail ] || exit 1
+echo "$v"
+`, { mode: 0o755 });
+    const vars = (fn, values) => Object.fromEntries(Object.entries(values).map(([k, v]) => [`${fn}_${k}`, v]));
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir, OAUTH_FUNCTION: "o", MCP_FUNCTION: "m", ...vars("o", oauth), ...vars("m", mcp) };
+    return spawnSync("bash", ["-c", snippet], { env, encoding: "utf8" }).stdout;
+  };
+  const on = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE };
+  const lines = (a, b) => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\n`;
+  assert.equal(compare(on, on), lines("같음", "같음"));
+  assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" }), lines("같음", "다름"));
+  assert.equal(compare(on, {}), lines("다름", "다름"));
+  assert.equal(compare({}, {}), lines("없음", "없음"));
+  assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "fail" }), lines("같음", "읽지 못함"));
+});
+
 test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 중단한다 (플래그 누락은 꺼짐이다)", () => {
   for (const omit of Object.keys(ONE).filter(k => k !== "OAUTH_MCP_AUTH")) {
     const ctx = setup();
