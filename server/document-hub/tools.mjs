@@ -7,7 +7,7 @@
 //   전송 실패는 예외로 던진다. 자동 재시도를 하면 안 된다. 생성 결과를 모르는 채 두 번 부를 수 있다.
 //
 // caller는 토큰을 확인한 서버가 넣는 값이다. 도구 입력에서 만들지 않는다.
-// 이 파일은 로그를 남기지 않는다. 예외 내용과 입력값은 응답에도 넣지 않는다.
+// 이 파일은 로그를 남기지 않는다. 허브 호출이 실패하면 고정 코드만 onHubFailure로 알린다. 예외 내용과 입력값은 응답에도 넣지 않는다.
 import fs from "node:fs";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 
@@ -82,6 +82,14 @@ class ToolError extends Error {
   }
 }
 
+/** 허브 호출 실패. code는 기록에 남는 고정 코드다. 이용자 글이나 오류 원문을 넣지 않는다. */
+export class HubError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
 /** 코드 포인트 단위로 자른다. 이모지 중간에서 끊기지 않는다. */
 function readPart({ document, content }, args) {
   if (document.id.toLowerCase() !== args.document_id.toLowerCase()) throw new Error("other document");
@@ -124,12 +132,12 @@ function checkInput(args, tool, validate) {
 }
 
 async function callHub(hub, request, timeoutMs) {
-  if (!(timeoutMs > 0)) throw new Error("no time left"); // 답을 받을 시간이 없으면 보내지 않는다
+  if (!(timeoutMs > 0)) throw new HubError("HUB_NO_TIME"); // 답을 받을 시간이 없으면 보내지 않는다
   const abort = new AbortController();
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error("timeout"));
+      reject(new HubError("HUB_TIMEOUT"));
       abort.abort();
     }, timeoutMs);
   });
@@ -161,13 +169,14 @@ function errorResult(code, extra) {
 }
 
 /**
- * @param {{hub: {call: Function}, timeoutMs?: number}} options
+ * @param {{hub: {call: Function}, timeoutMs?: number, onHubFailure?: (failure: {operation: string, code: string, durationMs: number}) => void}} options
+ *   onHubFailure: 허브가 답을 주지 못했을 때만 부른다. 권한·입력 오류와 허브가 정상으로 거부한 요청에는 부르지 않는다.
  * @returns {Map<string, (args: object, caller: {accountId: string, scope: string, clientId?: string, grantId?: string}, remainingMs?: number) => Promise<object>>}
  *   도구 이름 → 처리기. 처리기는 MCP 도구 결과를 돌려주고 예외를 던지지 않는다.
  *   여러 이용자의 요청이 처리기를 함께 쓰므로 caller는 부를 때마다 받고 보관하지 않는다.
  *   remainingMs는 이 요청에 남은 시간이다. timeoutMs보다 짧으면 이 값까지만 기다린다.
  */
-export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
+export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS, onHubFailure = () => {} }) {
   if (typeof hub?.call !== "function") throw new Error("문서 허브 연결이 없다");
   const ajv = new AjvJsonSchemaValidator();
   return new Map(contract.tools.map(tool => {
@@ -178,15 +187,36 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS }) {
     const run = async (args, caller, remainingMs) => {
       checkCaller(caller, tool);
       checkInput(args, tool, validateInput);
-      const reply = await callHub(hub, {
-        contractVersion: 1,
-        operation: spec.operation,
-        caller: { accountId: caller.accountId, clientId: caller.clientId, grantId: caller.grantId, scope: caller.scope },
-        ...(spec.creates ? { requestId: args.request_id } : {}),
-        body: spec.body(args),
-      }, Math.min(timeoutMs, remainingMs));
-      if (reply?.ok !== true) throw hubError(reply, tool);
-      const output = { tool_schema_version: contract.tool_schema_version, status: "ok", ...spec.output(reply.result, args) };
+      const startedAt = Date.now();
+      const failed = code => onHubFailure({ operation: spec.operation, code, durationMs: Date.now() - startedAt });
+      let reply;
+      try {
+        reply = await callHub(hub, {
+          contractVersion: 1,
+          operation: spec.operation,
+          caller: { accountId: caller.accountId, clientId: caller.clientId, grantId: caller.grantId, scope: caller.scope },
+          ...(spec.creates ? { requestId: args.request_id } : {}),
+          body: spec.body(args),
+        }, Math.min(timeoutMs, remainingMs));
+      } catch (error) {
+        failed(error instanceof HubError ? error.code : "HUB_CALL_FAILED");
+        throw error;
+      }
+      if (reply?.ok !== true) {
+        const refusal = hubError(reply, tool);
+        if (refusal.code === "TEMPORARILY_UNAVAILABLE") failed("HUB_UNAVAILABLE");
+        throw refusal;
+      }
+      try {
+        return toResult(reply.result, args);
+      } catch (error) {
+        if (!(error instanceof ToolError)) failed("HUB_BAD_REPLY"); // 버전이 바뀐 것(ToolError)은 고장이 아니다
+        throw error;
+      }
+    };
+
+    const toResult = (result, args) => {
+      const output = { tool_schema_version: contract.tool_schema_version, status: "ok", ...spec.output(result, args) };
       const text = JSON.stringify(output);
       if (!validateOutput(output).valid || Buffer.byteLength(text, "utf8") > tool.max_response_bytes) throw new Error("bad response");
       return { content: [{ type: "text", text: spec.summarize ? spec.summarize(output) : text }], structuredContent: output };
