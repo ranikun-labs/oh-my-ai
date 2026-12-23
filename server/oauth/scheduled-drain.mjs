@@ -9,48 +9,21 @@
 //      스로틀이 나면 그 자리에서 멈추고 남은 후보를 미룬다.
 //
 // 진입: 예약 이벤트 모양({source: "aws.scheduler", task: "revoke-retry-drain"})만 이 분기로 간다.
-//   HTTP(Function URL) 이벤트 모양(requestContext·rawPath 등)은 예약 필드가 있어도 이 분기에 도달하지 않는다.
+//   판정 코드는 scheduled-event.mjs에 있다. HTTP(Function URL) 이벤트 모양(requestContext·rawPath 등)은 예약 필드가 있어도 이 분기에 도달하지 않는다.
 //
 // AWS를 직접 부르지 않는다. client·commands·시계·sleep·log는 모두 주입한다.
-// 배포 연결(Lambda 핸들러에서 withRevokeRetryScheduler 를 감싸는 일)은 CICD 세션 몫이다. NOT_RUN.
+// Lambda 진입점(lambda-handler.mjs)이 이 모듈을 부른다. 기본 꺼짐(OAUTH_REVOKE_RETRY_ENABLED)이다.
 import {
   drainRevokeRetries, RunBudgetExceeded, StorageUnavailableError, THROTTLE_NAMES,
   REVOKE_RETRY_INDEX, REVOKE_RETRY_PENDING, REVOKE_RETRY_STUCK_ATTEMPTS,
 } from "./dynamo-adapter.mjs";
 
-export const SCHEDULED_SOURCE = "aws.scheduler";
-export const SCHEDULED_TASK = "revoke-retry-drain";
+export { SCHEDULED_SOURCE, SCHEDULED_TASK, isScheduledRevokeRetryEvent, withRevokeRetryScheduler } from "./scheduled-event.mjs";
+
 // 실행 상한(계약 §17.2.c.1 c). 쓰기 속도는 테이블 상한 20 WRU/s의 절반이다.
 export const RUN_LIMITS = Object.freeze({ maxCandidates: 50, deadlineMs: 20000, writesPerSecond: 10, pageSize: 50 });
 
 const PK_PREFIX = "RevokeRetry#";
-// HTTP 이벤트(Function URL, API Gateway)가 갖는 모양의 키. 하나라도 있으면 예약 이벤트가 아니다.
-const HTTP_SHAPE_KEYS = [
-  "requestContext", "rawPath", "rawQueryString", "headers", "body", "isBase64Encoded", "httpMethod",
-  "version", "routeKey", "queryStringParameters", "multiValueHeaders", "path", "resource",
-];
-
-/** 예약 이벤트인지 본다. HTTP 모양이면 예약 필드가 있어도 false다(§17.2.c.1 g). */
-export function isScheduledRevokeRetryEvent(event) {
-  if (event === null || typeof event !== "object" || Array.isArray(event)) return false;
-  if (HTTP_SHAPE_KEYS.some((k) => Object.prototype.hasOwnProperty.call(event, k))) return false;
-  return event.source === SCHEDULED_SOURCE && event.task === SCHEDULED_TASK;
-}
-
-/**
- * 진입 분기. 예약 이벤트면 runDrain을, 그 밖의 모든 이벤트는 httpHandler를 탄다.
- * @param {(event: object, context: object) => Promise<any>} httpHandler 기존 HTTP 핸들러
- * @param {{runDrain: () => Promise<any>}} options
- */
-export function withRevokeRetryScheduler(httpHandler, { runDrain }) {
-  if (typeof httpHandler !== "function") throw new Error("httpHandler가 없다");
-  if (typeof runDrain !== "function") throw new Error("runDrain이 없다");
-  return async function revokeRetrySchedulerEntry(event, context) {
-    if (isScheduledRevokeRetryEvent(event)) return runDrain();
-    return httpHandler(event, context);
-  };
-}
-
 /**
  * 쓰기 속도 게이트. 최근 1초 안의 쓰기 수가 perSecond를 넘지 않게 기다린다.
  * 기다리면 실행 마감(deadlineMs, 절대 시각)을 넘는 경우 RunBudgetExceeded를 던진다.
@@ -78,7 +51,7 @@ function checkLimits(lim) {
   for (const k of ["maxCandidates", "pageSize", "writesPerSecond"]) {
     if (!Number.isInteger(lim[k]) || lim[k] < 1) throw new Error(`${k}는 1 이상의 정수여야 한다`);
   }
-  if (typeof lim.deadlineMs !== "number" || !(lim.deadlineMs > 0)) throw new Error("deadlineMs는 양수여야 한다");
+  if (typeof lim.deadlineMs !== "number" || !(lim.deadlineMs >= 0)) throw new Error("deadlineMs는 0 이상이어야 한다");
 }
 
 /**
@@ -210,7 +183,18 @@ export async function runRevokeRetryScheduled({
   return summary;
 }
 
-/** Lambda 핸들러에서 쓰는 예약 실행 함수를 만든다. 의존성은 모두 주입한다. */
+// 함수 제한 시간에 걸려 도중에 끊기지 않도록 남겨 두는 시간. 진행 중인 저장소 호출과 요약 로그에 쓴다.
+export const INVOCATION_RESERVE_MS = 2000;
+
+/** 실행 마감. 상한(20초)과 "함수에 남은 시간 - 여유" 중 짧은 쪽이다. 남은 시간이 없으면 바로 멈추고 후보를 다음 실행으로 넘긴다. */
+function deadlineFor(context, limitMs) {
+  const left = typeof context?.getRemainingTimeInMillis === "function" ? context.getRemainingTimeInMillis() : NaN;
+  if (!Number.isFinite(left)) return limitMs;
+  return Math.max(0, Math.min(limitMs, left - INVOCATION_RESERVE_MS));
+}
+
+/** Lambda 핸들러에서 쓰는 예약 실행 함수를 만든다. 의존성은 모두 주입한다. 인자는 Lambda context다. */
 export function createRevokeRetryDrain(deps) {
-  return () => runRevokeRetryScheduled(deps);
+  const limits = { ...RUN_LIMITS, ...deps.limits };
+  return (context) => runRevokeRetryScheduled({ ...deps, limits: { ...limits, deadlineMs: deadlineFor(context, limits.deadlineMs) } });
 }
