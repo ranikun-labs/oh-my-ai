@@ -7,6 +7,7 @@
 //   node scripts/lib/skill-discovery.mjs --check [--root <dir>]
 //   node scripts/lib/skill-discovery.mjs --missing-core [--root <dir>]   (필수인데 원본이 없는 ID. 모두 있으면 출력 없음)
 //   node scripts/lib/skill-discovery.mjs --resolve <id> [--root <dir>]   (절대 Source 디렉터리 1개 출력)
+//   node scripts/lib/skill-discovery.mjs --resolve-all [--root <dir>]    (--resolve 가 성공하는 모든 ID 를 "ID<탭>디렉터리" 로 출력)
 //
 // Tier(Core/Library) 분류의 단일 원본은 이 파일이다. 우선순위:
 //   1. 물리 그룹: skills/core/<n>/ → core, skills/library/<n>/ → library (그룹이 이김)
@@ -191,8 +192,8 @@ export function coreIdsOf(discovery) {
 // 다른 Skill의 오류는 실패로 막지 않는다(한 개의 선택 Skill 누락이 다른 Skill 설치를 막지 않게 함).
 // 전체 트리 오류는 check-skill-source-boundary / --check 가 계속 실패시킨다(조용한 누락 방지는 그쪽이 담당).
 // 설치기는 이 결과만 Source로 쓰고, 경로 문자열(skills/<id>)을 직접 조립하지 않는다.
-export function resolveSkill(repoRoot, id) {
-  const discovery = discoverSkills(repoRoot);
+// 여러 ID 를 찾을 때는 discovery 를 한 번만 만들어 넘긴다.
+export function resolveSkill(repoRoot, id, discovery = discoverSkills(repoRoot)) {
   const matches = discovery.skills.filter(skill => skill.name === id);
   if (matches.length !== 1) {
     return { ok: false, errors: [`skill "${id}" must resolve to exactly one source under ${path.resolve(repoRoot)} (found ${matches.length})`] };
@@ -278,7 +279,7 @@ function parseArgs(argv) {
   const opts = { mode: null, root: DEFAULT_REPO_ROOT, format: "paths", tier: "all" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--list" || arg === "--check" || arg === "--missing-core") {
+    if (arg === "--list" || arg === "--check" || arg === "--missing-core" || arg === "--resolve-all") {
       opts.mode = arg.slice(2);
     } else if (arg === "--resolve") {
       if (!argv[i + 1]) throw new Error("--resolve requires a skill id");
@@ -305,7 +306,7 @@ function parseArgs(argv) {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
-  if (!opts.mode) throw new Error("usage: skill-discovery.mjs (--list [--tier core|library] [--format paths|json|names] | --check | --missing-core | --resolve <id>) [--root <dir>]");
+  if (!opts.mode) throw new Error("usage: skill-discovery.mjs (--list [--tier core|library] [--format paths|json|names] | --check | --missing-core | --resolve <id> | --resolve-all) [--root <dir>]");
   if (!["paths", "json", "names"].includes(opts.format)) throw new Error("--format must be paths, json or names");
   if (![...TIERS, "all"].includes(opts.tier)) throw new Error("--tier must be core, library or all");
   return opts;
@@ -332,6 +333,14 @@ function main(argv) {
   }
 
   const result = discoverSkills(opts.root);
+  // 찾지 못하는 ID 는 조용히 뺀다. 이유는 --resolve <id> 가 알려 준다. 한 줄로 쓸 수 없는 이름·경로도 뺀다.
+  if (opts.mode === "resolve-all") {
+    for (const id of new Set(result.skills.map(skill => skill.name))) {
+      const resolved = resolveSkill(opts.root, id, result);
+      if (resolved.ok && !/[\t\r\n]/.test(id + resolved.skill.dir)) console.log(`${id}\t${resolved.skill.dir}`);
+    }
+    return 0;
+  }
   for (const warning of result.warnings) console.error(`warning: ${warning}`);
   if (result.errors.length > 0) {
     for (const error of result.errors) console.error(`error: ${error}`);
