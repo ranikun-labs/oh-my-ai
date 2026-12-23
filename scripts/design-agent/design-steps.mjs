@@ -234,7 +234,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const call = await callAi({
           step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired), maxUsd: limits.evaluateUsd,
-          accept: result => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request }),
+          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1 }),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const { adopted, defects: found, output, readFiles, judged } = call.value;

@@ -61,7 +61,9 @@ function checkRequired(dir, run, version, required) {
   if (required.expected === 0 || !step) return [];
   try {
     const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`)));
-    const { judged, defects } = judgeMissing(output.missing, { ...required, request: null });
+    const { judged, defects } = judgeMissing(output.missing, {
+      ...required, strict: false, inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
+    });
     const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified])) === JSON.stringify(step.required_judgement?.map(item => [item.id, item.verdict, item.verified]));
     const open = version !== run.final_version || defects.every(defect => run.open_defects.some(item => item.key === defect.key));
     return same && open && !(defects.length > 0 && step.status === "PASS") ? [] : [`required_v${version}:judgement_changed`];
