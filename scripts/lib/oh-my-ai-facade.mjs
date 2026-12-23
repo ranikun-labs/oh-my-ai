@@ -19,6 +19,7 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
@@ -1040,6 +1041,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   // RPL-511: status와 같은 config.json 키 3개 줄을 재사용한다(새 형식 없음).
   const cfg = safeConfig(env);
   for (const line of configKeyLines({ config: cfg.error ? { error: cfg.error } : cfg.values, config_sources: cfg.sources ?? {} })) out(line);
+  out("");
+  out("=== 업데이트 채널 (로컬에 받아 둔 ref 기준, 최신 여부는 확인 안 함) ===");
+  for (const line of updateChannelLines(resolveUpdateChannel({ repoRoot, env }))) out(line);
   const guarantee = safeHookGuarantee(repoRoot, env);
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
@@ -1442,7 +1446,7 @@ function cmdConfig(env, args, { out, err }) {
       err(`unknown config key: ${key}`);
       return usage();
     }
-    out(JSON.stringify(eff[key].value));
+    out(JSON.stringify(eff[key]?.value ?? null));
     return 0;
   }
   if (sub === "set" && key && rest.length === 1) {

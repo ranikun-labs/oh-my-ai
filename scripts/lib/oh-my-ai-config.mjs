@@ -18,6 +18,8 @@ function knownCoreIds() {
 
 export const CONFIG_KEYS = Object.freeze({
   "update.policy": { type: "enum", values: ["OFF", "CHECK", "AUTO"], default: "CHECK" },
+  // 기본값 null = 미설정. 채널을 추측하지 않는다. 판정은 update-channel.mjs.
+  "update.channel": { type: "enum", values: ["dev", "prod"], default: null },
   "context.inject": { type: "enum", values: ["on", "off"], default: "on" },
   "context.preload": { type: "core-list", default: [] },
 });
@@ -115,6 +117,8 @@ export function effectiveConfig(stored) {
   const out = {};
   for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
     const isSet = Object.prototype.hasOwnProperty.call(stored, key);
+    // 기본값이 없는 키는 설정했을 때만 낸다. 미설정이면 list·status 출력이 이 키가 없던 때와 같다.
+    if (!isSet && spec.default === null) continue;
     out[key] = {
       value: isSet ? stored[key] : structuredClone(spec.default),
       source: isSet ? "file" : "default",
