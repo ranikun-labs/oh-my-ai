@@ -83,12 +83,12 @@ function parseArgs(args) {
 export function git(cwd, args, env, timeout = 120000) {
   const cleanEnv = { ...process.env };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete cleanEnv[k];
-  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, env: { ...cleanEnv, ...env } });
+  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024, env: { ...cleanEnv, ...env } });
 }
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
 // 줄을 자르기 전에 지운다. 먼저 자르면 줄바꿈이 든 비밀번호의 앞부분이 남는다.
-const gitError = (r, remote) => firstLine(redactGitError(r.stderr, remote, r.status));
+export const gitError = (r, remote) => firstLine(redactGitError(r.stderr, remote, r.status));
 
 const AMBIGUOUS_KEY = randomBytes(32);
 
@@ -172,9 +172,9 @@ export function docsRootReport(env = process.env, cwd = process.cwd()) {
 }
 
 // 커밋 트리를 임시 디렉터리에 푼다. 작업 트리·export-ignore 와 무관하게 index 의 blob 을 그대로 쓴다.
-function extractTree(clone, sha, tmp, remote) {
+export function extractTree(clone, sha, tmp, remote, extraEnv = {}) {
   const idx = path.join(tmp, "..index");
-  const env = { GIT_INDEX_FILE: idx };
+  const env = { ...extraEnv, GIT_INDEX_FILE: idx };
   const rt = git(clone, ["read-tree", sha], env);
   if (rt.status !== 0) return { ok: false, error: `read-tree 실패: ${gitError(rt, remote)}` };
   const co = git(clone, ["checkout-index", "-a", "-f", `--prefix=${tmp}${path.sep}`], env);
@@ -293,7 +293,8 @@ function renderText(doc, guide) {
   return lines.join("\n");
 }
 
-export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env = process.env }) {
+// inReview(선택): DEV 채널의 "검토 중" 확인기(knowledge-in-review.mjs). 없으면 출력이 기존과 바이트 단위로 같다.
+export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env = process.env, inReview = null }) {
   let opts;
   let repos;
   try {
@@ -338,6 +339,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     }
     coverage[repo.id] = r.coverage;
     if (r.missingClone) missing.push(repo);
+    inReview?.check(repo, root, opts, keys, r);
     warnings.push(...r.warnings);
     if (r.judged) {
       // verified: 이번 실행에서 origin 을 fetch 해 최신 원격과 대조한 결과만 true.
@@ -366,12 +368,14 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     warnings,
     note: NOTE,
   };
+  // 새 필드만 더한다. 기존 필드는 main 판정 그대로다.
+  if (inReview) doc.in_review = inReview.report({ withDocuments: opts.includeDraft });
   // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
   const guide = missingCloneGuide(missing, selected.length, root);
   // 본문 읽기 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
   const hint = showHint(results, opts, root, opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined);
   if (hint) err(hint);
-  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : renderText(doc, guide));
+  out(opts.format === "json" ? JSON.stringify(doc, null, 2) : [renderText(doc, guide), ...(inReview ? inReview.resolveLines(doc.in_review) : [])].join("\n"));
   if (guide && opts.format === "json") err(guide);
   return 0;
 }
