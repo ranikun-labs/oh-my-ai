@@ -64,6 +64,10 @@ export function checkFiles(dir, run) {
     } catch { reasons.push(`file_missing:${file.path}`); }
   }
   for (const file of listFiles(dir)) if (file !== "run.json" && !known.has(file)) reasons.push(`file_unrecorded:${file}`);
+  for (const step of run.steps.filter(item => item.id === "evaluate" && ["PASS", "FAIL"].includes(item.status))) {
+    const views = run.steps.find(item => item.id === "render" && item.version === step.version)?.views ?? [];
+    if (views.length === 0 || !views.every(view => step.images_read?.includes(`${view}.png`))) reasons.push(`evaluation_v${step.version}:images_not_read`);
+  }
   for (const step of run.steps.filter(item => item.id === "checks" && item.defects_sha256)) {
     const base = `render/v${step.version}`;
     const tool = run.steps.find(item => item.id === "render" && item.version === step.version)?.tool;

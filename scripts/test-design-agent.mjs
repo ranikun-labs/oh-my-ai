@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-632: 디자인 작업 실행기 시험. 모델·브라우저·네트워크를 쓰지 않는다. 제품·AI·측정 도구는 모두 가상이다.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -85,7 +85,7 @@ function world({ mutate = () => {}, files = {} } = {}) {
 const html = (marks = "") => `<!doctype html><html lang="ko"><head><title>샘플 앱</title></head><body>${marks}</body></html>`;
 const verdict = (over = {}) => ({
   gates: Object.keys(GATES).map(id => ({ id, status: over[id] ?? "PASS", reason: "이미지로 확인", evidence: ["m375.png"] })),
-  issues: over.issues ?? [], notices: [], exceptions: over.exceptions ?? [],
+  issues: over.issues ?? [], notices: over.notices ?? [], exceptions: over.exceptions ?? [],
 });
 /** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. */
 function fakeAi(...answers) {
@@ -99,7 +99,7 @@ function fakeAi(...answers) {
       const spec = typeof answer === "function" ? answer(request) ?? {} : answer;
       if (spec.html !== undefined) fs.writeFileSync(path.join(request.workDir, "index.html"), spec.html);
       for (const [name, body] of Object.entries(spec.files ?? {})) fs.writeFileSync(path.join(request.workDir, name), body);
-      return { status: "OK", output: spec.output ?? "끝", servedModels: ["fake-model"], costUsd: 0.1, ms: 1, denials: 0, ...spec.result };
+      return { status: "OK", output: spec.output ?? "끝", servedModels: ["fake-model"], costUsd: 0.1, ms: 1, denials: 0, readFiles: calls.at(-1).seen, ...spec.result };
     },
   };
 }
@@ -232,6 +232,56 @@ test("평가 답: 없는 이미지·빠진 항목은 형식 오류다", async ()
   const extra = { ...verdict(), approved: true };
   const word = verdict(); word.gates[0].status = "GOOD";
   for (const output of [ghost, short, twice, extra, word, null]) assert.equal((await go(fakeAi(good, { output }, { output }))).run.result, "INCOMPLETE");
+});
+
+test("평가 AI가 이미지를 모두 열지 않으면 완료되지 않는다", async () => {
+  const read = readFiles => ({ ...pass, result: { readFiles } });
+  const none = fakeAi(good, read([]), read([]));
+  const r = await go(none);
+  assert.equal(r.run.result, "INCOMPLETE");
+  assert.match(r.run.halt.reason, /evaluation_images_not_read:m375\.png/);
+  assert.equal(none.calls.length, 3, "한 번만 다시 부른다");
+  const some = names => names.filter(name => name !== "m375-state-error.png");
+  const seen = ai => ai.calls[1].seen;
+  const partial = fakeAi(good, () => read(some(seen(partial))), pass);
+  const recovered = await go(partial);
+  assert.equal(recovered.run.result, "DELIVERED");
+  assert.deepEqual(recovered.run.ai_calls.at(-1).read_files, seen(partial), "읽은 목록은 상대 이름으로 남는다");
+  assert.equal((await go(fakeAi(good, () => read(["m375.png"]), () => read(["m375.png"])))).run.result, "INCOMPLETE");
+  const unknown = fakeAi(good, read(null));
+  const lost = await go(unknown);
+  assert.equal(lost.run.result, "INCOMPLETE");
+  assert.equal(lost.run.ai_calls[1].status, "UNKNOWN");
+  assert.equal(unknown.calls.length, 2, "기록을 못 읽은 것은 다시 부르지 않는다");
+});
+
+test("평가가 문제라고 한 알림은 남은 결함으로 전달된다", async () => {
+  const notices = [{ check: "contrast", view: "m375", verdict: "issue", reason: "흐린 글자" }, { check: "align-axis", view: "m375", verdict: "ok", reason: "의도" }];
+  const ai = fakeAi(good, { output: verdict({ notices }) });
+  const r = await go(ai);
+  assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+  assert.equal(ai.calls.length, 2, "알림만으로 수정을 시작하지 않는다");
+  assert.deepEqual(r.run.open_defects.map(defect => [defect.id, defect.area, defect.reason]), [["notice", "contrast m375", "흐린 글자"]]);
+  assert.deepEqual(r.step("evaluate").notice_issues, [notices[0]]);
+  assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /남은 결함: 알림 문제 contrast m375 흐린 글자/);
+  // 알림이 늘었다는 이유로 기계 결함을 고친 판을 버리지 않는다.
+  const fixed = await go(fakeAi({ html: html("<!--fake-over=1-->") }, pass, good, { output: verdict({ notices: [notices[0], { ...notices[0], view: "d1440" }] }) }));
+  assert.equal(fixed.run.final_version, 2);
+});
+
+test("기록 위치가 design-system 저장소 안이면 거절한다", async () => {
+  const w = world(), ai = fakeAi();
+  const stateRoot = path.join(w.design, "state");
+  await assert.rejects(go(ai, { w, stateRoot }), error => error.code === "state_path_unsafe");
+  assert.equal(ai.calls.length, 0);
+  assert.equal(fs.existsSync(stateRoot), false);
+});
+
+test("측정 시간도 남은 전체 시간을 넘지 않는다", async () => {
+  const w = world({ mutate: config => { Object.assign(config.limits, { totalTimeoutSec: 20, measureTimeoutSec: 300 }); } }), given = [];
+  const measure = options => { given.push(options.timeoutMs); return runMeasure(options); };
+  assert.equal((await go(fakeAi(good, pass), { w, measure })).run.result, "DELIVERED");
+  assert.ok(given.length === 2 && given.every(ms => ms > 0 && ms <= 20000) && given[1] < given[0], String(given));
 });
 
 test("남은 예산이 단계 상한보다 적으면 부르지 않고 INCOMPLETE", async () => {
@@ -439,7 +489,7 @@ test("과거 사례는 같은 제품 또는 공통에서 최대 2건만 고른�
 
 function fakeClaude(body) {
   const dir = fresh("bin"), file = path.join(dir, "claude");
-  fs.writeFileSync(file, `#!${process.execPath}\nconst fs=require("fs");const input=fs.readFileSync(0,"utf8");const reply=v=>process.stdout.write(JSON.stringify({type:"result",subtype:"success",is_error:false,total_cost_usd:0.2,modelUsage:{served:{}},permission_denials:[],result:"ok",...v}));\n${body}`, { mode: 0o755 });
+  fs.writeFileSync(file, `#!${process.execPath}\nconst fs=require("fs");const input=fs.readFileSync(0,"utf8");const emit=v=>process.stdout.write(JSON.stringify(v)+"\\n");const use=(id,input,name="Read",over={})=>emit({type:"assistant",parent_tool_use_id:null,message:{content:[{type:"tool_use",id,name,input}]},...over});const image=[{type:"image",source:{type:"base64",data:"iVBO"}}];const got=(id,content=image,extra={})=>emit({type:"user",parent_tool_use_id:null,message:{content:[{type:"tool_result",tool_use_id:id,content,...extra}]}});const reply=v=>process.stdout.write("\\n"+JSON.stringify({type:"result",subtype:"success",is_error:false,total_cost_usd:0.2,modelUsage:{served:{}},permission_denials:[],result:"ok",...v})+"\\n");\n${body}`, { mode: 0o755 });
   return { dir, adapter: createClaudeCliAdapter({ executable: file }), file };
 }
 const call = extra => ({ step: "s", prompt: "긴 프롬프트; $(touch x)", workDir: fresh("cwd"), allowedTools: ["Read"], maxUsd: 0.5, timeoutMs: 10000, maxOutputTokens: 123, model: "m1", effort: "low", ...extra });
@@ -450,7 +500,7 @@ test("Claude 어댑터: 인자·표준입력·출력 상한·작업 폴더", asy
   const result = await adapter.run(request);
   assert.equal(result.status, "OK");
   assert.deepEqual(result.output.argv, ["-p", "--model", "m1", "--effort", "low", "--setting-sources", "", "--strict-mcp-config", "--restricted", "--permission-mode", "acceptEdits",
-    "--no-session-persistence", "--max-budget-usd", "0.5", "--output-format", "json", "--json-schema", '{"type":"object"}', "--tools", "Read"]);
+    "--no-session-persistence", "--max-budget-usd", "0.5", "--output-format", "stream-json", "--verbose", "--json-schema", '{"type":"object"}', "--tools", "Read"]);
   assert.equal(result.output.input, request.prompt);
   assert.equal(result.output.cwd, request.workDir);
   assert.equal(result.output.cap, "123");
@@ -466,6 +516,18 @@ test("Claude 어댑터: 실패 응답을 성공으로 바꾸지 않는다", asyn
   assert.equal((await createClaudeCliAdapter({ executable: path.join(root, "nope") }).run(call())).status, "FAILED");
 });
 
+test("Claude 어댑터: 성공한 이미지 읽기만 readFiles로 돌려준다", async () => {
+  const read = async body => (await fakeClaude(body).adapter.run(call())).readFiles;
+  assert.deepEqual(await read(`emit({type:"system",subtype:"init"});use("1",{file_path:"b.png"});got("1");use("2",{file_path:process.cwd()+"/a.png"});got("2");
+    use("3",{file_path:"missing.png"});got("3","File does not exist",{is_error:true});use("4",{file_path:"error.png"});got("4",image,{is_error:true});
+    use("5",{file_path:"part.png",limit:1});got("5");use("6",{file_path:"../out.png"});got("6");use("7",{file_path:"/etc/x.png"});got("7");
+    use("8",{file_path:"asked.png"});use("9",{file_path:"text.png"});got("9","글자만");use("10",{file_path:"write.png"},"Write");got("10");
+    use("11",{file_path:"sub.png"},"Read",{parent_tool_use_id:"x"});got("11");got("12");reply({result:"c.png를 읽었다"});emit({type:"system",subtype:"task_summary"})`), ["a.png", "b.png"]);
+  assert.deepEqual(await read("reply({})"), []);
+  const broken = await fakeClaude('use("1",{file_path:"a.png"});got("1");process.stdout.write("{깨진 줄\\n");reply({})').adapter.run(call());
+  assert.deepEqual([broken.status, broken.readFiles, broken.costUsd], ["OK", null, 0.2], "기록이 깨지면 읽었다고 하지 않는다");
+});
+
 test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNKNOWN", async () => {
   const { adapter, dir } = fakeClaude(`const c=require("child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});fs.writeFileSync(__dirname+"/pid",String(c.pid));reply({});setInterval(()=>{},1000);`);
   const result = await adapter.run(call({ timeoutMs: 1500 }));
@@ -479,7 +541,7 @@ test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNK
 test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   const w = world(), request = path.join(fresh("request"), "r.txt"), stateRoot = fresh("state");
   fs.writeFileSync(request, REQUEST);
-  const { file } = fakeClaude(`if(process.argv.includes("--json-schema"))reply({structured_output:${JSON.stringify(verdict())}});else{fs.writeFileSync("index.html",${JSON.stringify(html())});reply({})}`);
+  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});reply({})}`);
   const env = { ...process.env, OH_MY_AI_CLAUDE_BIN: file, OH_MY_AI_DESIGN_MODEL: "" };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath];
@@ -495,6 +557,27 @@ test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   assert.match(preview.stdout, /AI 호출 0회/);
   assert.equal(run("context", "--product", "none", "--screen", "list", "--config", w.configPath).status, 5);
   for (const args of [[], ["nope"], ["run"], ["run", ...base, "--tier", "DEEP"], ["run", ...base, "--resume", "x"], ["verify"]]) assert.equal(run(...args).status, 2, args.join(" "));
+});
+
+test("CLI: 종료 신호를 받으면 AI를 끝내고 이번 실행의 임시 폴더만 지운다", async () => {
+  const w = world(), request = path.join(fresh("request"), "r.txt");
+  fs.writeFileSync(request, REQUEST);
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGTERM", 143]]) {
+    const tmp = fresh("tmp"), { file, dir } = fakeClaude('fs.writeFileSync(__dirname+"/pid",String(process.pid));setInterval(()=>{},1000);');
+    fs.mkdirSync(path.join(tmp, "design-agent-other"));
+    const child = spawn(process.execPath, [cli, "run", "--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath, "--model", "m", "--out", fresh("state")],
+      { env: { ...process.env, TMPDIR: tmp, OH_MY_AI_CLAUDE_BIN: file }, stdio: "ignore" });
+    const ended = new Promise(done => child.once("exit", (exit, by) => done([exit, by])));
+    for (let i = 0; i < 500 && !fs.existsSync(path.join(dir, "pid")); i += 1) await new Promise(done => setTimeout(done, 20));
+    const pid = Number(fs.readFileSync(path.join(dir, "pid"), "utf8"));
+    assert.ok(pid > 0);
+    child.kill(signal);
+    const result = await ended;
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    if (alive) process.kill(pid, "SIGKILL");
+    assert.deepEqual([result, alive, fs.readdirSync(tmp)], [[code, null], false, ["design-agent-other"]], signal);
+  }
 });
 
 test("화면 목록: 데이터가 아닌 화면도 네 기본 화면과 모드별 화면을 잰다", () => {

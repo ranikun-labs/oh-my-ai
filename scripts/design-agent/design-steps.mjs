@@ -18,6 +18,14 @@ const MAX_HTML = 3 * 1024 * 1024;
 const MAX_EXCEPTIONS = 64 * 1024;
 const MAX_REQUEST = 20000;
 
+const activeScratch = new Set();
+/** 신호로 끝날 때 이번 프로세스가 만든 임시 폴더만 지운다. */
+export function removeActiveScratch() {
+  for (const dir of activeScratch) fs.rmSync(dir, { recursive: true, force: true });
+}
+
+const isGitRepo = repo => { try { git(repo, ["rev-parse", "--show-toplevel"]); return true; } catch { return false; } };
+
 /** AI 폴더에서 일반 파일 하나만 가져온다. 링크로 바깥 파일을 가리키거나 너무 크면 거절한다. */
 export function takeFile(dir, name, maxBytes) {
   const file = path.join(dir, name);
@@ -80,6 +88,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
 /** 디자인 작업 1건을 처음부터 끝까지 진행한다. adapter와 measure를 바꿔 끼울 수 있다. */
 export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, measure = runMeasure, onProgress = () => {} }) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "design-agent-")));
+  activeScratch.add(scratch);
   let config = null, early = null, repos = [], before = [];
   try {
     try {
@@ -89,7 +98,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       if (!(error instanceof BlockedError)) throw error;
       early = error;
     }
-    const record = createRunRecord({ stateRoot, protectedRepos: repos });
+    // 기록 위치는 제품 저장소와 design-system 저장소 안에 둘 수 없다.
+    const readOnly = [...repos, ...[config?.designSystem.repo].filter(repo => repo && isGitRepo(repo))];
+    const record = createRunRecord({ stateRoot, protectedRepos: readOnly });
     const { run } = record;
     Object.assign(run.workflow, runnerVersion());
     Object.assign(run, {
@@ -99,7 +110,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     });
     const limits = config?.limits;
     const budget = limits && createBudget({ totalUsd: limits.totalUsd, totalMs: limits.totalTimeoutSec * 1000 });
-    const measureMs = (limits?.measureTimeoutSec ?? 300) * 1000;
+    const measureMs = () => Math.min(limits.measureTimeoutSec * 1000, budget.remainingMs());
     let context, tool, folders = 0;
     const versions = {};
 
@@ -139,7 +150,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           const { repo, ref = "HEAD" } = config.designSystem;
           const dir = path.join(scratch, "tool");
           tool = extractMeasureTool({ repo, sha: reader.pin(repo, ref), dir });
-          await probeMeasure({ measure, tool, dir, timeoutMs: measureMs });
+          await probeMeasure({ measure, tool, dir, timeoutMs: Math.max(1, measureMs()) });
           return { status: "PASS", detail: { measure_tool: { sha: tool.sha, sha256: tool.sha256 } } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
@@ -183,12 +194,14 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async render({ version }) {
         const base = `render/v${version}`;
+        const timeoutMs = measureMs();
+        if (timeoutMs <= 0) return { status: "NOT_RUN", reason: "time_exhausted" };
         const views = buildViews(context);
         const file = record.path(`versions/v${version}/index.html`);
         record.write(`${base}.config.json`, JSON.stringify(buildMeasureConfig({ file, views, product: context.product }), null, 2));
         const outDir = record.path(base);
         fs.mkdirSync(outDir, { mode: 0o700 });
-        const done = await measure({ script: tool.script, configPath: record.path(`${base}.config.json`), outDir, timeoutMs: measureMs });
+        const done = await measure({ script: tool.script, configPath: record.path(`${base}.config.json`), outDir, timeoutMs });
         for (const name of fs.readdirSync(outDir).sort()) if (fs.lstatSync(path.join(outDir, name)).isFile()) record.track(`${base}/${name}`);
         const detail = { in: [versions[version].html.sha256], tool: { name: "measure-screen", sha: tool.sha, sha256: tool.sha256, exit: done.exitCode, timed_out: Boolean(done.timedOut) } };
         if (done.timedOut) return { status: "NOT_RUN", reason: "measure_timeout", detail };
@@ -218,14 +231,14 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const call = await callAi({
           step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: EVALUATION_SCHEMA, maxUsd: limits.evaluateUsd,
-          accept: result => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched }),
+          accept: result => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles }),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const { adopted, defects: found, output } = call.value;
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, defects: found,
-          detail: { in: images.map(image => image.sha256), out: [saved], gates: Object.fromEntries(output.gates.map(gate => [gate.id, gate.status])), should_count: output.issues.filter(issue => issue.severity === "should").length, exceptions_adopted: adopted },
+          detail: { in: images.map(image => image.sha256), out: [saved], images_read: names, notice_issues: output.notices.filter(notice => notice.verdict === "issue"), gates: Object.fromEntries(output.gates.map(gate => [gate.id, gate.status])), should_count: output.issues.filter(issue => issue.severity === "should").length, exceptions_adopted: adopted },
         };
       },
       deliver({ version }) {
@@ -256,5 +269,6 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     return { runDir: record.dir, run };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
+    activeScratch.delete(scratch);
   }
 }

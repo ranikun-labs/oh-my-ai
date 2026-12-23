@@ -1,5 +1,7 @@
 // 범용 후보: Claude Code CLI를 AI 호출 계약(ai-step.mjs)에 맞추는 유일한 전용 파일. 디자인 지식 없음.
 // 비용 한도는 호출이 끝난 뒤에 멈추므로 상한보다 한 번 호출분만큼 더 쓸 수 있다.
+import fs from "node:fs";
+import path from "node:path";
 import { runProcess } from "../process.mjs";
 
 export function buildArgs({ model, effort, maxUsd, schema, allowedTools }) {
@@ -7,28 +9,60 @@ export function buildArgs({ model, effort, maxUsd, schema, allowedTools }) {
     "-p", "--model", model, ...(effort ? ["--effort", effort] : []),
     "--setting-sources", "", "--strict-mcp-config", "--restricted",
     "--permission-mode", "acceptEdits", "--no-session-persistence",
-    "--max-budget-usd", String(maxUsd), "--output-format", "json",
+    "--max-budget-usd", String(maxUsd), "--output-format", "stream-json", "--verbose",
     ...(schema ? ["--json-schema", JSON.stringify(schema)] : []),
     "--tools", allowedTools.join(","),
   ];
 }
 
-export function classify(run, { schema }) {
-  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, treeConfirmed: run.treeConfirmed };
+/** 한 줄에 사건 하나인 출력. 한 줄이라도 깨졌으면 도구 기록 전체를 믿지 않는다(events는 null). */
+function parseStream(stdout) {
+  const events = [];
+  let broken = false;
+  for (const line of stdout.split("\n")) {
+    if (line.trim() === "") continue;
+    try { events.push(JSON.parse(line)); } catch { broken = true; }
+  }
+  return { result: events.findLast(event => event?.type === "result") ?? null, events: broken ? null : events };
+}
+
+/**
+ * 성공한 읽기만 모은다: 읽기 요청과 짝이 맞는 응답이 오류가 아니고 이미지가 실제로 담겨 있어야 한다.
+ * 범위를 지정한 부분 읽기, 폴더 밖 경로, 하위 작업의 읽기는 세지 않는다.
+ */
+function readImages(events, workDir) {
+  if (!events) return null;
+  const base = fs.realpathSync(workDir);
+  const asked = new Map(), read = new Set();
+  for (const event of events) {
+    if (event?.parent_tool_use_id || !Array.isArray(event?.message?.content)) continue;
+    for (const block of event.message.content) {
+      if (event.type === "assistant" && block?.type === "tool_use" && block.name === "Read") {
+        const { file_path: file, ...rest } = block.input ?? {};
+        const name = typeof file === "string" && Object.keys(rest).length === 0 ? path.relative(base, path.resolve(base, file)) : "";
+        if (name !== "" && name !== ".." && !name.startsWith(`..${path.sep}`) && !path.isAbsolute(name)) asked.set(block.id, name);
+      }
+      if (event.type === "user" && block?.type === "tool_result" && block.is_error !== true && asked.has(block.tool_use_id)
+        && Array.isArray(block.content) && block.content.some(item => item?.type === "image" && item.source?.data)) read.add(asked.get(block.tool_use_id));
+    }
+  }
+  return [...read].sort();
+}
+
+export function classify(run, { schema, workDir }) {
+  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, readFiles: null, treeConfirmed: run.treeConfirmed };
   if (run.spawnError) return { ...base, status: "FAILED", reason: `spawn:${run.spawnError}`, costUsd: 0 };
   // 시간 초과는 결과가 출력됐더라도 성공으로 보지 않는다.
   if (run.timedOut) return { ...base, status: "UNKNOWN", reason: "timeout" };
   if (run.overflow) return { ...base, status: "UNKNOWN", reason: "output_too_large" };
-  let result;
-  try { result = JSON.parse(run.stdout); } catch { result = null; }
-  if (result === null || typeof result !== "object" || result.type !== "result") {
-    return { ...base, status: "UNKNOWN", reason: "result_unreadable" };
-  }
+  const { result, events } = parseStream(run.stdout);
+  if (result === null) return { ...base, status: "UNKNOWN", reason: "result_unreadable" };
   const seen = {
     ...base,
     servedModels: Object.keys(result.modelUsage ?? {}),
     costUsd: typeof result.total_cost_usd === "number" ? result.total_cost_usd : null,
     denials: Array.isArray(result.permission_denials) ? result.permission_denials.length : 0,
+    readFiles: readImages(events, workDir),
   };
   const as = (status, reason, output = null) => ({ ...seen, status, reason, output });
   if (result.subtype === "error_max_budget_usd") return as("BUDGET", "call_budget_exceeded");
