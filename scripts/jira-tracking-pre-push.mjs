@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext, remoteOwnerOf } from "./lib/jira-tracking-guard.mjs";
+import { branchNameVerdict, findRplKeys, isCloudSession, isEnforcedContext, isRanikunRepoSlug, resolveGuardContext, remoteOwnerOf, hasUnclearOwner, UNCLEAR_OWNER_HINT } from "./lib/jira-tracking-guard.mjs";
 import { redactGitError, sanitizeUrl } from "./lib/remote-redaction.mjs";
 
 const ZERO_SHA = /^0+$/u;
@@ -120,6 +120,7 @@ export function runPrePushCli(argv, stdinText, { cwd = process.cwd(), run = git 
       status: 1,
       stderr: `Jira 추적 키 없음 또는 브랜치 이름 규칙 위반으로 push를 차단합니다 (RPL-166·RPL-392 pre-push, 원격 ${sanitizeUrl(remoteName) || "(이름 없음)"}).\n${details}\n`
         + "해결: 브랜치를 `<type>/RPL-<번호>-<설명>`으로 만들고, 필요하면 모든 새 커밋 메시지에 RPL-<번호> 키를 넣으세요. 기존 RPL 이슈에 연결할지 새 티켓을 만들지 사용자가 고르게 하세요.\n"
+        + (!marker.optedIn && hasUnclearOwner(remoteUrl) ? `${UNCLEAR_OWNER_HINT}\n` : "")
         + warnings,
     };
   } catch (error) {
