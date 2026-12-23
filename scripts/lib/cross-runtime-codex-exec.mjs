@@ -36,7 +36,7 @@ function nonempty(value) {
 }
 
 export function buildCodexExecArgs(request, platform = process.platform) {
-  const { mode, resumeThreadId, model, effort, sandbox, cwd, outputLastMessagePath } = request;
+  const { mode, resumeThreadId, model, effort, sandbox, cwd, outputLastMessagePath, confineWrites } = request;
   if (!nonempty(model) || !/^[A-Za-z0-9][\w.:-]*$/.test(model) || !EFFORT_LEVELS.includes(effort)) {
     return blocked("MODEL_OR_EFFORT_MISSING");
   }
@@ -47,7 +47,12 @@ export function buildCodexExecArgs(request, platform = process.platform) {
   }
   if (!["read-only", "workspace-write"].includes(sandbox)) return blocked("SANDBOX_NOT_ALLOWED");
   if (!["NEW", "RESUME"].includes(mode)) return blocked("MODE_INVALID");
-  const common = ["--json", "--skip-git-repo-check", "-m", model, "-c", `model_reasoning_effort=${effort}`];
+  if (confineWrites !== undefined && typeof confineWrites !== "boolean") return blocked("REQUEST_INVALID");
+  // RPL-229: the worktree is the only writable place. This overrides extra roots from the user's Codex config and leaves
+  // out the temp folders, where one run could leave files that the next one reads.
+  const confined = confineWrites === true ? ["writable_roots=[]", "network_access=false", "exclude_slash_tmp=true",
+    "exclude_tmpdir_env_var=true"].flatMap(setting => ["-c", `sandbox_workspace_write.${setting}`]) : [];
+  const common = ["--json", "--skip-git-repo-check", "-m", model, "-c", `model_reasoning_effort=${effort}`, ...confined];
   let argv;
   if (mode === "NEW") {
     argv = ["exec", ...common, "-s", sandbox, "-C", cwd, "-o", outputLastMessagePath, "-"];

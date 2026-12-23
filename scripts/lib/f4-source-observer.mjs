@@ -30,6 +30,8 @@ export function classifyReaderError(error) {
  *   readGitHubChecks       async (sha) => raw check runs      ({check_runs: [{name, status, conclusion}], total_count?})
  *   ownerAccountId         the Owner's Jira accountId; only its comments can approve
  *   approvalPattern        RegExp matched against the comment text
+ *   verifiedApprovalId     optional (taskId) => string|null. RPL-229 goal mode: the id of an approval that was verified
+ *                          elsewhere. When given, comments are not read and cannot approve anything.
  *   readPriorRevision      optional async () => revision|null. Use it after a restart, when the in-memory
  *                          last revision is gone. Default: the revision this observer last returned.
  *
@@ -42,7 +44,7 @@ export function classifyReaderError(error) {
  */
 export function createF4SourceObserver(deps = {}) {
   const { approvedScope, readJiraIssue, readJiraComments, prForTask, readGitHubPull, readGitHubChecks,
-    ownerAccountId, approvalPattern, readPriorRevision } = deps;
+    ownerAccountId, approvalPattern, readPriorRevision, verifiedApprovalId } = deps;
   if (!approvedScope || !Array.isArray(approvedScope.requiredSources) || approvedScope.requiredSources.length === 0) {
     throw new TypeError("approvedScope.requiredSources[0] must name the Jira/GitHub observation source");
   }
@@ -53,6 +55,10 @@ export function createF4SourceObserver(deps = {}) {
   if (!(approvalPattern instanceof RegExp)) throw new TypeError("approvalPattern must be a RegExp");
   if (readPriorRevision !== undefined && typeof readPriorRevision !== "function") {
     throw new TypeError("readPriorRevision must be a function when provided");
+  }
+
+  if (verifiedApprovalId !== undefined && typeof verifiedApprovalId !== "function") {
+    throw new TypeError("verifiedApprovalId must be a function when provided");
   }
 
   const sourceUri = approvedScope.requiredSources[0].uri;
@@ -69,16 +75,22 @@ export function createF4SourceObserver(deps = {}) {
       const category = issue?.fields?.status?.statusCategory?.key;
       if (!nonEmpty(updated) || !nonEmpty(category)) return unknown;
 
-      const comments = await readJiraComments(jiraKey);
-      const list = Array.isArray(comments) ? comments : comments?.comments;
-      if (!Array.isArray(list)) return unknown;
-      if (!Array.isArray(comments) && Number.isSafeInteger(comments.total) && list.length < comments.total) {
-        return { ok: false, reason: "PAGINATION" };
+      let approvalIds;
+      if (verifiedApprovalId) {
+        const id = verifiedApprovalId(item.id);
+        approvalIds = nonEmpty(id) ? [id] : [];
+      } else {
+        const comments = await readJiraComments(jiraKey);
+        const list = Array.isArray(comments) ? comments : comments?.comments;
+        if (!Array.isArray(list)) return unknown;
+        if (!Array.isArray(comments) && Number.isSafeInteger(comments.total) && list.length < comments.total) {
+          return { ok: false, reason: "PAGINATION" };
+        }
+        approvalIds = list
+          .filter(c => c?.id != null && c?.author?.accountId === ownerAccountId && pattern.test(flattenText(c.body)))
+          .map(c => String(c.id))
+          .sort();
       }
-      const approvalIds = list
-        .filter(c => c?.id != null && c?.author?.accountId === ownerAccountId && pattern.test(flattenText(c.body)))
-        .map(c => String(c.id))
-        .sort();
 
       let pr = null;
       let checksGreen = false;
