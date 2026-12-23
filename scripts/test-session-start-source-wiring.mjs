@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+// RPL-481: 실제 진입점(oh-my-ai.mjs hook <runtime> SessionStart)이 시작 종류(source)를 자동 갱신에 넘기는지 본다.
+// 갱신 규칙 자체(경쟁·복원·미룸 등)는 test-session-start-auto-update-fixtures.mjs 가 덮는다. 여기서는 연결만 본다.
+// 임시 HOME 과 로컬 bare 저장소만 쓴다. 정식 주소로 가는 fetch 는 PATH 의 git 대체본이 로컬 저장소로 돌린다.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-source-wiring."));
+const CANONICAL_ORIGIN = "https://github.com/ranikun-labs/oh-my-ai.git";
+const REAL_GIT = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+const GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "fixture",
+  GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+  GIT_COMMITTER_NAME: "fixture",
+  GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+};
+
+function git(cwd, ...args) {
+  const result = spawnSync(REAL_GIT, args, { cwd, env: { ...process.env, ...GIT_ENV }, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args[0]}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+// 지금 작업 트리를 설치본 버전으로 삼는다.
+const seed = path.join(tempRoot, "seed");
+fs.cpSync(repoRoot, seed, {
+  recursive: true,
+  verbatimSymlinks: true,
+  filter: (src) => !path.relative(repoRoot, src).split(path.sep).some((part) => part === ".git" || part === "node_modules"),
+});
+git(tempRoot, "init", "-q", "-b", "master", seed);
+git(seed, "add", "-f", "-A");
+git(seed, "commit", "-q", "-m", "installed");
+
+// 관리 기록이 있는 고정(detached) 설치본과, 그보다 한 커밋 앞선 원격.
+function installedFixture(label, change = () => {}) {
+  const root = path.join(tempRoot, label);
+  const [author, remote, clone, home, bin] = ["author", "remote.git", "clone", "home", "bin"].map((name) => path.join(root, name));
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.mkdirSync(bin);
+  git(root, "clone", "-q", seed, author);
+  git(root, "clone", "-q", seed, clone);
+  change(author);
+  git(author, "commit", "-q", "-a", "--allow-empty", "-m", "upgrade");
+  git(root, "clone", "-q", "--bare", author, remote);
+  git(clone, "checkout", "-q", "--detach");
+  git(clone, "config", "remote.origin.url", CANONICAL_ORIGIN);
+  fs.symlinkSync(path.join(clone, "claude", "CLAUDE.md"), path.join(home, ".claude", "CLAUDE.md"));
+  fs.writeFileSync(path.join(home, ".claude", "settings.json"), "{\"mine\":true}\n");
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = fetch ]; then
+  for arg do
+    shift
+    [ "$arg" = '${CANONICAL_ORIGIN}' ] && arg='file://${remote}'
+    set -- "$@" "$arg"
+  done
+fi
+exec '${REAL_GIT}' "$@"
+`, { mode: 0o755 });
+  // 이 시험을 돌리는 컴퓨터의 다른 세션에 영향받지 않게, 훅을 띄운 세션 하나만 보이게 한다.
+  fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh
+echo "$PPID 990001 ${process.getuid()} S node hook"
+echo "990001 1 ${process.getuid()} S claude"
+`, { mode: 0o755 });
+  const stateDir = path.join(root, "state", "oh-my-ai");
+  const env = {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    HOME: home,
+    XDG_STATE_HOME: path.dirname(stateDir),
+    OH_MY_AI_AUTO_UPDATE: "1",
+  };
+  const f = { clone, home, remote, stateDir, env, target: git(author, "rev-parse", "HEAD") };
+  const recorded = spawnSync(process.execPath, [path.join(clone, "scripts/lib/session-start-auto-update.mjs"), "record-managed-head"], { env, encoding: "utf8" });
+  assert.match(recorded.stdout, /^managed-head recorded/, recorded.stderr);
+  return f;
+}
+
+const head = (f) => git(f.clone, "rev-parse", "HEAD");
+const lock = (f) => path.join(f.stateDir, "auto-update.lock");
+const state = (f) => JSON.parse(fs.readFileSync(path.join(f.stateDir, "auto-update-state.json"), "utf8"));
+const log = (f) => fs.readFileSync(path.join(f.stateDir, "auto-update-install.log"), "utf8");
+
+function tree(root, keep = () => true) {
+  return fs.readdirSync(root, { recursive: true }).filter(keep).sort().map((name) => {
+    const file = path.join(root, name);
+    const stat = fs.lstatSync(file);
+    return [name, stat.isSymbolicLink() ? fs.readlinkSync(file) : stat.isFile() ? fs.readFileSync(file, "base64") : "dir"];
+  });
+}
+// HEAD, 받은 원격 버전, HOME 의 링크·설정, 자동 갱신 상태 파일(시도 시각·잠금 포함).
+const everything = (f) => [
+  head(f),
+  git(f.clone, "rev-parse", "refs/remotes/origin/master"),
+  tree(f.home),
+  tree(f.stateDir, (name) => name.startsWith("auto-update")),
+];
+
+function sessionStart(f, runtime, input, env = f.env) {
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [path.join(f.clone, "scripts", "oh-my-ai.mjs"), "hook", runtime, "SessionStart"], {
+    cwd: f.home, env, encoding: "utf8", timeout: 20000, input: typeof input === "string" ? input : JSON.stringify(input),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return { stdout: result.stdout, message: result.stdout ? JSON.parse(result.stdout).systemMessage ?? "" : "", ms: Date.now() - started };
+}
+
+function waitForBackground(f) {
+  for (let i = 0; i < 600 && fs.existsSync(lock(f)); i += 1) spawnSync("sleep", ["0.1"]);
+  assert.equal(fs.existsSync(lock(f)), false, "the background update must finish");
+}
+
+const event = (source) => ({ hook_event_name: "SessionStart", session_id: "wiring", source });
+
+function test(name, fn) {
+  const started = Date.now();
+  const detail = fn();
+  console.log(`PASS ${name} (${Date.now() - started}ms${detail ? `, ${detail}` : ""})`);
+}
+
+try {
+  test("claude: only startup updates; every other source changes nothing", () => {
+    const f = installedFixture("claude");
+    const before = everything(f);
+    const inputs = [
+      event(undefined), event("resume"), event("clear"), event("compact"), event("fork"),
+      event("Startup"), event("startup "), event(""), event(null), event(["startup"]), event({ startup: true }),
+      { ...event(undefined), nested: { source: "startup" } }, "", "source=startup", "[\"startup\"]",
+    ];
+    for (const input of inputs) {
+      const { message } = sessionStart(f, "claude", input);
+      assert.doesNotMatch(message, /갱신 준비/, JSON.stringify(input));
+      assert.deepEqual(everything(f), before, `${JSON.stringify(input)}: nothing may change`);
+    }
+
+    // 갱신을 끈 세션의 출력에 안내 한 줄만 더해져야 한다.
+    const plain = sessionStart(f, "claude", event("startup"), { ...f.env, OH_MY_AI_AUTO_UPDATE: "" });
+    assert.deepEqual(everything(f), before, "opted out: startup changes nothing");
+    const out = sessionStart(f, "claude", event("startup"));
+    const note = out.message.split("\n").find((line) => line.includes("갱신 준비"));
+    assert.ok(note, `startup must start the update: ${out.stdout}`);
+    const withoutNote = JSON.parse(out.stdout);
+    withoutNote.systemMessage = out.message.split("\n").filter((line) => line !== note).join("\n") || undefined;
+    assert.deepEqual(JSON.parse(JSON.stringify(withoutNote)), plain.stdout ? JSON.parse(plain.stdout) : {});
+
+    waitForBackground(f);
+    assert.equal(state(f).install_status, "succeeded", log(f));
+    assert.equal(head(f), f.target);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, ".claude", "settings.json"), "utf8")).mine, true);
+    return `startup hook ${out.ms}ms, opted out ${plain.ms}ms`;
+  });
+
+  test("codex: startup is passed through, other sources are not; a version that fails its trial is not applied", () => {
+    const f = installedFixture("codex", (author) => fs.writeFileSync(path.join(author, "setup.sh"), "#!/bin/bash\nexit 1\n"));
+    const before = everything(f);
+    for (const source of [undefined, "resume", "clear", "compact", "fork", "unknown"]) {
+      sessionStart(f, "codex", event(source));
+      assert.deepEqual(everything(f), before, `${source}: nothing may change`);
+    }
+    assert.match(sessionStart(f, "codex", event("startup")).message, /갱신 준비/);
+    waitForBackground(f);
+    assert.equal(state(f).install_status, "failed", log(f));
+    assert.deepEqual([head(f), tree(f.home)], [before[0], before[2]], "HEAD, links and settings are kept");
+  });
+
+  test("an update error never blocks the session start", () => {
+    const f = installedFixture("offline");
+    // 설치가 이미 확정된 상태. 미확정이면 원격이 없어도 지금 버전을 다시 설치한다(모듈의 기존 동작).
+    fs.writeFileSync(path.join(f.stateDir, "auto-update-state.json"), JSON.stringify({ ...state(f), install_status: "succeeded", installed_sha: head(f) }));
+    const before = [head(f), tree(f.home)];
+    fs.rmSync(f.remote, { recursive: true });
+    sessionStart(f, "claude", event("startup"));
+    assert.ok(fs.existsSync(path.join(f.stateDir, "auto-update-last-attempt")), "the update was attempted");
+    assert.deepEqual([head(f), tree(f.home)], before);
+    assert.equal(fs.existsSync(lock(f)), false);
+  });
+  console.log("PASS session-start source wiring");
+} finally {
+  fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3 });
+}

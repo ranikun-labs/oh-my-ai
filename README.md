@@ -717,7 +717,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 6. (선택, 옵트인) 세션 시작 시 자동 최신화: `export OH_MY_AI_AUTO_UPDATE=1`을 셸 프로필(로컬) 또는 Cloud 개인 환경 설정에 둔다. 기본값은 꺼짐이다.
    - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다.
    - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 origin/master의 조상일 때만 `origin/master`로 옮긴다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
-   - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. 세션 훅이 아직 시작 종류를 넘기지 않으므로, 훅을 연결하는 후속 변경 전까지 detached 체크아웃은 자동으로 갱신·재설치되지 않고 상태만 알린다.
+   - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. Claude·Codex 세션 훅이 입력의 `source` 값을 그대로 넘긴다. `resume`·`clear`·`compact`·`fork`이거나 값이 없거나 모르는 값이면 갱신·재설치하지 않고 상태만 알린다.
    - 다른 세션 보호: 같은 사용자의 다른 Claude·Codex 프로세스가 있거나 확인할 수 없으면 두 방식 모두 갱신을 미루고 이유를 알린다. 미룸은 실패로 세지 않는다. 다른 세션을 닫고 새로 시작하거나 `ohmyai update`를 쓴다.
    - 관리 기록은 setup 마지막에 한 번 실행한다: `node scripts/lib/session-start-auto-update.mjs record-managed-head`. 정식 원격의 깨끗한 detached 체크아웃이 아니면 아무것도 쓰지 않는다.
    - 갱신은 백그라운드에서 한다: 새 버전을 임시 사본·임시 HOME에 설치해 시험(설치, `doctor --strict`, 훅 실행, 문서 저장소 설정 읽기) → 통과하면 체크아웃 이동 → `make install-shared` → 완전 설치 확인. 시험에 떨어진 버전은 적용하지 않는다.

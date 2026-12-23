@@ -314,7 +314,7 @@ function runHook(args) {
     // RPL-261: 위임 프롬프트 advisory는 PostToolUse에서만 덧붙인다. 차단하지 않는다.
     if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
-    if (eventName === "SessionStart") appendAutoUpdateNote(output);
+    if (eventName === "SessionStart") appendAutoUpdateNote(output, input);
     if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName === "SessionStart") appendCoreSkillNotice(output);
     if (eventName === "PostToolUse") {
@@ -368,7 +368,7 @@ function runHook(args) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
     // RPL-261: Codex apply_patch 결과의 위임 프롬프트 advisory. 차단하지 않는다.
     if (eventName === "PostToolUse") codexCheckpointOutput = mergePromptPreflightAdvisory(codexCheckpointOutput, input);
-    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
+    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput, input);
     if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
@@ -453,9 +453,10 @@ function applySessionStartContext(runtime, output) {
 
 // 자동 최신화는 opt-in(OH_MY_AI_AUTO_UPDATE=1)이며, 실패해도 세션 시작을 막지 않는다.
 // 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
-function appendAutoUpdateNote(output) {
+// 시작 종류(source)는 훅 입력에 있는 값만 그대로 넘긴다. 없거나 모르는 값이면 고정 설치본은 상태만 알리고 바뀌지 않는다.
+function appendAutoUpdateNote(output, input) {
   try {
-    const { message } = runSessionStartAutoUpdate({ env: process.env });
+    const { message } = runSessionStartAutoUpdate({ env: process.env, source: parseHookEvent(input).source });
     // 갱신 결과와 설치 상태(진행 중·실패·불명확)를 모두 보여 준다. 빈 메시지면 아무것도 붙이지 않는다.
     if (message) {
       output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
