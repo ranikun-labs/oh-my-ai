@@ -3,7 +3,7 @@
 // 1) 도구·권한·표시 고정, 2) 수정·삭제·이동·계정 입력 없음, 3) 모든 객체가 모르는 항목을 거부,
 // 4) 신뢰하지 않는 자료 표시, 5) 오류 코드, 6) 공개 서버에 등록되지 않았고 배포 묶음에 없음.
 // 실제 값으로 하는 스키마 검사와 tools/list 비교는 server/test/document-hub-tools-contract.test.mjs가 한다.
-// 그 시험은 CI에서 돌지 않는다. 그래서 등록 여부와 배포 묶음은 여기서도 확인한다.
+// 등록 여부와 배포 묶음은 설치 패키지 없이도 드러나도록 여기서도 확인한다.
 // (scripts/는 server/를 import하지 않는다. 여기서는 server 파일을 글로만 읽는다).
 import assert from "node:assert/strict";
 import fs from "node:fs";
