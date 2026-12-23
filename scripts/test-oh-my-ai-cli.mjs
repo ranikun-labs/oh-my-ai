@@ -399,6 +399,63 @@ test("status: update.policy=AUTO shown as stored, auto-run NOT IMPLEMENTED", () 
   assert.equal(j.honesty.guards.git_identity_guard, "not installed");
 });
 
+test("RPL-151 status: git-identity 가드의 실제 상태를 읽기만으로 사실대로 보여 준다", () => {
+  const sb = makeFixture("status-git-identity");
+  const repo = path.join(sb.base, "work");
+  fs.mkdirSync(repo);
+  git(repo, ["init", "-q"]);
+  const hooks = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  const outside = path.join(sb.base, "outside");
+  fs.mkdirSync(outside);
+  const guardOf = (cwd, env = {}) => {
+    const r = cli(sb, ["status", "--json"], env, { cwd });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).honesty.guards.git_identity_guard;
+  };
+
+  // 안 됨
+  assert.equal(guardOf(repo), "not installed");
+
+  // 설치됨: marker 가 있는 두 훅 + 유효한 매핑
+  const hook = "#!/bin/sh\n# oh-my-ai git-identity guard\n";
+  for (const name of ["pre-commit", "pre-push"]) fs.writeFileSync(path.join(hooks, name), hook, { mode: 0o755 });
+  assert.match(guardOf(repo), /^inactive \(.*mapping CONFIG_MISSING\)$/);
+  const mapping = path.join(sb.cfg, "oh-my-ai", "git-identity.json");
+  fs.mkdirSync(path.dirname(mapping), { recursive: true });
+  fs.writeFileSync(mapping, JSON.stringify({
+    schema_version: 1,
+    rules: [{ match: "github.com/leak-org/*", author_email: "leak@example.invalid", author_name: "leak-name", github_user: "leak-user" }],
+  }));
+  const before = snapshot(sb.base);
+  assert.equal(guardOf(repo), "active (pre-commit ACTIVE, pre-push ACTIVE, mapping OK)");
+  const text = cli(sb, ["status"], {}, { cwd: repo });
+  assert.match(text.stdout, /git-identity {2}active \(/);
+  assert.doesNotMatch(text.stdout, /leak/, "매핑 값은 출력하지 않는다");
+  assert.deepEqual(snapshot(sb.base), before, "status 는 파일을 만들거나 지우지 않는다");
+
+  // 매핑이 깨지면 코드만 보여 주고 내용은 싣지 않는다
+  fs.writeFileSync(mapping, "{leak");
+  assert.match(guardOf(repo), /^inactive \(.*mapping CONFIG_INVALID_JSON\)$/);
+
+  // 한쪽만 다른 훅이면 "안 됨"이 아니라 부분 상태
+  fs.writeFileSync(path.join(hooks, "pre-push"), "#!/bin/sh\n");
+  assert.match(guardOf(repo), /^inactive \(pre-commit ACTIVE, pre-push FOREIGN_HOOK_NOT_GUARD/);
+
+  // 판정 불가: 저장소 밖 / 훅이 있는데 읽을 수 없음 / 가드가 풀지 못하는 ~ 경로
+  const unknown = /^확인 못 함 \(.+\).*git-identity-guard\.mjs" doctor$/;
+  assert.match(guardOf(outside), unknown);
+  for (const name of ["pre-commit", "pre-push"]) {
+    fs.rmSync(path.join(hooks, name));
+    fs.mkdirSync(path.join(hooks, name)); // root 로 돌려도 읽기가 실패한다
+  }
+  assert.match(guardOf(repo), unknown);
+  fs.mkdirSync(path.join(sb.home, "h"));
+  for (const name of ["pre-commit", "pre-push"]) fs.writeFileSync(path.join(sb.home, "h", name), hook, { mode: 0o755 });
+  git(repo, ["config", "core.hooksPath", "~/h"]);
+  assert.match(guardOf(repo), unknown);
+});
+
 test("status: context.inject is effective only when the installed hook points to this source", () => {
   const sb = makeFixture("status-effective");
   assert.match(cli(sb, ["status"]).stdout, /context\.inject\s+on → not effective: hooks not installed\/other source/);
