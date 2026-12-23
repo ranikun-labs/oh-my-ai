@@ -35,7 +35,7 @@ export { buildProtectedResourceMetadata };
 function jsonResult(statusCode, payload, extraHeaders = {}) {
   return {
     statusCode,
-    headers: { "content-type": "application/json", "cache-control": "no-store", ...extraHeaders },
+    headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer", ...extraHeaders },
     body: JSON.stringify(payload),
   };
 }

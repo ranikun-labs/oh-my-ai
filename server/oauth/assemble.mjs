@@ -120,7 +120,7 @@ export function disconnectDepsFromEnv(env, { client, commands, now = () => Math.
 }
 
 function unavailableHandler() {
-  return async () => ({ statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify(UNAVAILABLE_BODY) });
+  return async () => ({ statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer" }, body: JSON.stringify(UNAVAILABLE_BODY) });
 }
 
 /**
@@ -143,7 +143,7 @@ export async function assembleOAuthLambda(env, deps) {
   if (cfg === null) return { handler: unavailableHandler(), service: null };
   if (cfg.originInvalid) {
     // OAUTH_ORIGIN 형식 오류: 모든 요청을 403으로 닫는다(설정 오류, 원인 값은 응답에 넣지 않는다).
-    const deny = async () => ({ statusCode: 403, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "origin_config_invalid", error_description: "OAuth Origin 설정이 올바르지 않아 거부합니다." }), isBase64Encoded: false });
+    const deny = async () => ({ statusCode: 403, headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer" }, body: JSON.stringify({ error: "origin_config_invalid", error_description: "OAuth Origin 설정이 올바르지 않아 거부합니다." }), isBase64Encoded: false });
     return { handler: deny, service: null };
   }
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
