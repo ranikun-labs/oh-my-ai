@@ -716,7 +716,8 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
    - 교체 보장: `FORCE=1` 교체는 원자적 rename(`mv -T`, `ln -T`)을 실제로 지원하는 환경에서만 한다. 지원하지 않으면(예: macOS 기본 `mv`) 교체하지 않고 `FORCE unsupported on this platform`으로 `CONFLICT` 보고한다. 실제 파일은 지우지 않는다.
 6. (선택, 옵트인) 세션 시작 시 자동 최신화: `export OH_MY_AI_AUTO_UPDATE=1`을 셸 프로필(로컬) 또는 Cloud 개인 환경 설정에 둔다. 기본값은 꺼짐이다.
    - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다. `update.channel`을 정했으면 그 채널의 브랜치와 같을 때만 실행하고, 다르면 이유를 알린다.
-   - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 갱신 기준 브랜치의 조상일 때만 그 브랜치로 옮긴다. 기준은 `ohmyai config set update.channel dev|prod`로 정한다(`dev`→`origin/dev`, `prod`→준비된 `origin/main`, 미설정→기존 기준 `origin/master`). 자세한 표는 `docs/harness/cli.md`의 설치 채널 절에 있다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
+   - 갱신 기준 브랜치: `ohmyai config set update.channel dev|prod`로 정한다. detached 체크아웃은 `dev`면 `origin/dev`, `prod`면 준비된 `origin/main`을 따른다. 아래 설명의 `origin/master`는 채널을 정하지 않았을 때의 기준이다. 자세한 표는 `docs/harness/cli.md`의 설치 채널 절에 있다.
+   - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 origin/master의 조상일 때만 `origin/master`로 옮긴다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
    - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. 세션 훅이 아직 시작 종류를 넘기지 않으므로, 훅을 연결하는 후속 변경 전까지 detached 체크아웃은 자동으로 갱신·재설치되지 않고 상태만 알린다.
    - 다른 세션 보호: 같은 사용자의 다른 Claude·Codex 프로세스가 있거나 확인할 수 없으면 두 방식 모두 갱신을 미루고 이유를 알린다. 미룸은 실패로 세지 않는다. 다른 세션을 닫고 새로 시작하거나 `ohmyai update`를 쓴다.
    - 관리 기록은 setup 마지막에 한 번 실행한다: `node scripts/lib/session-start-auto-update.mjs record-managed-head`. 정식 원격의 깨끗한 detached 체크아웃이 아니면 아무것도 쓰지 않는다.

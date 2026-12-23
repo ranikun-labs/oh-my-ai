@@ -221,13 +221,14 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
     let next = null;
     let follows = false;
     let unsetNote = "";
-    if (!resume) {
+    // 이어서 하는 설치는 버전을 옮기지 않지만, 채널을 정했으면 옛 ref 로 판정하지 않게 그때도 받는다.
+    if (!resume || chosen) {
       // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
       const ref = `refs/remotes/origin/${targetBranch}`;
       const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${targetBranch}:${ref}`], env, timeoutMs);
       const remote = fetched.ok ? git(repo, ["rev-parse", "--verify", "--quiet", ref], env, timeoutMs) : fetched;
       // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 옮기지 않는다.
-      follows = remote.ok && git(repo, ["merge-base", "--is-ancestor", head, remote.stdout], env, timeoutMs).ok;
+      follows = !resume && remote.ok && git(repo, ["merge-base", "--is-ancestor", head, remote.stdout], env, timeoutMs).ok;
       if (follows) next = remote.stdout;
       else if (remote.ok && !chosen) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
     }
