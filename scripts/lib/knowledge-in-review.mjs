@@ -46,7 +46,11 @@ export function createInReview({ repoRoot, env = process.env }) {
     report({ withDocuments, only = null }) {
       const docs = only === null ? documents : documents.filter(d => d.id === only);
       const perRepo = Object.fromEntries(Object.entries(repos).map(([id, r]) => [id, r.count === null ? r : { ...r, count: docs.filter(d => d.repo === id).length }]));
-      return { count: docs.length, repos: perRepo, ...(withDocuments ? { documents: docs } : {}) };
+      // 한 저장소도 확인하지 못했으면 0·빈 목록이 아니라 null 이다(json 을 읽는 쪽이 "없음"으로 보지 않게 한다).
+      const states = Object.values(repos);
+      const checked = states.filter(r => r.count !== null).length;
+      const known = value => (checked ? value : null);
+      return { count: known(docs.length), complete: checked > 0 && checked === states.length, repos: perRepo, ...(withDocuments ? { documents: known(docs) } : {}) };
     },
     resolveLines,
     showLines,
@@ -75,7 +79,7 @@ function resolveLines(report) {
 function showLines(report, hasBody) {
   const body = hasBody ? "아래 본문은 main 기준이다." : `${DEV} 본문은 보여 주지 않는다.`;
   return [
-    ...report.documents.map(d => `검토 중(승인 전): ${d.repo} ${d.id} — ${REASON_TEXT[d.reason]}${d.verified ? "" : " (미확인)"}. 유효 근거가 아니다. ${body}`),
+    ...(report.documents ?? []).map(d => `검토 중(승인 전): ${d.repo} ${d.id} — ${REASON_TEXT[d.reason]}${d.verified ? "" : " (미확인)"}. 유효 근거가 아니다. ${body}`),
     ...uncheckedLines(report),
   ];
 }
