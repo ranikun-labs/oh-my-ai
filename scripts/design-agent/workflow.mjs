@@ -1,0 +1,120 @@
+// 디자인 전용: 단계 이름·분기·최종 상태의 뜻. 범용 후보: 순서 강제, 단계 기록, 정지 처리.
+// AI 호출과 도구는 모두 ops로 받는다. 이 파일은 어떤 실행 환경을 쓰는지 모른다.
+export const WORKFLOW = { id: "design", version: "1", tier: "STANDARD" };
+export const MAX_REVISIONS = 1;
+export const STEP_STATUSES = ["PASS", "FAIL", "SKIPPED", "NOT_RUN", "BLOCKED"];
+
+// after: 먼저 끝나 있어야 하는 단계(제작 뒤 단계는 같은 판끼리 비교한다).
+export const STEPS = [
+  { id: "context", after: [] },
+  { id: "knowledge", after: ["context"] },
+  { id: "produce", after: ["context", "knowledge"] },
+  { id: "revise", after: ["context", "knowledge"], conditional: true },
+  { id: "render", after: ["produce|revise"] },
+  { id: "checks", after: ["render"] },
+  { id: "evaluate", after: ["checks"] },
+  { id: "deliver", after: ["evaluate"] },
+];
+const byId = Object.fromEntries(STEPS.map(step => [step.id, step]));
+const SHARED = new Set(["context", "knowledge"]);
+// 결함을 찾아도 "실행했다"로 인정하는 단계. 나머지 단계는 PASS만 인정한다.
+const MAY_FAIL = new Set(["checks", "evaluate"]);
+
+const find = (steps, spec, version) => steps.find(step => spec.split("|").includes(step.id)
+  && (SHARED.has(step.id) || step.version === version));
+const executed = step => Boolean(step) && (step.status === "PASS" || (step.status === "FAIL" && MAY_FAIL.has(step.id)));
+
+/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. */
+export const countDefects = defects => new Set(defects.map(defect => defect.key)).size;
+
+/** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
+export function decideResult({ steps, finalVersion, openDefects, halt }) {
+  if (halt) return halt.result;
+  const required = ["context", "knowledge", finalVersion > 1 ? "revise" : "produce", "render", "checks", "evaluate", "deliver"];
+  const rows = required.map(id => find(steps, id, finalVersion));
+  if (!rows.every(executed)) return "INCOMPLETE";
+  return openDefects.length === 0 && rows.every(row => row.status === "PASS") ? "DELIVERED" : "DELIVERED_WITH_LIMITS";
+}
+
+const HALT_BY_STATUS = { BLOCKED: "BLOCKED", NOT_RUN: "INCOMPLETE", FAIL: "FAILED" };
+
+/**
+ * ops: context, knowledge, produce, revise, render, checks, evaluate, deliver, guard
+ * 각 op는 {status, reason?, halt?, detail?, defects?, adopted?, unchanged?}를 돌려준다.
+ * save(state)는 단계마다 불려 중단돼도 어디까지 했는지 남긴다.
+ */
+export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
+  const state = { steps: [], finalVersion: null, revisions: 0, openDefects: [], halt: null, revisionNote: null, result: null };
+
+  async function step(id, version = null, input = {}) {
+    if (state.halt) return null;
+    const missing = byId[id].after.filter(spec => !executed(find(state.steps, spec, version)));
+    const entry = { id, version, required: !byId[id].conditional, status: "NOT_RUN", reason: "running", ms: 0 };
+    state.steps.push(entry);
+    save(state);
+    const startedAt = now();
+    let out;
+    if (missing.length > 0) out = { status: "NOT_RUN", reason: `previous_step_missing:${missing.join(",")}` };
+    else if (typeof ops[id] !== "function") out = { status: "NOT_RUN", reason: "step_not_available" };
+    else {
+      try { out = await ops[id]({ version, ...input }); } catch (error) {
+        out = { status: "NOT_RUN", halt: "FAILED", reason: `internal_error:${error.code || error.name}:${String(error.message).slice(0, 200)}` };
+      }
+    }
+    let { status, reason = null } = out ?? {};
+    if (!STEP_STATUSES.includes(status)) { status = "NOT_RUN"; reason = "step_status_invalid"; }
+    if (status === "SKIPPED") { status = "NOT_RUN"; reason = `required_step_skipped:${reason ?? ""}`; }
+    Object.assign(entry, out?.detail ?? {}, { status, reason, ms: now() - startedAt });
+    if (out?.halt || !executed(entry)) state.halt = { step: id, version, result: out?.halt ?? HALT_BY_STATUS[status], reason };
+    save(state);
+    return { ...out, status, entry };
+  }
+
+  /** 한 판을 렌더 → 기계 검사 → 평가까지 진행한다. */
+  async function inspect(version) {
+    await step("render", version);
+    const checks = await step("checks", version);
+    const evaluation = await step("evaluate", version, { checks });
+    if (state.halt) return null;
+    const found = checks.defects ?? [];
+    const adopted = new Set(evaluation.adopted ?? []);
+    const machine = found.filter(defect => !(defect.exceptionId && adopted.has(defect.exceptionId)));
+    if (checks.status === "FAIL" && found.length > 0 && machine.length === 0) {
+      Object.assign(checks.entry, { status: "PASS", reason: "exceptions_adopted_by_evaluator" });
+    }
+    return { version, defects: [...machine, ...(evaluation.defects ?? [])] };
+  }
+
+  await step("context");
+  await step("knowledge");
+  await step("produce", 1);
+  let best = null;
+  if (!state.halt) {
+    state.finalVersion = 1;
+    best = await inspect(1);
+    if (best) state.openDefects = best.defects;
+  }
+
+  while (best && !state.halt && state.revisions < MAX_REVISIONS && best.defects.some(defect => defect.fixable !== false)) {
+    state.revisions += 1;
+    const version = best.version + 1;
+    const revised = await step("revise", version, { from: best.version, defects: best.defects });
+    if (state.halt) break;
+    if (revised.unchanged) { state.revisionNote = "revision_unchanged"; break; }
+    const next = await inspect(version);
+    if (!next) break;
+    if (countDefects(next.defects) > countDefects(best.defects)) { state.revisionNote = "revision_worse_previous_kept"; break; }
+    best = next;
+    state.finalVersion = version;
+    state.openDefects = next.defects;
+  }
+
+  if (best) await step("deliver", state.finalVersion);
+  // 어떤 경로로 끝나든 제품 저장소가 그대로인지 확인한다.
+  let guard;
+  try { guard = await ops.guard(); } catch (error) { guard = { ok: false, reason: `guard_error:${error.code || error.name}` }; }
+  if (!guard?.ok) state.halt = { step: "guard", version: null, result: "FAILED", reason: guard?.reason ?? "guard_missing" };
+  state.result = decideResult(state);
+  save(state);
+  return state;
+}

@@ -1,0 +1,173 @@
+// 디자인 전용: 측정할 화면 목록과 필수 검사. 범용 후보: 고정 SHA에서 도구를 꺼내 실행하고 종료 코드와 내용을 함께 대조.
+import fs from "node:fs";
+import path from "node:path";
+import { BlockedError, git, sha256 } from "./context.mjs";
+import { runProcess } from "./process.mjs";
+
+const TOOL_PATH = "scripts/measure-screen.mjs";
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// 도구가 적은 level과 상관없이 여기 적힌 검사는 모든 화면에 반드시 있어야 한다.
+export const REQUIRED_CHECKS = ["page-overflow", "text-clipped", "js-error", "state-rendered", "product-name", "mockup-label", "sample-data-label"];
+const EXCEPTION_CHECK = "text-clipped";
+
+export function buildViews({ product, screen, colors }) {
+  const [mainMode, ...otherModes] = product.modes;
+  const [mainState, ...otherStates] = screen.states;
+  const view = (id, width, textScale, state, mode) => ({
+    id, width, height: width < 768 ? 812 : 900, textScale, hash: `state=${state}&mode=${mode}`,
+    expectAttrs: { "data-state": state, "data-mode": mode }, allowedColors: [...new Set(Object.values(colors[mode]))],
+  });
+  return [
+    view("m375", 375, 1, mainState, mainMode), view("d1440", 1440, 1, mainState, mainMode),
+    view("m375-text2", 375, 2, mainState, mainMode), view("d1440-text2", 1440, 2, mainState, mainMode),
+    ...otherModes.map(mode => view(`m375-mode-${mode}`, 375, 1, mainState, mode)),
+    ...otherStates.map(state => view(`m375-state-${state}`, 375, 1, state, mainMode)),
+  ];
+}
+
+export const buildMeasureConfig = ({ file, views, product }) => ({
+  schema: 1, file, views,
+  name: { expected: product.name.expected, forbidden: product.name.forbidden ?? [] },
+  requireLabels: { mockup: true, sampleData: true },
+});
+
+/** 도구가 작업 중인 파일이 아니라 고정 SHA의 내용으로 돌게 scripts/만 꺼낸다. */
+export function extractMeasureTool({ repo, sha, dir }) {
+  let rows;
+  try { rows = git(repo, ["ls-tree", "-r", "-z", sha, "--", "scripts"]).split("\0").filter(Boolean); } catch { rows = []; }
+  const files = rows.map(row => row.match(/^100(?:644|755) blob [0-9a-f]+\t([\s\S]+)$/)?.[1]).filter(Boolean);
+  if (!files.includes(TOOL_PATH)) throw new BlockedError("measure_tool_missing", "design-system의 고정 버전에 화면 측정 도구가 없습니다.");
+  for (const file of files) {
+    const target = path.join(dir, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, git(repo, ["cat-file", "blob", `${sha}:${file}`], { encoding: "buffer" }));
+  }
+  const script = path.join(dir, TOOL_PATH);
+  return { script, sha, sha256: sha256(fs.readFileSync(script)) };
+}
+
+export async function runMeasure({ script, configPath, outDir, timeoutMs }) {
+  const run = await runProcess(process.execPath, [script, "--config", configPath, "--out", outDir], { cwd: path.dirname(outDir), timeoutMs });
+  return { exitCode: run.exitCode, timedOut: run.timedOut, spawnError: run.spawnError, stderr: run.stderr.slice(0, 500), ms: run.ms };
+}
+
+export function readRegular(file) {
+  if (!fs.lstatSync(file).isFile()) throw new Error("not a regular file");
+  return fs.readFileSync(file);
+}
+
+/** result.json이 이번 도구·이번 HTML·이번 설정·이번 이미지에서 나온 것인지 다시 계산해 확인한다. */
+export function readMeasurement({ dir, configPath, htmlSha256, toolSha256 }) {
+  const problems = [];
+  let result, config = null;
+  try {
+    const configBytes = readRegular(configPath);
+    config = JSON.parse(configBytes);
+    result = JSON.parse(readRegular(path.join(dir, "result.json")));
+    if (result?.schema !== 1 || result.tool !== "measure-screen" || !Array.isArray(result.views)) return { problems: ["result_format"], result: null, config };
+    if (result.configSha256 !== sha256(configBytes)) problems.push("config_hash_mismatch");
+  } catch { return { problems: ["result_missing"], result: null, config }; }
+  if (!htmlSha256 || result.inputSha256 !== htmlSha256) problems.push("input_hash_mismatch");
+  if (!toolSha256 || result.toolSha256 !== toolSha256) problems.push("tool_hash_mismatch");
+  if (new Set(result.views.map(view => view?.id)).size !== result.views.length) problems.push("view_duplicated");
+  for (const wanted of config.views) {
+    const view = result.views.find(item => item?.id === wanted.id);
+    if (!view) { problems.push(`view_missing:${wanted.id}`); continue; }
+    if (view.width !== wanted.width || (view.textScale ?? 1) !== wanted.textScale) problems.push(`view_mismatch:${wanted.id}`);
+    if (!(view.measured?.elements > 0)) problems.push(`nothing_measured:${wanted.id}`);
+    try {
+      if (typeof view.screenshot !== "string" || path.basename(view.screenshot) !== view.screenshot) throw new Error("path");
+      const image = readRegular(path.join(dir, view.screenshot));
+      if (!image.subarray(0, 8).equals(PNG) || sha256(image) !== view.screenshotSha256) throw new Error("hash");
+    } catch { problems.push(`screenshot_invalid:${wanted.id}`); }
+  }
+  return { problems, result, config };
+}
+
+const clip = (value, max) => (typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value)).slice(0, max);
+
+/** 상태 속성만 바꾸고 화면은 그대로인 시안을 잡는다. 측정 도구는 이 경우를 알지 못한다. */
+function identicalStates(result, config) {
+  const first = new Map(), defects = [];
+  for (const wanted of config.views) {
+    const shot = result.views.find(view => view.id === wanted.id)?.screenshotSha256;
+    const state = wanted.expectAttrs?.["data-state"];
+    const key = [wanted.width, wanted.textScale, wanted.expectAttrs?.["data-mode"], shot].join("|");
+    const other = first.get(key);
+    if (!other) first.set(key, { id: wanted.id, state });
+    else if (other.state !== state) {
+      defects.push({ check: "states-identical", view: wanted.id, selector: `state:${state}`, text: "", detail: `${other.id}(${other.state}) 화면과 완전히 같음. 상태가 실제로 그려지지 않음` });
+    }
+  }
+  return defects;
+}
+
+/** 검사별 결과를 결함·알림으로 바꾼다. 필수 검사가 없거나 실행되지 않았으면 notRun에 남는다. */
+export function judgeMeasurement({ result, config, exitCode }) {
+  const defects = [], notices = [], notRun = [];
+  let anyNotRun = false;
+  for (const view of result.views) {
+    const checks = Array.isArray(view.checks) ? view.checks : [];
+    for (const id of REQUIRED_CHECKS) if (!checks.some(check => check.id === id)) notRun.push(`${view.id}:${id}:missing`);
+    for (const check of checks) {
+      const required = REQUIRED_CHECKS.includes(check.id) || check.level === "fail";
+      const findings = Array.isArray(check.findings) ? check.findings : [];
+      const at = `${view.id}:${check.id}`;
+      if (!["PASS", "FAIL", "NOT_RUN", "SKIPPED"].includes(check.status)) { notRun.push(`${at}:status_unknown`); continue; }
+      if (check.status === "NOT_RUN") anyNotRun = true;
+      if (required && ["NOT_RUN", "SKIPPED"].includes(check.status)) { notRun.push(`${at}:${check.status}`); continue; }
+      if (required && check.status === "PASS" && findings.length > 0) { notRun.push(`${at}:contradiction`); continue; }
+      const rows = findings.map(item => ({ check: check.id, view: view.id, selector: clip(item?.selector, 300), text: clip(item?.text, 40), detail: clip(item?.detail, 200) }));
+      const total = Number.isSafeInteger(check.total) ? check.total : rows.length;
+      if (required) {
+        if (check.status !== "FAIL") continue;
+        defects.push(...(rows.length > 0 ? rows : [{ check: check.id, view: view.id, selector: "", text: "", detail: clip(check.reason, 200) }]));
+        if (check.truncated) defects.push({ check: check.id, view: view.id, selector: "(목록 밖)", text: "", detail: `도구가 목록에서 줄인 결함이 더 있음, 전체 ${total}건` });
+      } else if (rows.length > 0 || check.status === "NOT_RUN") {
+        notices.push({ check: check.id, view: view.id, status: check.status, reason: clip(check.reason, 200), count: total, findings: rows.slice(0, 5) });
+      }
+    }
+  }
+  // 종료 코드·요약과 내용이 서로 다르면 어느 쪽도 믿지 않는다.
+  const expected = anyNotRun ? 2 : defects.length > 0 ? 1 : 0;
+  if (exitCode !== expected) notRun.push(`exit_code_mismatch:${exitCode}_expected_${expected}`);
+  if ((result.summary?.fail > 0) !== (defects.length > 0)) notRun.push("summary_mismatch");
+  defects.push(...identicalStates(result, config));
+  for (const defect of defects) defect.key = `${defect.check}|${defect.selector}`;
+  return { defects, notices, notRun };
+}
+
+/** 제작 AI의 예외 제안 중 실제 잘림 결함과 정확히 맞는 것만 평가 대상이 된다. 결함에 exceptionId를 붙인다. */
+export function matchExceptions(proposals, defects) {
+  const matched = [], ignored = [];
+  for (const [index, item] of (Array.isArray(proposals) ? proposals : []).slice(0, 50).entries()) {
+    const why = typeof item?.reason === "string" ? item.reason.trim().slice(0, 300) : "";
+    const target = item?.check === EXCEPTION_CHECK && defects.find(defect => defect.check === EXCEPTION_CHECK && !defect.exceptionId
+      && defect.view === item.view && defect.selector === item.selector && !["", "(목록 밖)"].includes(defect.selector));
+    if (!target || !why) {
+      ignored.push({ index, reason: item?.check !== EXCEPTION_CHECK ? "check_not_allowed" : target ? "reason_missing" : "no_matching_defect" });
+      continue;
+    }
+    target.exceptionId = `E${matched.length + 1}`;
+    matched.push({ id: target.exceptionId, check: target.check, view: target.view, selector: target.selector, text: target.text, reason: why });
+  }
+  return { matched, ignored };
+}
+
+export const defectsDigest = defects => sha256(JSON.stringify(defects.map(({ check, view, selector }) => [check, view, selector])));
+
+const PROBE_HTML = '<!doctype html><html lang="ko" data-state="probe" data-mode="light"><head><meta charset="utf-8"><title>점검</title></head><body><p>시안 — 제품 반영 승인 아님, 가상 데이터</p></body></html>';
+
+/** 돈을 쓰기 전에 브라우저까지 실제로 돌아가는지 간단한 화면 한 장으로 확인한다. */
+export async function probeMeasure({ measure, tool, dir, timeoutMs }) {
+  const file = path.join(dir, "probe.html"), configPath = path.join(dir, "probe.config.json"), outDir = path.join(dir, "probe");
+  fs.writeFileSync(file, PROBE_HTML);
+  fs.mkdirSync(outDir);
+  fs.writeFileSync(configPath, JSON.stringify({
+    schema: 1, file, name: { expected: [], forbidden: [] }, requireLabels: { mockup: true, sampleData: true },
+    views: [{ id: "probe", width: 375, height: 812, textScale: 1, hash: "", expectAttrs: { "data-state": "probe" }, allowedColors: [] }],
+  }));
+  const run = await measure({ script: tool.script, configPath, outDir, timeoutMs });
+  const { problems } = readMeasurement({ dir: outDir, configPath, htmlSha256: sha256(PROBE_HTML), toolSha256: tool.sha256 });
+  if (problems.length > 0) throw new BlockedError("measure_tool_unusable", `화면 측정 도구가 이 환경에서 돌지 않습니다: ${problems.join(", ")} ${run.stderr ?? ""}`.trim());
+}
