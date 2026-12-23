@@ -379,26 +379,57 @@ describe("글과 안내", () => {
     assert.deepEqual([await rpc(handler, "alice", "initialize", INIT), await rpc(handler, "alice", "tools/list")], before);
   });
 
-  test("성공, 거부, 고장, 시간 초과 어디에서도 로그를 남기지 않는다", async (t) => {
+  test("허브 호출이 실패하면 동작 이름, 고정 코드, 걸린 시간만 남긴다", async (t) => {
     const handler = makeHandler();
     const written = [];
-    for (const method of ["log", "info", "warn", "error", "debug", "trace"]) t.mock.method(console, method, (...a) => written.push(a));
+    for (const method of ["log", "info", "warn", "error", "debug", "trace"]) t.mock.method(console, method, (...a) => written.push([method, ...a]));
+    const reply = (status, headers, body) => res => { res.writeHead(status, headers).end(body); return true; };
     const secret = "비밀문구";
-    const everything = async (context) => {
-      await call(handler, "alice", "document_hub_create", newDoc({ title: secret, content: secret, request_id: "secret-req" }), context);
-      await call(handler, "alice", "document_hub_category_create", { name: secret, request_id: "secret-req" }, context);
-      await call(handler, "alice", "document_hub_search", { query: secret, cursor: secret }, context);
-      await call(handler, "alice", "document_hub_search", { query: secret, [secret]: 1 }, context);
-    };
-    await everything();
-    hub.intercept = reply => { reply.writeHead(200, { "x-amz-function-error": "Unhandled" }).end(secret); return true; };
-    await everything();
-    hub.intercept = () => new Promise(() => {});
-    await everything(shortContext(1400));
+    const create = context => call(handler, "alice", "document_hub_create", newDoc({ title: secret, content: secret, request_id: "secret-req" }), context);
+
+    // 성공, 입력 오류, 권한 없음, 허브가 정상으로 거부한 요청은 남기지 않는다.
+    await create();
+    await call(handler, "alice", "document_hub_search", { query: secret, cursor: secret });
+    await call(handler, "alice", "document_hub_search", { query: secret, [secret]: 1 });
+    await call(handler, "old", "document_hub_usage", {});
+    hub.intercept = reply(200, {}, '{"ok":false,"error":"RATE_LIMITED"}');
+    await create();
     assert.deepEqual(written, []);
-    for (const file of ["../document-hub/lambda-hub.mjs", "../document-hub/tools.mjs", "../src/document-hub-switch.mjs", "../src/lambda.mjs", "../src/app.mjs"]) {
-      assert.doesNotMatch(fs.readFileSync(new URL(file, import.meta.url), "utf8"), /console\.|process\.std/, file);
+
+    const awsError = (status, name) => reply(status, { "x-amzn-errortype": name }, JSON.stringify({ Message: secret }));
+    const cases = [
+      [reply(200, { "x-amz-function-error": "Unhandled" }, secret), "HUB_FUNCTION_ERROR"],
+      [reply(200, {}, secret), "HUB_BAD_REPLY"],
+      [reply(200, {}, "a".repeat(700_000)), "HUB_BAD_REPLY"],
+      [reply(200, {}, JSON.stringify({ ok: true, result: { [secret]: secret } })), "HUB_BAD_REPLY"],
+      [reply(200, {}, '{"ok":false,"error":"TEMPORARILY_UNAVAILABLE"}'), "HUB_UNAVAILABLE"],
+      [reply(200, {}, JSON.stringify({ ok: false, error: secret })), "HUB_UNAVAILABLE"],
+      [awsError(403, "AccessDeniedException"), "HUB_ACCESS_DENIED"],
+      [awsError(404, "ResourceNotFoundException"), "HUB_NOT_FOUND"],
+      [awsError(429, "TooManyRequestsException"), "HUB_THROTTLED"],
+      [awsError(500, `Secret${"X".repeat(20)}`), "HUB_CALL_FAILED"],
+      [res => { res.destroy(); return true; }, "HUB_CALL_FAILED"],
+      [() => new Promise(() => {}), "HUB_TIMEOUT", 1300],
+      [null, "HUB_NO_TIME", 900],
+    ];
+    for (const [intercept, code, remaining] of cases) {
+      written.length = 0;
+      hub.intercept = intercept;
+      assertError(await create(remaining && shortContext(remaining)), "RESULT_UNKNOWN");
+      assert.equal(written.length, 1, code);
+      const [method, line, ...rest] = written[0];
+      assert.deepEqual([method, rest], ["log", []]);
+      const { durationMs, ...fixed } = JSON.parse(line);
+      assert.deepEqual(fixed, { level: "error", event: "document_hub_call_failed", operation: "document.create", code });
+      assert.ok(Number.isInteger(durationMs) && durationMs >= 0 && durationMs < 5000);
     }
+  });
+
+  test("기록이 실패해도 이용자에게 주는 답은 같다", async (t) => {
+    t.mock.method(console, "log", () => { throw new Error("log"); });
+    hub.intercept = res => { res.destroy(); return true; };
+    assertError(await call(makeHandler(), "alice", "document_hub_create", newDoc()), "RESULT_UNKNOWN");
+    assertError(await call(makeHandler(), "alice", "document_hub_usage", {}), "TEMPORARILY_UNAVAILABLE");
   });
 
   test("서버가 부를 수 있는 허브 동작은 조회와 생성 여섯 가지뿐이다", () => {
