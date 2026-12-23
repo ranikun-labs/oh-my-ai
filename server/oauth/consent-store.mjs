@@ -217,9 +217,9 @@ export function createGrantBacklink({ client, commands, tableName, accountStatus
       // 조건 실패(AuthTx, 동의 기록, 계정 상태가 맞지 않음)만 "연결 불가"다. 처리량·충돌 등 그 밖의 취소는 저장소 장애로 본다(재시도 가능).
       const reasons = (err?.CancellationReasons ?? []).map((r) => r?.Code);
       const conditional = err?.name === "ConditionalCheckFailedException" || reasons.includes("ConditionalCheckFailed");
-      // 계정 상태가 맞지 않으면 다시 보내도 풀리지 않는다. 다른 사유와 겹쳐도 먼저 거부한다.
+      // 계정 상태가 맞지 않으면 다시 보내도 풀리지 않는다. 다른 사유와 겹쳐도 먼저 거부한다. 호출자는 구분 코드로 장애(503)와 나눈다.
       if (reasons[2 + extraItems.length + (historyItem === undefined ? 0 : 1)] === "ConditionalCheckFailed") {
-        throw new Error("계정 상태가 유효하지 않아 grant를 연결할 수 없다");
+        throw Object.assign(new Error("계정 상태가 유효하지 않아 grant를 연결할 수 없다"), { code: "ACCOUNT_STATUS_REJECTED" });
       }
       // 추가 항목(Grant 쓰기)만 조건 실패면 구분 코드를 단다. 호출자가 발급 거부로 바꾼다(R8 MAJOR).
       if (extraItems.length > 0 && reasons[0] !== "ConditionalCheckFailed" && reasons[1] !== "ConditionalCheckFailed" && reasons[2] === "ConditionalCheckFailed") {

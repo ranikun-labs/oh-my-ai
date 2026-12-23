@@ -1125,4 +1125,47 @@ describe("RPL-631 · 비밀번호 재설정과 회수 뒤의 연결 판정", () 
     assert.equal(again.consentVersion, bound.consentVersion);
     assert.equal(await w.issue(2, again), true);
   });
+
+  test("재설정 → 새 동의 → 해제: 옛 Grant와 새 Grant가 모두 폐기되고 백링크 점검이 통과한다(P-T20)", async () => {
+    const { w, bound } = await consented();
+    assert.equal(await w.issue(1, bound), true);
+    w.t += 60;
+    await w.setAccount({ mcpRevokedAfter: w.t + 10 });
+    w.t += 11;
+    await w.begin(2);
+    assert.equal(await w.issue(2, await w.finish(2)), true);
+    assert.equal((await w.backlinkCheck()).verdict, "PASS", "새 동의가 옛 Grant 목록을 잃지 않는다");
+    w.t += 60;
+    assert.equal((await w.disconnect()).status, "completed");
+    assert.equal((await w.grant("g1")).revoked, true, "옛 Grant");
+    assert.equal((await w.grant("g2")).revoked, true, "새 Grant");
+    assert.equal((await w.backlinkCheck()).verdict, "PASS");
+  });
+
+  test("재설정 직후 해제하면 Grant가 폐기되고, 차단 시각이 지난 새 동의로 다시 연결된다(P-T20)", async () => {
+    const { w, bound } = await consented();
+    assert.equal(await w.issue(1, bound), true);
+    w.t += 60;
+    await w.setAccount({ mcpRevokedAfter: w.t + 10 });
+    assert.equal((await w.disconnect()).status, "completed");
+    assert.equal((await w.grant("g1")).revoked, true);
+    assert.equal((await w.backlinkCheck()).verdict, "PASS");
+    w.t += 11;
+    await w.begin(2);
+    assert.equal(await w.issue(2, await w.finish(2)), true);
+    assert.equal((await w.grant("g2")).revoked, undefined);
+    assert.equal((await w.backlinkCheck()).verdict, "PASS");
+  });
+
+  test("Grant 쓰기 직전에 차단 시각이 올라가면 발급을 거부한다(P-T19d)", async () => {
+    const { w, bound } = await consented();
+    let raised = 0;
+    w.before = async (cmd) => {
+      if (raised > 0 || !cmd.input?.TransactItems?.some((i) => i.Put?.Item?.pk === "Grant#g1")) return;
+      raised += 1;
+      await w.setAccount({ mcpRevokedAfter: w.t + 10 });
+    };
+    await refused(w, bound);
+    assert.equal(raised, 1, "전제: 쓰기 직전에 바뀌었다");
+  });
 });

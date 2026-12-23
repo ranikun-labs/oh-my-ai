@@ -1389,3 +1389,52 @@ describe("G3 M-01 · 동의 세대 증명: 옛 Grant는 저장된 세대(consent
     assert.equal(codesFor(revokedId), before, "폐기된 Grant로는 새 code가 발급되지 않는다(RC-5)");
   });
 });
+
+describe("RPL-631 · Grant 저장이 계정 조건으로 거부되면 장애가 아니라 거부로 끝난다", () => {
+  /** 동의 단계에서 Grant 쓰기 직전에 change를 한 번 적용하고 응답을 돌려준다. */
+  async function changedAtGrantWrite(change, options) {
+    const { ddb, handler } = await setup(options);
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-631");
+    let changed = 0;
+    ddb.client.hook = async (name, input) => {
+      if (changed > 0 || !input.TransactItems?.some((i) => String(i.Put?.Item?.pk).startsWith("Grant#"))) return;
+      changed += 1;
+      change(ddb);
+    };
+    const step = await c.call("GET", `${BASE}/${uid}`);
+    ddb.client.hook = null;
+    assert.equal(changed, 1, "전제: Grant 쓰기에 도달했다");
+    const count = (prefix) => ddb.dump().filter((r) => r.table === TABLE && String(r.item.pk).startsWith(prefix)).length;
+    assert.equal(count("Grant#"), 0, "Grant가 없다");
+    assert.equal(count("AuthorizationCode#"), 0, "code가 없다");
+    return { c, uid, step };
+  }
+  const ACTIVE = { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" };
+  const CASES = {
+    "차단 시각이 올라감": { ...ACTIVE, mcpRevokedAfter: now() + HOUR },
+    "정지": { ...ACTIVE, accountStatus: "SUSPENDED" },
+  };
+  for (const [name, row] of Object.entries(CASES)) {
+    for (const reconsent of [false, true]) {
+      test(`${name}(재동의 주소 ${reconsent ? "있음" : "없음"}): access_denied와 원래 state로 클라이언트에 돌아간다`, async () => {
+        const { c, step } = await changedAtGrantWrite((ddb) => ddb.rawPut(STATUS, row), reconsent ? { extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } } : {});
+        assert.equal(step.status, 303);
+        const end = new URL(await endOfFlow(c, step.location));
+        assert.ok(end.href.startsWith(CLAUDE_CALLBACK_URI));
+        assert.equal(end.searchParams.get("error"), "access_denied");
+        assert.equal(end.searchParams.get("state"), "s-631");
+        assert.equal(end.searchParams.get("code"), null);
+      });
+    }
+  }
+
+  test("동의 기록 조건의 실패는 지금처럼 503이다", async () => {
+    const { step } = await changedAtGrantWrite((ddb) => {
+      const row = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) });
+      ddb.rawPut(CONSENT, { ...row, consentVersion: "v-other" });
+    });
+    assert.equal(step.status, 503);
+    assert.equal(step.body.error, "ConsentUnavailable");
+  });
+});
