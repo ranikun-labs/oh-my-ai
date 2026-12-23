@@ -69,6 +69,7 @@ export function readMeasurement({ dir, configPath, htmlSha256, toolSha256 }) {
   } catch { return { problems: ["result_missing"], result: null, config }; }
   if (!htmlSha256 || result.inputSha256 !== htmlSha256) problems.push("input_hash_mismatch");
   if (!toolSha256 || result.toolSha256 !== toolSha256) problems.push("tool_hash_mismatch");
+  if (!Array.isArray(result.blockedRequests)) problems.push("blocked_requests_missing");
   if (new Set(result.views.map(view => view?.id)).size !== result.views.length) problems.push("view_duplicated");
   for (const wanted of config.views) {
     const view = result.views.find(item => item?.id === wanted.id);
@@ -102,6 +103,11 @@ function identicalStates(result, config) {
   return defects;
 }
 
+/** 시안은 파일 하나로 완성돼야 한다. 도구가 막은 외부 요청이 있으면 불합격이다. */
+const externalRequests = result => result.blockedRequests.map(item => ({
+  check: "external-request", view: clip(item?.view, 80), selector: clip(item?.url ?? item, 300), text: "", detail: "index.html 밖의 파일이나 주소를 요청함",
+}));
+
 /** 검사별 결과를 결함·알림으로 바꾼다. 필수 검사가 없거나 실행되지 않았으면 notRun에 남는다. */
 export function judgeMeasurement({ result, config, exitCode }) {
   const defects = [], notices = [], notRun = [];
@@ -132,7 +138,7 @@ export function judgeMeasurement({ result, config, exitCode }) {
   const expected = anyNotRun ? 2 : defects.length > 0 ? 1 : 0;
   if (exitCode !== expected) notRun.push(`exit_code_mismatch:${exitCode}_expected_${expected}`);
   if ((result.summary?.fail > 0) !== (defects.length > 0)) notRun.push("summary_mismatch");
-  defects.push(...identicalStates(result, config));
+  defects.push(...identicalStates(result, config), ...externalRequests(result));
   for (const defect of defects) defect.key = `${defect.check}|${defect.selector}`;
   return { defects, notices, notRun };
 }
