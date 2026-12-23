@@ -164,6 +164,7 @@ test-jira-ticket-fixtures:
 test-jira-tracking-guard:
 	node ./scripts/test-jira-tracking-guard.mjs
 	node ./scripts/test-jira-tracking-pre-push.mjs
+	node ./scripts/test-jira-tracking-unknown-owner.mjs
 	node ./scripts/test-jira-first-development-intent.mjs
 
 test-jira-work-fixtures:
