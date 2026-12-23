@@ -66,7 +66,7 @@ function world({ mutate = () => {}, files = {} } = {}) {
   const product = repo("product", {
     "name.ts": "appName: '샘플 앱'\nMARK-NAME-ONLY\n", "nav.ts": "nav: 홈, 주문\n", "screen.tsx": "주문 목록 화면\nstart A\nbody A\nend\n중간 제외\nstart B\nbody B\nend\n",
     "app.css": "/* MARK-CSS-BODY */\n:root { --bg: #ffffff; --text: #111; }\n.dark { --bg: #000000; }\n:root { --brand: var(--accent); --accent: #1155cc; --bg: #fefefe }\n@utility title {\n  font: inherit;\n}\n",
-    "policy.md": "정책 본문 비공개-5519\n", ...files,
+    "policy.md": "정책 본문 비공개-5519\n", "strategy.md": "# 전략\n전략 본문 비공개-6620\n", ...files,
   });
   const config = {
     schema: 1, designSystem: { repo: design, ref: "HEAD" },
@@ -74,7 +74,7 @@ function world({ mutate = () => {}, files = {} } = {}) {
       name: { expected: ["샘플 앱"], forbidden: ["다른 앱"] }, nameSource: { repo: product, path: "name.ts", contains: "샘플 앱" }, caseNames: ["샘플"],
       colors: [{ repo: product, path: "app.css", light: [":root"], dark: [".dark"] }], nav: [{ repo: product, path: "nav.ts" }],
       shell: [{ repo: product, path: "app.css", sections: [{ start: "@utility title {", end: "}" }] }],
-      policy: [{ repo: product, path: "policy.md", note: "초안 문서" }], strategy: [], modes: ["light", "dark"],
+      policy: [{ repo: product, path: "policy.md", note: "초안 문서" }], strategy: [{ repo: product, path: "strategy.md" }], modes: ["light", "dark"],
       screens: { list: { sources: [{ repo: product, path: "screen.tsx" }], dataScreen: true, states: ["default", "empty", "error"] } },
     } },
     designRefs: [{ repo: "design-system", path: "docs/rules/writing.md" }], caseIndex: { repo: "design-system", path: "docs/cases/README.md" },
@@ -142,7 +142,7 @@ test("정상 전 경로: 순서대로 실행하고 증거와 함께 완료된다
 test("기록에는 요청 원문·정책 본문이 없고 출처·버전·해시가 있다", async () => {
   const r = await go(fakeAi(good, pass));
   const raw = fs.readFileSync(path.join(r.runDir, "run.json"), "utf8");
-  assert.ok(!raw.includes("비밀문장-7731") && !raw.includes("비공개-5519"));
+  assert.ok(!raw.includes("비밀문장-7731") && !raw.includes("비공개-5519") && !raw.includes("비공개-6620"));
   assert.equal(r.run.request.sha256, crypto.createHash("sha256").update(REQUEST).digest("hex"));
   assert.ok(r.run.context.every(item => /^[0-9a-f]{40}$/.test(item.sha) && /^[0-9a-f]{64}$/.test(item.sha256)));
   assert.deepEqual(r.run.experience.selected.map(item => item.file), ["a.md"]);
@@ -190,6 +190,7 @@ test("필수 정본이 없으면 AI를 한 번도 부르지 않고 BLOCKED", asy
     product_missing: { productId: "other" }, screen_missing: { screenId: "new-screen" }, model_missing: { model: undefined }, request_missing: { request: " " },
     name_missing: { w: world({ mutate: config => { config.products.sample.nameSource.contains = "샘플 앱 없음"; } }) },
     colors_missing: { w: world({ mutate: config => { config.products.sample.colors[0].dark = [".night"]; } }) },
+    policy_missing: { w: world({ mutate: config => { delete config.products.sample.policy; } }) },
     nav_missing: { w: world({ mutate: config => { config.products.sample.nav = []; } }) },
     source_unreadable: { w: world({ mutate: config => { config.products.sample.nav[0].path = "gone.ts"; } }) },
     section_invalid: { w: world({ mutate: config => { config.products.sample.shell[0].sections[0].start = "x"; } }) },
@@ -511,6 +512,66 @@ test("verify가 빠진 항목 판정을 다시 계산하고, 읽은 이미지는
   assert.deepEqual((await go(ai)).step("evaluate").images_read, names);
 });
 
+// ---- 빠진 제품 자료 ----
+const EMPTY = { "빈 파일": "", "공백뿐": " \n\t\n", "제목과 주석뿐": "# 정책\n<!-- 나중에\n채움 -->\n## 범위\n옛 제목\n===\n" };
+const setKind = (kind, value, files) => world({ files, mutate: (config, { product }) => { config.products.sample[kind] = value.map(item => ({ repo: product, ...item })); } });
+
+test("빠진 자료: 정책·메뉴·화면이 없거나 비어 있으면 AI를 부르지 않고 어느 자료인지 알린다", async () => {
+  const cases = [["policy_missing", setKind("policy", []), /policy/]];
+  for (const text of Object.values(EMPTY)) cases.push(["policy_missing", setKind("policy", [{ path: "policy.md" }, { path: "extra.md" }], { "extra.md": text }), /extra\.md/]);
+  cases.push(["policy_missing", setKind("policy", [{ path: "extra.md", sections: [{ start: "## 가", end: "## 나" }] }], { "extra.md": "## 가\n\n## 나\n본문\n" }), /extra\.md/]);
+  cases.push(["nav_missing", world({ files: { "nav.ts": " \n" } }), /nav\.ts/], ["screen_missing", world({ files: { "screen.tsx": "\n" } }), /screen\.tsx/]);
+  for (const [code, w, where] of cases) {
+    const ai = fakeAi(), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, r.run.blocked.code, ai.calls.length], ["BLOCKED", code, 0]);
+    assert.match(r.run.blocked.message, where);
+    assert.equal(verifyRun(r.runDir).status, "BLOCKED");
+  }
+});
+
+test("빠진 자료: 전략·앱 틀이 없거나 비면 미리 알리고, 평가가 통과여도 완료가 아니라 한계 있음으로 끝난다", async () => {
+  for (const [w, reasons] of [
+    [setKind("strategy", []), ["제품 전략 자료가 설정에 없음"]], [setKind("shell", []), ["앱 틀 자료가 설정에 없음"]],
+    [world({ mutate: config => { delete config.products.sample.shell; delete config.products.sample.strategy; } }), ["앱 틀 자료가 설정에 없음", "제품 전략 자료가 설정에 없음"]],
+    ...Object.values(EMPTY).map(text => [world({ files: { "strategy.md": text } }), ["제품 전략 자료가 비어 있음: strategy.md"]]),
+    [setKind("strategy", [{ path: "strategy.md" }, { path: "more.md" }], { "more.md": "## 제목만\n" }), ["제품 전략 자료가 비어 있음: more.md"]],
+    [setKind("shell", [{ path: "shell.css" }], { "shell.css": "\n" }), ["앱 틀 자료가 비어 있음: shell.css"]],
+  ]) {
+    const ai = fakeAi(good, pass), told = [];
+    const r = await go(ai, { w, onContext: gaps => told.push(ai.calls.length, ...gaps.map(gap => gap.reason)) });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], "이 이유만으로 수정하지 않는다");
+    assert.deepEqual(told, [0, ...reasons]);
+    assert.deepEqual(r.run.open_defects.map(item => item.reason), reasons);
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
+    const shown = ["status", "verify"].map(command => spawnSync(process.execPath, [cli, command, r.runDir], { encoding: "utf8" }));
+    assert.deepEqual(shown.map(item => item.status), [3, 3]);
+    assert.ok(shown.every(item => item.stdout.includes("한계 있음") && !item.stdout.startsWith("완료")) && shown[0].stdout.includes(`자료 부족 제품 자료 ${reasons[0]}`));
+  }
+  const preview = world({ files: { "strategy.md": "# 제목만\n" } });
+  assert.match(spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", preview.configPath], { encoding: "utf8" }).stdout, /받지 못한 자료: strategy\n주의: 제품 전략 자료가 비어 있음: strategy\.md\. 이대로 만들면/);
+});
+
+test("빠진 자료: 다른 결함을 고칠 때 수정 AI에게 자료 부족을 고치라고 하지 않고, 짧은 내용과 코드의 # 줄은 내용으로 본다", async () => {
+  const ai = fakeAi({ html: html("<!--fake-over=1-->") }, pass, good, pass);
+  const r = await go(ai, { w: setKind("strategy", []) });
+  assert.deepEqual([r.run.result, r.run.final_version], ["DELIVERED_WITH_LIMITS", 2]);
+  assert.ok(!ai.calls[2].prompt.includes("자료가 설정에 없음"));
+  assert.equal((await go(fakeAi(good, pass), { w: world({ files: { "policy.md": "# 정책\n예\n", "strategy.md": "가\n", "nav.ts": "# 홈\n" } }) })).run.result, "DELIVERED");
+});
+
+test("빠진 자료: 기록에서 자료 부족을 지우면 INVALIDATED이고, 이 기록이 없던 이전 실행은 그대로다", async () => {
+  const edited = async edit => {
+    const { runDir } = await go(fakeAi(good, pass), { w: setKind("strategy", []) });
+    const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8"));
+    edit(run);
+    fs.writeFileSync(file, JSON.stringify(run));
+    fs.writeFileSync(path.join(runDir, "..", "..", "seals", `${path.basename(runDir)}.json`), JSON.stringify({ run_sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
+    return verifyRun(runDir);
+  };
+  assert.deepEqual((await edited(run => { run.open_defects = []; run.result = "DELIVERED"; })).reasons, ["context_gap_changed"]);
+  assert.equal((await edited(run => { run.open_defects = []; run.result = "DELIVERED"; delete run.context_gaps; })).status, "DELIVERED");
+});
+
 // ---- 제작 AI가 적은 근거 ----
 const claimed = (claims, body = "") => ({ html: html(body), files: { "claims.json": typeof claims === "string" ? claims : JSON.stringify({ additions: [], quotes: [], ...claims }) } });
 const answers = (...rows) => ({ output: verdict({ notices: rows.map(([view, answer = "ok"]) => ({ check: "claim", view, verdict: answer, reason: "화면에서 봄" })) }) });
@@ -617,10 +678,10 @@ test("근거: 제작 AI가 이름 칸에 적은 글은 기록에 원문으로 �
 });
 
 test("근거: 옮겨 적을 때의 모양 차이만 같은 문장으로 보고, 뜻이 바뀌는 차이는 봐주지 않는다", () => {
-  const text = "> 첫 줄은 이렇고\n> 둘째 줄은 이렇다\n자세한 내용은 [이용 안내](https://example.invalid/a)를 본다.\n__반드시__ 확인한다\n기간 — 30일\n- 목록은 최신순으로 둔다\n외부 공유를 허용한다는 뜻이 아니다.\n금액 > 100 이면 2*3 배\n환불은 7일 이내만 된다.";
+  const text = "> 첫 줄은 이렇고\n> 둘째 줄은 이렇다\n자세한 내용은 [이용 안내](https://example.invalid/a)를 본다.\n__반드시__ 확인한다\n기간 — 30일\n- 목록은 최신순으로 둔다\n외부 공유를 허용한다는 뜻이 아니다.\n금액 > 100 이면 2*3 배\n수수료는 100원이다\n> 가입하면\n> 7일 동안 쓴다\n환불은 7일 이내만 된다.";
   const check = quote => judgeClaims({ claims: parseClaims(Buffer.from(JSON.stringify({ additions: [], quotes: [{ source: "r:a.md", text: quote }] }))), sources: claimSources({ documents: [{ label: "r:a.md", text, kinds: ["policy"] }], request: "요청문", facts: "사실" }), screens: [] }).quotes[0].verified;
-  for (const quote of ["첫 줄은 이렇고 둘째 줄은 이렇다", "> 첫 줄은 이렇고\n> 둘째 줄은 이렇다", "자세한 내용은 이용 안내를 본다", "[이용 안내](https://example.invalid/a)를 본다", "반드시 확인한다", "**반드시** 확인한다.", "기간 - 30일", "기간 – 30일", "“환불은 7일 이내만 된다.”", "'목록은 최신순으로 둔다.'", "\"목록은 최신순으로 둔다\"."]) assert.equal(check(quote), true, quote);
-  for (const quote of ["외부 공유를 허용한다.", "금액 100 이면", "금액 < 100 이면", "23 배", "환불은 17일 이내만 된다", "환불은 7일 이내만 안 된다", "기간 30일", "환불은 7일 이내만 된다?", "\"\"", "."]) assert.equal(check(quote), false, quote);
+  for (const quote of ["첫 줄은 이렇고 둘째 줄은 이렇다", "> 첫 줄은 이렇고\n> 둘째 줄은 이렇다", "자세한 내용은 이용 안내를 본다", "[이용 안내](https://example.invalid/a)를 본다", "반드시 확인한다", "**반드시** 확인한다.", "기간 - 30일", "기간 – 30일", "“환불은 7일 이내만 된다.”", "'목록은 최신순으로 둔다.'", "\"목록은 최신순으로 둔다\".", "> 가입하면\n> 7일 동안 쓴다", "가입하면 7일 동안 쓴다"]) assert.equal(check(quote), true, quote);
+  for (const quote of ["> 100원", ">100원이다", "외부 공유를 허용한다.", "금액 100 이면", "금액 < 100 이면", "23 배", "환불은 17일 이내만 된다", "환불은 7일 이내만 안 된다", "기간 30일", "환불은 7일 이내만 된다?", "\"\"", "."]) assert.equal(check(quote), false, quote);
 });
 
 test("근거: 끝난 기록에서 판정을 바꾸면 INVALIDATED이고, 이 확인이 없던 이전 기록은 그대로다", async () => {

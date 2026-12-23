@@ -74,7 +74,7 @@ export function selectProduct(config, productId, screenId) {
   if (!product.name.expected.some(name => product.nameSource.contains.includes(name))) {
     block("name_missing", "nameSource.contains에 name.expected의 이름이 들어 있지 않습니다.");
   }
-  for (const [key, code] of [["colors", "colors_missing"], ["nav", "nav_missing"]]) {
+  for (const [key, code] of [["colors", "colors_missing"], ["nav", "nav_missing"], ["policy", "policy_missing"]]) {
     if (!Array.isArray(product[key]) || product[key].length === 0) block(code, `제품 정본 경로(${key})가 없습니다.`);
   }
   if (!strings(product.modes) || !product.modes.every(mode => ["light", "dark"].includes(mode))) {
@@ -148,9 +148,10 @@ export function createSourceReader(config) {
           if (!/^100(644|755) blob /.test(row)) throw new Error("not a regular file");
           text = git(repo, ["cat-file", "blob", `${sha}:${source.path}`]);
         } catch { block("source_unreadable", `${kind}: 정본 파일을 읽을 수 없습니다: ${path.basename(repo)}:${source.path}`); }
-        if (text.trim() === "") block("source_unreadable", `${kind}: 정본 파일이 비어 있습니다: ${source.path}`);
         files.set(key, text);
       }
+      // 제품 자료가 비었을 때 멈출지 한계로 남길지는 collectContext가 종류별로 정한다.
+      if (!PRODUCT_KINDS.includes(kind) && files.get(key).trim() === "") block("source_unreadable", `${kind}: 정본 파일이 비어 있습니다: ${source.path}`);
       return { key, repo, ref, sha, path: source.path, text: files.get(key) };
     },
   };
@@ -347,6 +348,13 @@ export function pickCases(rows, { productNames, text }) {
 // ---- 단계 함수 ----
 
 export const PRODUCT_KINDS = ["nav", "shell", "policy", "strategy", "screen"];
+// 이 실행기는 등록된 기존 화면만 다룬다. 없으면 만들 수 없는 제품 계약은 멈추고, 판단이 약해지는 자료는 "한계 있음"으로 남긴다.
+// 앱 틀은 화면 원본이나 메뉴에 이미 들어 있는 제품이 있어 멈추지 않는다.
+const GAP_KINDS = { shell: "앱 틀", strategy: "제품 전략" };
+const PROSE_KINDS = ["policy", "strategy"];
+
+/** 넣을 글에 내용이 있는지. 글 문서는 주석과 제목 줄을 빼고 보고, 코드는 공백만 본다. 짧은 글도 내용이 있으면 있는 것이다. */
+const hasBody = (text, kind) => (PROSE_KINDS.includes(kind) ? text.replace(/<!--[\s\S]*?-->/g, "").replace(/^ {0,3}#{1,6}([ \t].*)?$/gm, "").replace(/^[^\n]+\n=+[ \t]*$/gm, "") : text).trim() !== "";
 
 export function collectContext({ config, reader, productId, screenId }) {
   const { product, screen } = selectProduct(config, productId, screenId);
@@ -361,14 +369,24 @@ export function collectContext({ config, reader, productId, screenId }) {
   for (const mode of product.modes) {
     if (Object.keys(colors[mode]).length === 0 || (mode === "dark" && colors.darkOwn === 0)) block("colors_missing", `제품 색을 읽지 못했습니다: ${mode}`);
   }
-  const missing = [];
+  const missing = [], gaps = [];
   for (const kind of PRODUCT_KINDS) {
     const sources = kind === "screen" ? screen.sources : product[kind] ?? [];
     if (!Array.isArray(sources)) block("config_invalid", `${kind}는 목록이어야 합니다.`);
     if (sources.length === 0) missing.push(kind);
-    for (const source of sources) bundle.add(kind, source);
+    const empty = sources.filter(source => {
+      const file = bundle.add(kind, source);
+      const text = source.sections === undefined ? file.text : cutSections(file, source.sections, kind).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n");
+      return !hasBody(text, kind);
+    }).map(source => source.path);
+    if (!Object.hasOwn(GAP_KINDS, kind)) {
+      if (empty.length > 0) block(`${kind}_missing`, `제품 자료(${kind})에 내용이 없습니다: ${empty.join(", ")}`);
+    } else if (sources.length === 0 || empty.length > 0) {
+      if (sources.length > 0 && empty.length === sources.length) missing.push(kind);
+      gaps.push({ kind, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있음: ${empty.join(", ")}` : "설정에 없음"}` });
+    }
   }
-  return { productId, screenId, product, screen, colors, missing, bundle, required: readRequired(screen, bundle) };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, required: readRequired(screen, bundle) };
 }
 
 export function collectKnowledge({ config, context, request }) {
