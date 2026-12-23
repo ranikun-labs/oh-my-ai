@@ -2,7 +2,7 @@
 // 조립된 핸들러를 실제 연결 순서대로 부른다. 가짜 DynamoDB·Parameter·Identity만 쓰고 AWS는 부르지 않는다.
 //
 // 계약 시험과의 연결
-//   T59: 판정 지점 6곳 × (REVOKED, 행 없음, 속성 없음, 알 수 없는 값, 읽기 실패, throttle), /revoke·메타데이터는 판정 없음 → 이 파일
+//   T59: 판정 지점 6곳(AS 세션 재개는 로그인 직후와 동의 단계 뒤 두 번) × (REVOKED, 행 없음, 속성 없음, 알 수 없는 값, 읽기 실패, throttle), /revoke·메타데이터는 판정 없음 → 이 파일
 //   T68: 비활성(INACTIVE) 상태 행에서 6곳 모두 거부 → 이 파일. 재조정과 가입 완료 전이는 Core 몫이라 여기서 보지 않는다.
 //   T53(핸드오프 소비 전 회수)의 소비 쪽 → 이 파일의 "핸드오프 소비" 행
 //   함수 단위 판정과 폐기 → oauth-p1.test.mjs, 시각 비교 → oauth-harden.test.mjs·oauth-identity-bridge.test.mjs
@@ -113,10 +113,12 @@ async function untilHandoff(w) {
 async function untilResume(w) {
   return (await (await untilHandoff(w)).callback()).location;
 }
-async function untilCode(w) {
+async function untilConsented(w) {
   const consent = await w.go(await untilResume(w));
-  const back = await w.go(consent.location);
-  const code = codeOf((await w.go(back.location)).location);
+  return (await w.go(consent.location)).location;
+}
+async function untilCode(w) {
+  const code = codeOf((await w.go(await untilConsented(w))).location);
   assert.ok(code, "전제: 정상 계정은 code를 받는다");
   return code;
 }
@@ -140,12 +142,14 @@ const tokenPoint = (r, w, outage) => {
     assert.equal(r.body.error, "invalid_grant");
   }
 };
-// 읽기 실패는 등록된 클라이언트 주소로 오류만 돌려준다.
-const errorOnly = (r) => {
+// 등록된 클라이언트 주소로 표준 오류와 원래 state만 돌려준다. 읽기 실패는 server_error, 계정 거부는 access_denied다.
+const errorOnly = (r, error, state) => {
   assert.equal(r.status, 303);
-  assert.ok(r.location.startsWith(CLAUDE_CALLBACK_URI));
-  assert.equal(url(r.location).searchParams.get("error"), "server_error");
+  const u = url(r.location);
+  assert.equal(`${u.origin}${u.pathname}`, CLAUDE_CALLBACK_URI);
+  assert.deepEqual([u.searchParams.get("error"), u.searchParams.get("state"), u.searchParams.get("code")], [error, state, null]);
 };
+const resumeError = (r, outage) => errorOnly(r, outage ? "server_error" : "access_denied", "first");
 
 /**
  * 판정 지점. prepare는 직전 상태를 만들고 그 지점을 부르는 함수를 돌려준다.
@@ -182,10 +186,16 @@ const POINTS = {
       assert.equal(w.seen.at(-1), ACCOUNT);
     },
     denied: (r, w, outage) => {
-      if (outage) errorOnly(r);
-      assert.equal(codeOf(r.location), null, "code가 없다");
-      assert.equal(url(r.location || "/").pathname.startsWith("/oauth-consent/"), false, "동의 단계로 가지 않는다");
+      resumeError(r, outage);
       assert.deepEqual([w.rows("AuthorizationCode#"), w.rows("Grant#")], [[], []], "code와 Grant를 만들지 않는다");
+    },
+  },
+  "AS 세션 재개(동의 단계 뒤)": {
+    prepare: async (w) => { const loc = await untilConsented(w); return () => w.go(loc); },
+    allowed: (r) => { assert.equal(r.status, 303); assert.ok(codeOf(r.location)); },
+    denied: (r, w, outage) => {
+      resumeError(r, outage);
+      assert.deepEqual(w.rows("AuthorizationCode#"), [], "code를 만들지 않는다");
     },
   },
   "/authorize": {
@@ -194,7 +204,7 @@ const POINTS = {
     allowed: (r, w) => { assert.equal(r.status, 303); assert.equal(w.seen.at(-1), ACCOUNT); },
     denied: async (r, w, outage) => {
       assert.equal(codeOf(r.location), null, "code가 없다");
-      if (outage) return errorOnly(r);
+      if (outage) return errorOnly(r, "server_error", "again");
       assert.equal(w.seen.at(-1), undefined, "세션의 계정을 인정하지 않는다");
       const next = await w.go(r.location);
       assert.ok(next.location.startsWith(`${IDENTITY_LOGIN}?`), "로그인부터 다시 한다");
