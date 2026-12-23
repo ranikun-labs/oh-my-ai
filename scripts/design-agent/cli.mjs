@@ -68,7 +68,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
     if (judged) {
       lines.push(`필수 문구·조작 ${run.required.length}개 중 원문이 없는 항목 ${judged.length}개(디자인 품질과 별개)`);
       const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)" };
-      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${why[item.verdict]}${item.quote ? ` → "${item.quote}"` : ""}`);
+      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${item.verified ? why[item.verdict] : "다르게 표현했다고 했으나 확인하지 못함(결함)"}${item.quote ? ` → "${item.quote}"` : ""}`);
     }
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);

@@ -243,7 +243,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, defects: found,
           detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles,
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
-            ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, quote }) => ({ id, kind, states, verdict, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
+            ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             notice_issues: output.notices.filter(notice => notice.verdict === "issue"), gates: Object.fromEntries(output.gates.map(gate => [gate.id, gate.status])), should_count: output.issues.filter(issue => issue.severity === "should").length, exceptions_adopted: adopted },
         };
       },

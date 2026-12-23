@@ -149,13 +149,16 @@ function schemaErrors(value, schema, where) {
 }
 
 const squash = value => value.normalize("NFC").replace(/\s+/g, "");
-const quoted = (quote, source) => squash(quote).length >= 2 && squash(source).includes(squash(quote));
+const longEnough = quote => squash(quote).length >= 2;
+const quoted = (quote, source) => longEnough(quote) && squash(source).includes(squash(quote));
 
 /**
  * 빠진 항목마다 답이 정확히 하나 있고 인용이 실제로 있는지 확인한다. 진짜 누락만 필수 결함이 된다.
+ * 화면 인용이 보이지 않아도 틀렸다고 할 수 없는 경우(화면 글자가 상한에서 잘림, 조작 이름이 aria-label에만 있음)는
+ * 형식 오류 대신 확인 불가(verified: false)로 두고, 통과로 세지 않는다.
  * request가 null이면(끝난 기록을 다시 확인할 때) 요청문 인용은 대조할 원문이 없어 건너뛴다.
  */
-export function judgeMissing(answers, { missing, visible, request }) {
+export function judgeMissing(answers, { missing, visible, truncated, request }) {
   if (answers.length !== missing.length || !missing.every(item => answers.filter(answer => answer.id === item.id).length === 1)) {
     throw new FormatError("missing_answers_incomplete");
   }
@@ -163,12 +166,17 @@ export function judgeMissing(answers, { missing, visible, request }) {
     const { verdict, quote, reason } = answers.find(answer => answer.id === item.id);
     if (reason.trim() === "") throw new FormatError(`missing_reason_empty:${item.id}`);
     if (verdict === "requested" && request !== null && !quoted(quote, request)) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
-    if (verdict === "rephrased" && !item.views.every(view => quoted(quote, visible[view]))) throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
-    return { ...item, verdict, quote, reason };
+    const unseen = verdict === "rephrased" ? item.views.filter(view => !quoted(quote, visible[view])) : [];
+    if (unseen.length > 0 && (!longEnough(quote) || (item.kind !== "action" && !unseen.every(view => truncated.includes(view))))) {
+      throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
+    }
+    return { ...item, verdict, quote, reason, verified: unseen.length === 0 };
   });
-  const defects = judged.filter(item => item.verdict === "missing").map(({ id, kind, text: original, states, views, reason }) => ({
-    id: "G1", status: "FAIL", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, reason: `상태 ${states.join(", ")}에서 "${original}" 빠짐. ${reason}`,
-    evidence: views.map(view => `${view}.png`), key: `required|${id}`, required: { id, kind, text: original, states, views },
+  const defects = judged.filter(item => item.verdict === "missing" || !item.verified).map(({ id, kind, text: original, states, views, reason, verdict, quote }) => ({
+    id: "G1", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, evidence: views.map(view => `${view}.png`), key: `required|${id}`,
+    ...(verdict === "missing"
+      ? { status: "FAIL", reason: `상태 ${states.join(", ")}에서 "${original}" 빠짐. ${reason}`, required: { id, kind, text: original, states, views } }
+      : { status: "UNKNOWN", fixable: false, reason: `상태 ${states.join(", ")}의 "${original}"을(를) "${quote}"(으)로 바꿨다고 했으나 화면 글자로 확인하지 못함` }),
   }));
   return { judged, defects };
 }
