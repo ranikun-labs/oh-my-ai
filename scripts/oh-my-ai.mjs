@@ -29,7 +29,8 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
-import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
+import { evaluateMergeBoundaryGuard, mergeTargets } from "./lib/merge-boundary-guard.mjs";
+import { ownerConfirmPostToolUse } from "./lib/owner-confirm-audit.mjs";
 import { budgetTimeout, enableHookBudget } from "./lib/merge-boundary.mjs";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
@@ -327,10 +328,17 @@ function runHook(args) {
       }
       // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
       const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
+      // RPL-650: 확인 창을 거쳐 실행된 병합이면 감사 기록(executed)을 남기고 보고 안내를 덧붙인다. 실패해도 도구 결과를 막지 않는다.
+      let ownerConfirmNote = null;
+      try {
+        ownerConfirmNote = ownerConfirmPostToolUse(parseHookEvent(input), { mergeTargetsOf: (command, cwd) => mergeTargets(command, cwd) });
+      } catch {
+        // fail-open
+      }
       const systemMessage = [output.systemMessage, tracking.systemMessage].filter(Boolean).join("\n");
       writeClaudeHookOutput(eventName, {
         systemMessage: systemMessage || undefined,
-        additionalContext: [output.additionalContext, tracking.additionalContext, safeCiWatchNotice(parseHookEvent(input))].filter(Boolean).join("\n\n"),
+        additionalContext: [output.additionalContext, tracking.additionalContext, ownerConfirmNote, safeCiWatchNotice(parseHookEvent(input))].filter(Boolean).join("\n\n"),
       });
     } else {
       writeClaudeHookOutput(eventName, output);
