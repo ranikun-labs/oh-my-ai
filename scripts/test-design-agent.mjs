@@ -50,10 +50,10 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   const lost = (v.expectTexts ?? []).filter(t => !words.includes(t.text.replace(/\\s+/g, "")) || html.includes("fake-hide=" + v.id + ":" + t.id));
   if (old !== "missing") checks.push({ id: "expected-text", level: "notice", status: old ?? (v.expectTexts ? lost.length ? "FAIL" : "PASS" : "SKIPPED"), findings: lost });
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
-  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks, ...(v.expectTexts && !html.includes("fake-novisible") ? { visibleText: words } : {}) }; });
+  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks, ...(v.expectTexts && !html.includes("fake-novisible") ? (html.includes("fake-cut") ? { visibleText: words.slice(0, 5), visibleTextTruncated: true } : { visibleText: words }) : {}) }; });
 const fail = views.flatMap(v => v.checks).filter(c => c.level === "fail" && c.status === "FAIL").length;
 fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), blockedRequests: n("ext") ? [{ view: "m375", url: "https://example.invalid/a.css" }] : [], views, summary: { fail, notice: 1, notRun: 0 } }));
-process.exitCode = fail ? 1 : 0;`;
+process.exitCode = views.some(v => v.checks.some(c => c.status === "NOT_RUN")) ? 2 : fail ? 1 : 0;`;
 
 const REQUEST = "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요 비밀문장-7731";
 function world({ mutate = () => {}, files = {} } = {}) {
@@ -348,22 +348,39 @@ test("빠진 항목의 답이 없거나 겹치거나 인용이 실제로 없으�
   const page = { html: html(`<p>${HINT}</p><p>다른 글자</p>`) };
   for (const answers of [
     [], [say("other", "missing")], [say("sort", "missing"), say("sort", "missing")], [say("sort", "missing"), say("empty.hint", "missing")],
-    [say("sort", "requested", "정렬을 빼 주세요")], [say("sort", "requested")], [say("sort", "requested", "주")], [say("sort", "rephrased", "순서 바꾸기")], [say("sort", "rephrased")],
-    [say("sort", "rephrased", "주문 목록의 빈")], [{ ...say("sort", "missing"), reason: " " }], [say("sort", "ok")],
+    [say("sort", "requested", "정렬을 빼 주세요")], [say("sort", "requested")], [say("sort", "requested", "주")], [say("sort", "rephrased")], [{ ...say("sort", "missing"), reason: " " }], [say("sort", "ok")],
   ]) {
     const ai = fakeAi(page, says(...answers), says(...answers));
     const r = await need(ai);
     assert.equal(r.run.result, "INCOMPLETE", JSON.stringify(answers));
     assert.equal(ai.calls.length, 3);
   }
+  // 문구는 화면 글자에 없으면 형식 오류다. 요청문에만 있는 말도 화면 인용이 아니다.
+  for (const quote of ["없는 표현", "주문 목록의 빈", "글"]) {
+    const answer = says(say("empty.hint", "rephrased", quote));
+    assert.equal((await need(fakeAi({ html: html(`<button>${SORT}</button><p>다른 글자</p>`) }, answer, answer))).run.result, "INCOMPLETE", quote);
+  }
   assert.equal((await need(fakeAi(page, pass, pass))).run.result, "INCOMPLETE", "missing 칸이 없는 답");
   assert.equal((await need(fakeAi(page, says(), says(say("sort", "rephrased", "다른  글자"))))).run.result, "DELIVERED", "한 번 다시 물어 바르게 답하면 된다");
+});
+
+test("화면 글자로 확인할 수 없는 재작성은 형식 오류도 통과도 아닌 확인 불가로 남는다", async () => {
+  // 조작 이름이 aria-label에만 있는 경우와, 화면 글자가 상한에서 잘린 경우.
+  for (const [body, answer] of [[`<p>${HINT}</p>`, say("sort", "rephrased", "정렬 바꾸기")], [`<button>${SORT}</button><p>이곳에 쌓여요</p><!--fake-cut-->`, say("empty.hint", "rephrased", "이곳에 쌓여요")]]) {
+    const ai = fakeAi({ html: html(body) }, says(answer));
+    const r = await need(ai);
+    assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+    assert.equal(ai.calls.length, 2, "확인 불가만으로 다시 묻거나 고치지 않는다");
+    assert.deepEqual(r.run.open_defects.map(defect => [defect.id, defect.status, defect.key]), [["G1", "UNKNOWN", `required|${answer.id}`]]);
+    assert.equal(r.step("evaluate").required_judgement[0].verified, false);
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
+  }
 });
 
 test("한 화면에서만 빠져도 찾고, 필수 문구를 재지 못했으면 NOT_RUN이다", async () => {
   const one = await need(fakeAi({ html: html(`${full}<!--fake-hide=d1440:sort-->`) }, says(say("sort", "rephrased", "최신순"))));
   assert.deepEqual(one.step("checks").required_not_found[0].views, ["d1440"]);
-  for (const mark of ["old=missing", "old=SKIPPED", "old=PASS", "novisible"]) {
+  for (const mark of ["old=missing", "old=SKIPPED", "old=NOT_RUN", "old=PASS", "novisible"]) {
     const ai = fakeAi({ html: html(`<!--fake-${mark}-->`) });
     const r = await need(ai);
     assert.equal(r.run.result, "INCOMPLETE", mark);
