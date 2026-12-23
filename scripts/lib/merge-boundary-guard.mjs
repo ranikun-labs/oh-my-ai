@@ -15,6 +15,7 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
+import { appendOwnerConfirmAudit } from "./owner-confirm-audit.mjs";
 import { OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, classifyMergeBase, epicSyncProblem, harnessSnapshot, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, optionalCheckEntries, optionalCheckVerdict, policyLandedAtMs, ownerConfirmEpics, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
@@ -542,6 +543,7 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
     const askEnvelope = askEnvelopeOk(hookInput, targets);
     let askInfo = null;
+    let askTarget = null;
     // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/dev)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
     // 테스트 seam: deps.policyPath 를 주면 그 파일을 작업 트리 값으로 읽는다(deps.policyTrust 로 base-ref 도 고를 수 있다).
     // RPL-366 R3 B: 하네스 정책은 한 번 고정한 스냅샷에서 읽는다(브랜치 정책과 등급·경계 정책이 같은 SHA). 스냅샷을 못 얻으면 null → 실패 시 fail-safe.
@@ -622,12 +624,22 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
         const gate = askGate({ t, v, base, branchPolicy, policy, deps: pdeps, cwd, env });
         if (!gate.ok) return denyOutput(`${t.repo}#${t.pr}: ${gate.message} [${OWNER_CONFIRM_CODE}]`);
         askInfo = gate;
+        askTarget = t;
       }
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
       return denyOutput(`gh 호출을 허용 목록으로 확정할 수 없는 병합 텍스트가 있습니다. ${STANDARD_FORM_HINT}`);
     }
-    if (askInfo) return askOutput(askInfo.reason);
+    if (askInfo) {
+      // RPL-650: 확인 창을 낸 사실을 남긴다. 기록 실패는 판정을 바꾸지 않는다(ask 그대로).
+      try {
+        const rec = { stage: "requested", repo: askTarget.repo, pr: askTarget.pr, head: askTarget.sha, permission_mode: hookInput.permission_mode, tool_use_id: typeof hookInput.tool_use_id === "string" ? hookInput.tool_use_id : null };
+        if (deps.audit) deps.audit(rec); else appendOwnerConfirmAudit(rec, env);
+      } catch {
+        // 기록 실패는 무시한다(판정 불변).
+      }
+      return askOutput(askInfo.reason);
+    }
     return null;
   } catch {
     // fail-closed: 병합 신호가 보이는데 판정이 실패했으면 차단한다.
