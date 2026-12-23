@@ -15,7 +15,11 @@
 // - 같은 권한의 AI가 기록 파일을 꾸미면 막지 못한다.
 // - 결과물 품질은 판정하지 않는다.
 // - transcript는 Claude Code 내부 형식이라 예고 없이 바뀔 수 있다. 하위 Agent가 한 일은 그 Agent의 기록에만 있다.
-// - 백그라운드 실행은 시작 응답만 남으므로 성공으로 보지 않는다.
+// - 순서대로 한 번 이상 성공했는지만 보고 최종 상태는 보지 않는다. 시험이 성공한 뒤 다시 고치거나 마지막 시험이
+//   실패해도 complete가 나올 수 있다.
+// - 백그라운드 실행(런타임이 시간 초과 등으로 넘긴 것 포함)은 최종 결과가 없어 성공으로 보지 않는다. 하위 Agent
+//   기록에는 이를 알려 주는 필드가 없어 결과 본문의 런타임 문구로 찾는다. 문구가 바뀌면 놓칠 수 있고, 명령이 같은
+//   문구를 출력하면 성공도 인정하지 않는다.
 // - 한 호출이 서로 순서가 없는 여러 단계의 증거가 될 수 있다.
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -215,12 +219,27 @@ function evidenceInput(input) {
   return rest;
 }
 
+// 명령이나 Agent를 시작만 하고 돌아올 수 있는 도구. 파일을 읽은 결과가 문구에 우연히 걸리지 않게 여기에만 적용한다.
+const LAUNCH_TOOLS = ['Bash', 'PowerShell', 'Agent', 'Task', 'Monitor'];
+const NOT_FINISHED = /Command running in background|was moved to the background|Async agent launched|Monitor started/;
+
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  return Array.isArray(content) ? content.map(block => (typeof block?.text === 'string' ? block.text : '')).join('\n') : '';
+}
+
+// 성공이라고 확인되지 않는 모양은 success로 두지 않는다.
 function resultStatus(block, row, call) {
   if (block.is_error !== undefined && block.is_error !== false) return 'error';
   const detail = isObject(row.toolUseResult) ? row.toolUseResult : {};
-  if (detail.interrupted === true) return 'error';
-  const background = call?.input?.run_in_background === true || detail.backgroundTaskId !== undefined
-    || detail.isAsync === true || detail.status === 'async_launched';
+  if (detail.interrupted || row.toolDenialKind !== undefined) return 'error';
+  // MCP 오류는 is_error 없이 이 문자열로만 남는 경우가 있다.
+  if (typeof row.toolUseResult === 'string' && row.toolUseResult.startsWith('Error:')) return 'error';
+  if (typeof block.content !== 'string' && !Array.isArray(block.content)) return 'unknown';
+  const background = call?.input?.run_in_background || detail.backgroundTaskId !== undefined
+    || detail.isAsync || detail.status === 'async_launched'
+    // 문구가 부분 출력 뒤에 오기도 해서 위치를 따지지 않는다.
+    || (LAUNCH_TOOLS.includes(call?.name) && NOT_FINISHED.test(resultText(block.content)));
   return background ? 'unknown' : 'success';
 }
 
@@ -261,6 +280,8 @@ export function readClaudeTranscript(text) {
           return;
         }
         calls.set(block.id, { name: block.name, input: block.input, result: null });
+        // 메시지 id가 없으면 병렬 호출인지 알 수 없어 순서를 믿을 수 없다.
+        if (!isText(row.message.id)) issues.push('MALFORMED_LINE');
         // 한 메시지가 여러 줄로 나뉘고 그 사이에 앞 호출의 결과가 끼어든다. 같은 메시지의 호출은 결과를 보기 전에
         // 함께 정해진 병렬 호출이므로, 모두 메시지가 처음 나온 줄의 순서로 옮긴다.
         const messageId = isText(row.message.id) ? row.message.id : `line-${lineNo}`;

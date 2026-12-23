@@ -27,6 +27,7 @@ const cases = [
   ['retry-then-complete', 0, 'complete', ['satisfied', 'satisfied', 'satisfied']],
   ['call-without-result', 1, 'incomplete', ['satisfied', 'satisfied', 'no_success']],
   ['background-command', 1, 'incomplete', ['satisfied', 'satisfied', 'no_success']],
+  ['moved-to-background', 1, 'incomplete', ['satisfied', 'satisfied', 'no_success']], // 런타임이 넘긴 명령. 알려 주는 필드가 없다
   ['parallel-calls', 1, 'incomplete', ['satisfied', 'out_of_order', 'predecessor_unmet']],
   ['split-message-parallel', 1, 'incomplete', ['satisfied', 'out_of_order', 'predecessor_unmet']],
   ['split-message-complete', 0, 'complete', ['satisfied', 'satisfied', 'satisfied']],
@@ -147,6 +148,26 @@ assert.ok(altered(callIndex, row => { delete row.message; }).issues.includes('MA
 assert.equal(altered(callIndex, row => { row.message.content[0].type = 'server_tool_use'; }).events[0].tool, 'Read');
 assert.equal(altered(resultIndex, row => { row.toolUseResult = { backgroundTaskId: 'b1' }; }).events[1].status, 'unknown');
 assert.equal(altered(resultIndex, row => { row.toolUseResult = { interrupted: true }; }).events[1].status, 'error');
+const statusOf = (tool, change) => {
+  const list = clone(rows);
+  list[callIndex].message.content[0].name = tool;
+  change(list[resultIndex], list[resultIndex].message.content[0]);
+  return adapt(list).events[1].status;
+};
+for (const [tool, notice] of [
+  ['Bash', 'Command running in background with ID: b1.'],
+  ['Bash', '부분 출력\n\nCommand was moved to the background (ID: b1) so that a message can reach you.'],
+  ['Agent', 'Async agent launched successfully.'],
+  ['Monitor', 'Monitor started (task b1)'],
+]) {
+  assert.equal(statusOf(tool, (_, block) => { block.content = notice; }), 'unknown', notice);
+  assert.equal(statusOf(tool, (_, block) => { block.content = [{ type: 'text', text: '앞' }, { type: 'text', text: notice }]; }), 'unknown', notice);
+  assert.equal(statusOf('Read', (_, block) => { block.content = notice; }), 'success', '파일 내용의 문구는 무시한다');
+}
+assert.equal(statusOf('Read', (_, block) => { delete block.content; }), 'unknown');
+assert.equal(statusOf('mcp__x__y', row => { row.toolUseResult = 'Error: failed'; }), 'error');
+assert.equal(statusOf('Read', row => { row.toolDenialKind = 'user'; }), 'error');
+assert.ok(altered(callIndex, row => { delete row.message.id; }).issues.includes('MALFORMED_LINE'));
 const conflicting = clone(rows);
 conflicting.push(clone(rows[callIndex]), clone(rows[resultIndex]));
 conflicting.at(-2).message.content[0].input = {};

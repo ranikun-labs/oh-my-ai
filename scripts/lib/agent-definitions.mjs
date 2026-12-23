@@ -10,6 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const AGENT_DIRS = Object.freeze(['.claude/agents', 'claude/agents']);
+// Claude Code 공식 문서의 하위 Agent frontmatter 키. disalowedTools 같은 오타로 제한이 빠지는 것을 막는다.
+// 공식 키가 늘면 여기에 더한다.
+const KNOWN_KEYS = [
+  'name', 'description', 'tools', 'disallowedTools', 'model', 'permissionMode', 'maxTurns', 'autoCompactWindow', 'skills',
+  'mcpServers', 'hooks', 'memory', 'background', 'omitClaudeMd', 'effort', 'isolation', 'color', 'initialPrompt', 'experimental',
+];
 const WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const READ_ONLY = /read-?only|읽기\s*전용/iu;
 const NEGATED_READ_ONLY = /\b(?:not|isn't|never)\s+(?:an?\s+)?read-?only|읽기\s*전용(?:이|은|는)?\s*(?:아니|아닌|아님)/giu;
@@ -68,6 +74,9 @@ export function checkDefinition(source, { fileName, skillNames }) {
   const notices = [];
   if (meta.size === 0) return { errors, notices };
 
+  for (const key of meta.keys()) {
+    if (!KNOWN_KEYS.includes(key)) errors.push(`모르는 키: ${key}`);
+  }
   const expectedName = path.basename(fileName, '.md');
   if (meta.get('name') !== expectedName) errors.push('name이 파일 이름과 다릅니다');
   const description = meta.get('description');
