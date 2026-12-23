@@ -138,8 +138,10 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   const upstream = git(repo, ["rev-parse", "--verify", "--quiet", "@{u}^{commit}"], env, timeoutMs);
   if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) return NONE;
   if (!git(repo, ["merge-base", "--is-ancestor", "HEAD", upstream.stdout], env, timeoutMs).ok) return NONE;
-  const move = () => git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
-  if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) return NONE;
+  const move = () => git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "@{u}"], env, timeoutMs);
+  if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) {
+    return note("oh-my-ai 자동 갱신 건너뜀: 새 버전으로 옮기지 못함. 설치 저장소에 고친 파일이 있거나 무시된(ignored) 파일이 새 버전의 파일과 겹치는지 확인한다(ohmyai update --apply 로 이유를 볼 수 있다)");
+  }
   const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   if (!before.ok || !after.ok || before.stdout === after.stdout) return NONE;
 

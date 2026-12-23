@@ -216,12 +216,46 @@ test("이동 명령이 0으로 끝나도 HEAD 가 대상이 아니면 옮긴 것
   assert.deepEqual(snapshot(f), before);
 });
 
+function manualUpdate(f) {
+  const facade = new URL("./lib/oh-my-ai-facade.mjs", import.meta.url).href;
+  const code = `import { runFacade } from ${JSON.stringify(facade)}; process.exitCode = runFacade("update", ["--apply"], { repoRoot: ${JSON.stringify(f.clone)}, env: process.env });`;
+  return spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: f.clone, env: f.env, encoding: "utf8" });
+}
+
+// 새 버전이 사용자의 무시된(ignored) 파일과 같은 경로를 추적하기 시작한 경우.
+function ignoredOverlap(label) {
+  const f = fixture(label, { detached: false });
+  f.commit({ [ENTRY]: "new entry\n", "local.txt": "tracked\n" });
+  fs.writeFileSync(path.join(f.clone, "local.txt"), "mine\n");
+  const before = snapshot(f);
+  f.assertKept = () => {
+    assert.equal(fs.readFileSync(path.join(f.clone, "local.txt"), "utf8"), "mine\n");
+    assert.deepEqual(snapshot(f), before);
+  };
+  return f;
+}
+
+test("브랜치 설치본: 무시된 사용자 파일과 겹치면 옮기지 않고 이유를 알린다", () => {
+  const f = ignoredOverlap("ignored-auto");
+  const out = session(f);
+  f.assertKept();
+  assert.equal(out.applied, false);
+  assert.match(out.message, /자동 갱신 건너뜀: .*무시된\(ignored\) 파일/);
+  assert.equal(session(f).message, "", "6시간 안에는 되풀이하지 않는다");
+});
+
+test("수동 갱신: 무시된 사용자 파일과 겹치면 옮기지 않고 파일 이름을 보여 준다", () => {
+  const f = ignoredOverlap("ignored-manual");
+  const r = manualUpdate(f);
+  f.assertKept();
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /fast-forward failed: [^]*local\.txt[^]*nothing applied/);
+});
+
 test("수동 갱신(update --apply): fast-forward 할 때도 한 번에 바꾼다", () => {
   const f = fixture("manual", { detached: false });
   const target = f.commit({ [ENTRY]: "new entry\n", "other.txt": "new\n" });
-  const facade = new URL("./lib/oh-my-ai-facade.mjs", import.meta.url).href;
-  const code = `import { runFacade } from ${JSON.stringify(facade)}; runFacade("update", ["--apply"], { repoRoot: ${JSON.stringify(f.clone)}, env: process.env });`;
-  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: f.clone, env: f.env, encoding: "utf8" });
+  const r = manualUpdate(f);
   assert.match(r.stdout, /fast-forwarded to origin\/master/, r.stdout + r.stderr);
   assert.equal(f.head(), target);
   assertSwapped(f, ["new entry"]);

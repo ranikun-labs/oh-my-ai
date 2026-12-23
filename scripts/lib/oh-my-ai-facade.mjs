@@ -1378,7 +1378,8 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     return 1;
   }
   if (state === "behind") {
-    const ff = moveTo(repoRoot, ref, () => git(repoRoot, ["merge", "--ff-only", ref]), process.env);
+    // git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
+    const ff = moveTo(repoRoot, ref, () => git(repoRoot, ["merge", "--ff-only", "--no-overwrite-ignore", ref]), process.env);
     if (!ff.ok) {
       err(`fast-forward failed: ${reason(ff)} (nothing applied)`);
       return 1;
