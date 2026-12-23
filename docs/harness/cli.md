@@ -227,7 +227,9 @@ ohmyai status
 | 시험하는 동안 채널 설정이 바뀜 | 미루고 다음 새 세션에 다시 본다 |
 
 - 브랜치를 체크아웃한 설치본에서 채널을 정했는데 브랜치가 다르면(예: `prod` 인데 `dev` 브랜치) 갱신하지 않고 이유를 알린다. 브랜치를 자동으로 바꾸지 않는다. PROD 미준비·확인 못 함·이력 불일치·깨진 설정도 위 표와 같다. 미설정이면 지금 브랜치를 그대로 따라간다.
-- 채널을 바꿔도 되돌아가지 않는다. `dev` 에서 `prod` 로 바꾸면 `origin/main` 이 지금 설치본을 포함할 때까지 그대로 있는다.
+- 채널을 바꿔도 되돌아가지 않는다. `dev` 에서 `prod` 로 바꾸면 `origin/main` 이 지금 설치본을 포함할 때까지 그대로 있다.
+- 한계: 승격이 merge commit 이면 `prod` 에서 `dev` 로 바꿀 때도 막힌다. 그 승격 커밋이 `origin/dev` 에 없기 때문이며, `main` 을 `dev` 로 동기화하면 풀린다.
+  바로 풀려면 채널을 되돌리거나, 설치 저장소에서 `git fetch origin dev` → `git checkout --detach origin/dev` → `make install-shared` 를 실행한다. `make install-shared` 가 끝에 새 버전을 자동 갱신 대상으로 기록한다(`record-managed-head`).
 - 한계: 승격이 merge commit 이면 승격 전 중간 `dev` 커밋도 `origin/main` 의 이력이다. 그 커밋의 설치본은 `prod` 에서 불일치가 아니라 이전 버전으로 보이고, 다음 갱신 때 `origin/main` 으로 옮겨진다.
 - 이력을 일부만 받은(얕은) 클론에서 이력 관계를 확인하지 못하면 옮기지 않는다.
 - PROD 준비 여부는 `origin/main` 에 `scripts/lib/update-channel.mjs` 가 있는지로 판단한다.

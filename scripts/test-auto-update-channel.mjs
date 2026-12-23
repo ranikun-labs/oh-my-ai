@@ -221,6 +221,43 @@ test("받지 못했으면(오프라인) 설치본을 옮기지 않는다", () =>
   assert.deepEqual([out.message, out.installs, f.head()], ["", 0, before]);
 });
 
+// 전환한 뒤 설치가 강제 종료된 상태로 만든다.
+function interruptInstall(f) {
+  const previous = f.head();
+  const target = f.commit("dev", { VERSION: "interrupted\n" });
+  assert.equal(session(f).status, "succeeded");
+  assert.equal(f.head(), target);
+  fs.writeFileSync(f.stateFile, JSON.stringify({ ...f.state(), install_status: "running", installed_sha: null, previous_sha: previous, failed_attempts: 1, started_at: new Date(NOW).toISOString() }));
+  return target;
+}
+
+test("끊긴 설치를 이어 할 때도 바꾼 채널의 최신 기준으로 판정하고, 설치할 버전은 지금 버전이다", () => {
+  const f = fixture("resume");
+  f.channel("dev");
+  const target = interruptInstall(f);
+  f.channel("prod");
+  git(f.seed, "checkout", "-q", "main");
+  git(f.seed, "merge", "-q", "--no-ff", "-m", "promote", "dev");
+  f.push("main");
+  const out = session(f, { now: NOW + HOUR });
+  assert.match(out.message, /설치 재시도/);
+  assert.deepEqual([out.status, out.installs, f.head(), f.state().installed_sha], ["succeeded", 1, target, target]);
+  assert.equal(session(f, { now: NOW + 8 * HOUR }).status, "succeeded");
+  assert.equal(f.head(), git(f.seed, "rev-parse", "main"));
+});
+
+test("끊긴 설치: 받지 못해도 로컬 기준에 맞으면 지금 버전만 다시 설치하고, 맞지 않으면 멈춘다", () => {
+  const f = fixture("resume-offline");
+  f.channel("dev");
+  const target = interruptInstall(f);
+  fs.renameSync(f.remote, `${f.remote}.off`);
+  f.channel("prod");
+  assertBlocked(f, /PROD는 아직 준비되지 않음/, { now: NOW + HOUR });
+  f.channel("dev");
+  const out = session(f, { now: NOW + HOUR });
+  assert.deepEqual([out.status, out.installs, f.head()], ["succeeded", 1, target]);
+});
+
 test("미설정: 기존처럼 origin/master 를 따르고 기준을 밝힌다", () => {
   const f = fixture("unset", { installed: "master" });
   const tip = f.commit("master", { VERSION: "master-2\n" });
