@@ -407,6 +407,23 @@ test("실행 이력은 상태 폴더 밖에 있어야 하고, 손상되면 시�
   assert.equal(f.spawns(), 1);
 });
 
+test("상태 폴더가 이력 파일의 상위 폴더면 어느 깊이든 거부한다", async () => {
+  const f = await pinned();
+  f.approve("A");
+  await f.call();
+  const base = f.file("xdg-state");
+  const history = fs.readdirSync(base, { recursive: true }).find(entry => /execute-history-[0-9a-f]{64}\.json$/.test(entry));
+  // Every folder from the state base down to the one that holds the history file.
+  for (let folder = path.dirname(history); folder !== "."; folder = path.dirname(folder)) {
+    f.input(value => { value.stateRoot = path.join(base, folder); delete value.execution.stateBinding; });
+    const pin = await f.call();
+    if (pin.observedStateBinding) f.input(value => { value.execution.stateBinding = pin.observedStateBinding; });
+    const r = await f.call();
+    assert.deepEqual([r.code, r.runnerCalls], ["STATE_ROOT_HOLDS_RUN_HISTORY", 0], `${folder} ${JSON.stringify(r)}`);
+  }
+  assert.equal(f.spawns(), 1);
+});
+
 test("서식이 섞인 거부·인용·취소선 댓글을 승인으로 읽지 않는다", async () => {
   const text = (value, ...marks) => ({ type: "text", text: value, ...(marks.length ? { marks: marks.map(type => ({ type })) } : {}) });
   const doc = (...content) => ({ type: "doc", version: 1, content });
