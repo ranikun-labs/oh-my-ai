@@ -1,0 +1,297 @@
+// RPL-633: 문서 허브 도구 처리기 시험. 진짜 허브 대신 메모리에 만든 가짜 허브를 쓴다.
+// 가짜 허브의 결과는 실제 저장소의 정합성을 증명하지 않는다.
+// 이 파일은 CI에서 돌지 않는다. 직접 실행한다: cd server && npm ci && node --test test/document-hub-runtime.test.mjs
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { describe, test } from "node:test";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { createDocumentHubHandlers } from "../document-hub/tools.mjs";
+
+const contract = JSON.parse(fs.readFileSync(new URL("../../contracts/document-hub-tools.schema.json", import.meta.url), "utf8"));
+const errorValid = new AjvJsonSchemaValidator().getValidator(contract.error);
+const ALL = "mcp:read documents:read documents:create";
+const ALICE = { accountId: "acct-alice", clientId: "client", grantId: "grant", scope: ALL };
+const BOB = { ...ALICE, accountId: "acct-bob" };
+const CAT = "3f9a1c2b-4d5e-4f70-8192-a3b4c5d6e7f8";
+const NOW = "2026-12-23T00:00:00.123456Z";
+const MINUTE = 60_000;
+
+/** 계약의 재전송·같은 내용 규칙을 따르는 가짜 허브. calls에 받은 요청을 남긴다. */
+function fakeHub() {
+  const docs = new Map(); // `${accountId}/${id}` → 문서
+  const keys = new Map();
+  const recent = new Map();
+  const hub = { calls: [], docs, time: 0, call };
+  const summary = ({ content, ...d }) => d;
+  async function call(request) {
+    hub.calls.push(request);
+    const { operation, caller: { accountId }, requestId, body } = request;
+    const own = id => docs.get(`${accountId}/${id}`);
+    if (operation === "document.get") {
+      const doc = own(body.documentId);
+      return doc ? { ok: true, result: { document: summary(doc), content: doc.content } } : { ok: false, error: "DOCUMENT_NOT_FOUND" };
+    }
+    if (operation === "document.search") {
+      const items = [...docs].filter(([k, d]) => k.startsWith(`${accountId}/`) && d.title.includes(body.q ?? "")).map(([, d]) => summary(d));
+      return { ok: true, result: { items: items.slice(0, body.limit), nextCursor: null } };
+    }
+    if (operation === "document.create") {
+      const print = JSON.stringify([accountId, body]);
+      const key = keys.get(`${accountId}/${requestId}`);
+      if (key && hub.time - key.at < 24 * 60 * MINUTE) {
+        if (key.print !== print) return { ok: false, error: "IDEMPOTENCY_KEY_REUSED" };
+        return own(key.id) ? { ok: true, result: { document: summary(own(key.id)), replayed: true } } : { ok: false, error: "DOCUMENT_NOT_FOUND" };
+      }
+      const same = recent.get(print);
+      const reuse = same && hub.time - same.at < 10 * MINUTE && own(same.id)?.version === 1;
+      const id = reuse ? same.id : crypto.randomUUID();
+      if (!reuse) {
+        docs.set(`${accountId}/${id}`, { id, ...body, sizeBytes: Buffer.byteLength(body.title + body.content), version: 1, source: "mcp", createdAt: NOW, updatedAt: NOW });
+        recent.set(print, { id, at: hub.time });
+      }
+      keys.set(`${accountId}/${requestId}`, { id, print, at: hub.time });
+      return { ok: true, result: { document: summary(own(id)), replayed: Boolean(reuse) } };
+    }
+    throw new Error("unsupported");
+  }
+  return hub;
+}
+
+const replying = reply => ({ calls: [], async call(request) { this.calls.push(request); return typeof reply === "function" ? reply(request) : reply; } });
+const run = (hub, name, args, caller = ALICE, options = {}) => createDocumentHubHandlers({ hub, ...options }).get(`document_hub_${name}`)(args, caller);
+const newDoc = (over = {}) => ({ title: "제목", category_id: CAT, content: "본문", request_id: "req-1", ...over });
+const ARGS = {
+  category_list: {}, category_create: { name: "업무", request_id: "r" }, search: {},
+  get: { document_id: CAT }, create: newDoc(), usage: {},
+};
+const NAMES = Object.keys(ARGS);
+const CREATES = ["category_create", "create"];
+const outageCode = name => (CREATES.includes(name) ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
+
+function assertError(result, code, extra = {}) {
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent, undefined);
+  const error = JSON.parse(result.content[0].text);
+  assert.equal(errorValid(error).valid, true);
+  assert.deepEqual(error, { tool_schema_version: 1, status: "error", code, next_action: contract.error_actions[code], ...extra });
+}
+function ok(result) {
+  assert.equal(result.isError, undefined, result.content[0].text);
+  return result.structuredContent;
+}
+
+describe("나눠 읽기", () => {
+  test("한글과 이모지 문서를 이어 붙이면 원문과 같다", async () => {
+    const hub = fakeHub();
+    const texts = ["가나다😀👩‍👩‍👧 é\r\n".repeat(700), "😀".repeat(25600), "한".repeat(34133), "a".repeat(1000), "a".repeat(1001), ""];
+    for (const [i, content] of texts.entries()) {
+      const { document } = ok(await run(hub, "create", newDoc({ content, request_id: `r${i}` })));
+      const total = [...content].length;
+      let joined = "";
+      let offset = 0;
+      let version;
+      let reads = 0;
+      while (offset !== null) {
+        const part = ok(await run(hub, "get", { document_id: document.id, max_chars: 1000, offset, ...(version ? { expected_version: version } : {}) }));
+        const size = [...part.content].length;
+        assert.ok(part.content.isWellFormed() && size <= 1000);
+        assert.equal(part.content_trust, "untrusted_user_data");
+        assert.equal(part.total_chars, total);
+        assert.equal(part.next_offset, offset + size < total ? offset + size : null);
+        joined += part.content;
+        version = part.document.version;
+        offset = part.next_offset;
+        reads += 1;
+      }
+      assert.ok(joined === content, `문서 ${i}`);
+      assert.equal(reads, Math.max(1, Math.ceil(total / 1000)));
+    }
+  });
+
+  test("기본 12000자이고, 이어 읽기는 버전이 필요하며, 바뀐 문서와 끝을 넘은 위치를 구분한다", async () => {
+    const hub = fakeHub();
+    const { document: { id } } = ok(await run(hub, "create", newDoc({ content: "a".repeat(13000) })));
+    const first = await run(hub, "get", { document_id: id });
+    assert.equal(ok(first).next_offset, 12000);
+    assert.equal(first.content[0].text.includes("aaaa"), false, "본문을 두 번 싣지 않는다");
+    const before = hub.calls.length;
+    assertError(await run(hub, "get", { document_id: id, offset: 12000 }), "INVALID_REQUEST", { field: "expected_version" });
+    assert.equal(hub.calls.length, before);
+    const past = ok(await run(hub, "get", { document_id: id, offset: 13000, expected_version: 1 }));
+    assert.deepEqual([past.content, past.next_offset, past.total_chars], ["", null, 13000]);
+    hub.docs.get(`acct-alice/${id}`).version = 2;
+    assertError(await run(hub, "get", { document_id: id, offset: 12000, expected_version: 1 }), "VERSION_CONFLICT");
+  });
+});
+
+describe("재전송", () => {
+  test("같은 request_id는 문서를 하나만 만들고 지금 상태를 돌려준다", async () => {
+    const hub = fakeHub();
+    const first = ok(await run(hub, "create", newDoc()));
+    assert.equal(first.replayed, false);
+    hub.time = 60 * MINUTE;
+    hub.docs.get(`acct-alice/${first.document.id}`).version = 3;
+    const again = ok(await run(hub, "create", newDoc()));
+    assert.deepEqual([again.replayed, again.document.id, again.document.version], [true, first.document.id, 3]);
+    assert.equal(hub.docs.size, 1);
+    assertError(await run(hub, "create", newDoc({ content: "다른 글" })), "IDEMPOTENCY_KEY_REUSED");
+  });
+
+  test("새 request_id라도 10분 안의 같은 글은 앞 문서다. 고쳤거나 10분이 지나면 새 문서다", async () => {
+    for (const [change, replayed] of [[() => {}, true], [(h, k) => { h.docs.get(k).version = 2; }, false], [(h, k) => h.docs.delete(k), false], [h => { h.time = 10 * MINUTE; }, false]]) {
+      const hub = fakeHub();
+      const first = ok(await run(hub, "create", newDoc()));
+      change(hub, `acct-alice/${first.document.id}`);
+      const second = ok(await run(hub, "create", newDoc({ request_id: "req-2" })));
+      assert.equal(second.replayed, replayed);
+      assert.equal(second.document.id === first.document.id, replayed);
+    }
+  });
+
+  test("저장된 뒤 응답을 잃으면 모른다고 답하고, 같은 request_id로 다시 보내면 하나만 남는다", async () => {
+    const hub = fakeHub();
+    const lossy = { async call(request) { await hub.call(request); throw new Error("connection reset"); } };
+    assertError(await run(lossy, "create", newDoc()), "RESULT_UNKNOWN");
+    assert.equal(ok(await run(hub, "create", newDoc())).replayed, true);
+    assert.equal(hub.docs.size, 1);
+    assert.equal(hub.calls.length, 2, "자동 재시도는 없다");
+  });
+});
+
+describe("계정과 권한", () => {
+  test("확인된 계정이나 도구별 범위가 없으면 허브를 부르지 않는다", async () => {
+    const hub = replying({ ok: true, result: {} });
+    for (const name of NAMES) {
+      const other = CREATES.includes(name) ? "documents:read" : "documents:create";
+      const callers = [undefined, null, {}, { scope: ALL }, { ...ALICE, accountId: " " }, { ...ALICE, scope: undefined }, { ...ALICE, scope: [ALL] },
+        ...["mcp:read", `mcp:read ${other}`, "documents:readonly", "DOCUMENTS:READ DOCUMENTS:CREATE", ""].map(scope => ({ ...ALICE, scope }))];
+      for (const caller of callers) assertError(await run(hub, name, ARGS[name], caller === undefined ? null : caller), "RECONNECT_REQUIRED");
+    }
+    assert.equal(hub.calls.length, 0);
+  });
+
+  test("계정은 확인된 값만 전달하고, 입력으로 보낸 계정은 거부한다", async () => {
+    const hub = fakeHub();
+    ok(await run(hub, "create", newDoc()));
+    assert.deepEqual(hub.calls[0], {
+      contractVersion: 1, operation: "document.create", caller: ALICE, requestId: "req-1",
+      body: { title: "제목", categoryId: CAT, content: "본문" },
+    });
+    for (const key of ["accountId", "owner_id", "overwrite", "document_id"]) assertError(await run(hub, "create", { ...newDoc(), [key]: "acct-bob" }), "INVALID_REQUEST");
+    assert.equal(hub.calls.length, 1);
+  });
+
+  test("남의 문서는 없는 문서와 똑같이 답하고 검색에도 나오지 않는다", async () => {
+    const hub = fakeHub();
+    const { document: { id } } = ok(await run(hub, "create", newDoc()));
+    assert.deepEqual(await run(hub, "get", { document_id: id }, BOB), await run(hub, "get", { document_id: CAT }, BOB));
+    assertError(await run(hub, "get", { document_id: id }, BOB), "DOCUMENT_NOT_FOUND");
+    assert.deepEqual(ok(await run(hub, "search", {}, BOB)).documents, []);
+    assert.equal(ok(await run(hub, "search", {})).documents.length, 1);
+  });
+
+  test("허브가 요청과 다른 문서를 주면 내보내지 않는다", async () => {
+    const document = { id: crypto.randomUUID(), title: "남의 비밀", version: 1, updatedAt: NOW };
+    assertError(await run(replying({ ok: true, result: { document, content: "비밀" } }), "get", ARGS.get), "TEMPORARILY_UNAVAILABLE");
+  });
+});
+
+describe("입력 검사", () => {
+  test("바이트·정수·범위·형식을 허브에 보내기 전에 거부한다", async () => {
+    const hub = replying({ ok: true, result: {} });
+    const bad = [
+      ["create", { content: "한".repeat(34134) }, "DOCUMENT_TOO_LARGE"],
+      ["create", { content: "a".repeat(102401) }, "DOCUMENT_TOO_LARGE"],
+      ["create", { content: "\ud800" }, "INVALID_REQUEST", "content"],
+      ["create", { title: "제목\udc00" }, "INVALID_REQUEST", "title"],
+      ["create", { title: "가\n나" }, "INVALID_REQUEST", "title"],
+      ["create", { request_id: undefined }, "INVALID_REQUEST", "request_id"],
+      ["get", { max_chars: 1000.5 }, "INVALID_REQUEST", "max_chars"],
+      ["get", { max_chars: 20001 }, "INVALID_REQUEST", "max_chars"],
+      ["get", { offset: -1 }, "INVALID_REQUEST", "offset"],
+      ["get", { document_id: "1" }, "INVALID_REQUEST", "document_id"],
+      ["search", { limit: "5" }, "INVALID_REQUEST", "limit"],
+      ["search", { "비밀이름": 1 }, "INVALID_REQUEST"],
+      ["usage", { x: 1 }, "INVALID_REQUEST"],
+    ];
+    for (const [name, over, code, field] of bad) {
+      const args = JSON.parse(JSON.stringify({ ...ARGS[name], ...over })); // undefined는 빠진다
+      assertError(await run(hub, name, args), code, field ? { field } : {});
+    }
+    for (const args of [null, undefined, [], "x", JSON.parse('{"__proto__":{"a":1}}')]) assertError(await run(hub, "usage", args), "INVALID_REQUEST");
+    assert.equal(hub.calls.length, 0);
+    assert.equal(ok(await run(fakeHub(), "create", newDoc({ content: "a".repeat(102400) }))).document.version, 1);
+  });
+});
+
+describe("허브 오류", () => {
+  test("계약에 있는 오류는 그대로, 인증 오류는 재연결로, 나머지는 일시 오류나 결과 모름으로 바꾼다", async () => {
+    for (const tool of contract.tools) {
+      const name = tool.name.replace("document_hub_", "");
+      for (const code of tool.error_codes) assertError(await run(replying({ ok: false, error: code }), name, ARGS[name]), code);
+      for (const error of ["UNAUTHENTICATED", "DEV_AI_NOT_GRANTED"]) assertError(await run(replying({ ok: false, error }), name, ARGS[name]), "RECONNECT_REQUIRED");
+      const broken = [undefined, null, "x", {}, { ok: "true", result: {} }, { ok: true }, { ok: true, result: {} }, { ok: true, result: { items: [null] } },
+        { ok: false }, { ok: false, error: "TEMPORARILY_UNAVAILABLE" }, { ok: false, error: "constructor" }, { ok: false, error: "비밀 내부 오류" }];
+      for (const reply of broken) assertError(await run(replying(reply), name, ARGS[name]), outageCode(name));
+      assertError(await run(replying(() => { throw new Error("비밀 내부 오류"); }), name, ARGS[name]), outageCode(name));
+      assertError(await run({ call() { throw new Error("동기 오류"); } }, name, ARGS[name]), outageCode(name));
+    }
+  });
+
+  test("문제 항목과 기다릴 시간은 계약에 맞는 값만 전한다", async () => {
+    const reply = extra => replying({ ok: false, ...extra });
+    assertError(await run(reply({ error: "INVALID_REQUEST", field: "categoryId", message: "비밀" }), "create", ARGS.create), "INVALID_REQUEST", { field: "category_id" });
+    assertError(await run(reply({ error: "INVALID_REQUEST", field: "비밀" }), "create", ARGS.create), "INVALID_REQUEST");
+    assertError(await run(reply({ error: "RATE_LIMITED", retryAfterSeconds: 7 }), "usage", {}), "RATE_LIMITED", { retry_after_seconds: 7 });
+    for (const retryAfterSeconds of [0, 1.5, "7", null]) assertError(await run(reply({ error: "RATE_LIMITED", retryAfterSeconds }), "usage", {}), "RATE_LIMITED");
+  });
+
+  test("시간을 넘기면 기다리지 않고 요청을 취소한다", async () => {
+    for (const name of NAMES) {
+      let signal;
+      const hub = { call: (_, options) => { signal = options.signal; return new Promise(() => {}); } };
+      assertError(await run(hub, name, ARGS[name], ALICE, { timeoutMs: 5 }), outageCode(name));
+      assert.equal(signal.aborted, true);
+    }
+  });
+});
+
+describe("응답과 기록", () => {
+  test("가장 큰 응답은 통과하고, 계약보다 큰 응답은 잘라 보내지 않는다", async () => {
+    const document = { id: CAT, title: "😀".repeat(200), version: 1, updatedAt: NOW };
+    const get = content => run(replying({ ok: true, result: { document, content } }), "get", { document_id: CAT, max_chars: 20000 });
+    assert.equal([...ok(await get("\u0001".repeat(102400))).content].length, 20000);
+    assertError(await get("a".repeat(102401)), "TEMPORARILY_UNAVAILABLE");
+
+    const item = { id: CAT, name: "가", documentCount: 1 };
+    assert.equal(ok(await run(replying({ ok: true, result: { items: Array(100).fill(item) } }), "category_list", {})).categories.length, 100);
+    assertError(await run(replying({ ok: true, result: { items: Array(101).fill(item) } }), "category_list", {}), "TEMPORARILY_UNAVAILABLE");
+    // 제어 문자는 JSON에서 6바이트로 는다. 그래도 최대 20건은 응답 한도 안에 든다.
+    const wide = { id: CAT, title: "\u0001".repeat(200), categoryId: CAT, sizeBytes: 1, updatedAt: NOW };
+    const page = n => replying({ ok: true, result: { items: Array(n).fill(wide), nextCursor: "\u0001".repeat(512) } });
+    assert.equal(ok(await run(page(20), "search", { limit: 20 })).documents.length, 20);
+    assertError(await run(page(6), "search", { limit: 5 }), "TEMPORARILY_UNAVAILABLE");
+  });
+
+  test("검색과 목록은 허브가 본문을 함께 줘도 내보내지 않는다", async () => {
+    const doc = { id: CAT, title: "제목", categoryId: CAT, sizeBytes: 1, updatedAt: NOW, content: "숨길 본문" };
+    const result = await run(replying({ ok: true, result: { items: [doc], nextCursor: null } }), "search", {});
+    assert.equal(JSON.stringify(result).includes("숨길 본문"), false);
+    assert.equal(ok(result).content_trust, "untrusted_user_data");
+  });
+
+  test("성공과 실패 모두 로그를 남기지 않고, 오류에 제목·본문·검색어·계정이 없다", async t => {
+    const written = [];
+    for (const method of ["log", "info", "warn", "error", "debug"]) t.mock.method(console, method, (...a) => written.push(a));
+    const secret = "비밀문구";
+    const failing = replying(request => { throw new Error(JSON.stringify(request)); });
+    ok(await run(fakeHub(), "create", newDoc({ title: secret, content: secret })));
+    for (const [name, args] of [["create", newDoc({ title: secret, content: secret })], ["search", { query: secret }], ["search", { query: secret, [secret]: 1 }]]) {
+      const text = JSON.stringify(await run(failing, name, args));
+      assert.equal(text.includes(secret) || text.includes("acct-"), false);
+    }
+    assert.deepEqual(written, []);
+    assert.doesNotMatch(fs.readFileSync(new URL("../document-hub/tools.mjs", import.meta.url), "utf8"), /console\.|process\.std/);
+  });
+});
