@@ -25,7 +25,7 @@ ohmyai knowledge resolve --topic "인증 authorization" --repos shared-ai-archit
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
 
-이미 받아 둔 폴더는 `resolve`·`show`가 조회할 때마다 `git fetch origin main`으로 갱신한다(작업 파일은 바꾸지 않는다). 끄려면 `--offline`을 붙인다.
+이미 받아 둔 폴더는 `resolve`·`show`가 조회할 때마다 `git fetch origin main`으로 갱신한다(DEV 채널이면 `origin/dev`도 받는다. 작업 파일은 바꾸지 않는다). 끄려면 `--offline`을 붙인다.
 
 본문 읽기(RPL-608): `ohmyai knowledge show <id> [--offset N] [--format text]`. 같은 판정을 거친 문서의 본문을 판정된 고정 커밋에서 읽는다. 모든 유형에서 찾고, 긴 본문은 `--offset`으로 이어 읽는다. 경로 인자는 받지 않는다. 보이지 않는 문서는 본문 없이 사유와 종료 코드 1을 낸다.
 

@@ -234,6 +234,21 @@ test("클론이 없거나 원격 주소가 다르면 dev 를 읽지 않고 기�
   assert.notEqual(spawnSync("git", ["-C", N.clone, "rev-parse", "--verify", "-q", "origin/dev"]).status, 0);
 });
 
+test("최상위 값: 하나도 확인 못 했으면 0·빈 목록이 아니라 null, 일부만 확인했으면 complete 가 false 다", () => {
+  const top = args => {
+    const { count, complete, documents } = json(run([...args, ...J])).in_review;
+    return { count, complete, documents: documents && documents.map(d => d.id) };
+  };
+  const none = { count: null, complete: false, documents: null };
+  assert.deepEqual(top(["resolve", "--repos", "docs-n", "--include-draft"]), none);
+  assert.deepEqual(top(["show", "ADR-0101", "--repos", "docs-n"]), none);
+  assert.deepEqual(top(["resolve", "--repos", "docs-n"]), { ...none, documents: undefined });
+  assert.deepEqual(top(["show", "ADR-0005", "--repos", "docs-a,docs-n"]), { count: 1, complete: false, documents: ["ADR-0005"] });
+  assert.deepEqual(top(["resolve", "--repos", "docs-a,docs-n", "--topic", "베타", "--include-draft"]), { count: 1, complete: false, documents: ["ADR-0004"] });
+  assert.deepEqual(top(["show", "ADR-0002", "--repos", "docs-a"]), { count: 0, complete: true, documents: [] });
+  assert.deepEqual(top(["resolve", "--repos", "docs-a", "--topic", "베타", "--include-draft"]), { count: 1, complete: true, documents: ["ADR-0004"] });
+});
+
 const M = makeRepo("docs-m", {
   "adr/ADR-0201-m.md": doc("ADR-0201", "accepted", "알파 main 이 먼저 고침"),
   "adr/ADR-0202-m.md": doc("ADR-0202", "accepted", "알파 dev 가 고침"),
