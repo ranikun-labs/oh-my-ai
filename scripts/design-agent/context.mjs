@@ -405,6 +405,37 @@ export function collectContext({ config, reader, productId, screenId }) {
   return { productId, screenId, product, screen, colors, missing, gaps, bundle, required: readRequired(screen, bundle) };
 }
 
+// 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
+export const EXPRESSION_KIND = "expression-rule";
+const EXPRESSION_RULES = [
+  { id: "expression-level", label: "화면 목적별 브랜드 표현 강도", path: "docs/rules/decoration.md", heading: "### 1.3 ", contains: "표현 강도" },
+  { id: "emphasis", label: "강약 고르기", path: "docs/02-foundation.md", heading: "### 10.3 ", contains: "강약 고르기" },
+];
+
+/** 두 절을 넣는다. 정본에 없거나 글자 수 상한을 넘으면 멈추지 않고 넣지 못한 이유를 남긴다. */
+function addExpressionRules({ config, context, request }) {
+  const { bundle } = context;
+  return EXPRESSION_RULES.map(({ id, label, path: file, heading, contains }) => {
+    const where = { id, label: `${label}(${file} §${heading.replace(/[# ]/g, "")})` };
+    const absent = reason => ({ ...where, status: "NOT_RUN", reason });
+    try {
+      const source = { repo: "design-system", path: file };
+      const lines = linesOf(bundle.add(EXPRESSION_KIND, source, { inject: false }).text);
+      const start = lines.findIndex(line => line.startsWith(heading));
+      const end = lines.findIndex((line, index) => index > start && /^#{1,3} /.test(line));
+      const body = lines.slice(start, end).join("\n");
+      if (start === -1 || end === -1 || !body.includes(contains)) return absent("정본에 이 절이 없음");
+      const { chars } = measureInput({ context, request, limit: Infinity });
+      if (chars + body.length + lines[end].length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
+      bundle.add(EXPRESSION_KIND, { ...source, sections: [{ start: lines[start], end: lines[end] }] });
+      return { ...where, status: "PASS", reason: null };
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      return absent("정본에서 읽지 못함");
+    }
+  });
+}
+
 export function collectKnowledge({ config, context, request }) {
   const { bundle } = context;
   const before = bundle.documents().length;
@@ -435,7 +466,8 @@ export function collectKnowledge({ config, context, request }) {
       experience = { status: "NOT_RUN", reason: error.code, selected: [], rejected: [] };
     }
   }
-  return { experience, added: bundle.documents().length - before };
+  context.expression = addExpressionRules({ config, context, request });
+  return { experience, expression: context.expression, added: bundle.documents().length - before };
 }
 
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */

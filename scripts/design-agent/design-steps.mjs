@@ -83,7 +83,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   return {
     product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, required: context.required.length,
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
-    experience: knowledge.experience, input: measureInput({ context, request, limit: config.limits.contextChars }),
+    experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
   };
 }
@@ -169,9 +169,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       knowledge() {
         try {
-          const { experience, added } = collectKnowledge({ config, context, request });
+          const { experience, expression, added } = collectKnowledge({ config, context, request });
           run.context = context.bundle.provenance();
           run.experience = experience;
+          run.expression_rules = expression;
           run.input = measureInput({ context, request, limit: limits.contextChars });
           return { status: "PASS", detail: { documents_added: added, chars: run.input.chars, experience: experience.status } };
         } catch (error) {
