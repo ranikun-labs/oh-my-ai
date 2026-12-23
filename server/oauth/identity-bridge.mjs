@@ -65,18 +65,18 @@ export function createLoginBridgeConsumer({ client, commands, tableName, now = (
         throw new StorageUnavailableError(err); // 스로틀·읽기·쓰기 장애는 503
       }
       const item = out?.Attributes;
-      if (!item || typeof item.accountId !== "string" || item.accountId === "" || typeof item.consentedAt !== "number") {
+      if (!item || typeof item.accountId !== "string" || item.accountId === "" || !Number.isSafeInteger(item.consentedAt)) {
         return GENERIC_DENIED;
       }
-      // 계약 §10.2 4단계: 소비 뒤 account_status와 devAiAccess를 다시 확인한다. 실패하면 세션을 만들지 않는다.
+      // 계약 §10.2 4단계: 소비 뒤 account_status, devAiAccess, consentedAt > mcpRevokedAfter를 같은 읽기로 다시 확인한다(부록 P.6).
+      // 하나라도 실패하면 동의 기록과 세션을 만들지 않는다. 기준은 현재 시각이 아니라 핸드오프의 consentedAt(epoch 초)이고, 같은 시각은 거부한다.
       // 계정 상태 읽기 실패는 503으로 던진다(없음으로 보지 않는다).
-      {
-        let status;
-        try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
-        if (!judgeAccount(status, { at, stateOnly: true }).ok) return GENERIC_DENIED;
-      }
+      let status;
+      try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
+      if (!judgeAccount(status, { at: item.consentedAt }).ok) return GENERIC_DENIED;
       // scope는 Identity가 G2에서 핸드오프에 쓴 G5 정규화 값이다(계약 §10.2 #116 §17.2.b, 미발효). 비교는 호출자(콜백)가 interaction 값과 한다.
-      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid, scope: typeof item.scope === "string" ? item.scope : undefined };
+      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid, scope: typeof item.scope === "string" ? item.scope : undefined,
+        ...(typeof status.mcpRevokedAfter === "number" ? { mcpRevokedAfter: status.mcpRevokedAfter } : {}) };
     },
   };
 }
@@ -257,7 +257,7 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       await step2.commit({
         cookieUid, interactionUid: cookieUid, transactionId: rec.cid, accountId: result.accountId,
         clientId: result.clientId, consentedAt: result.consentedAt, consentRef: sha256Hex(nonce),
-        resource: rec.resource, scope: rec.scope, now: now(),
+        resource: rec.resource, scope: rec.scope, mcpRevokedAfter: result.mcpRevokedAfter, now: now(),
       });
     } catch (err) {
       if (err?.name === "Step2RejectedError") return restartDenied();

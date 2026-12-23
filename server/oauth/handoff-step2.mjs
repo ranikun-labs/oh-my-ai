@@ -7,7 +7,7 @@
 //   - ClientEpoch: 시작 시점 에폭과 같을 때만 통과한다(세대 기준 a). 사용자 범위 재동의는 에폭을 올리지 않는다(읽은 값 조건만).
 //   - Consent#: 고정된 세대(AuthTx.bound*)가 있으면 셋 모두 같을 때만 통과한다.
 //     행이 없으면 새 consentVersion과 consentRef(핸드오프 nonce 해시, §10.2.a (f)·(i))·consentedAt(핸드오프 값)으로 만든다(b).
-//     행이 있고 재사용할 수 있으면(해제 없음, 8시간 안, resource·scope 같음) 기존 세대에 고정하고 행을 바꾸지 않는다(A안, RPL-447 B-PQ).
+//     행이 있고 재사용할 수 있으면(해제 없음, 8시간 안, mcpRevokedAfter보다 뒤, resource·scope 같음) 기존 세대에 고정하고 행을 바꾸지 않는다(A안, RPL-447 B-PQ).
 //     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
@@ -57,6 +57,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
      * @param {string} p.consentRef 핸드오프의 nonce 해시(§10.2.a (f)·(i)). 핸드오프로 새로 기록한 동의의 consentRef다.
      * @param {string} p.resource 인가 요청의 resource(서버 interaction 파라미터). 새로 기록하는 동의의 범위다.
      * @param {string} p.scope 인가 요청의 scope(서버 interaction 파라미터).
+     * @param {number} [p.mcpRevokedAfter] 1단계가 읽은 계정의 MCP 차단 시각. 기존 동의가 이보다 뒤가 아니면 재사용하지 않고 새 동의로 바꾼다.
      * @param {number} p.now OAuth 서버 시계(epoch 초)
      * @returns {Promise<{ok: true, accountId: string, consentRef: string, consentedAt: number, consentVersion: string, renewed: boolean}>}
      */
@@ -72,7 +73,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
     },
 
     /** commit()의 한 번 시도. 직접 부르지 않는다. */
-    async commitOnce({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, now }) {
+    async commitOnce({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, mcpRevokedAfter, now }) {
       // 쿠키 없음·uid 불일치: 저장소를 건드리지 않는다.
       if (typeof cookieUid !== "string" || cookieUid === "" || cookieUid !== interactionUid) throw new Step2RejectedError();
       if (!isStr(interactionUid) || !isStr(accountId) || !isStr(clientId) || !isStr(consentRef) || !isStr(resource) || !isStr(scope)
@@ -148,9 +149,10 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         ops.push({ ConditionCheck: issued.condition });
         newRow = [ops.length - 2, ops.length - 1];
       } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
-        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)) {
+        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)
+        && (mcpRevokedAfter === undefined || consent.consentedAt > mcpRevokedAfter)) {
         // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
-        // 해제 마커가 없고, 재사용 창(8시간) 안이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
+        // 해제 마커가 없고, 재사용 창(8시간) 안이고, 계정의 MCP 차단 시각보다 뒤이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
         bound = { consentRef: consent.consentRef, consentedAt: consent.consentedAt, consentVersion: consent.consentVersion };
         ops.push({ ConditionCheck: {
           TableName: consentTable,

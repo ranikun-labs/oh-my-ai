@@ -162,7 +162,7 @@ export async function assembleOAuthLambda(env, deps) {
     const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete, grantTable: cfg.tokenTable });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     // R9-M02: 같은 시계 판독기를 쓴다. 판독이 synced가 아니면 백링크·Grant 쓰기를 하지 않는다.
-    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
+    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, accountStatusTable: cfg.accountStatusTable, now, syncState: deps.syncState });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
     // RPL-605: 클라이언트마다 자기 콜백만 허용한다(교차 사용 차단). 두 클라이언트 모두 공개(none)·PKCE(S256)·mcp:read다.

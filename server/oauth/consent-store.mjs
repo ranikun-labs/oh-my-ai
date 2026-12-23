@@ -25,6 +25,7 @@
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
 import { createHash, randomBytes } from "node:crypto";
+import { ACCOUNT_ACTIVE, DEV_AI_GRANTED } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError, cancellationOf, conflictDelay, grantHistoryKey, logGrantHistory, readGrantHistory } from "./dynamo-adapter.mjs";
 
 // R6: 클라이언트 에폭. 그 클라이언트의 동의 기록·해제가 바뀔 때마다 1씩 늘린다. 키는 클라이언트 단위다(계정 식별자를 넣지 않는다).
@@ -154,9 +155,11 @@ export const DEFAULT_SCOPE = "mcp:read";
  */
 // 조건(원자적, 발급 직전 판정): 기록이 있고, consentedAt이 재사용 상한(8시간) 안이며, 해제 마커가 동의보다 이르다.
 // 조건을 통과하지 못하면 grant를 만들지 않는다. 해제 뒤에 들어온 발급이 목록에서 빠지는 일을 막는다.
-export function createGrantBacklink({ client, commands, tableName, now = () => Math.floor(Date.now() / 1000), syncState }) {
+export function createGrantBacklink({ client, commands, tableName, accountStatusTable, now = () => Math.floor(Date.now() / 1000), syncState }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof tableName !== "string" || tableName === "") throw new Error("동의 테이블 이름이 없다");
+  // 계정 상태 조건 없이 Grant를 쓰지 않는다. 이름이 없으면 만들지 않는다(fail-closed).
+  if (typeof accountStatusTable !== "string" || accountStatusTable === "") throw new Error("계정 상태 테이블 이름이 없다");
   // R9-M02: 실제 Grant 쓰기도 시계 판독을 거친다. 판독기가 없으면 만들지 않는다(fail-closed, 쓰기 경로를 조용히 열지 않는다).
   if (typeof syncState !== "function") throw new Error("백링크에는 시계 판독기(syncState)가 필요하다");
   return async function grantBacklink({ accountId, clientId, grantId, expected, extraItems = [], historyItem }) {
@@ -197,14 +200,27 @@ export function createGrantBacklink({ client, commands, tableName, now = () => M
           } },
           ...extraItems,
           ...(historyItem === undefined ? [] : [historyItem]),
+          // 계약 §10.2.a S3·부록 P.6: 계정이 ACTIVE·GRANTED이고 동의가 mcpRevokedAfter보다 뒤일 때만 쓴다. 같은 시각과 행 없음은 거부다.
+          // 앞 항목의 위치로 취소 사유를 읽으므로 항상 마지막에 둔다.
+          { ConditionCheck: {
+            TableName: accountStatusTable,
+            Key: { accountId },
+            ConditionExpression: "#as = :active AND #da = :granted AND (attribute_not_exists(#mr) OR #mr < :boundAt)",
+            ExpressionAttributeNames: { "#as": "accountStatus", "#da": "devAiAccess", "#mr": "mcpRevokedAfter" },
+            ExpressionAttributeValues: { ":active": ACCOUNT_ACTIVE, ":granted": DEV_AI_GRANTED, ":boundAt": expected.consentedAt },
+          } },
         ],
       }));
       // 이 grant가 근거로 삼은 동의 시각. 조건으로 고정값과 같음을 확인했으므로 그 값을 그대로 돌려준다.
       return { consentedAt: expected.consentedAt };
     } catch (err) {
-      // 조건 실패(AuthTx 또는 동의 기록이 맞지 않음)만 "연결 불가"다. 처리량·충돌 등 그 밖의 취소는 저장소 장애로 본다(재시도 가능).
+      // 조건 실패(AuthTx, 동의 기록, 계정 상태가 맞지 않음)만 "연결 불가"다. 처리량·충돌 등 그 밖의 취소는 저장소 장애로 본다(재시도 가능).
       const reasons = (err?.CancellationReasons ?? []).map((r) => r?.Code);
       const conditional = err?.name === "ConditionalCheckFailedException" || reasons.includes("ConditionalCheckFailed");
+      // 계정 상태가 맞지 않으면 다시 보내도 풀리지 않는다. 다른 사유와 겹쳐도 먼저 거부한다.
+      if (reasons[2 + extraItems.length + (historyItem === undefined ? 0 : 1)] === "ConditionalCheckFailed") {
+        throw new Error("계정 상태가 유효하지 않아 grant를 연결할 수 없다");
+      }
       // 추가 항목(Grant 쓰기)만 조건 실패면 구분 코드를 단다. 호출자가 발급 거부로 바꾼다(R8 MAJOR).
       if (extraItems.length > 0 && reasons[0] !== "ConditionalCheckFailed" && reasons[1] !== "ConditionalCheckFailed" && reasons[2] === "ConditionalCheckFailed") {
         const grantErr = new Error("grant 쓰기 조건이 맞지 않아 발급을 막는다");

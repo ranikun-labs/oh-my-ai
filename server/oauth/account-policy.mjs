@@ -15,7 +15,7 @@ export const DEV_AI_GRANTED = "GRANTED";
  * @param {object|undefined|null} status 계정 상태 레코드
  * @param {object} options
  * @param {number} options.at 토큰 발급 시각(access/refresh: iat·iiat, 로그인 세션: loginTs), epoch 초
- * @param {boolean} [options.stateOnly=false] true면 상태(ACTIVE·GRANTED)만 보고 mcpRevokedAfter 비교를 생략한다(핸드오프 소비).
+ * @param {boolean} [options.stateOnly=false] true면 상태(ACTIVE·GRANTED)만 보고 mcpRevokedAfter 비교를 생략한다. 연결을 허용하는 판정에는 단독으로 쓰지 않는다.
  * @returns {{ok: true} | {ok: false, reason: string}}
  */
 export function judgeAccount(status, { at, stateOnly = false } = {}) {
@@ -24,8 +24,8 @@ export function judgeAccount(status, { at, stateOnly = false } = {}) {
 
   if (status.devAiAccess !== DEV_AI_GRANTED) return { ok: false, reason: "dev_ai_access_not_granted" }; // 없음·null·기타 값 모두 거부
 
-  // stateOnly: 계정 상태만 본다(핸드오프 소비처럼 발급 시각이 없는 판정). mcpRevokedAfter 비교는 생략한다.
-  //   재부여된 계정은 mcpRevokedAfter가 남아 있으므로, 소비 판정에 이 비교를 넣으면 영구 거부가 된다(T57).
+  // stateOnly: 계정 상태만 본다. mcpRevokedAfter 비교는 생략한다.
+  //   핸드오프 소비는 consentedAt을 at으로 넘겨 비교까지 한다. 재부여된 계정도 새로 동의하면 통과한다(T57).
   const cutoff = stateOnly ? undefined : status.mcpRevokedAfter;
   if (cutoff !== undefined && cutoff !== null) {
     if (typeof cutoff !== "number") return { ok: false, reason: "bad_revoked_after" };

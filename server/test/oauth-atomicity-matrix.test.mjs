@@ -5,7 +5,7 @@
 // P2 실패는 "Grant와 토큰이 별도 쓰기"라는 현재 구조의 결함을 드러낸다. 설계 재검토의 근거다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
 import { authTxKey, consentKey, createConsentStore, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
 import { createDynamoAdapterFactory, grantConsentScope, pkFor } from "../oauth/dynamo-adapter.mjs";
 
@@ -69,7 +69,7 @@ async function run(point, state) {
   };
   const factory = createDynamoAdapterFactory({
     client: hooked, commands: fakeCommands, tableName: TOK, now: () => T_OLD,
-    grantBacklink: createGrantBacklink({ syncState: () => "synced", client: hooked, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
+    grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: hooked, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
   });
   const scope = { consentRef: "matrix", consentedAt: T_OLD, version, transactionId: TX_ID };
   let rejected = false;
