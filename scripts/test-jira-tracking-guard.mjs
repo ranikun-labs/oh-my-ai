@@ -1000,6 +1000,9 @@ const redirectAllowed = [
   // Passed before the fix only because the guard did not see a push at all; now it is seen and judged.
   `2>&1 ${redirectPush}`, `> /tmp/o ${redirectPush}`, "git 2>&1 push -u origin HEAD:feat/RPL-1-x",
   ...["10>/tmp/o", "{fd}>/tmp/o", "10>&1"].flatMap(fd => [`${fd} ${redirectPush}`, `git ${fd} push -u origin HEAD:feat/RPL-1-x`]),
+  // An input redirection is not a push argument either, wherever it stands.
+  ...["</dev/null", "< /dev/null", "<&3", "<<< x", "<&-"].flatMap(input => [`${redirectPush} ${input}`, `${input} ${redirectPush}`]),
+  `${redirectPush} </dev/null 2>&1 | tail -3`,
   // An expansion outside the destination name is not a branch name.
   "git push -u $REMOTE HEAD:feat/RPL-1-x", "git push origin $SHA:feat/RPL-1-x", "echo $X 10>o", "gh pr view $X 2>&1 | tail -3",
 ];
@@ -1017,6 +1020,11 @@ const redirectDenied = [
   "$CMD > $F",
   // A redirection before the subcommand used to hide the push (FAIL->PASS).
   "> x git push origin master", "2>&1 git push origin HEAD:main", "git 2>&1 push origin master", "> x git push origin feat/x", "git 2>&1 push origin feat/x",
+  // The same for an input redirection (FAIL->PASS), and shortened long options.
+  ...["</dev/null", "< /dev/null", "<<<x", "10<x", "{fd}<x", "<>x"].flatMap(input => [`${input} git push origin feat/x`, `git ${input} push origin feat/x`, `${input} git push -f origin HEAD:feat/RPL-1-x`]),
+  `git push --force</dev/null origin HEAD:feat/RPL-1-x`, `${redirectPush} </dev/null feat/x`, `${redirectPush} < $F`, `${redirectPush} <`, `${redirectPush} < <(cat x) master`,
+  `${redirectPush} '</dev/null'`, "xargs git push origin HEAD:feat/RPL-1-x <<< --force",
+  ...["--forc", "--mir", "--al", "--bran"].map(option => `git push ${option} origin HEAD:feat/RPL-1-x`),
   // Quoted or escaped `>` is part of the name.
   "git push origin 'HEAD:x>y'", "git push origin 'HEAD:feat/RPL-1-x>y'", 'git push origin "HEAD:feat/RPL-1-x>y"', "git push origin HEAD:feat/RPL-1-x\\>y", `${redirectPush} '2>&1'`,
   // No refspec left: judged as an implicit push.
@@ -1035,8 +1043,11 @@ const redirectDenied = [
   // An expansion in the destination made the git lookup throw, and the fault allowed the push (FAIL->PASS).
   "git push origin HEAD:feat/RPL-1-$X", "git push origin feat/RPL-1-`date`", "git push origin $X", "git push origin --delete feat/RPL-1-$X", "git push $REMOTE feat/x",
 ];
+// The same list as test-push-guard.mjs. Each guard must refuse it alone: one guard's refusal must not hide a gap in the other.
+const xargsInput = JSON.parse(readFileSync(path.join(root, "scripts", "fixtures", "push-guard-xargs-input.json"), "utf8"));
 for (const cloud of [false, true]) {
   const options = { branch: "feat/RPL-1-x", optedIn: true, cloud };
+  for (const command of xargsInput) if (!denied(jiraPreToolUsePayload(bash(command), { options }))) nameFailures.push(`xargs input (cloud=${cloud}) must be denied by this guard: ${command}`);
   // jiraPreToolUsePayload is the hook path: an internal fault there allows the call, so a throw counts as "not denied".
   const refused = command => denied(jiraPreToolUsePayload(bash(command), { options })) || denied(evaluatePushGuard(bash(command), { resolveBranch: () => "feat/RPL-1-x" }));
   // The refusal is a decision with guidance, not a guard fault.
@@ -1576,6 +1587,46 @@ rpl392Check("URL push without insteadOf to an external owner stays allowed (R9 c
   const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
   const d = cloudPushIn(dir, `git push ${ACME_URL} feat/no-ticket`);
   assert.equal(denied(d), false, JSON.stringify(d));
+});
+// RPL-392 follow-up: a repository given as a variable is never judged as an external one.
+rpl392Check("push --repo=<variable> is refused in cloud, though @{push} is external (FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  upstreamFixture(dir, "feat/no-ticket");
+  assert.equal(denied(cloudPushIn(dir, "git push")), false, "control: the implicit external push stays allowed");
+  for (const option of ["--repo=$R", "--rep=$R"]) assert.equal(denied(cloudPushIn(dir, `git push ${option}`)), true, option);
+  assert.equal(denied(cloudPushIn(dir, "git push --repo=origin")), false, "a literal external repository stays allowed");
+  gitIn(dir, "remote", "add", "managed", RANIKUN_URL);
+  assert.equal(denied(cloudPushIn(dir, "git push --repo origin managed feat/no-ticket")), true, "the positional repository is the real one");
+  assert.equal(denied(cloudPushIn(dir, "git push --repo origin origin feat/no-ticket")), false, "the same name twice is clear");
+});
+rpl392Check("a kept redirection in the repository place is not an external repository (FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: RANIKUN_URL });
+  for (const command of ["git push > /tmp/$F", "git push --no-verify </dev/null"]) assert.equal(denied(cloudPushIn(dir, command)), true, command);
+  assert.equal(denied(cloudPushIn(dir, "xargs git push origin HEAD:feat/RPL-1-x 2>&1")), false);
+});
+rpl392Check("a shortened value option does not shift the repository word (FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/no-ticket", { origin: RANIKUN_URL });
+  assert.equal(denied(cloudPushIn(dir, `git push --push-o ${ACME_URL} origin feat/no-ticket`)), true);
+});
+rpl392Check("variable repository from an opted-in cwd is judged by the cwd, not by the unopted -C repository (FAIL->PASS)", () => {
+  const opted = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  mkdirSync(path.join(opted, ".oh-my-ai"), { recursive: true });
+  writeFileSync(path.join(opted, ".oh-my-ai", "jira-tracking.enabled"), "");
+  const other = newPushRepo("feat/no-ticket", { origin: ACME_URL });
+  const run = (cwd, command) => denied(evaluatePreToolUse({ tool_name: "Bash", cwd, tool_input: { command } }, { cloud: false }));
+  assert.equal(run(opted, `git -C ${other} push "$R" feat/no-ticket`), true);
+  assert.equal(run(opted, `git -C ${other} push "$R" HEAD:feat/RPL-392-work`), false, "a compliant literal name stays allowed");
+  assert.equal(run(opted, `git -C ${other} push origin feat/no-ticket`), false, "a literal external repository stays allowed");
+  assert.equal(run(other, 'git push "$R" feat/no-ticket'), false, "an unopted cwd stays silent");
+});
+rpl392Check("a line too costly to judge is refused within the hook time (FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  for (const command of ["git push origin HEAD:feat/RPL-392-work;".repeat(2000), `git push origin ${"HEAD:feat/RPL-392-work ".repeat(4000)}`]) {
+    const started = Date.now();
+    const decision = jiraPreToolUsePayload({ tool_name: "Bash", cwd: dir, tool_input: { command } }, { options: { cloud: true } });
+    assert.equal(denied(decision), true, JSON.stringify(decision));
+    assert.ok(Date.now() - started < 4000, `${Date.now() - started}ms`);
+  }
 });
 // RPL-392 review round 10 (R7-01): an alias after a directory change, or under a changed environment, has no fixed context. A cloud
 // session refuses it even when the hook directory is an external repository.

@@ -30,11 +30,11 @@ import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
-import { enableHookBudget } from "./lib/merge-boundary.mjs";
+import { budgetTimeout, enableHookBudget } from "./lib/merge-boundary.mjs";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
-import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
+import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload, limitJudgingBy } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
@@ -242,6 +242,7 @@ function runHook(args) {
     // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
     try {
       enableHookBudget(); // RPL-533 Delta N-1: 시간 예산은 훅 진입점에서만 켠다.
+      limitJudgingBy(budgetTimeout); // RPL-392: push·Jira 가드의 판정 시간도 같은 예산 안으로 자른다.
       const mergeDeny = evaluateMergeBoundaryGuard(parseHookEvent(input), process.env);
       if (mergeDeny) {
         process.stdout.write(`${JSON.stringify(mergeDeny)}\n`);
