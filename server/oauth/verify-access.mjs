@@ -10,6 +10,7 @@
 // 원문 토큰·저장소 오류 내용은 응답·로그에 넣지 않는다.
 import crypto from "node:crypto";
 import { judgeAccount, ACCOUNT_ACTIVE as ACCOUNT_ACTIVE_STATUS } from "./account-policy.mjs";
+import { withoutDocumentScopes } from "./document-scopes.mjs";
 
 export const MCP_KIND = "mcp-access";
 export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
@@ -19,10 +20,11 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {{getAccessRecord: Function, getGrant: Function, getAccountStatus: Function}} options.store 읽기 전용 저장소
  * @param {string} options.resourceId 이 리소스 서버의 식별자(aud)
  * @param {string} options.requiredScope 요구 scope (예: mcp:read)
+ * @param {boolean} [options.documentScopes] 문서 권한 스위치(RPL-633, 기본 꺼짐). 꺼져 있으면 토큰에 있어도 결과에서 뺀다.
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, now = () => Math.floor(Date.now() / 1000) }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, documentScopes = false, now = () => Math.floor(Date.now() / 1000) }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -79,7 +81,7 @@ export function createAccessVerifier({ store, resourceId, requiredScope, now = (
     // 검증된 accountId가 비어 있으면 사용자 격리를 할 수 없으므로 허용하지 않는다.
     if (typeof rec.accountId !== "string" || rec.accountId.trim() === "") return deny("no_account_id");
 
-    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: rec.scope };
+    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: documentScopes === true ? rec.scope : withoutDocumentScopes(rec.scope) };
   };
 }
 

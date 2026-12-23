@@ -143,11 +143,11 @@ function prmResult(method, prm) {
  * PRM 요청만 서비스 조립 없이 답한다 (RPL-547). PRM 경로가 아니면 null이다.
  * Origin·메서드 검사와 응답은 아래 전체 핸들러와 같은 함수를 쓴다.
  */
-export function answerProtectedResource(event, { issuer, resourceId }) {
+export function answerProtectedResource(event, { issuer, resourceId, documentScopes }) {
   const { method, path, headers } = readRequest(event ?? {});
   if (path !== PRM_PATH) return null;
   if (!isOriginAllowed(headers.origin, [])) return originDenied(headers);
-  return prmResult(method, buildProtectedResourceMetadata({ resourceId, issuer }));
+  return prmResult(method, buildProtectedResourceMetadata({ resourceId, issuer, documentScopes }));
 }
 
 /**
@@ -164,14 +164,15 @@ export function answerProtectedResource(event, { issuer, resourceId }) {
  *   해제 소비(disconnect-flow.mjs). 생략하면 503이다.
  * @param {string} [options.disconnectReturnUrl] 완료 페이지의 "다시 시도" 링크 목적지(OAUTH_DISCONNECT_RETURN_URL). 설정값만 쓴다.
  * @param {string} [options.disconnectOrigin] OAuth 호스트 origin(OAUTH_ORIGIN). POST /disconnect/consume은 Origin이 이 값과 정확히 같을 때만 허용한다.
+ * @param {boolean} [options.documentScopes] 문서 권한 스위치(RPL-633, 기본 꺼짐)
  * @param {number} [options.deadlineMs]
  */
 export function createOAuthLambdaHandler(options) {
-  const { service, issuer, resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, disconnectReturnUrl, interactionPrefix = INTERACTION_PREFIX, loginCallbackPath, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
+  const { service, issuer, resourceId, documentScopes, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin, disconnectReturnUrl, interactionPrefix = INTERACTION_PREFIX, loginCallbackPath, deadlineMs = RESPONSE_DEADLINE_MS } = options ?? {};
   if (!service || typeof service.callback !== "function") throw new Error("OAuth 서비스 객체가 없다");
   if (typeof issuer !== "string" || issuer === "") throw new Error("issuer가 없다");
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
-  const prm = buildProtectedResourceMetadata({ resourceId, issuer });
+  const prm = buildProtectedResourceMetadata({ resourceId, issuer, documentScopes });
 
   return async function oauthLambdaHandler(event = {}) {
     const { http, method, path, headers } = readRequest(event);

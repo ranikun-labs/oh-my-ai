@@ -10,6 +10,7 @@
 import { createDynamoReadStore } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
 import { MCP_SCOPE } from "./provider-config.mjs";
+import { documentScopesEnabled } from "./document-scopes.mjs";
 import { readVerifierEnv } from "./verifier-env.mjs";
 
 
@@ -38,7 +39,7 @@ export async function createRuntimeVerifier(env, { loadSdk = defaultLoadSdk, now
   try {
     const { client, commands } = await loadSdk();
     const store = createDynamoReadStore({ client, commands, tableName, accountStatusTable });
-    return createAccessVerifier({ store, resourceId, requiredScope: MCP_SCOPE, ...(now ? { now } : {}) });
+    return createAccessVerifier({ store, resourceId, requiredScope: MCP_SCOPE, documentScopes: documentScopesEnabled(env), ...(now ? { now } : {}) });
   } catch {
     return null;
   }

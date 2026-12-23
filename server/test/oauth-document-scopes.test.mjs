@@ -1,0 +1,380 @@
+// RPL-633: 문서 권한(documents:read·documents:create)과 재동의 시험. 발효 전 제안이며 기본 꺼짐이다.
+// 실제 oidc-provider와 조립 경로를 돌린다. 저장소·Parameter·Identity는 가짜다(AWS를 호출하지 않는다).
+// Identity 동의 화면은 이 저장소에 없다. allow()가 "이용자가 허용을 눌렀다"를, 핸드오프를 넣지 않는 것이 "거절했다"를 뜻한다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { describe, test } from "node:test";
+import { assembleOAuthLambda, loginDepsFromEnv } from "../oauth/assemble.mjs";
+import { createBacklinkEnumerator, createLostConsentGrantLister } from "../oauth/backlink-proof.mjs";
+import { BIND_COOKIE_NAME, bindingHash } from "../oauth/bind.mjs";
+import { consentKey, isValidConsent } from "../oauth/consent-store.mjs";
+import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
+import { createDynamoAdapterFactory, pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
+import { LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
+import { createOAuthLambdaEntry } from "../oauth/lambda-handler.mjs";
+import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
+import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, normalizeClientMetadata } from "../oauth/provider-config.mjs";
+import { createRuntimeVerifier } from "../oauth/runtime-verifier.mjs";
+import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+
+const SWITCH = "OAUTH_DOCUMENT_SCOPES";
+const ISSUER = "https://auth.example.test";
+const RESOURCE = "https://mcp.example.test/mcp";
+const CLIENT = "devai-claude";
+const ACCOUNT = "acct-doc-scope-1";
+const [TOKEN, STATUS, CONSENT, HANDOFF] = ["ds-token", "ds-status", "ds-consent", "ds-handoff"];
+const MCP = "mcp:read";
+const WIDE = "mcp:read documents:read documents:create"; // 일부러 정규 순서가 아니다(앱은 순서를 지키지 않는다)
+const WIDE_SAVED = "documents:create documents:read mcp:read";
+const LOGIN = "https://identity.example.test/login";
+const baseEnv = {
+  OAUTH_ISSUER: ISSUER, OAUTH_RESOURCE_ID: RESOURCE, OAUTH_CLIENT_ID: CLIENT, OAUTH_CHATGPT_CLIENT_ID: "devai-chatgpt", OAUTH_TOKEN_TABLE: TOKEN,
+  OAUTH_ACCOUNT_STATUS_TABLE: STATUS, OAUTH_CONSENT_TABLE: CONSENT, OAUTH_PROVIDER_JWK_PARAM: "jwk", OAUTH_COOKIE_KEYS_PARAM: "cookie",
+  OAUTH_CONSENT_PATH: "/oauth-consent", OAUTH_IDENTITY_LOGIN_URL: LOGIN, OAUTH_HANDOFF_TABLE: HANDOFF,
+};
+const envOf = (value) => (value === undefined ? baseEnv : { ...baseEnv, [SWITCH]: value });
+const words = (s) => String(s ?? "").split(" ").filter(Boolean).sort();
+const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
+const paramOf = (loc, name) => { try { return new URL(loc).searchParams.get(name); } catch { return null; } };
+
+/** 한 저장소를 켜진 서버와 꺼진 서버가 함께 쓴다. 스위치를 바꿔 다시 배포한 상황을 그대로 만든다. */
+async function world() {
+  const ddb = createFakeDynamo({ schemas: { [TOKEN]: ["pk"], [STATUS]: ["accountId"], [CONSENT]: ["pk"], [HANDOFF]: ["nonceHash"] } });
+  ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const values = {
+    jwk: JSON.stringify({ ...privateKey.export({ format: "jwk" }), kid: "ds", alg: "ES256", use: "sig" }),
+    cookie: JSON.stringify([crypto.randomBytes(32).toString("base64url")]),
+  };
+  const w = { ddb, shift: 0 };
+  const now = () => Math.floor(Date.now() / 1000) + w.shift;
+  const nowMs = () => Date.now() + w.shift * 1000;
+  const syncState = () => "synced";
+  const { client } = ddb;
+  w.assemble = async (value) => {
+    const env = envOf(value);
+    const { handler, consentStore } = await assembleOAuthLambda(env, {
+      getParameter: async (n) => values[n], dynamoClient: client, commands, syncState, now, nowMs,
+      ...loginDepsFromEnv(env, { client, commands, now, nowMs, syncState }),
+    });
+    w.store = consentStore;
+    return handler;
+  };
+  w.on = await w.assemble("on");
+  w.off = await w.assemble(undefined);
+  w.consent = () => ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT) });
+  w.verify = async (value, raw) => (await createRuntimeVerifier(envOf(value), { loadSdk: async () => ({ client, commands }), now }))(raw);
+
+  /** 앱의 연결 시작 → Identity 로그인·동의 화면 앞까지. */
+  w.begin = async (handler, scope) => {
+    w.shift += 11; // 동의 변경 판정의 10초 여유를 지난 뒤 시작한다
+    const jar = new Map();
+    const call = async (path, query = "") => {
+      const res = await handler({ rawPath: path.split("?")[0], rawQueryString: path.split("?")[1] ?? query, headers: {}, body: "", isBase64Encoded: false,
+        cookies: [...jar].map(([k, v]) => `${k}=${v}`), requestContext: { http: { method: "GET", sourceIp: "203.0.113.40" } } });
+      for (const c of res.cookies ?? []) { const [pair] = c.split(";"); const i = pair.indexOf("="); jar.set(pair.slice(0, i), pair.slice(i + 1)); }
+      return { status: res.statusCode, location: res.headers?.location ?? "" };
+    };
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const started = await call("/authorize", new URLSearchParams({
+      client_id: CLIENT, response_type: "code", redirect_uri: CLAUDE_CALLBACK_URI, scope, resource: RESOURCE, state: "s",
+      code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
+    }).toString());
+    if (started.location.startsWith(CLAUDE_CALLBACK_URI)) return { started };
+    const screen = await call(pathOf(started.location));
+    return { started, screen, call, verifier, handler, uid: pathOf(started.location).split("/").pop(), bind: jar.get(BIND_COOKIE_NAME) };
+  };
+  /** 이용자가 화면에서 허용했다. 화면에 보인 scope를 그대로 핸드오프에 쓴다. 앱이 받는 마지막 주소를 돌려준다. */
+  w.allow = async (flow, scope = paramOf(flow.screen.location, "scope")) => {
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, { nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT, bindingHash: bindingHash(flow.bind, flow.uid),
+      createdAt: now() - 1, expiresAt: now() + 60, purpose: LOGIN_BRIDGE_PURPOSE, scope, consentedAt: now() - 1 });
+    let r = await flow.call(`/oauth/login/callback?nonce=${nonce}`);
+    for (let i = 0; i < 4 && r.location && !r.location.startsWith(CLAUDE_CALLBACK_URI); i += 1) r = await flow.call(pathOf(r.location));
+    return r;
+  };
+  w.token = async (handler, form) => {
+    const res = await handler({ rawPath: "/token", rawQueryString: "", headers: { "content-type": "application/x-www-form-urlencoded" }, isBase64Encoded: false,
+      body: new URLSearchParams({ client_id: CLIENT, ...form }).toString(), requestContext: { http: { method: "POST", sourceIp: "203.0.113.40" } } });
+    return { status: res.statusCode, body: JSON.parse(res.body) };
+  };
+  w.exchange = (flow, end, handler = flow.handler) => w.token(handler, { grant_type: "authorization_code", code: paramOf(end.location, "code"), code_verifier: flow.verifier, redirect_uri: CLAUDE_CALLBACK_URI });
+  w.refresh = (handler, token, extra = {}) => w.token(handler, { grant_type: "refresh_token", refresh_token: token, ...extra });
+  w.connect = async (handler, scope) => {
+    const flow = await w.begin(handler, scope);
+    const end = await w.allow(flow);
+    assert.ok(paramOf(end.location, "code"), `연결이 끝나야 한다: ${end.status} ${end.location}`);
+    const r = await w.exchange(flow, end);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.ok(r.body.refresh_token, "refresh token이 나온다");
+    return r.body;
+  };
+  w.disconnect = async () => {
+    w.shift += 1;
+    const enumerate = createBacklinkEnumerator({ client, commands, grantTable: TOKEN, consentTable: CONSENT });
+    const familyRevoke = createFamilyRevoke({
+      enumerate, listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: TOKEN, consentTable: CONSENT }),
+      revokeGrant: (id, range) => createDynamoAdapterFactory({ client, commands, tableName: TOKEN, now })("Grant").revokeGrantRecord(id, range),
+      confirmRevoked: async (id) => { const g = ddb.rawGet(TOKEN, { pk: pkFor("Grant", id) }); return !g || g.revoked === true; },
+    });
+    return createDisconnectService({ consent: w.store, familyRevoke, store: { client, commands, tableName: TOKEN }, now })
+      .consume({ accountId: ACCOUNT, clientId: CLIENT, disconnectKey: "k1" });
+  };
+  return w;
+}
+
+const get = async (handler, rawPath) => handler({ rawPath, rawQueryString: "", headers: {}, requestContext: { http: { method: "GET", sourceIp: "203.0.113.40" } } });
+
+describe("스위치: 값이 정확히 on일 때만 켜진다", () => {
+  const OFF_PRM = JSON.stringify({ resource: RESOURCE, authorization_servers: [ISSUER], bearer_methods_supported: ["header"], scopes_supported: [MCP] });
+  for (const value of [undefined, "", "off", "ON", "On", " on", "on ", "true", "1"]) {
+    test(`${JSON.stringify(value)}: 공개 정보와 앱 등록이 지금과 같다`, async () => {
+      const w = await world();
+      const handler = await w.assemble(value);
+      assert.equal(protectedResourceBodyFromEnv(envOf(value)), OFF_PRM, "MCP 서버");
+      assert.equal((await get(handler, "/.well-known/oauth-protected-resource")).body, OFF_PRM, "OAuth 서버(조립 뒤)");
+      const entry = createOAuthLambdaEntry({ env: envOf(value), loadDeps: async () => { throw new Error("조립하지 않는다"); } });
+      assert.equal((await get(entry, "/.well-known/oauth-protected-resource")).body, OFF_PRM, "OAuth 서버(조립 전)");
+      assert.deepEqual(JSON.parse((await get(handler, "/.well-known/oauth-authorization-server")).body).scopes_supported, [MCP, "openid"]); // openid는 라이브러리가 늘 더한다
+    });
+  }
+
+  test("on: 두 서버의 공개 정보에 문서 권한 두 개가 더해진다", async () => {
+    const w = await world();
+    const entry = createOAuthLambdaEntry({ env: envOf("on"), loadDeps: async () => { throw new Error("조립하지 않는다"); } });
+    const bodies = [protectedResourceBodyFromEnv(envOf("on")), (await get(w.on, "/.well-known/oauth-protected-resource")).body, (await get(entry, "/.well-known/oauth-protected-resource")).body];
+    for (const body of bodies) assert.deepEqual(JSON.parse(body).scopes_supported, [MCP, "documents:read", "documents:create"]);
+    assert.deepEqual(JSON.parse((await get(w.on, "/.well-known/oauth-authorization-server")).body).scopes_supported, [MCP, "documents:read", "documents:create", "openid"]);
+  });
+
+  test("on이어도 문서 권한은 devai-claude만 요청할 수 있다(인증 계약 부록 T.2). ChatGPT 앱은 mcp:read만 된다", async () => {
+    const w = await world();
+    const start = async (scope) => (await w.on({ rawPath: "/authorize", headers: {}, requestContext: { http: { method: "GET", sourceIp: "203.0.113.40" } }, rawQueryString: new URLSearchParams({
+      client_id: "devai-chatgpt", response_type: "code", redirect_uri: CHATGPT_CALLBACK_URI, scope, resource: RESOURCE, state: "s", code_challenge: "A".repeat(43), code_challenge_method: "S256",
+    }).toString() })).headers.location;
+    assert.equal(paramOf(await start(WIDE), "error"), "invalid_scope");
+    assert.match(await start(MCP), /oauth-consent/);
+  });
+
+  test("앱 등록: 꺼짐이면 문서 권한을 거부하고, 켜져도 mcp:read 없는 등록은 거부한다", () => {
+    const meta = (scope) => ({ client_id: "c", redirect_uris: [CLAUDE_CALLBACK_URI], scope });
+    assert.throws(() => normalizeClientMetadata(meta(WIDE)));
+    assert.equal(normalizeClientMetadata(meta(MCP)).scope, MCP);
+    assert.deepEqual(words(normalizeClientMetadata(meta(WIDE), { documentScopes: true }).scope), words(WIDE));
+    assert.equal(normalizeClientMetadata(meta(undefined), { documentScopes: true }).scope, MCP, "생략하면 넓히지 않는다");
+    assert.throws(() => normalizeClientMetadata(meta("documents:read"), { documentScopes: true }));
+    assert.throws(() => normalizeClientMetadata(meta("mcp:read documents:delete"), { documentScopes: true }));
+  });
+});
+
+describe("꺼짐: 지금 공개된 연결과 같다", () => {
+  test("mcp:read 연결, 갱신, 확인이 그대로다", async () => {
+    const w = await world();
+    const t = await w.connect(w.off, MCP);
+    assert.equal(t.scope, MCP);
+    const r = await w.refresh(w.off, t.refresh_token);
+    assert.equal(r.body.scope, MCP);
+    const v = await w.verify(undefined, r.body.access_token);
+    assert.deepEqual([v.ok, v.scope], [true, MCP]);
+  });
+
+  test("문서 권한을 함께 요청하면 허용을 눌러도 연결이 생기지 않는다", async () => {
+    const w = await world();
+    const end = await w.allow(await w.begin(w.off, WIDE));
+    assert.equal(paramOf(end.location, "code"), null);
+    assert.equal(paramOf(end.location, "error"), "access_denied");
+  });
+});
+
+describe("켜짐: 새 권한은 다시 동의해야 생긴다", () => {
+  test("동의 화면에 요청한 권한이 모두 전달되고, 허용하면 그 권한의 토큰이 나온다", async () => {
+    const w = await world();
+    const flow = await w.begin(w.on, WIDE);
+    assert.ok(flow.screen.location.startsWith(LOGIN));
+    assert.equal(paramOf(flow.screen.location, "scope"), WIDE_SAVED);
+    const r = await w.exchange(flow, await w.allow(flow));
+    assert.deepEqual(words(r.body.scope), words(WIDE));
+    assert.equal(w.consent().scope, WIDE_SAVED);
+    const v = await w.verify("on", r.body.access_token);
+    assert.deepEqual([v.ok, words(v.scope)], [true, words(WIDE)]);
+  });
+
+  test("일부만 요청하면 요청한 것만 생긴다", async () => {
+    const w = await world();
+    assert.deepEqual(words((await w.connect(w.on, "mcp:read documents:create")).scope), words("mcp:read documents:create"));
+  });
+
+  test("mcp:read만 가진 기존 사용자: 갱신과 재연결이 그대로이고 새 권한이 붙지 않는다", async () => {
+    const w = await world();
+    const old = await w.connect(w.off, MCP);
+    const before = w.consent();
+    const r = await w.refresh(w.on, old.refresh_token);
+    assert.equal(r.body.scope, MCP);
+    assert.deepEqual(w.consent(), before, "갱신은 동의 기록을 바꾸지 않는다");
+    assert.equal((await w.connect(w.on, MCP)).scope, MCP);
+    assert.equal(w.consent().scope, MCP);
+  });
+
+  test("기존 사용자가 새 권한을 요청하면 동의 화면이 반드시 나오고, 거절하면 기존 연결과 동의가 그대로다", async () => {
+    const w = await world();
+    const old = await w.connect(w.on, MCP);
+    const before = w.consent();
+    const flow = await w.begin(w.on, WIDE);
+    assert.ok(flow.screen.location.startsWith(LOGIN), "허용 없이 code로 가지 않는다");
+    assert.equal(paramOf(flow.screen.location, "scope"), WIDE_SAVED);
+    // 거절: 핸드오프가 없다. 화면을 건너뛰어 돌아와도 열리지 않는다.
+    assert.equal((await flow.call("/oauth/login/callback?nonce=never-issued")).status, 403);
+    assert.deepEqual(w.consent(), before);
+    assert.equal((await w.verify("on", old.access_token)).scope, MCP);
+    assert.equal((await w.refresh(w.on, old.refresh_token)).body.scope, MCP);
+  });
+
+  test("화면에서 허용한 권한이 요청과 다르면 아무것도 바뀌지 않는다", async () => {
+    const w = await world();
+    await w.connect(w.on, MCP);
+    const before = w.consent();
+    const end = await w.allow(await w.begin(w.on, WIDE), MCP);
+    assert.equal(end.status, 403);
+    assert.deepEqual(w.consent(), before);
+  });
+
+  test("새로 동의해도 옛 refresh token에는 새 권한이 붙지 않는다", async () => {
+    const w = await world();
+    const old = await w.connect(w.on, MCP);
+    assert.deepEqual(words((await w.connect(w.on, WIDE)).scope), words(WIDE));
+    const r = await w.refresh(w.on, old.refresh_token);
+    assert.equal(r.body.scope, MCP);
+    assert.equal((await w.refresh(w.on, r.body.refresh_token, { scope: WIDE })).body.error, "invalid_scope", "갱신 때 넓혀 달라고 해도 거부한다");
+  });
+
+  test("갱신 때 좁혀 받을 수 있고, 좁힌 토큰은 좁은 권한만 갖는다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    assert.equal((await w.refresh(w.on, t.refresh_token, { scope: MCP })).body.scope, MCP);
+  });
+
+  for (const scope of ["documents:read", "documents:create", "documents:read documents:create"]) {
+    test(`mcp:read 없이 ${scope}만 요청하면 동의 화면 전에 invalid_scope로 끝난다`, async () => {
+      const w = await world();
+      const { started, screen } = await w.begin(w.on, scope);
+      assert.equal(screen, undefined);
+      assert.equal(paramOf(started.location, "error"), "invalid_scope");
+      assert.equal(w.consent(), undefined);
+    });
+  }
+});
+
+describe("켜짐: 동의 기록보다 넓은 토큰이 나오지 않는다", () => {
+  test("나중에 mcp:read만 다시 동의하면 옛 넓은 연결의 갱신도 좁아진다", async () => {
+    const w = await world();
+    const wide = await w.connect(w.on, WIDE);
+    await w.connect(w.on, MCP);
+    assert.equal(w.consent().scope, MCP);
+    const r = await w.refresh(w.on, wide.refresh_token);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.scope, MCP);
+  });
+
+  test("code를 받은 뒤 동의가 좁아지면 교환한 토큰도 좁다", async () => {
+    const w = await world();
+    const flow = await w.begin(w.on, WIDE);
+    const end = await w.allow(flow);
+    w.ddb.rawPut(CONSENT, { ...w.consent(), scope: MCP });
+    assert.equal((await w.exchange(flow, end)).body.scope, MCP);
+  });
+
+  test("동의 기록이 사라지면 갱신에서 문서 권한이 빠진다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    await w.ddb.client.send(new commands.DeleteCommand({ TableName: CONSENT, Key: { pk: consentKey(ACCOUNT, CLIENT) } }));
+    const r = await w.refresh(w.on, t.refresh_token);
+    assert.equal(words(r.body.scope).some((s) => s.startsWith("documents:")), false);
+  });
+
+  test("동의 기록을 읽지 못하면 503이고, 같은 refresh token으로 다시 할 수 있다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    let fail = true;
+    w.ddb.client.hook = async (name, input) => {
+      if (fail && name === "GetCommand" && input?.TableName === CONSENT) throw Object.assign(new Error("throttled"), { name: "ThrottlingException" });
+    };
+    assert.equal((await w.refresh(w.on, t.refresh_token)).status, 503);
+    fail = false;
+    assert.deepEqual(words((await w.refresh(w.on, t.refresh_token)).body.scope), words(WIDE));
+  });
+
+  test("동의 판정: 요청한 권한이 모두 기록에 있어야 하고, 꺼짐이면 문서 권한은 인정하지 않는다", () => {
+    const rec = (scope) => ({ accountId: "a", clientId: "c", resource: RESOURCE, consentedAt: 100, scope });
+    const ok = (saved, scope, documentScopes) => isValidConsent(rec(saved), {}, { now: 110, accountId: "a", clientId: "c", resource: RESOURCE, scope, documentScopes });
+    assert.equal(ok(WIDE_SAVED, WIDE, true), true);
+    assert.equal(ok(WIDE_SAVED, MCP, true), true);
+    assert.equal(ok(MCP, WIDE, true), false);
+    assert.equal(ok("documents:read mcp:read", WIDE, true), false);
+    assert.equal(ok("documents:read", "documents:read", true), false, "mcp:read 없는 요청");
+    assert.equal(ok(`${WIDE_SAVED} other`, `${WIDE} other`, true), false, "모르는 권한");
+    assert.equal(ok(WIDE_SAVED, WIDE, false), false);
+    assert.equal(ok(WIDE_SAVED, "documents:read", undefined), false);
+    assert.equal(ok(WIDE_SAVED, MCP, false), true);
+  });
+});
+
+describe("다시 끔, 한쪽만 켜짐, 연결 해제", () => {
+  test("스위치를 끄면 이미 나온 문서 권한이 효력을 잃고 mcp:read는 계속된다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    const v = await w.verify(undefined, t.access_token);
+    assert.deepEqual([v.ok, v.scope], [true, MCP], "MCP 서버를 끄면 남은 토큰에서도 바로 빠진다");
+    const r = await w.refresh(w.off, t.refresh_token);
+    assert.equal(r.body.scope, MCP, "OAuth 서버를 끄면 갱신에서 빠진다");
+    assert.equal((await w.verify("on", r.body.access_token)).scope, MCP);
+  });
+
+  test("켜진 동안 받은 code를 꺼진 서버에서 바꾸면 mcp:read만 나온다", async () => {
+    const w = await world();
+    const flow = await w.begin(w.on, WIDE);
+    assert.equal((await w.exchange(flow, await w.allow(flow), w.off)).body.scope, MCP);
+  });
+
+  test("연결을 끊으면 두 권한 모두 거부되고, 다시 동의하면 새로 연결된다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    assert.equal((await w.disconnect()).status, "completed");
+    for (const value of ["on", undefined]) assert.equal((await w.verify(value, t.access_token)).ok, false);
+    assert.equal((await w.refresh(w.on, t.refresh_token)).body.error, "invalid_grant");
+    const again = await w.begin(w.on, WIDE);
+    assert.ok(again.screen.location.startsWith(LOGIN), "끊은 뒤에도 동의 화면을 거친다");
+    assert.equal((await w.verify("on", (await w.connect(w.on, MCP)).access_token)).scope, MCP);
+  });
+
+  test("계정 이용이 막히면 문서 권한도 함께 거부된다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    w.ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "REVOKED" });
+    assert.equal((await w.verify("on", t.access_token)).ok, false);
+    assert.equal((await w.refresh(w.on, t.refresh_token)).status, 400);
+  });
+
+  test("두 연결을 동시에 진행하면 먼저 끝난 쪽만 되고, 늦은 쪽은 처음부터 다시 한다", async () => {
+    const w = await world();
+    const narrow = await w.begin(w.on, MCP);
+    const wide = await w.begin(w.on, WIDE);
+    const done = await w.exchange(wide, await w.allow(wide));
+    assert.deepEqual(words(done.body.scope), words(WIDE));
+    const saved = w.consent();
+    const late = await w.allow(narrow);
+    assert.equal(paramOf(late.location, "code"), null);
+    assert.deepEqual(w.consent(), saved, "늦은 쪽이 동의를 덮지 않는다");
+  });
+
+  test("동시에 도착한 두 허용: 나온 토큰은 남은 동의 기록보다 넓지 않다", async () => {
+    const w = await world();
+    const flows = [await w.begin(w.on, MCP), await w.begin(w.on, WIDE)];
+    const ends = await Promise.all(flows.map((f) => w.allow(f)));
+    const issued = ends.map((end, i) => [flows[i], end]).filter(([, end]) => paramOf(end.location, "code"));
+    assert.ok(issued.length <= 1);
+    for (const [flow, end] of issued) {
+      const r = await w.exchange(flow, end);
+      assert.ok(words(r.body.scope).every((s) => words(w.consent().scope).includes(s)));
+    }
+  });
+});

@@ -122,12 +122,16 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
 test("공개 서버에 등록되지 않았다: 서버가 문서 허브 코드를 부르지 않고 공개 권한은 그대로다", () => {
   const files = fs.readdirSync(path.join(repoRoot, "server"), { recursive: true })
     .map(f => String(f).split(path.sep).join("/"))
-    .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f));
+    .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f) && f !== "oauth/document-scopes.mjs");
   assert.ok(files.includes("src/app.mjs") && files.includes("oauth/provider-config.mjs"));
   for (const f of files) assert.doesNotMatch(read(`server/${f}`), /document[-_]?hub|documents:(read|create)/i, f);
   assert.match(read("server/oauth/provider-config.mjs"), /^export const ALLOWED_CLIENT_SCOPES = Object\.freeze\(\[MCP_SCOPE\]\);$/m);
   for (const f of ["provider-config", "protected-resource"]) assert.match(read(`server/oauth/${f}.mjs`), /^export const MCP_SCOPE = "mcp:read";$/m);
-  assert.match(read("server/oauth/protected-resource.mjs"), /scopes_supported: \[MCP_SCOPE\]/);
+  // 문서 권한 이름은 document-scopes.mjs 한 곳에만 있다. 꺼짐(기본)이면 공개 권한은 mcp:read 하나다.
+  assert.match(read("server/oauth/protected-resource.mjs"), /scopes_supported: supportedScopes\(documentScopes\)/);
+  const scopes = read("server/oauth/document-scopes.mjs");
+  assert.match(scopes, /documentScopesEnabled = \(env\) => env\?\.\[DOCUMENT_SCOPES_ENV_NAME\] === "on";/);
+  assert.match(scopes, /supportedScopes = \(documentScopes = false\) => \(documentScopes === true \? \[MCP_SCOPE, \.\.\.DOCUMENT_SCOPES\] : \[MCP_SCOPE\]\);/);
 });
 
 test("배포 묶음에 없다: 문서 허브 파일이 어느 배포 스크립트의 묶음 목록에도 들어가지 않는다", () => {
