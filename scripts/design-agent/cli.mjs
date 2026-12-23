@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
 import { parseClaims } from "./claims.mjs";
-import { BlockedError } from "./context.mjs";
+import { BlockedError, contextCleared } from "./context.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
@@ -58,6 +58,13 @@ const readRequestFile = file => {
   try { return fs.readFileSync(file, "utf8"); } catch { throw new UsageError(`요청 파일을 읽을 수 없습니다: ${file}`); }
 };
 
+/** 완료로 끝났어도 어떤 제품 자료 없이 만들었는지 항상 보여 준다. */
+function gapLines(run) {
+  if (!Array.isArray(run?.context_gaps) || !Array.isArray(run.steps)) return [];
+  const answers = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.context_answers;
+  return run.context_gaps.map(gap => `빠진 제품 자료: ${gap.reason}${contextCleared(gap, answers) ? " (평가 AI가 이번 요청에는 영향이 없다고 답함, 요청문 인용 확인)" : ""}`);
+}
+
 function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
@@ -89,8 +96,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
-    // 평가 전에 멈춘 실행에서는 남은 결함에 들어가지 않으므로 따로 알린다.
-    if (!(run.open_defects ?? []).some(defect => defect.id === "context")) for (const gap of run.context_gaps ?? []) lines.push(`빠진 제품 자료: ${gap.reason}`);
+    lines.push(...gapLines(run));
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
@@ -108,7 +114,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
   return lines.join("\n");
 }
 
-const gapNotice = gap => `주의: ${gap.reason}. 이대로 만들면 완료가 아니라 "한계 있음"으로 끝납니다.`;
+const gapNotice = gap => `주의: ${gap.reason}. ${gap.registered ? '완료가 아니라 "한계 있음"으로 끝납니다' : '이번 요청에 필요한 자료면 "한계 있음"으로 끝날 수 있습니다'}.`;
 
 function printContext(info) {
   return [
@@ -131,7 +137,7 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, reasons, run_dir: runDir }, summarize({ status, reasons, runDir }));
+    if (options.command === "verify") print({ status, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run)].join("\n"));
     else print({ status, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }

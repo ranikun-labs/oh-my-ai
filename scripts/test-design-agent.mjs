@@ -529,47 +529,89 @@ test("빠진 자료: 정책·메뉴·화면이 없거나 비어 있으면 AI를 
   }
 });
 
-test("빠진 자료: 전략·앱 틀이 없거나 비면 미리 알리고, 평가가 통과여도 완료가 아니라 한계 있음으로 끝난다", async () => {
-  for (const [w, reasons] of [
-    [setKind("strategy", []), ["제품 전략 자료가 설정에 없음"]], [setKind("shell", []), ["앱 틀 자료가 설정에 없음"]],
-    [world({ mutate: config => { delete config.products.sample.shell; delete config.products.sample.strategy; } }), ["앱 틀 자료가 설정에 없음", "제품 전략 자료가 설정에 없음"]],
-    ...Object.values(EMPTY).map(text => [world({ files: { "strategy.md": text } }), ["제품 전략 자료가 비어 있음: strategy.md"]]),
-    [setKind("strategy", [{ path: "strategy.md" }, { path: "more.md" }], { "more.md": "## 제목만\n" }), ["제품 전략 자료가 비어 있음: more.md"]],
-    [setKind("shell", [{ path: "shell.css" }], { "shell.css": "\n" }), ["앱 틀 자료가 비어 있음: shell.css"]],
-  ]) {
-    const ai = fakeAi(good, pass), told = [];
-    const r = await go(ai, { w, onContext: gaps => told.push(ai.calls.length, ...gaps.map(gap => gap.reason)) });
-    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], "이 이유만으로 수정하지 않는다");
-    assert.deepEqual(told, [0, ...reasons]);
-    assert.deepEqual(r.run.open_defects.map(item => item.reason), reasons);
-    assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
-    const shown = ["status", "verify"].map(command => spawnSync(process.execPath, [cli, command, r.runDir], { encoding: "utf8" }));
-    assert.deepEqual(shown.map(item => item.status), [3, 3]);
-    assert.ok(shown.every(item => item.stdout.includes("한계 있음") && !item.stdout.startsWith("완료")) && shown[0].stdout.includes(`자료 부족 제품 자료 ${reasons[0]}`));
+const about = (...rows) => ({ output: { ...verdict(), context: rows.map(([id, answer, quote = "", reason = "문구만 고치는 요청"]) => ({ id, verdict: answer, quote, reason })) } });
+const SCOPE = "주문 목록의 빈 상태를";
+const shownBy = (command, runDir) => spawnSync(process.execPath, [cli, command, runDir], { encoding: "utf8" });
+
+test("빠진 자료: 등록하지 않은 전략·앱 틀은 이번 요청에 영향이 없다는 답과 요청문 인용이 맞을 때만 완료된다", async () => {
+  const both = world({ mutate: config => { delete config.products.sample.shell; delete config.products.sample.strategy; } });
+  for (const [w, kinds] of [[setKind("strategy", []), ["strategy"]], [setKind("shell", []), ["shell"]], [both, ["shell", "strategy"]]]) {
+    const ai = fakeAi(good, about(...kinds.map(kind => [kind, "none", SCOPE]))), told = [];
+    const r = await go(ai, { w, onContext: gaps => told.push(ai.calls.length, ...gaps.map(gap => gap.kind)) });
+    assert.deepEqual([r.run.result, r.run.open_defects, told], ["DELIVERED", [], [0, ...kinds]]);
+    assert.deepEqual(verifyRun(r.runDir).reasons, []);
+    assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(SCOPE), "요청문 인용은 해시로만 남는다");
+    for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /^완료[\s\S]*빠진 제품 자료: .*설정에 없음 \(평가 AI가 이번 요청에는 영향이 없다고 답함/);
   }
-  const preview = world({ files: { "strategy.md": "# 제목만\n" } });
-  assert.match(spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", preview.configPath], { encoding: "utf8" }).stdout, /받지 못한 자료: strategy\n주의: 제품 전략 자료가 비어 있음: strategy\.md\. 이대로 만들면/);
+  for (const [answer, why] of [[["strategy", "affected", SCOPE], /필요한 자료임/], [["strategy", "unknown"], /알 수 없음/], [["strategy", "none", "요청에 없는 말"], /확인하지 못함/], [["strategy", "none"], /확인하지 못함/]]) {
+    const ai = fakeAi(good, about(answer)), r = await go(ai, { w: setKind("strategy", []) });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], "이 이유만으로 수정하지 않는다");
+    assert.match(r.run.open_defects[0].reason, why);
+    assert.deepEqual([verifyRun(r.runDir).status, shownBy("status", r.runDir).status, shownBy("verify", r.runDir).status], ["DELIVERED_WITH_LIMITS", 3, 3]);
+  }
+  const twice = about(["strategy", "none", SCOPE], ["strategy", "none", SCOPE]), blank = about(["strategy", "none", SCOPE, " "]);
+  for (const bad of [pass, about(), twice, blank]) assert.equal((await go(fakeAi(good, bad, bad), { w: setKind("strategy", []) })).run.result, "INCOMPLETE");
+  const plain = fakeAi(good, pass);
+  await go(plain);
+  assert.ok(!plain.calls[1].prompt.includes("빠진 제품 자료") && !("context" in plain.calls[1].schema.properties), "빠진 자료가 없으면 묻지 않는다");
 });
 
-test("빠진 자료: 다른 결함을 고칠 때 수정 AI에게 자료 부족을 고치라고 하지 않고, 짧은 내용과 코드의 # 줄은 내용으로 본다", async () => {
-  const ai = fakeAi({ html: html("<!--fake-over=1-->") }, pass, good, pass);
+test("빠진 자료: 등록했는데 빈 전략·앱 틀은 묻지 않고 한계 있음으로 끝난다", async () => {
+  for (const [w, reason] of [
+    ...Object.values(EMPTY).map(text => [world({ files: { "strategy.md": text } }), "제품 전략 자료가 비어 있거나 빈 구역이 있음: strategy.md"]),
+    [setKind("strategy", [{ path: "strategy.md" }, { path: "more.md" }], { "more.md": "## 제목만\n" }), "제품 전략 자료가 비어 있거나 빈 구역이 있음: more.md"],
+    [setKind("shell", [{ path: "shell.css" }], { "shell.css": "\n" }), "앱 틀 자료가 비어 있거나 빈 구역이 있음: shell.css"],
+  ]) {
+    const ai = fakeAi(good, pass), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, r.run.open_defects.map(item => item.reason)], ["DELIVERED_WITH_LIMITS", 2, 0, [reason]]);
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
+    assert.match(shownBy("status", r.runDir).stdout, /^한계 있음[\s\S]*자료 부족 제품 자료/);
+  }
+  const notice = w => spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", w.configPath], { encoding: "utf8" }).stdout;
+  assert.match(notice(world({ files: { "strategy.md": "# 제목만\n" } })), /받지 못한 자료: strategy\n주의: .*strategy\.md\. 완료가 아니라 "한계 있음"으로 끝납니다/);
+  assert.match(notice(setKind("strategy", [])), /주의: 제품 전략 자료가 설정에 없음\. 이번 요청에 필요한 자료면 "한계 있음"으로 끝날 수 있습니다/);
+});
+
+test("빠진 자료: 제목·머리말·표 머리글·빈 구역은 내용으로 보지 않고, 짧은 글과 코드 줄은 내용으로 본다", async () => {
+  const cut = (...pairs) => pairs.map(([start, end]) => ({ start, end }));
+  const file = (kind, text, sections) => setKind(kind, [{ path: "one.txt", ...(sections ? { sections } : {}) }], { "one.txt": text });
+  const empty = [
+    file("policy", "\uFEFF# 정책\n"), file("policy", "# 정책\n\n---\n"), file("policy", "정책\n---\n"), file("policy", "---\ntitle: 정책\n---\n# 정책\n"), file("policy", "# 정책\r\n\r\n---\r\n"),
+    file("policy", "# 정책\n| 항목 | 기준 |\n|---|---|\n| | |\n"), file("policy", "## 가\n본문\n## 나\n\n## 다\n", cut(["## 가", "## 나"], ["## 나", "## 다"])),
+    file("nav", "// 메뉴 시작\n\n// 메뉴 끝\n", cut(["// 메뉴 시작", "// 메뉴 끝"])), file("nav", "const NAV = [\n\n];\n", cut(["const NAV = [", "];"])),
+  ];
+  for (const w of empty) { const ai = fakeAi(), r = await go(ai, { w }); assert.deepEqual([r.run.result, ai.calls.length], ["BLOCKED", 0], fs.readFileSync(path.join(w.product, "one.txt"), "utf8")); }
+  const partShell = await go(fakeAi(good, pass), { w: file("shell", "@theme {\n  --a: 1;\n}\n/* 틀 */\n/* 끝 */\n", cut(["@theme {", "}"], ["/* 틀 */", "/* 끝 */"])) });
+  assert.equal(partShell.run.result, "DELIVERED_WITH_LIMITS");
+  const filled = [
+    file("policy", "# 정책\n예\n"), file("policy", "---\ntitle: 정책\n---\n예\n"), file("policy", "# 정책\n\n---\n환불: 7일\n\n---\n"), file("policy", "| 항목 | 기준 |\n|---|---|\n| 환불 | 7일 |\n"), file("policy", "첫 줄\n\n---\n"), file("policy", "- 환불 7일\n- 교환 3일\n", cut(["- 환불 7일", "- 교환 3일"])),
+    file("nav", "# 홈\n"), file("nav", "home: 홈,\norders: 주문,\n", cut(["home: 홈,", "orders: 주문,"])), file("nav", "const NAV = [\n  home,\n];\n", cut(["const NAV = [", "];"])),
+  ];
+  for (const w of filled) assert.equal((await go(fakeAi(good, pass), { w })).run.result, "DELIVERED", fs.readFileSync(path.join(w.product, "one.txt"), "utf8"));
+});
+
+test("빠진 자료: 다른 결함을 고칠 때 수정 AI에게 자료 부족을 고치라고 하지 않는다", async () => {
+  const unsure = about(["strategy", "unknown"]), ai = fakeAi({ html: html("<!--fake-over=1-->") }, unsure, good, about(["strategy", "none", SCOPE]));
   const r = await go(ai, { w: setKind("strategy", []) });
-  assert.deepEqual([r.run.result, r.run.final_version], ["DELIVERED_WITH_LIMITS", 2]);
+  assert.deepEqual([r.run.result, r.run.final_version], ["DELIVERED", 2]);
   assert.ok(!ai.calls[2].prompt.includes("자료가 설정에 없음"));
-  assert.equal((await go(fakeAi(good, pass), { w: world({ files: { "policy.md": "# 정책\n예\n", "strategy.md": "가\n", "nav.ts": "# 홈\n" } }) })).run.result, "DELIVERED");
 });
 
-test("빠진 자료: 기록에서 자료 부족을 지우면 INVALIDATED이고, 이 기록이 없던 이전 실행은 그대로다", async () => {
-  const edited = async edit => {
-    const { runDir } = await go(fakeAi(good, pass), { w: setKind("strategy", []) });
+test("빠진 자료: 평가 답이나 남은 결함을 기록에서 바꾸면 INVALIDATED이고, 이 기록이 없던 이전 실행은 그대로다", async () => {
+  const edited = async (reply, edit) => {
+    const { runDir } = await go(fakeAi(good, reply), { w: setKind("strategy", []) });
     const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8"));
-    edit(run);
+    edit(run, run.steps.find(step => step.id === "evaluate"));
     fs.writeFileSync(file, JSON.stringify(run));
     fs.writeFileSync(path.join(runDir, "..", "..", "seals", `${path.basename(runDir)}.json`), JSON.stringify({ run_sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
     return verifyRun(runDir);
   };
-  assert.deepEqual((await edited(run => { run.open_defects = []; run.result = "DELIVERED"; })).reasons, ["context_gap_changed"]);
-  assert.equal((await edited(run => { run.open_defects = []; run.result = "DELIVERED"; delete run.context_gaps; })).status, "DELIVERED");
+  const unsure = about(["strategy", "unknown"]), none = about(["strategy", "none", SCOPE]), done = run => { run.open_defects = []; run.result = "DELIVERED"; };
+  assert.equal((await edited(none, () => {})).status, "DELIVERED", "정상 완료 기록은 무효가 아니다");
+  assert.deepEqual((await edited(unsure, done)).reasons, ["context_gap_changed"]);
+  assert.deepEqual((await edited(unsure, (run, step) => { done(run); Object.assign(step.context_answers[0], { verdict: "none", verified: true }); })).reasons, ["context_gap_changed"]);
+  assert.deepEqual((await edited(none, (run, step) => { delete step.context_answers; })).reasons, ["context_gap_changed"]);
+  assert.equal((await edited(unsure, run => { done(run); delete run.context_gaps; })).status, "DELIVERED");
 });
 
 // ---- 제작 AI가 적은 근거 ----

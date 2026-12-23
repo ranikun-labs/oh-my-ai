@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
-import { sha256 } from "./context.mjs";
+import { contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { judgeMissing } from "./prompts.mjs";
@@ -119,6 +119,18 @@ export function readRun(dir) {
   return { run, bytes };
 }
 
+/** 빠진 제품 자료는 남은 결함에 있거나, 저장된 평가 답이 "이번 요청에 영향 없음"이어야 한다. 요청문 인용이 맞는지는 기록된 결과를 쓴다. */
+function contextGapsValid(dir, run) {
+  const step = run.steps.find(item => item.id === "evaluate" && item.version === run.final_version && ["PASS", "FAIL"].includes(item.status));
+  const gaps = run.context_gaps ?? [];
+  if (!step || gaps.length === 0) return true;
+  try {
+    const written = gaps.some(gap => gap.registered === false) ? JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).context : [];
+    const same = JSON.stringify(written.map(item => [item.id, item.verdict, sha256(item.quote)]).sort()) === JSON.stringify((step.context_answers ?? []).map(item => [item.id, item.verdict, item.quote_sha256]).sort());
+    return same && gaps.every(gap => contextCleared(gap, step.context_answers) || run.open_defects.some(defect => defect.key === `context|${gap.kind}`));
+  } catch { return false; }
+}
+
 /** 하나라도 어긋나면 INVALIDATED. 끝나지 않은 실행은 INCOMPLETE다. */
 export function verifyRun(runDir) {
   const invalid = (reasons, run = null) => ({ status: "INVALIDATED", reasons, run });
@@ -133,8 +145,7 @@ export function verifyRun(runDir) {
       if (seal.run_sha256 !== sha256(bytes)) reasons.push("run_record_changed");
     } catch { reasons.push("seal_missing"); }
     reasons.push(...checkFiles(dir, run));
-    const evaluated = run.steps.some(step => step.id === "evaluate" && step.version === run.final_version && ["PASS", "FAIL"].includes(step.status));
-    if (evaluated && !(run.context_gaps ?? []).every(gap => run.open_defects.some(defect => defect.key === `context|${gap.kind}`))) reasons.push("context_gap_changed");
+    if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
     if (run.product_applied !== false) reasons.push("product_applied_changed");
     if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt }) !== run.result) reasons.push("result_mismatch");
     return reasons.length > 0 ? invalid(reasons, run) : { status: run.result, reasons: [], run };

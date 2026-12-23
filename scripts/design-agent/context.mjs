@@ -353,8 +353,23 @@ export const PRODUCT_KINDS = ["nav", "shell", "policy", "strategy", "screen"];
 const GAP_KINDS = { shell: "앱 틀", strategy: "제품 전략" };
 const PROSE_KINDS = ["policy", "strategy"];
 
-/** 넣을 글에 내용이 있는지. 글 문서는 주석과 제목 줄을 빼고 보고, 코드는 공백만 본다. 짧은 글도 내용이 있으면 있는 것이다. */
-const hasBody = (text, kind) => (PROSE_KINDS.includes(kind) ? text.replace(/<!--[\s\S]*?-->/g, "").replace(/^ {0,3}#{1,6}([ \t].*)?$/gm, "").replace(/^[^\n]+\n=+[ \t]*$/gm, "") : text).trim() !== "";
+/** 글 문서에서 내용이 아닌 것: 머리말(---), 주석, 표의 머리글과 구분줄, 빈 표 줄, 제목, 구분선. */
+const NOT_BODY = [
+  /^\s*---[ \t]*\n(?:[\p{L}\p{N}_-]+:.*\n|[ \t].*\n)*---[ \t]*(?:\n|$)/u, /<!--[\s\S]*?-->/g, /^.*\|.*\n[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?[ \t]*)?$/gm, /^[ \t|]*\|[ \t|]*$/gm,
+  /^ {0,3}#{1,6}(?:[ \t].*)?$/gm, /^[^\n]*\S[^\n]*\n(?:=+|-{3,})[ \t]*$/gm, /^[ \t]*(?:-{3,}|={3,}|\*{3,}|_{3,})[ \t]*$/gm,
+];
+const tidy = text => text.replace(/\uFEFF/g, "").replace(/\r\n/g, "\n");
+/** 넣을 글에 내용이 있는지. 짧아도 내용이 있으면 있는 것이다. 코드는 공백만 본다. */
+const hasBody = (text, kind) => (PROSE_KINDS.includes(kind) ? NOT_BODY.reduce((rest, pattern) => rest.replace(pattern, ""), tidy(text)) : text).trim() !== "";
+/** 구역은 하나씩 본다. 코드 구역은 주석 표식만 있거나, 연 괄호와 닫는 줄 사이가 비었을 때만 빈 것이다. 시작·끝 줄 자체가 내용일 수 있다. */
+const sectionHasBody = (lines, kind) => (PROSE_KINDS.includes(kind) ? hasBody(lines.join("\n"), kind)
+  : /[\p{L}\p{N}]/u.test(lines.join("\n").replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, "").replace(/^[ \t]*\/\/.*$/gm, "")) && !(/[{([][ \t]*$/.test(lines[0]) && lines.slice(1, -1).join("").trim() === ""));
+
+const DOUBT = { none: "이번 요청에 영향이 없다고 했으나 인용한 말을 요청문에서 확인하지 못함", affected: "이번 요청에 필요한 자료임", unknown: "이번 요청에 필요한지 알 수 없음" };
+/** 이번 요청에 필요 없다고 확인된 자료. 등록하지 않은 자료이고, 요청문 인용까지 맞아야 한다. */
+export const contextCleared = (gap, answers) => gap.registered === false && Array.isArray(answers) && answers.some(item => item.id === gap.kind && item.verdict === "none" && item.verified === true);
+export const contextDoubts = (gaps, answers) => gaps.filter(gap => !contextCleared(gap, answers))
+  .map(({ kind, registered, reason }) => ({ kind, reason: registered ? reason : `${reason}. ${DOUBT[answers.find(item => item.id === kind)?.verdict] ?? DOUBT.unknown}` }));
 
 export function collectContext({ config, reader, productId, screenId }) {
   const { product, screen } = selectProduct(config, productId, screenId);
@@ -376,14 +391,15 @@ export function collectContext({ config, reader, productId, screenId }) {
     if (sources.length === 0) missing.push(kind);
     const empty = sources.filter(source => {
       const file = bundle.add(kind, source);
-      const text = source.sections === undefined ? file.text : cutSections(file, source.sections, kind).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n");
-      return !hasBody(text, kind);
+      if (source.sections === undefined) return !hasBody(file.text, kind);
+      return !cutSections(file, source.sections, kind).every(([start, end]) => sectionHasBody(linesOf(file.text).slice(start, end + 1), kind));
     }).map(source => source.path);
     if (!Object.hasOwn(GAP_KINDS, kind)) {
       if (empty.length > 0) block(`${kind}_missing`, `제품 자료(${kind})에 내용이 없습니다: ${empty.join(", ")}`);
     } else if (sources.length === 0 || empty.length > 0) {
       if (sources.length > 0 && empty.length === sources.length) missing.push(kind);
-      gaps.push({ kind, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있음: ${empty.join(", ")}` : "설정에 없음"}` });
+      // 등록했는데 빈 것은 필요하다고 정한 자료다. 등록하지 않은 것은 이번 요청에 필요한지 평가 AI에게 묻는다.
+      gaps.push({ kind, registered: sources.length > 0, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있거나 빈 구역이 있음: ${empty.join(", ")}` : "설정에 없음"}` });
     }
   }
   return { productId, screenId, product, screen, colors, missing, gaps, bundle, required: readRequired(screen, bundle) };
