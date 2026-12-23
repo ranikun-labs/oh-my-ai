@@ -204,19 +204,19 @@ object. Do not infer approval from general positivity, a previous session, Contr
 edits, `검토해줘`, or `계속해`. Rejected, missing, or stale approval leaves
 `Create Attempted: false` and `Mutation: 0`.
 
-### Standing scope (RPL-225): Task only, on the §8.3 path
+### Standing scope (RPL-225): Task and Bug, on the §8.3 path
 
 Inputs go on `start` only: `approval_level` and `authority`.
 
 - Level: the entry point resolves the configured level with the same policy as the CLI (`HARNESS_APPROVAL_LEVEL`, then the profile) and caps the request to the stricter of the two. A request can only lower the configured level. A missing or unknown request is `careful`. Search re-applies the cap, so editing the saved state cannot raise it.
-- Authority is structured: `{kind: "standing_scope", requester, project: "RPL", issue_type: "Task", action: "create", scope, revocation, authority_ref}`. `authority_ref` is a DEC number or a Jira comment ID (for example `RPL-225 comment 12140`). It must equal `metadata.task_83.authority_ref`, and `task_83.authority_kind` must be `standing_scope`.
+- Authority is structured: `{kind: "standing_scope", requester, project: "RPL", issue_type: "Task" | "Bug", action: "create", scope, revocation, authority_ref}`. One authority covers one type: a Task authority never approves a Bug, and the reverse is refused too. `authority_ref` is a DEC number or a Jira comment ID (for example `RPL-225 comment 12140`). It must equal `metadata.task_83.authority_ref`, and `task_83.authority_kind` must be `standing_scope`.
 - Core checks form, required fields, and the match only. It cannot verify that the Owner actually gave the instruction. That trust sits with the authority record and the runtime.
 
-- Per-Preview approval is skipped only when every check holds: RPL Task (10010), not a sub-issue (`sub_issue`), §8.3 effective, structured authority valid, no write restriction (`write_restricted` or `read_only` on the metadata, or `write_restricted` on the authority), duplicate search `none` on the first result after Start, Metadata valid, request ID still available, the Start checks re-run right before approval, `approval_level` not `careful`, and not Target mode.
+- Per-Preview approval is skipped only when every check holds: RPL Task (10010) with §8.3 effective, or RPL Bug (10012) with §8.3-X effective (E.3), not a sub-issue (`sub_issue`), structured authority valid, no write restriction (`write_restricted` or `read_only` on the metadata, or `write_restricted` on the authority), duplicate search `none` on the first result after Start, Metadata valid, request ID still available, the Start checks re-run right before approval, `approval_level` not `careful`, and not Target mode.
 - The synthetic approval passes the same checks as a per-Preview approval (Preview hash, consumption ledger, request ID reservation, Metadata recheck). Evidence shows `approval_source: standing_scope` and `authority_ref`.
 - An approval object carrying `authority`, `source`, or `authority_ref` is refused. Standing approval is created only by the Search-stage decision.
 - `approval_level` and `authority` are inside the Preview hash. Changing either invalidates an earlier approval.
-- Bug waits for the extension's effective evidence, and Sub-task is unimplemented. Both, like any ineligible item, fall back to per-Preview approval.
+- Sub-task is unimplemented. Any ineligible item falls back to per-Preview approval. A Bug blocked by E.3 (evidence, body, start date, Assignee, Reporter) stays blocked: per-Preview approval does not waive it.
 - Bundles do not use standing scope. Their children cannot be §8.3 items, so a bundle keeps per-bundle approval.
 - Duplicate checks, Metadata validation, Create once, and result verification are unchanged.
 - Write restriction: `write_restricted` or `read_only` counts when given on the Start input, on the metadata, or on the authority. Only absent or `false` allows standing scope; any other value, including the string `"true"`, refuses it.
@@ -285,7 +285,7 @@ actual invocation only in Write Evidence.
 
 **Legacy Create evidence (RPL-569).** The default Legacy path also needs live Create Metadata before Search. The runtime adapter must fill `metadata.create_metadata` from the actual Jira Create Metadata: `source=live_jira_create_metadata`, `project`, `issue_type` and `issue_type_id` (known Type ID only), `observed_at` (60-minute max age), `can_create=true`, and `fields` that include `summary`, `project`, and `issuetype` as required, plus, only when `priority` is on the Create screen, `priority.allowedValues` containing the sent Priority. A required field that this path does not fill passes only when `hasDefaultValue` is `true`: Jira fills it, and the Preview lists it in `jira_filled_fields`. It blocks when `hasDefaultValue` is `false`, missing, or not a boolean, or when `defaultValue` is present but empty (`null`, `""`, `[]`); an absent `defaultValue` key does not block. Missing or empty evidence (`fields: {}`) is BLOCKED before Search, and the evidence is checked again at approval. Bundle children follow the same rule.
 
-**Product and Component are not accepted on Legacy (RPL-569).** When the live screen requires Product `customfield_10108` or Component `customfield_10109`, Legacy and bundle stop before Search. A Task goes through §8.3 (section E.2), which reads the saved options back. Any other type, including Bug, needs type-specific activation (유형별 활성화 필요, Owner decision), and the block message says so even when default information is missing. `metadata.create_fields` is refused on every path; do not use it to get around these contracts.
+**Product and Component are not accepted on Legacy (RPL-569).** When the live screen requires Product `customfield_10108` or Component `customfield_10109`, Legacy and bundle stop before Search. A Task goes through §8.3 (section E.2), which reads the saved options back. A Bug goes through §8.3-X (section E.3). Any other type needs type-specific activation (유형별 활성화 필요, Owner decision), and the block message says so even when default information is missing. `metadata.create_fields` is refused on every path; do not use it to get around these contracts.
 
 **Not on the Create screen.** On Legacy, bundle, and §8.3, Assignee, Labels, and Priority missing from the live screen are listed in `fields_not_on_create_screen` and omitted from the request. The final report lists the supplied ones in `fields_not_sent`; tell the user they were not set on the Issue.
 
@@ -347,7 +347,7 @@ Runtime must preserve the Intent/Origin ledger as a versioned, durable source th
 
 ## E.2 §8.3 일반 Task 경로 (Governance v1.4 §8.3)
 
-Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runtime supplies `metadata.task_83` with `effective` (`status`, `effective_from`), `authority_kind` (`registered_request` or `standing_scope`), `authority_ref`, `request_id`, `selection` (Product, Component, 0–3 Concern options), and `create_metadata` (`source=live_jira_create_metadata`, `observed_at`, `can_create`, `fields`).
+Applies to RPL Task (`issuetype` 10010) after §8.3 is effective. Bug uses the same path with the extra rules in E.3. The runtime supplies `metadata.task_83` with `effective` (`status`, `effective_from`), `authority_kind` (`registered_request` or `standing_scope`), `authority_ref`, `request_id`, `selection` (Product, Component, 0–3 Concern options), and `create_metadata` (`source=live_jira_create_metadata`, `observed_at`, `can_create`, `fields`).
 
 - **Effective gate:** `status` other than `EFFECTIVE` (including `PROPOSED` or null) or a null or future `effective_from` blocks before Search and Create. Legacy is **not** used as a fallback for a request that asked for §8.3.
 - **Effective mapping (runtime side):** the runtime sets `status=EFFECTIVE` only when the docs `main` frontmatter `effective_from` is non-null and at or before now. An accepted, "수락됨", or other non-effective state never maps to `EFFECTIVE`. Values on unmerged branches are never read.
@@ -393,6 +393,28 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
 - **Metadata verification limit:** offline tests use fixture metadata. The live Create Metadata lookup is not exercised here. The runtime adapter must supply real metadata.
 - Other Issue Types, Migration issues, and high-risk work keep their existing contracts. This path needs no external Intent/Origin ledger and no time-limited Activation.
 - **Bundle (RPL-286) excludes §8.3:** a bundle child carrying `metadata.task_83` is rejected before Search, Preview, and Create. It is never sent down the Legacy Create path. Create such requests as single items.
+
+## E.3 §8.3-X 버그 경로 (RPL-225)
+
+Applies to RPL Bug (`issuetype` 10012) only. Everything in E.2 applies unless this section says otherwise. Missing or unverifiable input blocks before Search (Create 0). Sub-task stays blocked.
+
+- **Effective evidence (`task_83.effective`):** read it now from the `main` branch of the docs repo and from the GitHub record PR. Never copy the example values, and never reuse Task evidence. Both times must have passed: `effective_from` and the record PR `merged_at`. Evidence older than 60 minutes blocks, so a later `suspended` is noticed.
+
+  | Key | Source |
+  |---|---|
+  | `issue_type` | Always `"Bug"` |
+  | `status`, `effective_from`, `extension_types`, `activation_record_pr` | Frontmatter `extension_status`, `extension_effective_from`, `extension_types`, `extension_activation_record_pr`, copied as is |
+  | `record_pr` | `{number, base, merged, merged_at, merge_commit_sha}` of that PR from the GitHub API (`base` is the base branch name) |
+  | `source_ref` | `{docs_main_sha, path}`: full 40-character `main` SHA that was read, and `docs/governance/jira-field-taxonomy.md` |
+  | `observed_at` | Time of this lookup |
+
+- **Body (`metadata.bug_report`):** `current_behavior`, `expected_behavior`, `reproduction`. Placeholders such as `TBD` or `확인 필요` count as empty. If the bug is not always reproducible, write the observed conditions and say so. Ask the user for what is missing.
+- **Start date `customfield_10015` (`task_83.start_date`):** when the user gave a date, pass `{value: "YYYY-MM-DD", basis: "user_specified"}`. Otherwise omit it: the tool uses the Korean date on which this `request_id` was first submitted and records it, so a retry after midnight keeps the first date. It is the intake date, not the date the bug appeared.
+- **Assignee:** `assignee_account_id`, `assignee_basis: "user_specified"`, and `assignee_lookup: {source: "live_jira_user_lookup", account_ids: [...]}` with every account the lookup returned. Zero or several matches block. No current policy names an assignee, so only a user-specified person is accepted. Do not fill in the login account, Reporter, a recent Assignee, or the parent's Assignee.
+- **Reporter:** always look up the login account and pass `reporter_account_id`. It is not sent; read-back must return the same account.
+- **Security bugs:** do not put attack steps, affected paths, or secrets in the ticket, PR, commit, or report. When the ticket's visibility is unknown, treat it as public. If the three body items cannot be written without those details, do not create; ask the Owner for a private place. The code cannot detect this.
+- **Read back:** compare Issue Type 10012, start date, Assignee, Reporter, Product, Component, and Concern. Request `customfield_10015` as well and copy its `value` to `fields.customfield_10015`. A mismatch or a missing field stays `possibly_applied`; never create again.
+- **Limits:** the code checks the form and consistency of the evidence, not whether the runtime really looked it up or the user really said it. The first-request date lives in the same host-local ledger as the request ID (E.2 Ledger limit).
 
 ## 묶음 생성 (Bundle Create, RPL-286)
 
