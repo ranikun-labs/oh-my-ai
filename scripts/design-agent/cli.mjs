@@ -8,6 +8,7 @@ import { BlockedError, contextCleared } from "./context.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
+import { PRODUCT_APPLICATION } from "./prompts.mjs";
 
 const USAGE = `사용법
   node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--json]
@@ -107,9 +108,11 @@ function summarize({ status, run, runDir, reasons = [] }) {
       for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초`);
     }
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}`).join(", ") || `쓰지 않음(${run.experience.reason})`}`);
-    lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).map(item => item.reason).join(" / ")}`);
+    lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }
   if (reasons.length > 0) lines.push(`확인 결과: ${reasons.slice(0, 10).join(", ")}`);
+  // 이 항목이 없던 이전 기록과 읽을 수 없는 기록에서도 같은 안내를 보여 준다.
+  lines.push(`제품 적용: 확인하지 않음(NOT_RUN). ${PRODUCT_APPLICATION.reason}. 디자인 상태와 별개다.`, `  이어서 남길 것: ${PRODUCT_APPLICATION.record.join(", ")}. 틀은 skills/design/references/evidence.md의 "제품 적용 기록"`);
   if (runDir) lines.push(`실행 기록: ${runDir}`);
   return lines.join("\n");
 }
@@ -137,8 +140,8 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run)].join("\n"));
-    else print({ status, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run)].join("\n"));
+    else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }
   const common = { configPath: options.config, productId: options.product, screenId: options.screen };
@@ -169,7 +172,7 @@ async function main(argv) {
     onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
   });
   const checked = verifyRun(runDir);
-  print({ status: checked.status, reasons: checked.reasons, run_dir: runDir, run }, summarize({ ...checked, runDir }));
+  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: checked.reasons, run_dir: runDir, run }, summarize({ ...checked, runDir }));
   return EXIT[checked.status];
 }
 

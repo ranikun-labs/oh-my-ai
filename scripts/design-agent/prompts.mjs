@@ -89,11 +89,17 @@ export const GATES = {
   G6: "조작 중 이미지로 볼 수 있는 부분: 버튼·입력·메뉴가 가려지거나 잘리지 않았다",
 };
 /** 시안 이미지로는 알 수 없는 항목. 코드가 항상 NOT_RUN으로 적고 통과로 세지 않는다. */
+/** 디자인 상태와 별개다. 실행기는 제품을 바꾸거나 확인하지 않으므로 항상 NOT_RUN이고, 이어서 남길 기록만 알려 준다. */
+export const PRODUCT_APPLICATION = {
+  id: "product-application", status: "NOT_RUN", reason: "실제 제품에 적용됐는지는 이 실행기가 확인하지 않음",
+  record: ["적용 대상(저장소와 파일·화면)", "담당", "관련 이슈", "적용 상태", "검증 증거"],
+};
 export const NOT_VERIFIABLE = [
   { id: "G2-actual-permission", status: "NOT_RUN", reason: "실제 권한은 시안으로 확인할 수 없음" },
   { id: "G6-actual-interaction", status: "NOT_RUN", reason: "클릭·키보드 실제 조작은 실행하지 않음" },
   { id: "G1-undeclared-additions", status: "NOT_RUN", reason: "제작 AI가 적지 않은 추가 기능은 코드로 모두 찾지 못함(평가 AI의 판단에 맡김)" },
   { id: "G4-screen-reader", status: "NOT_RUN", reason: "화면 낭독기는 실행하지 않음" },
+  PRODUCT_APPLICATION,
 ];
 
 const text = { type: "string" };

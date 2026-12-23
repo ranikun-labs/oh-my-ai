@@ -174,7 +174,11 @@ metadata:
   - `원격 최신`: `git ls-remote`로 확인한 원격 main HEAD 전체 SHA
   - `승인 버전`: 제품 docs 결정 기록에 남은 태그 + 전체 SHA
   - 원격 최신이 바뀌어도 승인 버전을 자동으로 올리지 않는다. 승격은 Owner 결정 기록이 있을 때만 한다.
-- **근거 검사 스크립트(경고 전용)**: oh-my-ai 저장소의 `scripts/design-evidence-check.mjs`로 결과 파일 존재, sha256 일치, PASS 근거, DS 버전 구분 표기를 확인한다. `node scripts/design-evidence-check.mjs <산출물 디렉터리> <기록 파일>`. 경고만 내며 PASS 판정이나 독립 검수를 대체하지 않는다.
+- **근거 검사 스크립트(경고 전용)**: oh-my-ai 저장소의 `scripts/design-evidence-check.mjs`로 결과 파일 존재, sha256 일치, PASS 근거, DS 버전 구분 표기, 제품 적용 기록을 확인한다. `node scripts/design-evidence-check.mjs <산출물 디렉터리> <기록 파일>`. 경고만 내며 PASS 판정이나 독립 검수를 대체하지 않는다.
+- **승인 뒤 인계**: 승인된 디자인은 "디자인 승인 완료"라고 적는다. "제품 적용 완료"가 아니다. 승인 결과에는 `references/evidence.md`의 "제품 적용 기록"을 함께 남긴다.
+  - 적용은 제품 담당의 책임이다. 디자인 담당은 자산, 입력값 규칙, 검증 기준을 전달하고 기록을 연결하는 데까지만 한다.
+  - 담당이나 이슈가 없으면 "담당 없음"으로 적고 사용자에게 알린다. 이슈는 사용자가 승인한 뒤에만 만든다.
+  - external 프로필에서는 내부 이슈 번호와 경로를 쓰지 않는다.
 
 ## 4. 검수 모드
 
