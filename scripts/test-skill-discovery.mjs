@@ -301,6 +301,20 @@ function testResolve() {
   const broken = spawnSync(process.execPath, [cli, "--resolve", "broken-sibling", "--root", isolated], { encoding: "utf8" });
   assert.equal(broken.status, 1, "a skill whose own directory is broken must not resolve");
   console.log("ok: --resolve returns one absolute source; missing, duplicate and self-broken fail; sibling errors only warn");
+
+  // --resolve-all 은 ID 마다 --resolve 를 부른 것과 같아야 한다(중복·깨진 Skill 은 빠진다). setup.sh 가 이 목록을 대신 쓴다.
+  for (const tree of [root, isolated, repoRoot]) {
+    const all = spawnSync(process.execPath, [cli, "--resolve-all", "--root", tree], { encoding: "utf8" });
+    assert.equal(all.status, 0, all.stderr);
+    const actual = all.stdout.split("\n").filter(Boolean);
+    const expected = [...new Set(discoverSkills(tree).skills.map(skill => skill.name))].flatMap(id => {
+      const one = spawnSync(process.execPath, [cli, "--resolve", id, "--root", tree], { encoding: "utf8" });
+      return one.status === 0 ? [`${id}\t${one.stdout.trim()}`] : [];
+    });
+    assert.ok(expected.length > 0, tree);
+    assert.deepEqual(actual, expected, tree);
+  }
+  console.log("ok: --resolve-all lists exactly what --resolve finds, id by id");
 }
 
 function exposureRoot(label) {
