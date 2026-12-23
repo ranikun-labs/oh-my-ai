@@ -24,6 +24,8 @@ const approvedScope = {
     { id: "B", primaryJira: "B", owner: "B" },
   ],
 };
+// RPL-168: the engine needs a declared dependsOn on every task; the Checkpoint projection takes the scope without it.
+const engineScope = { ...approvedScope, items: approvedScope.items.map(item => ({ ...item, dependsOn: [] })) };
 const SHA_A = "a".repeat(40);
 const SHA_A2 = "c".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -354,7 +356,7 @@ async function integration(forge, finish) {
   const engine = createF4AutoContinue({
     ledger,
     checkpointStore: store,
-    approvedScope,
+    approvedScope: engineScope,
     observeSource: observe,
     // Owner approval is recorded at the current HEAD for every task, so the approval gate passes.
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
