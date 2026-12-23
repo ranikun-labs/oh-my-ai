@@ -81,7 +81,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   const context = collectContext({ config, reader, productId, screenId });
   const knowledge = collectKnowledge({ config, context, request });
   return {
-    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, required: context.required.length,
+    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, required: context.required.length,
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
     experience: knowledge.experience, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
@@ -89,7 +89,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
 }
 
 /** 디자인 작업 1건을 처음부터 끝까지 진행한다. adapter와 measure를 바꿔 끼울 수 있다. */
-export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, measure = runMeasure, onProgress = () => {} }) {
+export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, measure = runMeasure, onProgress = () => {}, onContext = () => {} }) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "design-agent-")));
   activeScratch.add(scratch);
   let config = null, early = null, repos = [], before = [];
@@ -152,12 +152,14 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           const { colors } = context;
           run.context = context.bundle.provenance();
           run.context_missing = context.missing;
+          run.context_gaps = context.gaps;
           if (context.required.length > 0) run.required = context.required.map(({ id, state, kind, text }) => ({ id, state, kind, text_sha256: sha256(text) }));
           run.colors = { light: Object.keys(colors.light).length, dark: Object.keys(colors.dark).length, alpha: colors.alpha, unresolved: colors.unresolved };
           const { repo, ref = "HEAD" } = config.designSystem;
           const dir = path.join(scratch, "tool");
           tool = extractMeasureTool({ repo, sha: reader.pin(repo, ref), dir });
           await probeMeasure({ measure, tool, dir, timeoutMs: Math.max(1, measureMs()) });
+          onContext(context.gaps); // AI를 부르기 전에 알린다.
           return { status: "PASS", detail: { measure_tool: { repo, sha: tool.sha, sha256: tool.sha256 } } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
@@ -254,7 +256,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const { adopted, defects: found, output, readFiles, judged, claimAnswers } = call.value;
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
-          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, defects: found,
+          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
+          // 빠진 제품 자료는 평가 AI가 괜찮다고 해도 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
+          defects: [...found, ...context.gaps.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
           detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles,
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),

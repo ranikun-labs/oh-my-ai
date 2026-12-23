@@ -133,6 +133,8 @@ export function verifyRun(runDir) {
       if (seal.run_sha256 !== sha256(bytes)) reasons.push("run_record_changed");
     } catch { reasons.push("seal_missing"); }
     reasons.push(...checkFiles(dir, run));
+    const evaluated = run.steps.some(step => step.id === "evaluate" && step.version === run.final_version && ["PASS", "FAIL"].includes(step.status));
+    if (evaluated && !(run.context_gaps ?? []).every(gap => run.open_defects.some(defect => defect.key === `context|${gap.kind}`))) reasons.push("context_gap_changed");
     if (run.product_applied !== false) reasons.push("product_applied_changed");
     if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt }) !== run.result) reasons.push("result_mismatch");
     return reasons.length > 0 ? invalid(reasons, run) : { status: run.result, reasons: [], run };

@@ -73,7 +73,7 @@ export function revisePrompt({ context, request, defects, images }) {
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
     images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
-    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
+    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && defect.id !== "context" && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
     required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
     ROLE_LIMITS, HTML_RULES, CLAIM_RULES, `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",

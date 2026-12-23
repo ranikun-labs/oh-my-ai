@@ -12,7 +12,7 @@ const short = value => JSON.stringify(value.replace(/\s+/g, " ").slice(0, 80));
 // ---- 같은 문장인지: 옮겨 적을 때 생기는 모양 차이만 봐준다. 글자가 하나라도 다르면 다른 문장이다 ----
 
 /** 인용 기호(>)·링크 주소·굵은 글씨·코드 표시·줄표 모양을 하나로 맞춘다. 부등호(> 100)와 곱셈(2*3)은 뜻이 있어 남긴다. */
-const plain = value => squash(value.replace(/^[ \t]*(?:>[ \t]?)+(?![=\d])/gm, "").replace(/!?\[([^\]\n]*)\]\([^()\s]*(?:\s+"[^"\n]*")?\)/g, "$1")
+const plain = (value, quoteMark = /^[ \t]*(?:>[ \t]*)+(?![=\d \t])/gm) => squash(value.replace(quoteMark, "").replace(/!?\[([^\]\n]*)\]\([^()\s]*(?:\s+"[^"\n]*")?\)/g, "$1")
   .replace(/(\d\s*)\*(?=\s*\d)/g, "$1×").replace(/[*`]/g, "").replace(/__(?=\S)([^\n]*?\S)__/g, "$1").replace(/[‐‑‒–—―]/g, "-"));
 
 const read = new Map();
@@ -23,7 +23,8 @@ function readSource(text) {
     let at = 0;
     for (const line of text.split("\n")) ends.add(at += plain(line).length);
     if (read.size >= 100) read.clear();
-    read.set(text, { whole: plain(text), lines: text.split("\n").map(plain).join(""), ends });
+    // 원문에서는 숫자로 시작하는 인용 줄도 받아 준다. 옮긴 쪽의 줄 앞 "> 100"은 부등호로 보고 지우지 않는다.
+    read.set(text, { whole: `${plain(text)}\n${plain(text, /^[ \t]*(?:>[ \t]*)+/gm)}`, lines: text.split("\n").map(line => plain(line)).join(""), ends });
   }
   return read.get(text);
 }

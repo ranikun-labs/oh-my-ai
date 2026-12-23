@@ -21,7 +21,7 @@ const USAGE = `사용법
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
   DELIVERED: "완료: 필수 단계와 검사를 모두 통과한 시안입니다.",
-  DELIVERED_WITH_LIMITS: "남은 결함이 있는 시안입니다. 검수 통과가 아닙니다.",
+  DELIVERED_WITH_LIMITS: "한계 있음: 남은 결함이나 빠진 제품 자료가 있는 시안입니다. 완료나 검수 통과가 아닙니다.",
   INCOMPLETE: "미검수: 필수 단계가 끝나지 않았습니다. 시안이 있어도 검수된 결과가 아닙니다.",
   BLOCKED: "멈춤: 필요한 조건이 없어 진행하지 않았습니다.",
   FAILED: "실패: 이 실행의 결과를 쓰지 마세요.",
@@ -62,7 +62,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
     for (const defect of (run.open_defects ?? []).slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${defect.id === "notice" ? "알림 문제" : defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
@@ -89,6 +89,8 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
+    // 평가 전에 멈춘 실행에서는 남은 결함에 들어가지 않으므로 따로 알린다.
+    if (!(run.open_defects ?? []).some(defect => defect.id === "context")) for (const gap of run.context_gaps ?? []) lines.push(`빠진 제품 자료: ${gap.reason}`);
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
@@ -106,12 +108,15 @@ function summarize({ status, run, runDir, reasons = [] }) {
   return lines.join("\n");
 }
 
+const gapNotice = gap => `주의: ${gap.reason}. 이대로 만들면 완료가 아니라 "한계 있음"으로 끝납니다.`;
+
 function printContext(info) {
   return [
     `자료 확인 통과: ${info.product}/${info.screen}, AI 호출 0회`,
     `이름 ${info.name.join(" / ")}, 모드 ${info.modes.join(", ")}, 상태 ${info.states.join(", ")}`,
     `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
+    ...info.gaps.map(gap => gapNotice(gap)),
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
@@ -154,6 +159,7 @@ async function main(argv) {
     ...common, request: readRequestFile(options["request-file"]), adapter: createClaudeCliAdapter(),
     model: options.model ?? process.env.OH_MY_AI_DESIGN_MODEL, effort: options.effort ?? process.env.OH_MY_AI_DESIGN_EFFORT,
     stateRoot: options.out ? path.resolve(options.out) : undefined,
+    onContext: gaps => { for (const gap of gaps) process.stderr.write(`${gapNotice(gap)}\n`); },
     onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
   });
   const checked = verifyRun(runDir);
