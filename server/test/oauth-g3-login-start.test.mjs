@@ -11,6 +11,7 @@ import { LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
 import { BIND_COOKIE_NAME, bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
+import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const ISSUER = "https://auth.example.test";
@@ -59,14 +60,14 @@ const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}$
 const codeOf = (loc) => { try { return new URL(loc).searchParams.get("code"); } catch { return null; } };
 
 /** 환경변수에서 키를 뺀 설정으로 조립한다. 로그인 의존성은 운영과 같은 방식(loginDepsFromEnv)으로 만든다. */
-async function setup({ drop = [] } = {}) {
+async function setup({ drop = [], syncState = () => "synced" } = {}) {
   const ddb = createFakeDynamo({ schemas: { [TOKEN]: Object.freeze(["pk"]), [STATUS]: Object.freeze(["accountId"]), [CONSENT]: Object.freeze(["pk"]), [HANDOFF]: Object.freeze(["nonceHash"]) } });
   ddb.rawPut(STATUS, { accountId: ACCOUNT, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
   const env = { ...fullEnv };
   for (const k of drop) delete env[k];
   const deps = {
-    getParameter: await parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now,
-    ...loginDepsFromEnv(env, { client: ddb.client, commands, now, syncState: () => "synced" }),
+    getParameter: await parameterStore(), dynamoClient: ddb.client, commands, syncState, now,
+    ...loginDepsFromEnv(env, { client: ddb.client, commands, now, syncState }),
   };
   const { handler, consentStore } = await assembleOAuthLambda(env, deps);
   return { ddb, handler, consentStore };
@@ -76,9 +77,9 @@ async function setup({ drop = [] } = {}) {
 function client(handler) {
   const jar = new Map();
   const setCookies = [];
-  const call = async (method, path, { query = "", headers = {} } = {}) => {
+  const call = async (method, path, { query = "", headers = {}, body: sent = "" } = {}) => {
     const res = await handler({
-      rawPath: path, rawQueryString: query, headers, body: "", isBase64Encoded: false,
+      rawPath: path, rawQueryString: query, headers, body: sent, isBase64Encoded: false,
       cookies: [...jar].map(([k, v]) => `${k}=${v}`),
       requestContext: { http: { method, sourceIp: "203.0.113.40" } },
     });
@@ -92,7 +93,8 @@ function client(handler) {
     try { body = res.body ? JSON.parse(res.body) : {}; } catch { body = {}; }
     return { status: res.statusCode, location: res.headers?.location ?? "", headers: res.headers ?? {}, body };
   };
-  return { call, setCookies, cookieValue: (name) => jar.get(name), setCookie: (name, value) => jar.set(name, value), dropCookie: (name) => jar.delete(name) };
+  return { call, setCookies, cookieValue: (name) => jar.get(name), setCookie: (name, value) => jar.set(name, value), dropCookie: (name) => jar.delete(name),
+    snapshot: () => new Map(jar), restore: (saved) => { jar.clear(); for (const [k, v] of saved) jar.set(k, v); } };
 }
 
 describe("G3 로그인 시작: 필수 설정이 모두 있을 때", () => {
@@ -337,5 +339,164 @@ describe("RPL-557 · 운영 진입점에서 로그인 콜백은 시계 판독을
     s.use(s.fresh());
     assert.equal((await s.callback()).status, 303);
     assert.ok(s.row().consumedAt);
+  });
+});
+
+describe("RPL-557 · URL로 전달하는 1회용 연결값(Owner 조건부 승인)", () => {
+  /** 한 브라우저가 로그인 시작까지 가고, Core가 그 거래에 묶인 연결값을 만든 상태. */
+  async function pending(env, state) {
+    const { ddb, handler } = env;
+    const c = client(handler);
+    const started = await c.call("GET", "/authorize", { query: authQuery(state) });
+    const uid = uidOf(started.location);
+    const step = await c.call("GET", pathOf(started.location));
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    ddb.rawPut(HANDOFF, {
+      nonceHash: sha256Hex(nonce), accountId: ACCOUNT, clientId: CLIENT_ID, bindingHash: bindingHash(c.cookieValue(BIND_COOKIE_NAME), uid),
+      createdAt: now() - 1, expiresAt: now() + 60, purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", consentedAt: now() - 1,
+    });
+    return {
+      c, uid, nonce, locations: [started.location, step.location],
+      row: () => ddb.rawGet(HANDOFF, { nonceHash: sha256Hex(nonce) }),
+      callback: (value = nonce, headers = {}) => c.call("GET", LOGIN_CB, { query: `?nonce=${value}`, headers }),
+    };
+  }
+
+  test("(a) 같은 브라우저가 유효한 쿠키를 그대로 두고 콜백을 다시 부르면 재사용으로 거부된다", async () => {
+    const env = await setup();
+    const p = await pending(env, "url-a");
+    const cookies = p.c.snapshot();
+    assert.equal((await p.callback()).status, 303);
+    const consumedAt = p.row().consumedAt;
+    assert.ok(consumedAt);
+    const before = env.ddb.dump();
+    p.c.restore(cookies);
+    let attempts = 0;
+    env.ddb.client.hook = async (name, input) => { if (name === "UpdateCommand" && input.TableName === HANDOFF) attempts += 1; };
+    const again = await p.callback();
+    env.ddb.client.hook = null;
+    assert.equal(again.status, 403);
+    assert.equal(again.body.error, "login_denied");
+    assert.equal(attempts, 1, "쿠키와 결합 확인은 통과했고 1회 소비 조건에서 거부됐다");
+    assert.deepEqual(env.ddb.dump(), before, "아무 기록도 바뀌지 않는다");
+  });
+
+  test("(b) 자기 로그인 거래와 쿠키를 가진 다른 브라우저의 요청은 거부되고, 값은 소비되지 않아 원래 브라우저가 쓸 수 있다", async () => {
+    const env = await setup();
+    const owner = await pending(env, "url-b1");
+    const other = await pending(env, "url-b2");
+    const r = await other.callback(owner.nonce);
+    assert.equal(r.status, 403);
+    assert.equal(owner.row().consumedAt, undefined);
+    assert.equal(other.row().consumedAt, undefined);
+    assert.equal((await owner.callback()).status, 303);
+  });
+
+  // 콜백 결과별 상황. prepare는 콜백 직전에 부른다.
+  const cancelled = () => Object.assign(new Error("cancelled"), { name: "TransactionCanceledException", CancellationReasons: ["None", "None", "None", "ConditionalCheckFailed"].map((Code) => ({ Code })) });
+  const OUTCOMES = {
+    "성공": { status: 303 },
+    "재사용": { status: 403, prepare: async (env, p) => { const saved = p.c.snapshot(); await p.callback(); p.c.restore(saved); } },
+    "쿠키 없음": { status: 403, prepare: (env, p) => p.c.dropCookie("_interaction") },
+    "시계 확인 실패": { status: 503, prepare: (env) => { env.clock.state = "unknown"; } },
+    "소비 중 저장소 장애": { status: 503, prepare: (env) => { env.ddb.client.hook = async (name, input) => { if (name === "UpdateCommand" && input.TableName === HANDOFF) throw new Error("down"); }; } },
+    "소비 뒤 기록 거부": { status: 403, consumed: true, prepare: (env) => { env.ddb.client.hook = async (name) => { if (name === "TransactWriteCommand") throw cancelled(); }; } },
+    "소비 뒤 저장소 장애": { status: 503, consumed: true, prepare: (env) => { env.ddb.client.hook = async (name) => { if (name === "TransactWriteCommand") throw new Error("down"); }; } },
+    "소비 뒤 내부 오류": { status: 500, consumed: true, prepare: (env) => { let done = false; env.ddb.client.hook = async (name) => { if (done && name === "PutCommand") throw new Error("down"); if (name === "TransactWriteCommand") done = true; }; } },
+    "Origin이 있는 요청": { status: 403, headers: { origin: "https://other.example.test" } },
+  };
+  async function outcome(o, headers = {}) {
+    const clock = { state: "synced" };
+    const env = { ...(await setup({ syncState: () => clock.state })), clock };
+    const p = await pending(env, "url-c");
+    await o.prepare?.(env, p);
+    const res = await p.callback(p.nonce, { ...headers, ...o.headers });
+    env.ddb.client.hook = null;
+    assert.equal(res.status, o.status);
+    if (o.consumed) assert.ok(p.row().consumedAt, "전제: 이미 소비됐다");
+    return { res, p };
+  }
+  const sealed = (headers) => {
+    assert.equal(headers["cache-control"], "no-store");
+    assert.equal(headers["referrer-policy"], "no-referrer");
+  };
+
+  for (const [name, o] of Object.entries(OUTCOMES)) {
+    for (const accept of ["application/json", "text/html"]) {
+      test(`(c)(d) ${name}(${accept}): 캐시·Referer 금지 헤더가 있고, 콘솔과 응답에 연결값 원문이 없다`, async () => {
+        const written = [];
+        const names = ["log", "info", "warn", "error", "debug", "trace"];
+        const originals = names.map((n) => console[n]);
+        const stderr = process.stderr.write;
+        const keep = (...args) => { written.push(args.map((a) => (a instanceof Error ? `${a.stack}` : typeof a === "string" ? a : JSON.stringify(a))).join(" ")); return true; };
+        let out;
+        try {
+          for (const n of names) console[n] = keep;
+          process.stderr.write = keep;
+          out = await outcome(o, { accept });
+        } finally {
+          names.forEach((n, i) => { console[n] = originals[i]; });
+          process.stderr.write = stderr;
+        }
+        sealed(out.res.headers);
+        assert.ok(!written.join("\n").includes(out.p.nonce), "콘솔 출력에 원문이 없다");
+        assert.ok(!JSON.stringify([out.res.location, out.res.headers, out.res.body, out.p.c.setCookies]).includes(out.p.nonce), "응답에 원문이 없다");
+      });
+    }
+  }
+
+  test("(c) 조립 실패와 응답 시간 초과도 같은 헤더를 낸다", async () => {
+    const event = { rawPath: LOGIN_CB, rawQueryString: "nonce=x", headers: {}, body: "", isBase64Encoded: false, requestContext: { http: { method: "GET", sourceIp: "203.0.113.40" } } };
+    const failed = await createOAuthLambdaEntry({ env: fullEnv, loadDeps: async () => { throw new Error("down"); } })(event, {});
+    assert.equal(failed.statusCode, 503);
+    sealed(failed.headers);
+    const misconfigured = await assembleOAuthLambda({}, {});
+    const closed = await misconfigured.handler(event, {});
+    assert.equal(closed.statusCode, 503);
+    sealed(closed.headers);
+    const wrongOrigin = await assembleOAuthLambda({ ...fullEnv, OAUTH_ORIGIN: "not-a-url" }, {});
+    const denied = await wrongOrigin.handler(event, {});
+    assert.equal(denied.statusCode, 403);
+    sealed(denied.headers);
+    const slow = createOAuthLambdaHandler({ service: { callback: async () => {} }, issuer: ISSUER, resourceId: RESOURCE, loginCallbackPath: LOGIN_CB, interactionHandler: () => new Promise(() => {}), deadlineMs: 5 });
+    const late = await slow(event);
+    assert.equal(late.statusCode, 503);
+    sealed(late.headers);
+  });
+
+  test("(e) 인가 시작부터 토큰 발급과 갱신 뒤 재연결까지 모든 이동 주소에 Access·Refresh Token이 없다", async () => {
+    const env = await setup();
+    const state = "url-e-".padEnd(44, "x");
+    const p = await pending(env, state);
+    const locations = [...p.locations];
+    const go = async (path, options) => { const r = await p.c.call("GET", path, options); locations.push(r.location); return r; };
+    const login = await p.callback();
+    locations.push(login.location);
+    const resumed = await go(pathOf(login.location));
+    const back = await go(pathOf(resumed.location));
+    const code = codeOf((await go(pathOf(back.location))).location);
+    assert.ok(code);
+    const token = (fields) => p.c.call("POST", "/token", { headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: CLIENT_ID, resource: RESOURCE, ...fields }).toString() });
+    const issued = await token({ grant_type: "authorization_code", code, redirect_uri: CLAUDE_CALLBACK_URI, code_verifier: `v-${state}` });
+    assert.equal(issued.status, 200);
+    const refreshed = await token({ grant_type: "refresh_token", refresh_token: issued.body.refresh_token });
+    assert.equal(refreshed.status, 200);
+    locations.push(issued.location, refreshed.location);
+    const again = await go("/authorize", { query: authQuery("url-e2") });
+    await go(pathOf(again.location));
+    for (const responseType of ["token", "id_token token", "code token"]) {
+      const q = new URLSearchParams(authQuery("url-e3"));
+      q.set("response_type", responseType);
+      const r = await go("/authorize", { query: q.toString() });
+      assert.equal(r.location ? codeOf(r.location) : null, null);
+    }
+    const secrets = [issued.body.access_token, issued.body.refresh_token, refreshed.body.access_token, refreshed.body.refresh_token];
+    assert.ok(secrets.every((s) => typeof s === "string" && s.length > 20), "전제: 토큰 네 개를 받았다");
+    const used = locations.filter((l) => l !== "");
+    assert.ok(used.length >= 8, `이동 주소 ${used.length}개를 확인한다`);
+    for (const l of used) {
+      for (const s of secrets) assert.ok(!decodeURIComponent(l).includes(s), "이동 주소에 토큰 값이 없다");
+      assert.ok(!/(access_token|refresh_token|id_token)=/.test(l), "이동 주소에 토큰 매개변수가 없다");
+    }
   });
 });

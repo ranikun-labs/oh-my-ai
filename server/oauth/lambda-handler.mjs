@@ -37,7 +37,7 @@ async function answerWithoutAssembly(env, event) {
 
 const unavailable = () => ({
   statusCode: 503,
-  headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": "60" },
+  headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer", "retry-after": "60" },
   body: JSON.stringify({ error: "OAuthUnavailable", error_description: "OAuth 서비스 연결이 아직 없다." }),
 });
 
