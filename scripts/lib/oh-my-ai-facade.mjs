@@ -1150,6 +1150,31 @@ function reportPartial(err, steps) {
   }
 }
 
+// 필수(Core)인데 이 체크아웃에 원본이 없는 ID. 확인하지 못하면 null.
+// update 는 빨리 감기 뒤에도 갱신 전 코드로 돌므로, setup.sh 처럼 새 프로세스로 지금 트리의 목록을 읽는다(판정은 coreIdsOf 하나).
+function missingCoreIds(repoRoot) {
+  const r = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "lib", "skill-discovery.mjs"), "--missing-core", "--root", repoRoot], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout.split("\n").filter(Boolean) : null;
+}
+
+// install·update 의 마지막 줄과 종료 코드(판정표: docs/harness/cli.md). 이름 충돌은 core-links 단계 실패라 PARTIAL 이다.
+// 원본 누락은 설치로 풀 수 없어 WARN 이고, 종료 코드는 setup.sh --install-shared 와 같이 0 을 유지한다.
+function finishApply(repoRoot, { out, err }, name, detail, steps) {
+  if (steps.some(s => !s.ok)) {
+    reportPartial(err, steps);
+    return 1;
+  }
+  const missing = missingCoreIds(repoRoot);
+  if (missing === null) {
+    out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill 원본이 모두 있는지 확인하지 못함. 다음: ${BIN} doctor)`);
+  } else if (missing.length > 0) {
+    out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill ${missing.length}개는 이 체크아웃에 원본이 없어 연결되지 않음: ${missing.join(", ")}. 다음: skills/ 폴더를 되돌리거나 체크아웃을 최신화한 뒤 ${BIN} install --apply)`);
+  } else {
+    out(`${name}: OK (${detail})`);
+  }
+  return 0;
+}
+
 // install (shared 기본): install-shared 뒤 Core 링크 + --with 링크. 둘 다 끝까지 실행하고 결과를 합친다.
 function cmdInstallShared(repoRoot, env, opts, { out, err }) {
   const index = discoveryIndex(repoRoot);
@@ -1171,17 +1196,16 @@ function cmdInstallShared(repoRoot, env, opts, { out, err }) {
   for (const step of steps) printStep(out, err, step);
   const notInTree = coreIdsOf(index.discovery).filter(e => !e.present).map(e => e.id);
   if (notInTree.length > 0) out(`note: Core ids with no source in this tree (not linked): ${notInTree.join(", ")}`);
-  if (steps.some(s => !s.ok)) {
-    reportPartial(err, steps);
-    return 1;
-  }
   if (!opts.apply) {
+    if (steps.some(s => !s.ok)) {
+      reportPartial(err, steps);
+      return 1;
+    }
     out(`${BIN} install: dry-run complete. planned links are listed above; nothing changed.`);
     return 0;
   }
   const extra = opts.withIds.length ? ` + --with ${opts.withIds.join(", ")}` : "";
-  out(`${BIN} install: OK (shared + Core links${extra})`);
-  return 0;
+  return finishApply(repoRoot, { out, err }, `${BIN} install`, `shared + Core links${extra}`, steps);
 }
 
 // ---------- update ----------
@@ -1366,13 +1390,8 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   printStep(out, err, core);
   const doctor = runStep("doctor", repoRoot, env, ["--doctor"]);
   printStep(out, err, doctor);
-  const steps = [renderStep, shared, core, doctor];
-  if (steps.some(s => !s.ok)) {
-    reportPartial(err, steps);
-    return 1;
-  }
-  out(`update --apply: OK (${state === "behind" ? "fast-forwarded" : "no fast-forward needed"}, render, shared, Core links, doctor)`);
-  return 0;
+  const moved = state === "behind" ? "fast-forwarded" : "no fast-forward needed";
+  return finishApply(repoRoot, { out, err }, "update --apply", `${moved}, render, shared, Core links, doctor`, [renderStep, shared, core, doctor]);
 }
 
 // ---------- config ----------
