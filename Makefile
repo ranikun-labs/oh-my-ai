@@ -193,6 +193,7 @@ test-context-checkpoint-codex-fixtures:
 
 test-session-start-auto-update-fixtures:
 	node ./scripts/test-session-start-auto-update-fixtures.mjs
+	node ./scripts/test-auto-update-channel.mjs
 
 test-cloud-install-wiring:
 	node ./scripts/test-cloud-install-wiring.mjs

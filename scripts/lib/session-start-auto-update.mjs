@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { resolveUpdateChannel, supportsUpdateChannel } from "./update-channel.mjs";
 
 /**
  * 로컬 세션 시작 시 oh-my-ai 체크아웃을 안전하게 최신화한다.
@@ -12,7 +13,8 @@ import { fileURLToPath } from "node:url";
  *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
  *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
  *    하네스가 관리한다고 기록된 HEAD(managed-head, recordManagedHead 참고)와 현재 HEAD가 같고,
- *    HEAD가 원격 master의 조상일 때만 갱신한다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
+ *    HEAD가 갱신 기준 브랜치의 조상일 때만 갱신한다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
+ *    기준은 사용자 설정 update.channel 이 정한다(dev→origin/dev, prod→준비된 origin/main). 미설정이면 기존 기준 origin/master 다.
  *    훅은 새 버전을 받기만 하고, 백그라운드(applyUpdate)가 임시 HOME 시험 → 전환 → 설치 → 확인을 한다. 실패하면 되돌린다.
  * 같은 사용자의 다른 Claude·Codex 세션이 있거나 알 수 없으면 두 경로 모두 미룬다.
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
@@ -63,7 +65,7 @@ const NONE = Object.freeze({ applied: false, message: "" });
  *
  * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string,
  *   targetBranch?: string, source?: string, listProcesses?: () => string|null, startApply?: (ctx: object) => boolean}} [options]
- *   `targetBranch` 는 detached 경로가 따라갈 원격 브랜치(기본 master). `source` 는 세션 시작 종류이며 "startup" 이 아니면 detached 경로는 상태만 알린다.
+ *   `targetBranch` 는 채널 미설정일 때 detached 경로가 따라갈 원격 브랜치(기본 master). `source` 는 세션 시작 종류이며 "startup" 이 아니면 detached 경로는 상태만 알린다.
  *   `listProcesses`·`startApply` 는 테스트가 프로세스 목록과 백그라운드 실행을 대체할 때만 넘긴다.
  * @returns {{applied: boolean, message: string}}
  */
@@ -110,11 +112,15 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   if (!branch && !detached) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
+  let channel = null;
   if (detached) {
     if (!before.ok || !managesHead(state, before.stdout)) return NONE;
     if (!startup) return statusNote(state, now);
-    if (state.target_branch && state.target_branch !== targetBranch) {
-      return note(`oh-my-ai 자동 갱신 안 함: 설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다르다. 채널을 바꾸려면 직접 다시 설치한다`);
+    channel = channelOf(repo, env);
+    if (channel.configError) return blocked(channelProblem({ repo, env, channel }), state, now);
+    // 채널을 정했으면 그 설정이 사용자의 선택이다. 미설정이면 예전에 따라간 브랜치를 말없이 바꾸지 않는다.
+    if (!channel.channel && state.target_branch && state.target_branch !== targetBranch) {
+      return note(`oh-my-ai 자동 갱신 안 함: 설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다르다. ${SET_CHANNEL}`);
     }
   }
 
@@ -123,7 +129,7 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   if (sessions.reason) return note(`oh-my-ai 자동 갱신 미룸: ${sessions.reason}. 다른 세션을 닫고 새로 시작하거나 ohmyai update 를 쓴다`);
 
   if (detached) {
-    return updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, stampPath, throttled, state, head: before.stdout, self: sessions.self, startApply, now });
+    return updateDetached({ repo, target, env, timeoutMs, chosen: channel.channel, targetBranch: channel.branch ?? targetBranch, stateDir, stampPath, throttled, state, head: before.stdout, self: sessions.self, startApply, now });
   }
 
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
@@ -147,9 +153,38 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   };
 }
 
+const SET_CHANNEL = "기준을 정하려면 ohmyai config set update.channel dev 또는 prod";
+
+// 설정 위치는 이 모듈의 다른 경로와 같은 HOME 을 따른다.
+function channelOf(repo, env) {
+  const home = env.HOME || os.homedir();
+  return resolveUpdateChannel({ repoRoot: repo, env: { ...env, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME || path.join(home, ".config") } });
+}
+
+// 채널 때문에 옮기거나 설치하면 안 되는 이유. 없으면 "". 확인하지 못한 것도 이유로 본다.
+function channelProblem({ repo, env, channel: c }) {
+  if (c.configError) return "설정 파일을 읽지 못해 채널을 알 수 없음(ohmyai config list 로 확인)";
+  if (!c.channel) return "";
+  if (c.state === "not-ready") return `PROD는 아직 준비되지 않음(${c.reason})`;
+  if (c.state !== "ready") return `채널 기준을 확인하지 못함(${c.reason})`;
+  const pair = `설치본 ${c.headSha?.slice(0, 7)}, ${c.ref} ${c.refSha.slice(0, 7)}`;
+  if (c.installed === "mismatch") return `설치본이 ${c.channel} 채널의 이력에 없음(${pair}). 이전 버전이나 다른 채널로 자동으로 옮기지 않는다`;
+  if (!["same", "behind"].includes(c.installed)) return `설치본이 ${c.channel} 채널의 이력에 있는지 확인하지 못함(${pair})`;
+  // 채널 키를 모르는 버전은 설정 파일 전체를 거부한다. 옮길 버전과 실패하면 돌아올 버전 모두 알아야 한다.
+  if (![c.refSha, c.headSha].every((sha) => supportsUpdateChannel({ repoRoot: repo, env, sha }) === true)) {
+    return `update.channel 설정을 아는 버전인지 확인되지 않음(${pair}). 옮기면 사용자 설정이 무시될 수 있다`;
+  }
+  return "";
+}
+
+function blocked(problem, state, now) {
+  const { message } = statusNote(state, now);
+  return note(`oh-my-ai 자동 갱신 안 함: ${problem}${message && `. ${message}`}`);
+}
+
 // detached 관리 체크아웃 경로. 정체성·관리 대상·시작 종류·다른 세션 확인이 끝난 뒤에만 부른다.
 // 여기서는 새 버전을 받기만 한다. HEAD 는 백그라운드(applyUpdate)가 시험을 통과한 뒤에만 옮긴다.
-function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, stampPath, throttled, state, head, self, startApply, now }) {
+function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, stateDir, stampPath, throttled, state, head, self, startApply, now }) {
   // 갱신·설치는 한 번에 하나만. 백그라운드로 넘어가지 않았을 때만 여기서 잠금을 푼다.
   const lock = acquireLock(stateDir, now);
   if (lock === "busy") return note("다른 세션이 oh-my-ai 설치·갱신 중이다. 최신 안전장치 적용 미확정");
@@ -169,6 +204,7 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
 
     let next = null;
     let follows = false;
+    let unsetNote = "";
     if (!resume) {
       // 정체성을 확인한 주소(target.fetchUrl)로 대상 ref 하나만 받는다(브랜치 경로와 같은 이유).
       const ref = `refs/remotes/origin/${targetBranch}`;
@@ -177,10 +213,18 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
       // HEAD가 원격 tip의 조상이어야만 옮긴다. 로컬 커밋이 있으면(분기) 옮기지 않는다.
       follows = remote.ok && git(repo, ["merge-base", "--is-ancestor", head, remote.stdout], env, timeoutMs).ok;
       if (follows) next = remote.stdout;
+      else if (remote.ok && !chosen) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
     }
+    // 받은 뒤의 ref 와 지금 설정으로 다시 판정한다. 막히면 지금 버전의 재설치도 하지 않는다.
+    const channel = channelOf(repo, env);
+    const problem = channel.channel === chosen || channel.configError ? channelProblem({ repo, env, channel }) : "확인하는 동안 채널 설정이 바뀜. 다음 세션에 다시 본다";
+    if (problem) return blocked(problem, state, now);
     // 옮길 버전이 없어도 지금 버전의 설치가 확정되지 않았으면 그 설치만 다시 한다(네트워크 실패 포함).
     if (!next && targetOf(state) === head) next = head;
-    if (!next || (next === head && !installNeeded(state, now))) return statusNote(state, now);
+    if (!next || (next === head && !installNeeded(state, now))) {
+      const { message } = statusNote(state, now);
+      return message || unsetNote ? note(`${message || "oh-my-ai 자동 갱신 안 함"}${unsetNote}`) : NONE;
+    }
 
     const failures = next === targetOf(state) ? failedAttempts(state) : 0;
     if (throttled && failures >= MAX_IMMEDIATE_FAILURES) {
@@ -197,6 +241,8 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
       install_status: "running",
       target_sha: next,
       target_branch: follows ? targetBranch : state.target_branch ?? null,
+      // 판정에 쓴 채널 설정(null = 미설정). 백그라운드가 옮기기 직전에 그대로인지 본다.
+      channel: chosen,
       previous_sha: resume ? state.previous_sha ?? head : head,
       steps: INSTALL_STEPS.join(" + "),
       started_at: iso(now),
@@ -216,11 +262,12 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
       handedOff = false;
     }
     const title = next === head ? `oh-my-ai 설치 재시도 (${head.slice(0, 7)})` : `oh-my-ai 갱신 준비 ${head.slice(0, 7)}→${next.slice(0, 7)}`;
+    const basis = unsetNote || (next === head ? "" : `. 기준: origin/${targetBranch}(${chosen ? `채널 ${chosen}` : "채널 미설정"})`);
     if (!handedOff) {
       writeState(stateDir, { ...running, install_status: "failed", previous_sha: null, prior: undefined, finished_at: iso(now) });
       return note(`${title}; 설치 시작 실패(failed), 최신 안전장치 미적용 — 이후 세션에 재시도 (log: ${logPath}); session not blocked`);
     }
-    return note(`${title}; ${running.steps} running in background (설치 진행 중, 최신 안전장치 적용 미확정. 시험을 통과하면 이 세션의 훅·Skill 도 새 버전이 된다; log: ${logPath}); session not blocked`);
+    return note(`${title}; ${running.steps} running in background (설치 진행 중, 최신 안전장치 적용 미확정. 시험을 통과하면 이 세션의 훅·Skill 도 새 버전이 된다; log: ${logPath}); session not blocked${basis}`);
   } finally {
     if (!handedOff) releaseLock(stateDir, lock);
   }
@@ -346,6 +393,8 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   const sessions = otherSessions({ listProcesses, self });
   if (sessions.reason) return defer(sessions.reason);
   if (!headIs(start) || !eligibleDetached(repo, env, ms)) return defer("시험하는 동안 체크아웃이 바뀜");
+  const channel = channelOf(repo, env);
+  if (channel.configError || channel.channel !== (state.channel ?? null)) return defer("시험하는 동안 채널 설정이 바뀜");
 
   let backup = null;
   try {
