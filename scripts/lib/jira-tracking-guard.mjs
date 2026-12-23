@@ -92,6 +92,29 @@ const BUILTIN_GIT = new Set([...READ_ONLY_GIT, "add", "am", "apply", "archive", 
   "clean", "clone", "commit", "commit-tree", "config", "diff-index", "diff-tree", "fetch", "for-each-ref", "format-patch", "fsck", "gc", "hash-object", "init", "ls-remote",
   "ls-tree", "maintenance", "merge", "merge-base", "merge-tree", "mv", "name-rev", "notes", "pull", "push", "range-diff", "read-tree", "rebase", "reflog", "remote",
   "reset", "restore", "rev-list", "revert", "rm", "show-ref", "stash", "submodule", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree", "write-tree"]);
+// RPL-392: queries of commands that can also write. The subcommand name does not settle the effect, so every argument is matched (each
+// one followed by a space). Anything not listed (another option, a name to create, an expansion) is not a query. Checked with git
+// itself: "git branch -v <name>" creates a branch, so a name is accepted only after --list or as the value of an option that takes one.
+const QUERY_REF = "[A-Za-z0-9][\\w./-]*";
+const REF_FILTER = `(?:--(?:no-)?(?:contains|merged)(?:[ =]${QUERY_REF})?|--(?:format|sort)=[\\w:%().,/-]+)`;
+const BRANCH_FLAG = `(?:-a|-r|-v|-vv|-av|-avv|-rv|--all|--remotes|--verbose|--show-current|${REF_FILTER}) `;
+const FETCH_FLAG = "(?:-q|-v|--quiet|--verbose|--no-tags|--dry-run) ";
+const QUERY_PATTERN = "[A-Za-z0-9][\\w./*-]* ";
+const GIT_QUERIES = new Map(Object.entries({
+  branch: `(?:${BRANCH_FLAG})*(?:--list (?:${BRANCH_FLAG}|${QUERY_PATTERN})*)?`,
+  config: "(?:--(?:global|local|system|show-origin) )*--(?:get|get-all) [A-Za-z][\\w./-]* ",
+  // Updates remote-tracking refs only: a remote name (no URL or path) and plain source names (no destination, no forced update).
+  fetch: `(?:${FETCH_FLAG})*(?:[A-Za-z0-9][\\w.-]* (?:${FETCH_FLAG}|(?!tag )${QUERY_REF} )*)?`,
+  remote: "(?:(?:-v|--verbose) )?|get-url (?:--all |--push )?[A-Za-z0-9][\\w.-]* ",
+  stash: "list ",
+  tag: `(?:${REF_FILTER} )*(?:(?:-l|--list) (?:${REF_FILTER} |${QUERY_PATTERN})*)?`,
+  worktree: "list (?:(?:-v|--verbose|--porcelain) )*",
+}).map(([name, args]) => [name, new RegExp(`^(?:${args})$`, "u")]));
+// One path word: literal, or with whole variables or substitutions in it.
+const QUERY_DIRECTORY = /^(?:\u0000(?:\{[A-Za-z_]\w*\}|\w*)|[\w./~+-])+$/u;
+// Names and shell commands that can change which program "git" is or how it runs. A line with one of them keeps the refusal.
+const RUNTIME_ENV = /^(?:PATH|path|HOME|ENV|IFS|PAGER|EDITOR|VISUAL|SHELLOPTS|BASHOPTS|GCONV_PATH|(?:GIT_|XDG_|LD_|DYLD_|BASH_|LESS|SSH_|SSL_|CURL_)\w*|\w+_(?:proxy|PROXY))\+?$/u;
+const SHELL_CHANGERS = new Set(["export", "declare", "typeset", "readonly", "local", "alias", "function", "hash", "enable", "eval", "trap", "source", ".", "read", "mapfile", "readarray", "printf", "unset"]);
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
 const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
@@ -205,6 +228,9 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
   // still read as commands, but marked `hereText`, so that a sentence naming a push is not read as a program given that push to run.
   let hereDocs = [];
   let hereTextEnd = -1;
+  // RPL-392: the command has an expansion outside double quotes (or one an outer shell makes), which can become any number of words.
+  const expandedBefore = s.includes(DYN);
+  let openExpansion = expandedBefore;
   let lineStart = 0;
   let redirects = []; // finished redirections of the current command: { op, value, settled, dynamic }
   const endWord = () => {
@@ -248,6 +274,8 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
     }
     redirects = [];
     if (i <= hereTextEnd) words.hereText = true;
+    if (openExpansion) words.openExpansion = true;
+    openExpansion = expandedBefore;
     if (words.length) { commands.push(words); terminators.push(how); }
     words = [];
   };
@@ -311,6 +339,7 @@ export function parseShellCommands(input, { dropRedirects = false } = {}) {
       i = j + 1;
       continue;
     }
+    if (c === "$" || c === "`") openExpansion = true;
     if (c === "$" && s[i + 1] === "(") { const r = readSubstitution(s, i + 2); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
     if (c === "`") { const r = readBacktick(s, i + 1); bodies.push(r.body); word = (word ?? "") + DYN; i = r.end; continue; }
     if (c === "$") { word = (word ?? "") + DYN; i += 1; continue; }
@@ -798,6 +827,23 @@ function changesCwd(words) {
   return CWD_BUILTINS.has(baseName(words[i])) || words[i].includes(DYN);
 }
 
+// RPL-392: the line may change what "git" runs or its environment (see RUNTIME_ENV), or runs a program of unknown name.
+function changesRuntime(words) {
+  if (words.some(token => RUNTIME_ENV.test(nameOf(token)))) return true;
+  const program = words.find(token => !isAssignment(token) && !RESERVED.has(token) && !PASS_BUILTINS.has(token));
+  return program !== undefined && (program.includes(DYN) || SHELL_CHANGERS.has(program));
+}
+
+// RPL-392: `git [-C <dir>]... <query>` that stays a query in any directory. git runs its own command before an alias of the same name,
+// so an unknown directory does not change what runs. A wrapper, another global option or a changed environment does not qualify.
+function isSettledQuery(words, at, line) {
+  if (line.runtimeChanged || words.openExpansion || words.hereText || words[at] !== "git" || !words.slice(0, at).every(token => RESERVED.has(token))) return false;
+  let k = at + 1;
+  for (; words[k] === "-C"; k += 2) if (!QUERY_DIRECTORY.test(words[k + 1] ?? "")) return false;
+  const args = words.slice(k + 1);
+  return !args.some(token => /\s/u.test(token)) && Boolean(GIT_QUERIES.get(words[k])?.test(args.map(token => `${token} `).join("")));
+}
+
 // Display form of a command the hook cannot fully resolve (expansions shown as `$…`).
 const showWords = words => words.join(" ").replaceAll(DYN, "$…").slice(0, 80);
 const GIT_ALIAS_MAX_DEPTH = 2;
@@ -956,6 +1002,7 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
       // read-only subcommands pass. The rest is unknown, and a cloud session refuses it (R10: the context is not fixed).
       if (cwdChanged || target.unverified || inheritedUnverified || target.envOverride) {
         if (READ_ONLY_GIT.has(subcommand)) return [];
+        if (!inheritedUnverified && !target.envOverride && isSettledQuery(words, i, line)) return [];
         return reportAlias("cd·환경 변수 변경 등으로 실행 문맥이 확정되지 않아 git 별칭 여부를 확인할 수 없음");
       }
       const alias = gitAliasPush(target, subcommand);
@@ -1058,6 +1105,7 @@ export function commandEvents(command, cwd, depth = 0, inheritedUnverified = fal
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
   const { commands, bodies, terminators } = parseShellCommands(command, { dropRedirects: true });
   const line = { moves: [], piped: false, plainText: false, ...outerLine };
+  line.runtimeChanged = Boolean(line.runtimeChanged) || commands.some(changesRuntime);
   // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
   const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));

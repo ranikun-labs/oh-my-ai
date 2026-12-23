@@ -1689,6 +1689,42 @@ for (const command of ["setsid git push -u origin feat/RPL-392-work", "git switc
     assert.equal(denied(d), false, JSON.stringify(d));
   });
 }
+// RPL-392: a query stays allowed when only the directory is unknown. The arguments decide, not the subcommand name.
+const QUERIES = ["branch", "branch --show-current", "branch -a -v", "branch --list 'feat/*'", "branch -r --contains HEAD", "branch --merged main", "remote -v", "remote get-url origin",
+  "worktree list --porcelain", "stash list", "config --get remote.origin.url", "tag", "tag -l 'v*'", "tag --contains HEAD", "fetch", "fetch origin", "fetch origin main", "fetch -q origin main"];
+const WRITES = ["branch new-name", "branch -v new-name", "branch --show-current -D x", "branch -d x", "branch -D x", "branch -m x y", "branch -M y", "branch -f x HEAD", "branch --format=x new-name", "branch --list --unknown",
+  "branch -u origin/main", "branch --edit-description", "remote add o url", "remote set-url origin url", "remote remove origin", "remote update", "worktree add ../w", "worktree remove ../w", "worktree prune",
+  "stash", "stash pop", "stash drop", "stash clear", "stash list --output=f", "config user.name x", "config --unset a.b", "config --get a.b c d", "config -f x --get a.b", "tag v1", "tag -d v1", "tag -f v1", "tag --contains HEAD v1",
+  "fetch origin main:main", "fetch origin +main", "fetch origin tag v1", "fetch -f origin main", "fetch --prune origin", "fetch --upload-pack=x origin", "fetch --all", "fetch ../other main", "fetch https://github.com/acme/x.git main"];
+const UNKNOWN_DIRECTORY = { "after cd": (dir, args) => `cd ${dir} && git ${args}`, "variable -C": (dir, args) => `DIR=${dir}; git -C "$DIR" ${args}`,
+  "variable -C in a loop": (dir, args) => `for d in ${dir}; do git -C "\${d}/." ${args}; done`, "after cd in a nested shell": (dir, args) => `cd ${dir} && bash -c "git ${args}"` };
+for (const [where, wrap] of Object.entries(UNKNOWN_DIRECTORY)) {
+  rpl392Check(`queries stay allowed, ${where} (FAIL->PASS)`, () => {
+    const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+    assert.deepEqual(QUERIES.filter(args => denied(cloudPushIn(dir, wrap(dir, args)))), []);
+  });
+  rpl392Check(`writes and unlisted forms stay refused, ${where}`, () => {
+    const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+    assert.deepEqual(WRITES.filter(args => !denied(cloudPushIn(dir, wrap(dir, args)))), []);
+  });
+}
+rpl392Check("a query keeps the refusal when its words, program or environment are not settled", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  for (const command of ["cd D && git branch --list $X", "cd D && git branch --list \"$X\"", "git -C $DIR branch", "git -C \"$@\" branch", "git -C \"${A[@]}\" branch", "git -C $(pwd) branch", "git -C \"$DIR\" $X branch",
+    "cd D && bash -c \"git -C $DIR branch\"", "export PATH=/x; cd D && git branch", "PATH=/x; cd D && git branch", "cd D && PATH=/x git branch", "cd D && GIT_EXEC_PATH=/x git branch", "cd D && GIT_CONFIG_COUNT=1 git branch",
+    "cd D && HOME=/x git branch", "source ./env.sh && git branch", ". ./env.sh; cd D && git branch", "eval \"$X\"; cd D && git branch", "alias git=x; cd D && git branch", "cd D && $X && git branch",
+    "cd D && git -c core.pager=x branch", "cd D && git --git-dir=\"$X\" branch", "cd D && git --exec-path=/x branch", "cd D && env git branch", "cd D && ./git branch", "cd D && echo x | xargs git branch"]) {
+    assert.equal(denied(cloudPushIn(dir, command.replaceAll("D &&", `${dir} &&`))), true, command);
+  }
+});
+rpl392Check("a push after a query is judged as before", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  for (const command of [`cd ${dir} && git branch --show-current && git push origin feat/RPL-392-work`, `cd ${dir} && git fetch origin main && git -C ${dir} push origin feat/no-ticket`,
+    "git -C \"$DIR\" branch --show-current; git -C \"$DIR\" push origin feat/RPL-392-work", "git -C \"$DIR\" remote -v; git push origin main", `cd ${dir} && git branch --list "$(git push origin main)"`]) {
+    assert.equal(denied(cloudPushIn(dir, command)), true, command);
+  }
+  assert.equal(denied(cloudPushIn(dir, `cd ${dir} && git fetch origin main && git -C ${dir} push origin feat/RPL-392-work`)), false, "a literal keyed push stays allowed");
+});
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
