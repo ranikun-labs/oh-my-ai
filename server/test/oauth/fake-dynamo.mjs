@@ -435,6 +435,13 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
         const items = [...table(input.TableName).values()]
           .filter((rec) => rec.writtenAt <= visibleAt && rec.item[attr] === val)
           .map((rec) => clone(rec.item));
+        if (input.IndexName === "grantId-index") {
+          // 실제 색인처럼 키만 돌려주고(KEYS_ONLY), Limit·ExclusiveStartKey로 이어 읽는다.
+          const from = input.ExclusiveStartKey?.pk;
+          const keys = items.map((it) => ({ pk: it.pk, grantId: it.grantId })).sort((x, y) => (x.pk < y.pk ? -1 : 1)).filter((k) => from === undefined || k.pk > from);
+          const page = input.Limit ? keys.slice(0, input.Limit) : keys;
+          return { Items: page, ...(page.length < keys.length ? { LastEvaluatedKey: { ...page.at(-1) } } : {}) };
+        }
         return { Items: input.Limit ? items.slice(0, input.Limit) : items };
       }
       if (command instanceof TransactWriteCommand) {

@@ -51,8 +51,13 @@ const WRITE_COMMAND_KEYS = ["PutCommand", "UpdateCommand", "DeleteCommand", "Tra
 // 쓰기 판별은 주입받은 명령 클래스와 instanceof 로 한다. 클래스 이름 문자열에는 기대지 않는다.
 const isReadCommand = (commands, command) => ["GetCommand", "QueryCommand"].some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
 const isWriteCommand = (commands, command) => WRITE_COMMAND_KEYS.some((k) => typeof commands?.[k] === "function" && command instanceof commands[k]);
-// 스로틀성 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다.
-const isThrottleLike = (err) => err instanceof StorageUnavailableError || isThrottle(err?.name) || isThrottle(err?.cause?.name);
+// 스로틀 오류(어댑터가 StorageUnavailableError로 감싼 것 포함)인지 본다. 권한 거부 등 다른 이유로 감싼 읽기 실패는 스로틀이 아니다.
+export const isThrottleLike = (err) => isThrottle(err?.name) || isThrottle(err?.cause?.name);
+// 로그와 표식에 남기는 오류 이름. 원문이 섞이지 않게 이름 모양만 받는다.
+export function errorNameOf(err) {
+  const name = err?.cause?.name ?? err?.name;
+  return typeof name === "string" && /^[A-Za-z0-9_.]{1,64}$/.test(name) ? name : "unknown";
+}
 export const revokeRetryPk = (grantId) => `RevokeRetry#${grantId}`;
 export const HASHED_MODELS = Object.freeze(new Set(["AccessToken", "RefreshToken", "AuthorizationCode"]));
 export const KIND_BY_MODEL = Object.freeze({
@@ -385,8 +390,8 @@ class DynamoAdapter {
   }
 
   // 모든 저장소 명령은 여기를 지난다. 스로틀은 503용 오류로 바꾼다. 다른 오류는 그대로 던진다.
-  async send(command) {
-    if (this.writeGate && isWriteCommand(this.c, command)) await this.writeGate();
+  async send(command, { final = false } = {}) {
+    if (this.writeGate && isWriteCommand(this.c, command)) await this.writeGate({ final });
     try {
       return await this.client.send(command);
     } catch (err) {
@@ -975,9 +980,12 @@ class DynamoAdapter {
     }
   }
 
-  async cleanupGrantTokens(grantId) {
-    let startKey;
+  // 예약 재처리는 progress와 rows를 준다. 한 번에 rows개까지만 보고, 다 본 위치를 progress.after에 남긴다. 끝까지 봤으면 true다.
+  // grant가 폐기된 뒤에만 부르므로 새 토큰은 생기지 않는다. 그래서 이미 본 위치 앞을 다시 보지 않아도 된다.
+  async cleanupGrantTokens(grantId, { progress = {}, rows, check = () => {} } = {}) {
+    let startKey = progress.after === undefined ? undefined : { grantId, pk: progress.after };
     do {
+      check();
       const res = await this.send(new this.c.QueryCommand({
         TableName: this.tableName,
         IndexName: "grantId-index",
@@ -985,9 +993,14 @@ class DynamoAdapter {
         ExpressionAttributeNames: { "#g": "grantId" },
         ExpressionAttributeValues: { ":g": grantId },
         ExclusiveStartKey: startKey,
+        ...(rows === undefined ? {} : { Limit: rows }),
       }));
       for (const item of res?.Items ?? []) {
         if (String(item.pk).startsWith("Grant#") || String(item.pk).startsWith("RevokeRetry#")) continue;
+        check();
+        // 소비된 RT는 지우지 않으므로 삭제도 보내지 않는다. 조건에 걸린 삭제도 쓰기 용량을 쓰고, 오래 쓴 연결에는 이런 기록이 많다(RPL-448).
+        const row = await this.rawGet(item.pk);
+        if (row === undefined || row.consumed !== undefined) { progress.after = item.pk; continue; }
         // R9-M01: 소비된 RT는 재사용 탐지 증거(계약 §4.5 보존)이므로 정리 대상이 아니다. 조회와 삭제 사이의 소비도 조건으로 막는다.
         try {
           await this.send(new this.c.DeleteCommand({
@@ -999,9 +1012,13 @@ class DynamoAdapter {
         } catch (err) {
           if (err?.name !== "ConditionalCheckFailedException") throw err; // 소비된 기록: 보존
         }
+        progress.after = item.pk; // 색인을 이어 읽는 키는 (grantId, pk)뿐이라 어느 행에서든 이어 갈 수 있다
       }
       startKey = res?.LastEvaluatedKey;
+      if (startKey) progress.after = startKey.pk;
+      if (startKey && rows !== undefined) return false;
     } while (startKey);
+    return true;
   }
 
   async revokeByGrantId(grantId) {
@@ -1127,6 +1144,45 @@ async function claimStuckAlarm(adapter, tableName, pk, at) {
   }
 }
 
+// 처음 읽은 표식이 그대로일 때만 쓰는 조건. 모든 표식 쓰기는 버전(ver)을 올린다. 버전이 없던 표식은 없음으로 확인한다.
+function sameMarkerCondition(marker) {
+  const hasVer = Number.isInteger(marker.ver);
+  return {
+    expression: `attribute_exists(#pk) AND ${hasVer ? "#ver = :seen" : "attribute_not_exists(#ver)"}`,
+    names: { "#pk": "pk", "#ver": "ver" },
+    values: hasVer ? { ":seen": marker.ver } : {},
+  };
+}
+
+// 표식의 순서를 뒤로 미룬다. 실패가 아니므로 시도 횟수는 그대로다. after를 주면 토큰 정리를 이어 갈 위치도 남기고 ttl을 갱신한다(폐기 확정 뒤에만 준다).
+// 그 사이 다른 쪽이 표식을 바꿨거나 지웠으면 아무것도 쓰지 않고 null이다. 썼으면 새 버전이다.
+async function postponeMarker(adapter, tableName, pk, marker, { nextAt, cleanup = null, final = false }) {
+  const same = sameMarkerCondition(marker);
+  const names = { ...same.names, "#nx": "nextAt" };
+  const values = { ...same.values, ":next": nextAt, ":z": 0, ":one": 1 };
+  let expr = "SET #nx = :next, #ver = if_not_exists(#ver, :z) + :one";
+  if (cleanup) {
+    names["#ttl"] = "ttl";
+    values[":ttl"] = cleanup.ttl;
+    expr += ", #ttl = :ttl";
+    if (cleanup.after !== undefined) {
+      names["#ca"] = "cleanupAfter";
+      values[":ca"] = cleanup.after;
+      expr += ", #ca = :ca";
+    }
+  }
+  try {
+    await adapter.send(new adapter.c.UpdateCommand({
+      TableName: tableName, Key: { pk }, UpdateExpression: expr, ConditionExpression: same.expression,
+      ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+    }), { final });
+  } catch (err) {
+    if (err?.name === "ConditionalCheckFailedException") return null;
+    throw err;
+  }
+  return (Number.isInteger(marker.ver) ? marker.ver : 0) + 1;
+}
+
 /**
  * RevokeRetry 표식을 처리한다(RPL-448 Lane C). 순수 함수다. 상시 실행기, 큐, 메시징을 쓰지 않는다.
  * 호출자는 후보 grantId 목록을 준다. 표식 전체를 열거하지 않는다(Scan·표식 전용 인덱스는 §17.3 권한 밖이라 쓰지 않는다).
@@ -1141,7 +1197,11 @@ async function claimStuckAlarm(adapter, tableName, pk, at) {
  * 정체 경보: 시도 횟수가 stuckAttempts 이상이면 revoke_retry_stuck 로그를 표식당 1회 남긴다(stuckLoggedAt 조건부 기록).
  *   경보 기록 오류나 log 함수 예외는 drain을 멈추지 않는다. summary.alarmFailed로 집계하고, 로그가 나가지 못했으면
  *   stuckLoggedAt을 풀어 다음 실행이 다시 시도하게 한다. 풀기도 실패하면 그 경보는 빠질 수 있다(알려진 한계).
- * summary: { examined, done, absent, deferred, failed, stuck, alarmFailed }.
+ * 범위가 깨진 표식: 폐기도 삭제도 하지 않고 다음 시각만 미룬다. 앞자리를 계속 차지해 정상 표식을 막지 않게 한다.
+ * turn(예약 실행만 준다): { rows, check, carry }. 토큰 정리를 rows개씩 나눠 하고, 남았으면 위치를 표식에 저장하고 다음 표식에 차례를 넘긴다.
+ *   carry는 이번 실행이 이어 갈 표식(grantId → 저장한 버전)이다. 폐기는 이미 확정됐으므로 다시 쓰지 않는다.
+ *   실행 시간이 끝나도 폐기가 확정된 표식은 위치와 다음 시각을 저장한 뒤 RunBudgetExceeded를 던진다. 저장에 실패하면 표식은 원래대로 남는다.
+ * summary: { examined, done, absent, deferred, failed, stuck, alarmFailed, throttled, raced, invalidScope, lastError? }. lastError는 마지막 실패의 오류 이름이다.
  */
 export async function drainRevokeRetries({
   client, commands, tableName, grantIds, limit = 10,
@@ -1151,6 +1211,7 @@ export async function drainRevokeRetries({
   stuckAttempts = REVOKE_RETRY_STUCK_ATTEMPTS,
   log = (rec) => console.log(JSON.stringify(rec)),
   writeGate = null,
+  turn = null,
 }) {
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   for (const name of ["GetCommand", "UpdateCommand", "DeleteCommand"]) {
@@ -1173,7 +1234,9 @@ export async function drainRevokeRetries({
   const summary = { examined: 0, done: 0, absent: 0, deferred: 0, failed: 0, stuck: 0, alarmFailed: 0, throttled: 0, raced: 0, invalidScope: 0 };
 
   for (const grantId of [...new Set(grantIds)].slice(0, limit)) {
-    summary.examined += 1;
+    const heldVer = turn?.carry.get(grantId);
+    turn?.carry.delete(grantId);
+    if (heldVer === undefined) summary.examined += 1;
     const pk = revokeRetryPk(grantId);
     // 1) 표식 조회. 강한 일관성으로 읽는다.
     const res = await adapter.send(new commands.GetCommand({ TableName: tableName, Key: { pk }, ConsistentRead: true }));
@@ -1181,7 +1244,9 @@ export async function drainRevokeRetries({
     if (!marker) { summary.absent += 1; continue; }
     const seenAttempts = Number.isInteger(marker.attempts) ? marker.attempts : 0;
     // 2) 다음 시각 전이면 건너뛴다.
-    if (typeof marker.nextAt === "number" && marker.nextAt > now()) {
+    //    이번 실행이 방금 미룬 표식은 버전이 그대로일 때만 이어 간다.
+    const held = heldVer !== undefined && marker.ver === heldVer;
+    if (!held && typeof marker.nextAt === "number" && marker.nextAt > now()) {
       summary.deferred += 1;
       if (seenAttempts >= stuckAttempts) summary.stuck += 1;
       continue;
@@ -1196,8 +1261,24 @@ export async function drainRevokeRetries({
       } catch {
         summary.alarmFailed += 1;
       }
+      try {
+        if (await postponeMarker(adapter, tableName, pk, marker, { nextAt: now() + backoff.capSeconds }) === null) summary.raced += 1;
+      } catch (err) {
+        if (err instanceof RunBudgetExceeded) throw err;
+        summary.failed += 1;
+        summary.lastError = errorNameOf(err);
+        if (isThrottleLike(err)) summary.throttled += 1;
+      }
       continue;
     }
+    const progress = { after: nonEmptyString(marker.cleanupAfter) ? marker.cleanupAfter : undefined };
+    const saveProgress = async (final) => {
+      const ver = await postponeMarker(adapter, tableName, pk, marker, {
+        nextAt: now() + backoff.baseSeconds, cleanup: { after: progress.after, ttl: now() + REVOKE_RETRY_TTL_SECONDS }, final,
+      });
+      if (ver === null) summary.raced += 1;
+      else turn.carry.set(grantId, ver);
+    };
     // 폐기 확정 여부. 3)에서 revoked를 확정한 뒤에만 true가 된다. TTL은 이 값이 true일 때만 붙인다.
     let revokeConfirmed = false;
     let outOfScope = false;
@@ -1206,7 +1287,7 @@ export async function drainRevokeRetries({
       //    grant가 없으면 폐기할 대상이 없으므로 정리만 한다. 범위 밖 grant는 건드리지 않고 표식만 정리한다.
       const range = plan.range;
       try {
-        await adapter.send(new commands.UpdateCommand(revokeUpdateInput(tableName, grantId, range)));
+        if (!held) await adapter.send(new commands.UpdateCommand(revokeUpdateInput(tableName, grantId, range)));
         revokeConfirmed = true;
       } catch (err) {
         if (err?.name !== "ConditionalCheckFailedException") throw err;
@@ -1214,21 +1295,24 @@ export async function drainRevokeRetries({
         else revokeConfirmed = true; // grant가 없다: 확정으로 본다(계약 §17.2.c)
       }
       // 4) 토큰 정리(grantId-index 질의 후 삭제). 실패하면 던진다. 범위 밖이면 건너뛴다.
-      if (!outOfScope) await adapter.cleanupGrantTokens(grantId);
+      if (!outOfScope) {
+        const finished = await adapter.cleanupGrantTokens(grantId, turn ? { progress, rows: turn.rows, check: turn.check } : { progress });
+        if (!finished) {
+          await saveProgress(false);
+          continue;
+        }
+      }
       // 5) 표식 삭제. 처음 읽은 버전이 그대로일 때만 지운다.
       //    그 사이 요청 경로가 표식을 갱신했다면 지우지 않고 다음 실행에 넘긴다(raced).
-      // 버전 비교만 쓴다. 같은 초 안의 쓰기도 버전이 올라 있으므로 놓치지 않는다. 버전이 없던 표식은 없음으로 확인한다.
-      const dNames = { "#pk": "pk", "#v": "ver" };
-      const dVals = {};
-      const dConds = ["attribute_exists(#pk)"];
-      if (Number.isInteger(marker.ver)) { dVals[":v"] = marker.ver; dConds.push("#v = :v"); } else { dConds.push("attribute_not_exists(#v)"); }
+      // 버전 비교만 쓴다. 같은 초 안의 쓰기도 버전이 올라 있으므로 놓치지 않는다.
+      const same = sameMarkerCondition(marker);
       try {
         await adapter.send(new commands.DeleteCommand({
           TableName: tableName,
           Key: { pk },
-          ConditionExpression: dConds.join(" AND "),
-          ExpressionAttributeNames: dNames,
-          ...(Object.keys(dVals).length > 0 ? { ExpressionAttributeValues: dVals } : {}),
+          ConditionExpression: same.expression,
+          ExpressionAttributeNames: same.names,
+          ...(Object.keys(same.values).length > 0 ? { ExpressionAttributeValues: same.values } : {}),
         }));
         summary.done += 1;
       } catch (e3) {
@@ -1236,10 +1320,21 @@ export async function drainRevokeRetries({
         summary.raced += 1;
       }
     } catch (err) {
-      // 예산 초과는 실패가 아니다. 호출자가 다음 실행으로 미룬다. 표식은 건드리지 않은 상태로 남는다.
-      if (err instanceof RunBudgetExceeded) throw err;
+      // 예산 초과는 실패가 아니다. 호출자가 다음 실행으로 미룬다.
+      // 폐기가 확정된 표식은 뒤로 미뤄 다른 표식이 먼저 처리되게 한다. 폐기 전에 멈췄으면 그대로 두어 다음 실행이 먼저 폐기하게 한다.
+      if (err instanceof RunBudgetExceeded) {
+        if (turn && revokeConfirmed) {
+          try {
+            await saveProgress(true);
+          } catch (saveErr) {
+            err.postponeError = errorNameOf(saveErr); // 표식은 그대로다. 다음 실행이 다시 처리한다.
+          }
+        }
+        throw err;
+      }
       // 실패는 던지지 않고 센다. 표식에 시도 횟수·다음 시각·마지막 오류를 한 번의 조건부 갱신으로 남긴다.
       summary.failed += 1;
+      summary.lastError = errorNameOf(err);
       if (isThrottleLike(err)) summary.throttled += 1;
       const attempts = seenAttempts;
       const newAttempts = attempts + 1;
@@ -1250,12 +1345,17 @@ export async function drainRevokeRetries({
       const values = {
         ":n": newAttempts,
         ":next": now() + delay,
-        ":e": String(err?.cause?.name ?? err?.name ?? "unknown"),
+        ":e": errorNameOf(err),
         ":p": REVOKE_RETRY_PENDING,
         ":z": 0,
         ":one": 1,
       };
       let expr = "SET #a = :n, #nx = :next, #le = :e, #rp = :p, #ver = if_not_exists(#ver, :z) + :one";
+      if (progress.after !== undefined) {
+        names["#ca"] = "cleanupAfter"; // 여기까지는 정리가 끝났다. 다음 시도는 그 뒤부터 한다.
+        values[":ca"] = progress.after;
+        expr += ", #ca = :ca";
+      }
       if (confirmed) {
         values[":ttl"] = now() + REVOKE_RETRY_TTL_SECONDS;
         expr += ", #ttl = :ttl";
