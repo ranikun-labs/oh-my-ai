@@ -167,7 +167,7 @@ describe("연결 해제 열거기: 백링크 목록을 ConsistentRead로 읽고 
 
 // ---- 라운드 10 · 폐기 기준 정합화: 폐기 범위는 계약 (h)의 consentedAt <= :d다. 발급 시각으로 대신하지 않는다 ----
 
-import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
 import { authTxKey, createConsentStore, createGrantBacklink, createGrantSeal, grantIdsOf } from "../oauth/consent-store.mjs";
 import { createDynamoAdapterFactory } from "../oauth/dynamo-adapter.mjs";
 import { createDisconnectService } from "../oauth/disconnect.mjs";
@@ -249,7 +249,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
       .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "r" });
     await createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D, syncState: () => "synced" })
       .disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx", disconnectedAt: D });
-    const backlink = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D + 1 });
+    const backlink = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => D + 1 });
     await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "late-issue", expected: bindAuthTx(ddb, consentTable, { consentRef: "r", consentedAt: T_OLD }) }), /연결할 수 없다/);
   });
 
@@ -259,7 +259,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const tokenTable = "live-token-table";
     const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
-    const backlinkOld = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
+    const backlinkOld = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD });
     const adapterOld = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: backlinkOld });
     await grantConsentScope.run(bindAuthTx(ddb, consentTable, { consentRef: "old", consentedAt: T_OLD }), () => adapterOld("Grant").upsert("g-old", { accountId: ACC, clientId: CLI, grantId: "g-old" }, 3600));
     assert.equal(ddb.rawGet(tokenTable, { pk: "Grant#g-old" }).consentedAt, T_OLD, "발급이 근거로 삼은 동의 시각이 Grant에 남는다");
@@ -278,7 +278,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     assert.equal((await disc.consume({ accountId: ACC, clientId: CLI, disconnectKey: "k3" })).status, "incomplete", "1차는 미완료");
     // 재동의(해제 뒤)
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_LATE, consentRef: "new" });
-    const backlinkNew = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_LATE });
+    const backlinkNew = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_LATE });
     const adapterNew = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_LATE, grantBacklink: backlinkNew });
     await grantConsentScope.run(bindAuthTx(ddb, consentTable, { consentRef: "new", consentedAt: T_LATE }), () => adapterNew("Grant").upsert("g-new", { accountId: ACC, clientId: CLI, grantId: "g-new" }, 3600));
     failFirst = false;
@@ -299,7 +299,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "old" });
     const adapterAt = (t, consentedAt) => createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => t,
-      grantBacklink: createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => t }),
+      grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => t }),
     })("Grant");
     const OLD = bindAuthTx(ddb, consentTable, { consentRef: "old", consentedAt: T_OLD });
     await grantConsentScope.run(OLD, () => adapterAt(T_OLD).upsert("g-same", { accountId: ACC, clientId: CLI, grantId: "g-same" }, 3600));
@@ -318,7 +318,7 @@ describe("반례 검증: 폐기 기준은 consentedAt <= :d (발급 시각과 �
     const consent = createConsentStore({ familyComplete: async () => true, client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD, syncState: () => "synced" });
     await consent.record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "o" });
     // 1) 백링크: grantId가 동의 기록에 먼저 들어간다(Grant 쓰기 전).
-    await createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late", expected: bindAuthTx(ddb, consentTable, { consentRef: "o", consentedAt: T_OLD }) });
+    await createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: consentTable, now: () => T_OLD })({ accountId: ACC, clientId: CLI, grantId: "g-late", expected: bindAuthTx(ddb, consentTable, { consentRef: "o", consentedAt: T_OLD }) });
     // 2) 해제 마커(같은 동의 시각보다 뒤)
     await consent.disconnect({ accountId: ACC, clientId: CLI, disconnectId: "dx-ord", disconnectedAt: D });
     // 3) 열거: Grant 항목이 아직 없으므로 부재 후보다
@@ -433,7 +433,7 @@ describe("O472-M01: Grant 백링크는 검증한 동의(consentRef·consentedAt)
     await mk(T_LATE).record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T_LATE, consentRef: "ref-B" });
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: TOKEN, now: () => T_LATE,
-      grantBacklink: createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_LATE }),
+      grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_LATE }),
     })("Grant");
     await assert.rejects(grantConsentScope.run(boundA, () => adapter.upsert("g-stale", { accountId: ACC, clientId: CLI, grantId: "g-stale" }, 3600)), /연결할 수 없다/);
     assert.equal(ddb.rawGet(TOKEN, { pk: "Grant#g-stale" }), undefined, "옛 동의로 만든 Grant가 없다");
@@ -447,7 +447,7 @@ describe("O472-M01: Grant 백링크는 검증한 동의(consentRef·consentedAt)
     const boundA = bindAuthTx(ddb, CONS, BOUND_A);
     const adapter = createDynamoAdapterFactory({
       client: ddb.client, commands: fakeCommands, tableName: TOKEN, now: () => T_OLD,
-      grantBacklink: createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
+      grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T_OLD }),
     })("Grant");
     await grantConsentScope.run(boundA, () => adapter.upsert("g-ok-m1", { accountId: ACC, clientId: CLI, grantId: "g-ok-m1" }, 3600));
     assert.equal(ddb.rawGet(TOKEN, { pk: "Grant#g-ok-m1" }).consentedAt, T_OLD);
@@ -456,7 +456,7 @@ describe("O472-M01: Grant 백링크는 검증한 동의(consentRef·consentedAt)
 
   test("결합값(consentRef 또는 consentedAt)이 없거나 형식이 틀리면 백링크는 저장소에 묻지 않고 던진다", async () => {
     let sent = 0;
-    const link = createGrantBacklink({ syncState: () => "synced", client: { send: async () => { sent += 1; return {}; } }, commands: fakeCommands, tableName: CONS, now: () => T_OLD });
+    const link = createGrantBacklink({ accountStatusTable: "test-account-status", syncState: () => "synced", client: { send: async () => { sent += 1; return {}; } }, commands: fakeCommands, tableName: CONS, now: () => T_OLD });
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g" }), /consentRef와 consentedAt/);
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g", expected: { consentRef: "", consentedAt: T_OLD } }), /consentRef와 consentedAt/);
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "g", expected: { consentRef: "ref-A", consentedAt: "1" } }), /consentRef와 consentedAt/);
@@ -489,7 +489,7 @@ describe("O472-M02 결정 2: 백링크 추적 표식으로 Grant 0개를 증명�
     const enumerate = createBacklinkEnumerator({ client: ddb.client, commands: fakeCommands, grantTable: TT, consentTable: TB });
     assert.deepEqual(await enumerate({ accountId: ACC, clientId: CLI }), { complete: true, grants: [] });
     assert.equal(ddb.rawGet(TB, { pk: consentKey(ACC, CLI) }).backlinkTracked, true);
-    await createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: TB, now: () => T0 })(
+    await createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeCommands, tableName: TB, now: () => T0 })(
       { accountId: ACC, clientId: CLI, grantId: "g-m2", expected: bindAuthTx(ddb, TB, { consentRef: "m2-ref", consentedAt: T0 }) },
     );
     assert.deepEqual(ddb.rawGet(TB, { pk: consentKey(ACC, CLI) }).grantIds, new Set(["g-m2"]), "발급이 grantIds를 만든다");
@@ -522,7 +522,7 @@ describe("R8 MAJOR · Grant 쓰기는 백링크와 같은 트랜잭션에서 Aut
     };
     const adapter = createDynamoAdapterFactory({
       client: hooked, commands: fakeCommands, tableName: TOK2, now: () => T_OLD,
-      grantBacklink: createGrantBacklink({ syncState: () => "synced", client: hooked, commands: fakeCommands, tableName: CONS2, now: () => T_OLD }),
+      grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: hooked, commands: fakeCommands, tableName: CONS2, now: () => T_OLD }),
     })("Grant");
     const scope = { consentRef: "r8", consentedAt: T_OLD, version, transactionId: txId };
     await assert.rejects(grantConsentScope.run(scope, () => adapter.upsert("g-race", { accountId: ACC, clientId: CLI, grantId: "g-race" }, 3600)));
@@ -687,7 +687,7 @@ describe("백링크 점검 실행 명령: 읽기 전용이고 PASS만 종료 코
     const base = { client: ddb.client, commands: fakeCommands, now: () => T_OLD, syncState: () => "synced" };
     await createConsentStore({ ...base, familyComplete: async () => true, tableName: consentTable })
       .record({ accountId: ACC, clientId: CLI, resource: "https://m.example.test/mcp", consentedAt: T_OLD, consentRef: "real" });
-    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: createGrantBacklink({ ...base, tableName: consentTable }) });
+    const adapter = createDynamoAdapterFactory({ client: ddb.client, commands: fakeCommands, tableName: tokenTable, now: () => T_OLD, grantBacklink: createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), ...base, tableName: consentTable }) });
     await grantConsentScope.run(bindAuthTx(ddb, consentTable, { consentRef: "real", consentedAt: T_OLD }), () => adapter("Grant").upsert("g-hidden", { accountId: ACC, clientId: CLI }, 3600));
     const store = raw({
       scan: (c) => ({ Items: ddb.dump().filter((r) => r.table === c.input.TableName && r.item.model === "Grant").map((r) => r.item) }),

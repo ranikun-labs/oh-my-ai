@@ -48,8 +48,9 @@ function rejectOversized(input) {
 async function backend() {
   const consents = `t619-consent-${crypto.randomUUID()}`;
   const tokens = `t619-token-${crypto.randomUUID()}`;
+  const accounts = `t619-account-${crypto.randomUUID()}`;
   if (!LOCAL) {
-    const ddb = createFakeDynamo({ schemas: { [consents]: Object.freeze(["pk"]), [tokens]: Object.freeze(["pk"]) } });
+    const ddb = createFakeDynamo({ schemas: { [consents]: Object.freeze(["pk"]), [tokens]: Object.freeze(["pk"]), [accounts]: Object.freeze(["accountId"]) } });
     // 공용 가짜 저장소에는 Scan이 없다. 백링크 점검이 쓰는 모양(model = Grant)만 여기서 답한다.
     class ScanCommand { constructor(input) { this.input = input; } }
     const send = async (cmd) => {
@@ -57,7 +58,7 @@ async function backend() {
       rejectOversized(cmd.input);
       return ddb.client.send(cmd);
     };
-    return { consents, tokens, commands: { ...fakeCommands, ScanCommand }, client: { ...ddb.client, send } };
+    return { consents, tokens, accounts, commands: { ...fakeCommands, ScanCommand }, client: { ...ddb.client, send } };
   }
   if (!["127.0.0.1", "localhost"].includes(new URL(LOCAL).hostname)) throw new Error("로컬 주소만 쓴다");
   const { DynamoDBClient, CreateTableCommand } = await import("@aws-sdk/client-dynamodb");
@@ -68,8 +69,9 @@ async function backend() {
       AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }, { AttributeName: "grantId", AttributeType: "S" }],
       GlobalSecondaryIndexes: [{ IndexName: "grantId-index", KeySchema: [{ AttributeName: "grantId", KeyType: "HASH" }], Projection: { ProjectionType: "ALL" } }] }));
   }
+  await raw.send(new CreateTableCommand({ TableName: accounts, BillingMode: "PAY_PER_REQUEST", KeySchema: [{ AttributeName: "accountId", KeyType: "HASH" }], AttributeDefinitions: [{ AttributeName: "accountId", AttributeType: "S" }] }));
   const doc = lib.DynamoDBDocumentClient.from(raw);
-  return { consents, tokens, commands: lib, client: { config: { maxAttempts: 1 }, send: (c) => doc.send(c) } };
+  return { consents, tokens, accounts, commands: lib, client: { config: { maxAttempts: 1 }, send: (c) => doc.send(c) } };
 }
 
 /** 운영 조립과 같은 부품(동의 저장소·열거·폐기·로그인 2단계)을 한 저장소 위에 붙인다. before(cmd)는 명령을 보내기 직전에 부른다. */
@@ -89,10 +91,15 @@ async function world({ before } = {}) {
   const store = createConsentStore({ client, commands, tableName: b.consents, now, nowMs, syncState: SYNCED, familyComplete, grantTable: b.tokens });
   const service = createDisconnectService({ consent: store, familyRevoke: createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked, listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: b.tokens, consentTable: b.consents }) }), store: { client, commands, tableName: b.tokens }, now });
   const step2 = createHandoffStep2({ client, commands, stateTable: b.tokens, consentTable: b.consents, familyComplete, clock: now, nowMs });
-  const grants = createDynamoAdapterFactory({ client, commands, tableName: b.tokens, now, grantBacklink: createGrantBacklink({ client, commands, tableName: b.consents, now, syncState: SYNCED }) })("Grant");
+  const grants = createDynamoAdapterFactory({ client, commands, tableName: b.tokens, now, grantBacklink: createGrantBacklink({ client, commands, tableName: b.consents, accountStatusTable: b.accounts, now, syncState: SYNCED }) })("Grant");
   const tx = (n) => `tx-619-${n}-0000000000`;
+  const account = async () => (await b.client.send(new commands.GetCommand({ TableName: b.accounts, Key: { accountId: ACC }, ConsistentRead: true })))?.Item;
+  const setAccount = (over = {}) => put(b.accounts, { accountId: ACC, accountStatus: "ACTIVE", devAiAccess: "GRANTED", ...over });
+  await setAccount();
   return Object.assign(w, {
     store,
+    setAccount,
+    dropAccount: () => b.client.send(new commands.DeleteCommand({ TableName: b.accounts, Key: { accountId: ACC } })),
     consent: () => get(b.consents, consentKey(ACC, CLI)),
     putConsent: (item) => put(b.consents, { pk: consentKey(ACC, CLI), ...item }),
     history: () => get(b.tokens, grantHistoryKey(ACC, CLI)),
@@ -117,9 +124,9 @@ async function world({ before } = {}) {
       await put(b.tokens, { pk: `Interaction#u${n}`, scope: SCOPE });
     },
     /** 로그인·동의 핸드오프를 받아 동의를 기록한다. */
-    finish: (n, consentedAt = w.t) => step2.commit({
+    finish: async (n, consentedAt = w.t) => step2.commit({
       cookieUid: `u${n}`, interactionUid: `u${n}`, transactionId: tx(n), accountId: ACC, clientId: CLI, consentedAt,
-      consentRef: `ref-${n}`, resource: RES, scope: SCOPE, now: w.t,
+      consentRef: `ref-${n}`, resource: RES, scope: SCOPE, now: w.t, mcpRevokedAfter: (await account())?.mcpRevokedAfter,
     }),
     /** 재개 트랜잭션으로 발급을 예약하고 실제 어댑터로 Grant를 쓴다. */
     issue: async (n, bound, expiresIn = 90 * DAY) => {
@@ -1041,5 +1048,81 @@ describe("RPL-619 · 해제 시작 기록의 정리 시각", () => {
     const item = (await b.client.send(new b.commands.GetCommand({ TableName: b.tokens, Key: { pk: `${DISCONNECT_INTERACTION_PREFIX}${uid}` }, ConsistentRead: true }))).Item;
     assert.equal(item.expiresAt, T0 + 600);
     assert.equal(item.ttl, T0 + 610);
+  });
+});
+
+describe("RPL-631 · 비밀번호 재설정과 회수 뒤의 연결 판정", () => {
+  const consented = async () => {
+    const w = await world();
+    await w.begin(1);
+    return { w, bound: await w.finish(1) };
+  };
+  const refused = async (w, bound) => {
+    assert.equal(await w.issue(1, bound), false);
+    assert.equal(await w.grant("g1"), undefined, "Grant가 없다");
+    assert.equal(await w.history(), undefined, "발급 이력이 없다");
+    assert.equal((await w.consent()).grantIds, undefined, "동의 기록에 Grant가 연결되지 않는다");
+  };
+  const CASES = {
+    "차단 시각이 동의보다 뒤": (w) => w.setAccount({ mcpRevokedAfter: w.t + 10 }),
+    "차단 시각이 동의와 같음": (w) => w.setAccount({ mcpRevokedAfter: w.t }),
+    "차단 시각의 형식이 다름": (w) => w.setAccount({ mcpRevokedAfter: String(w.t - 1) }),
+    "정지": (w) => w.setAccount({ accountStatus: "SUSPENDED" }),
+    "탈퇴": (w) => w.setAccount({ accountStatus: "WITHDRAWN" }),
+    "이용 권한 회수": (w) => w.setAccount({ devAiAccess: "REVOKED" }),
+    "계정 상태 행 없음": (w) => w.dropAccount(),
+  };
+  for (const [name, change] of Object.entries(CASES)) {
+    test(`동의 뒤 계정이 바뀌면 Grant를 쓰지 않는다: ${name}`, async () => {
+      const { w, bound } = await consented();
+      await change(w);
+      await refused(w, bound);
+    });
+  }
+
+  test("차단 시각이 동의보다 1초 앞이면 발급한다", async () => {
+    const { w, bound } = await consented();
+    await w.setAccount({ mcpRevokedAfter: w.t - 1 });
+    assert.equal(await w.issue(1, bound), true);
+    assert.ok(await w.grant("g1"));
+  });
+
+  test("계정 상태 행이 다른 쓰기와 겹치기만 했으면 다시 보내 발급한다", async () => {
+    const { w, bound } = await consented();
+    let hit = 0;
+    w.before = (cmd) => {
+      const items = cmd.input?.TransactItems;
+      if (hit > 0 || !items?.some((i) => i.Put?.Item?.pk === "Grant#g1")) return;
+      hit += 1;
+      assert.equal(items.at(-1).ConditionCheck?.Key?.accountId, ACC, "계정 상태 조건은 마지막 항목이다");
+      throw Object.assign(new Error("cancelled"), { name: "TransactionCanceledException", CancellationReasons: items.map((_, i) => ({ Code: i === items.length - 1 ? "TransactionConflict" : "None" })) });
+    };
+    assert.equal(await w.issue(1, bound), true);
+    assert.equal(hit, 1);
+  });
+
+  test("재설정 뒤 새로 동의하면 8시간 안이어도 옛 동의에 묶이지 않고 다시 연결된다", async () => {
+    const { w, bound } = await consented();
+    assert.equal(await w.issue(1, bound), true);
+    w.t += 60;
+    await w.setAccount({ mcpRevokedAfter: w.t + 10 });
+    w.t += 11;
+    await w.begin(2);
+    const again = await w.finish(2);
+    assert.equal(again.renewed, true);
+    assert.equal(again.consentedAt, w.t);
+    assert.equal(await w.issue(2, again), true);
+    assert.equal((await w.grant("g2")).consentedAt, w.t);
+  });
+
+  test("차단 시각보다 뒤인 동의는 지금처럼 그대로 재사용한다", async () => {
+    const { w, bound } = await consented();
+    await w.setAccount({ mcpRevokedAfter: w.t - 1 });
+    w.t += 60;
+    await w.begin(2);
+    const again = await w.finish(2);
+    assert.equal(again.renewed, false);
+    assert.equal(again.consentVersion, bound.consentVersion);
+    assert.equal(await w.issue(2, again), true);
   });
 });

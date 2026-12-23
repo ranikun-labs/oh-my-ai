@@ -24,7 +24,7 @@ const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
 
 // 저장소와 핸들러를 만든다. 옵션으로 상황(세대 고정·기존 동의)을 바꾼다.
 // 핸드오프는 Core가 동의 화면 확정 뒤에만 기록한다(계약 §10.2 2단계, R2-3). 여기서는 그 확정 뒤 상태를 만든다.
-function setup({ cookie = COOKIE, pinned = false, consentVersion } = {}) {
+function setup({ cookie = COOKIE, pinned = false, consentVersion, consentExtra = {}, account = {} } = {}) {
   const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]), [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(NONCE), purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", accountId: ACCOUNT, clientId: CLIENT, interactionUid: UID,
@@ -36,10 +36,10 @@ function setup({ cookie = COOKIE, pinned = false, consentVersion } = {}) {
     ...(pinned ? { boundRef: "ref-old", boundAt: NOW - 100, boundVersion: "v-old" } : {}),
   });
   if (consentVersion !== undefined) {
-    ddb.rawPut(CONS, { pk: consentKey(ACCOUNT, CLIENT), accountId: ACCOUNT, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion });
+    ddb.rawPut(CONS, { pk: consentKey(ACCOUNT, CLIENT), accountId: ACCOUNT, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion, ...consentExtra });
   }
-  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED" }) });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS });
+  const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED", ...account }) });
+  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   const finished = [];
   const handler = createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
@@ -111,5 +111,29 @@ describe("G1 콜백 통합 · 실패 경로(세션을 만들지 않고, 새 /aut
     assert.equal(consent.consentRef, "ref-old");
     assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX) }).closedAt, undefined, "인가 트랜잭션을 닫지 않는다(새 /authorize로만 복구)");
     assert.equal(ddb.rawGet(STATE, { pk: pkFor("Interaction", UID) }).handoffConsumedAt, undefined);
+  });
+});
+
+// 부록 P.6: 핸드오프의 consentedAt(NOW - 2)이 계정의 mcpRevokedAfter보다 뒤일 때만 진행한다.
+describe("RPL-631 · 콜백은 동의 시각과 계정의 차단 시각을 비교한다", () => {
+  for (const [name, mcpRevokedAfter] of [["같은 시각", NOW - 2], ["동의보다 뒤", NOW - 1], ["현재보다 뒤", NOW + 8]]) {
+    test(`${name}: 403이고 동의 기록과 세션이 없다`, async () => {
+      const { ddb, handler, req, finished } = setup({ account: { mcpRevokedAfter } });
+      assert.equal((await handler(req())).statusCode, 403);
+      assert.equal(finished.length, 0);
+      assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACCOUNT, CLIENT) }), undefined);
+      assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX) }).closedAt, undefined);
+    });
+  }
+
+  test("동의가 1초 뒤면 진행하고, 차단 시각보다 앞선 기존 동의는 새 동의로 바꾼다", async () => {
+    const { ddb, handler, req, finished } = setup({
+      account: { mcpRevokedAfter: NOW - 3 }, consentVersion: "v-old", consentExtra: { resource: "https://mcp.example.test/mcp", scope: "mcp:read" },
+    });
+    assert.equal((await handler(req())).statusCode, 302);
+    assert.equal(finished.length, 1);
+    const consent = ddb.rawGet(CONS, { pk: consentKey(ACCOUNT, CLIENT) });
+    assert.equal(consent.consentedAt, NOW - 2);
+    assert.notEqual(consent.consentVersion, "v-old");
   });
 });

@@ -3,7 +3,7 @@
 //  - D472-R9-M02: 실제 Grant 쓰기(백링크 트랜잭션)는 시계 판독이 synced일 때만 나간다.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, createFakeDynamo, commands as fakeCommands } from "./oauth/fake-dynamo.mjs";
 import { createDynamoAdapterFactory, pkFor, grantConsentScope } from "../oauth/dynamo-adapter.mjs";
 import { createConsentStore, createGrantBacklink, authTxKey, consentKey } from "../oauth/consent-store.mjs";
 
@@ -53,7 +53,7 @@ describe("D472-R9-M02 · 실제 Grant 쓰기도 시계 판독 fail-closed를 따
     let sent = 0;
     const counting = { send: async (cmd) => { sent += 1; return ddb.client.send(cmd); } };
     let clock = "synced";
-    const backlink = createGrantBacklink({ client: counting, commands: fakeCommands, tableName: CONS, now: () => T, syncState: () => clock });
+    const backlink = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), client: counting, commands: fakeCommands, tableName: CONS, now: () => T, syncState: () => clock });
     clock = "unknown"; // 예약 직후 시계 이상
     const expected = { consentRef: "r9", consentedAt: T, version, transactionId: "tx-r9-0000000000001" };
     await assert.rejects(grantConsentScope.run(expected, () => backlink({ accountId: ACC, clientId: CLI, grantId: "g-r9", expected, extraItems: [] })));
@@ -66,14 +66,21 @@ describe("D472-R9-M02 · 실제 Grant 쓰기도 시계 판독 fail-closed를 따
     const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
     let sent = 0;
     const counting = { send: async (cmd) => { sent += 1; return ddb.client.send(cmd); } };
-    const backlink = createGrantBacklink({ client: counting, commands: fakeCommands, tableName: CONS, now: () => T, syncState: () => { throw new Error("read failed"); } });
+    const backlink = createGrantBacklink({ accountStatusTable: "test-account-status", client: counting, commands: fakeCommands, tableName: CONS, now: () => T, syncState: () => { throw new Error("read failed"); } });
     const expected = { consentRef: "r9", consentedAt: T, version: "v", transactionId: "tx-r9-0000000000002" };
     await assert.rejects(backlink({ accountId: ACC, clientId: CLI, grantId: "g-r9b", expected, extraItems: [] }));
     assert.equal(sent, 0);
   });
 
+  test("계정 상태 테이블 이름이 없으면 백링크 생성 자체를 거부한다", () => {
+    const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
+    for (const accountStatusTable of [undefined, ""]) {
+      assert.throws(() => createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: CONS, accountStatusTable, now: () => T, syncState: () => "synced" }), /계정 상태/);
+    }
+  });
+
   test("판독기가 없으면 백링크 생성 자체를 거부한다", () => {
     const ddb = createFakeDynamo({ schemas: { [CONS]: Object.freeze(["pk"]) } });
-    assert.throws(() => createGrantBacklink({ client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T }), /syncState/);
+    assert.throws(() => createGrantBacklink({ accountStatusTable: "test-account-status", client: ddb.client, commands: fakeCommands, tableName: CONS, now: () => T }), /syncState/);
   });
 });

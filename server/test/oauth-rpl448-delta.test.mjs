@@ -11,7 +11,7 @@ import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
 import { createDynamoAdapterFactory, drainRevokeRetries, pkFor, revokeRetryPk, REVOKE_RETRY_PENDING, sha256Hex, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
-import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 // ---------- 공통 ----------
 const ISSUER = "https://auth.example.test";
@@ -298,7 +298,7 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     const { epochAtStart } = await store.getAuthorizationTransaction(txId);
     await store.pinAuthorizationBinding({ transactionId: txId, accountId: "a4", clientId: "c4", consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion, epochAtStart });
     await store.claimAuthorizationIssue({ transactionId: txId, accountId: "a4", clientId: "c4", bound: { consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion } });
-    await createGrantBacklink({ syncState: () => "synced", client, commands, tableName: TB, now: () => D })({
+    await createGrantBacklink({ accountStatusTable: activeAccount(ddb, "a4"), syncState: () => "synced", client, commands, tableName: TB, now: () => D })({
       accountId: "a4", clientId: "c4", grantId: "g-dm01", expected: { consentRef: "ref-4", consentedAt: D - 60, version: rec4.consentVersion, transactionId: txId },
     });
     assert.deepEqual(violations, [], "DynamoDB 규칙 위반이 없어야 한다(묶기·백링크 포함)");

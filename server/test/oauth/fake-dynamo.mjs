@@ -520,3 +520,9 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
 
 // 테스트 내부 검사용으로만 노출한다(조건식 평가 사례 테스트).
 export const __testing = { parseCondition, evalCondition };
+
+/** 정상 계정(ACTIVE·GRANTED) 상태 행을 넣고 계정 상태 테이블 이름을 돌려준다. Grant 발급 조건(부록 P.6)의 전제다. */
+export function activeAccount(ddb, accountId) {
+  ddb.rawPut("test-account-status", { accountId, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+  return "test-account-status";
+}

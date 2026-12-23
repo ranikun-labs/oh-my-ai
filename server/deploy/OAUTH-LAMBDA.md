@@ -83,7 +83,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `AccessToken#` | 토큰 | Get, Put, Delete | 아니오 | `dynamo-adapter.mjs`의 `upsert`(Put), `find`(Get), `destroy`(Delete), `cleanupGrantTokens`(정리 Delete), 검증 경로 `createDynamoReadStore`(Get) |
 | `RefreshToken#` | 토큰 | Get, Put, Update(소비 표시·폐기 의도), Delete(조건부) | 예(회전: 이전 RT Update + 새 RT Put) | `dynamo-adapter.mjs`의 `transact`(회전 TransactWrite), `consume`(Update), `destroy`·`revokeRefreshTokenRequest`·`discardRacingChain`(조건부 Delete), `setRevokeCursor`·`completeRevokeRequest`(폐기 상태 Update) |
 | `AuthorizationCode#` | 토큰 | Get, Put, Update(소비), Delete | 예(발급 `issueCodeGuarded`) | `dynamo-adapter.mjs`의 `issueCodeGuarded`(발급 TransactWrite: 코드 Put + 다른 항목 ConditionCheck), `consume`(소비 Update), `destroy`(Delete) |
-| `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs` `createGrantBacklink`(Grant Put은 `extraItems`), `dynamo-adapter.mjs`의 `issueCodeGuarded`·`upsert`(ConditionCheck), `revokeGrantRecord`·`drainRevokeRetries`(폐기 Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시라 `Grant#`에 Delete는 없다 |
+| `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update, 계정 상태 테이블 ConditionCheck와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs` `createGrantBacklink`(Grant Put은 `extraItems`), `dynamo-adapter.mjs`의 `issueCodeGuarded`·`upsert`(ConditionCheck), `revokeGrantRecord`·`drainRevokeRetries`(폐기 Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시라 `Grant#`에 Delete는 없다 |
 | `GrantHistory#` | 토큰 | Get, Update, ConditionCheck | 예(Grant 발급에서 Update, 새 동의와 연결 해제에서 ConditionCheck) | `dynamo-adapter.mjs` `readGrantHistory`(Get)·`grantHistoryUpdate`, `backlink-proof.mjs` `createLostConsentGrantLister`(Get), `consent-store.mjs` `record`·`disconnect`, `handoff-step2.mjs`(RPL-619). Delete는 없다. **연결 해제가 꺼져 있어도 발급에 필요하다. 이 버전을 배포하기 전에 권한을 넣는다. 빠지면 새 연결이 실패한다** |
 | `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `dynamo-adapter.mjs`의 `markRevokeRetry`(Put·Get), `setMarkerTtl`(Update), `drainRevokeRetries`(드레인 Get·Update·Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
 | `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `dynamo-adapter.mjs`의 `upsert`(회전 ConditionCheck), `rawGet`(Get), `revokeRefreshTokenRequest`(TransactWrite Put) |
@@ -98,7 +98,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `ClientEpoch#` | 동의 | Get, Update, ConditionCheck | 예 | `consent-store.mjs`의 `readClientEpochAt`(Get), `writeConsentGeneration`(TransactWrite Update), `pinAuthorizationBinding`(ConditionCheck), `assemble.mjs` `issueGuard`(토큰 테이블 트랜잭션의 ConditionCheck) |
 
 - 작업 이름은 DynamoDB 권한으로 옮기면 Get=`GetItem`, Put=`PutItem`, Update=`UpdateItem`, Delete=`DeleteItem`, ConditionCheck=`ConditionCheckItem`, TransactWrite=`TransactWriteItems`다. 트랜잭션 안의 각 항목은 해당 작업 권한(`UpdateItem`, `PutItem`, `ConditionCheckItem`)이 따로 필요하다.
-- **여러 테이블에 걸친 트랜잭션.** 코드 발급(`issueCodeGuarded`)은 토큰 테이블의 코드 Put과 동의 테이블의 `Consent#`·`ClientEpoch#` ConditionCheck, 계정 상태 테이블의 ConditionCheck(`mcpRevokedAfter`)를 한 `TransactWriteItems`로 보낸다(`assemble.mjs` `issueGuard`). 그래서 계정 상태 테이블에도 `ConditionCheckItem`이 필요하다(§C 참조). 로그인 step2(`handoff-step2.mjs` `commitOnce`)도 토큰 테이블(`LoginInteraction#` Update)과 동의 테이블(`Consent#`·`ClientEpoch#`·`AuthTx#`)을 함께 쓴다.
+- **여러 테이블에 걸친 트랜잭션.** 코드 발급(`issueCodeGuarded`)은 토큰 테이블의 코드 Put과 동의 테이블의 `Consent#`·`ClientEpoch#` ConditionCheck, 계정 상태 테이블의 ConditionCheck(`mcpRevokedAfter`)를 한 `TransactWriteItems`로 보낸다(`assemble.mjs` `issueGuard`). Grant 발급(`consent-store.mjs` `createGrantBacklink`)도 계정 상태 테이블의 ConditionCheck(`accountStatus`·`devAiAccess`·`mcpRevokedAfter`)를 같은 트랜잭션에 넣는다. 그래서 계정 상태 테이블에도 `ConditionCheckItem`이 필요하다(§C 참조). 로그인 step2(`handoff-step2.mjs` `commitOnce`)도 토큰 테이블(`LoginInteraction#` Update)과 동의 테이블(`Consent#`·`ClientEpoch#`·`AuthTx#`)을 함께 쓴다.
 - oidc-provider 내부 모델(`Session#`, `Interaction#`, `AuthorizationCode#` 등)이 어댑터를 어떤 순서로 부르는지는 이 표가 어댑터 코드 기준이다. oidc-provider 쪽 호출은 `destroy`(`resume.js:73`, `end_session.js:169`)만 위에서 확인했다. 그 밖은 확인하지 못했다 (**UNKNOWN**).
 - 아래 JSON은 위 표의 접두사를 모두 담은 초안이다(한 테이블에 모든 접두사를 두는 경우). 동의 테이블이 분리되면 `Consent#*`·`AuthTx#*`·`ClientEpoch#*`는 동의 테이블 쪽 Statement로 옮긴다.
 
@@ -186,7 +186,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 ### C. 계정 상태 테이블 (쓰기 없음: GetItem + 발급 트랜잭션의 ConditionCheckItem)
 
-> **R6-m1 정정.** 코드 발급 트랜잭션(`dynamo-adapter.mjs` `issueCodeGuarded`, `assemble.mjs` `issueGuard`)이 이 테이블 항목을 `ConditionCheck`(`mcpRevokedAfter` 비교)한다. 그래서 `GetItem`만으로는 부족하고 `ConditionCheckItem`이 필요하다. 이전 초안은 `GetItem`만 있었다. 이 테이블에 쓰는 코드는 없다.
+> **R6-m1 정정.** 코드 발급 트랜잭션(`dynamo-adapter.mjs` `issueCodeGuarded`, `assemble.mjs` `issueGuard`)이 이 테이블 항목을 `ConditionCheck`(`mcpRevokedAfter` 비교)한다. Grant 발급 트랜잭션(`consent-store.mjs` `createGrantBacklink`)도 같다(RPL-631). 그래서 `GetItem`만으로는 부족하고 `ConditionCheckItem`이 필요하다. 이전 초안은 `GetItem`만 있었다. 이 테이블에 쓰는 코드는 없다.
 
 ```json
 {
