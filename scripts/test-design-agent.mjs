@@ -983,6 +983,56 @@ test("색 추출: 조건 블록·순환 별칭·알파·채널 값", () => {
   assert.deepEqual(colors.unresolved.filter(item => item.mode === "light").map(item => [item.name, item.reason]), [["--b", "alias_unresolved"], ["--c", "alias_unresolved"], ["--d", "channel_values_only"]]);
 });
 
+const LEVEL = "## 1. 허용 화면\n### 1.2 면\n앞 절\n### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n## 2. 다음\n뒤 절-4402\n";
+const EMPHASIS = "## 10. 강도\n### 10.3 Visual Rhythm\n간격\n#### 평면적으로 보일 때: 강약 고르기 (권장)\n강약 본문-5503\n### 10.4 다음\n";
+/** design-system에 파일을 더한 가상 제품 */
+const withRules = (files, mutate = () => {}) => world({ mutate: (config, repos) => {
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repos.design, file)), { recursive: true });
+    fs.writeFileSync(path.join(repos.design, file), text);
+  }
+  git(repos.design, "add", "-A");
+  git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "rules", "--no-verify");
+  mutate(config);
+} });
+
+test("강약·표현 강도: 두 절이 제작·평가 입력에 들어가고, 없거나 상한을 넘으면 멈추지 않고 드러난다", async () => {
+  const both = { "docs/rules/decoration.md": LEVEL, "docs/02-foundation.md": EMPHASIS };
+  const cases = [
+    [withRules(both), ["PASS", "PASS"], []],
+    [withRules({ ...both, "docs/rules/decoration.md": LEVEL.replace("### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n", "") }), ["NOT_RUN", "PASS"], [/표현 강도\(docs\/rules\/decoration\.md §1\.3\), 정본에 이 절이 없음/]],
+    [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace(/#### .*\n.*\n/, "") }), ["PASS", "NOT_RUN"], [/강약 고르기\(docs\/02-foundation\.md §10\.3\), 정본에 이 절이 없음/]],
+    [world(), ["NOT_RUN", "NOT_RUN"], [/정본에서 읽지 못함/]],
+    [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace("5503", "5503" + "가".repeat(20000)) }), ["PASS", "NOT_RUN"], [/글자 수 상한을 넘어 넣지 못함/]],
+  ];
+  for (const [w, statuses, absent] of cases) {
+    const ai = fakeAi(good, pass), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, r.run.expression_rules.map(item => item.status)], ["DELIVERED", statuses]);
+    for (const { prompt } of ai.calls) {
+      assert.deepEqual([prompt.includes("강도 본문-3301"), prompt.includes("강약 본문-5503")], statuses.map(status => status === "PASS"));
+      assert.ok(!prompt.includes("뒤 절-4402") && !prompt.includes("앞 절"));
+      for (const pattern of absent) assert.match(prompt, pattern);
+      assert.equal(prompt.includes("받지 못한 기준"), absent.length > 0);
+    }
+    assert.match(ai.calls[0].prompt, /마지막 설명은 한 줄로 "화면 목적, 표현 강도, 부딪친 규칙/);
+    const shown = spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout;
+    const preview = spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", w.configPath], { encoding: "utf8" }).stdout;
+    for (const out of [shown, preview]) assert.deepEqual([...out.matchAll(/^판단 기준: .*\)? (넣음|없음\(.*\))$/gm)].map(match => (match[1] === "넣음" ? "PASS" : "NOT_RUN")), statuses);
+  }
+});
+
+test("규칙 충돌: 요청이 시킨 표현이 정본과 부딪치면 자동으로 고치지 않고 남은 결함으로 전한다", async () => {
+  const issue = area => ({ severity: "must", area, fix: "decoration §1.3과 부딪침", evidence: ["m375.png"] });
+  const only = fakeAi(good, { output: verdict({ issues: [issue("규칙 충돌")] }) }), kept = await go(only);
+  assert.deepEqual([kept.run.result, only.calls.length, kept.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0]);
+  assert.equal(verifyRun(kept.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.match(spawnSync(process.execPath, [cli, "status", kept.runDir], { encoding: "utf8" }).stdout, /남은 결함: must 규칙 충돌 decoration §1\.3과 부딪침/);
+  const both = { output: verdict({ issues: [issue("규칙 충돌"), { ...issue("정렬"), fix: "왼쪽을 맞춘다" }] }) };
+  const ai = fakeAi(good, both, { html: html("<p>고침</p>") }, { output: verdict({ issues: [issue("규칙 충돌")] }) }), fixed = await go(ai);
+  assert.deepEqual([fixed.run.result, fixed.run.final_version, fixed.run.open_defects.map(item => item.area)], ["DELIVERED_WITH_LIMITS", 2, ["규칙 충돌"]]);
+  assert.ok(ai.calls[2].prompt.includes("왼쪽을 맞춘다") && !ai.calls[2].prompt.includes("decoration §1.3과 부딪침"), "수정 AI에게는 다른 결함만 준다");
+});
+
 test("과거 사례는 같은 제품 또는 공통에서 최대 2건만 고른다", () => {
   const rows = parseCaseIndex(`| 사례 | 태그 | 제품 |\n|---|---|---|\n${["a", "b", "c"].map(id => `| [${id}](${id}.md) | 빈 상태 | 공통 |`).join("\n")}\n`);
   const picked = pickCases(rows, { productNames: ["샘플"], text: "빈 상태" });
