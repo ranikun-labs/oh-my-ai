@@ -1377,6 +1377,142 @@ test("I3 a branch checkout is also deferred while another session runs", () => {
   assert.equal(head(f), target);
 });
 
+test("I3 names inside a shell command line are not sessions, but a session started by a shell is", () => {
+  const f = manage(detachedFixture("i3-shell"));
+  advanceRemote(f);
+  // Cloud 컨테이너의 모양을 본뜬 합성 목록: 셸 → 관리 프로그램 → 세션 → 셸 → 훅. 셸 인자에 이름이 들어 있다.
+  const wrapped = (...others) => () => [
+    row(990010, "/bin/sh -c setup; exec /opt/x/bin/claude --flag"),
+    row(990011, "/usr/local/bin/manager task-run", { ppid: 990010 }),
+    row(SELF, "/opt/x/bin/claude --preload /x/spare.sock", { ppid: 990011 }),
+    row(990012, "/bin/bash -c run /opt/x/bin/claude then @openai/codex", { ppid: SELF }),
+    row(process.pid, "node test", { ppid: 990012 }),
+    ...others,
+  ].join("\n");
+  for (const shell of ["-zsh -c /x/codex", "dash -c /x/claude"]) {
+    const calls = [];
+    runDetached(f, { calls, started: false, listProcesses: wrapped(row(990013, shell)) });
+    assert.equal(calls.length, 1, shell);
+    fs.rmSync(f.stamp, { force: true });
+    manage(f);
+    fs.writeFileSync(stateFilePath(f), JSON.stringify({ ...readState(f), install_status: "unknown", target_sha: undefined, failed_attempts: 0 }));
+  }
+  const nested = wrapped(row(990013, "bash -c /x/claude"), row(990014, "/x/claude -p", { ppid: 990013 }));
+  assert.match(runDetached(f, { listProcesses: nested }).message, /세션 1개 실행 중\(PID 990014\)/);
+});
+
+test("I3 the npm launcher directly above my Codex is my own session; any other Codex still counts", () => {
+  const f = manage(detachedFixture("i3-codex-launcher"));
+  advanceRemote(f);
+  // npm 은 bin/codex 심링크를 만들고, ps 에는 그 경로가 그대로 나온다.
+  const script = path.join(f.root, "lib", "node_modules", "@openai", "codex", "bin", "codex.js");
+  const link = path.join(f.root, "codex");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, "");
+  fs.symlinkSync(script, link);
+  const list = (launcher, own, ...others) => () => [
+    row(990020, launcher), row(SELF, own, { ppid: 990020 }), row(process.pid, "node test", { ppid: SELF }), ...others,
+  ].join("\n");
+  const native = "/x/vendor/codex/codex";
+  for (const [label, listProcesses, reason] of [
+    ["another launcher", list(`node ${link}`, native, row(990021, `node ${link}`)), /PID 990021/],
+    ["another native codex under my launcher", list(`node ${link}`, native, row(990022, native, { ppid: 990020 })), /PID 990022/],
+    ["parent is a codex but not the launcher", list("/x/codex exec", native), /PID 990020/],
+    ["parent of claude", list(`node ${link}`, "/x/claude"), /PID 990020/],
+  ]) assert.match(runDetached(f, { listProcesses }).message, reason, label);
+  for (const launcher of [`node ${link}`, "/usr/bin/node /gone/@openai/codex/bin/codex.js"]) {
+    const g = manage(detachedFixture("i3-codex-own"));
+    advanceRemote(g);
+    assert.equal(fullSession(g, { listProcesses: list(launcher, native) }).applied, true, launcher);
+  }
+});
+
+// 사용자가 .gitignore 로 가려 둔 파일. git status 에는 나오지 않는다.
+function ignoredFixture(label) {
+  const f = makeFixture(label);
+  fs.writeFileSync(path.join(f.seed, ".gitignore"), "docs/\n");
+  git(f.seed, ["add", "."]);
+  git(f.seed, ["commit", "-qm", "ignore docs"]);
+  git(f.seed, ["push", "-q", "origin", "main"]);
+  return f;
+}
+const pushDocs = (f, remove = false) => {
+  if (remove) git(f.seed, ["rm", "-q", "docs/note.md"]);
+  else {
+    fs.mkdirSync(path.join(f.seed, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(f.seed, "docs", "note.md"), "tracked\n");
+    git(f.seed, ["add", "-f", "docs/note.md"]);
+  }
+  git(f.seed, ["commit", "-qm", "docs"]);
+  git(f.seed, ["push", "-q", "origin", "main"]);
+};
+const followMain = (f) => {
+  git(f.clone, ["fetch", "-q", "origin"]);
+  git(f.clone, ["checkout", "-q", "--detach", "origin/main"]);
+  return manage(f);
+};
+const writeNote = (f) => {
+  fs.mkdirSync(path.join(f.clone, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(f.clone, "docs", "note.md"), "mine\n");
+};
+const readNote = (f) => fs.readFileSync(path.join(f.clone, "docs", "note.md"), "utf8");
+
+test("I6 an ignored user file that the new version tracks is never overwritten: the move is refused", () => {
+  const f = followMain(ignoredFixture("i6-ignored-move"));
+  writeNote(f);
+  writeSettings(f, '{"theme":"dark"}\n');
+  pushDocs(f);
+  const before = [head(f), snapshot(f.home)];
+  const out = fullSession(f, {}, { install: () => 1 });
+  assert.equal(readNote(f), "mine\n", "the user's file must survive");
+  assert.equal(out.status, "failed");
+  assert.deepEqual([head(f), snapshot(f.home)], before);
+  assert.match(runDetached(f, { source: "resume" }).message, /체크아웃 전환이 거부됨.*무시된/);
+});
+
+test("I6 an ignored user file created where the previous version tracks a file is kept: the restore halts", () => {
+  const f = ignoredFixture("i6-ignored-restore");
+  pushDocs(f);
+  followMain(f);
+  pushDocs(f, true);
+  const target = git(f.seed, ["rev-parse", "HEAD"]);
+  const out = fullSession(f, {}, { install: () => { writeNote(f); return 1; } });
+  assert.equal(readNote(f), "mine\n", "the user's file must survive");
+  assert.equal(out.status, "halted");
+  assert.equal(head(f), target);
+});
+
+test("I8 I10 killed right after the restore moved HEAD back: counted as a failure if settings are back, otherwise halted", () => {
+  for (const settingsBack of [true, false]) {
+    const f = manage(detachedFixture(`i10-restore-killed-${settingsBack}`));
+    const target = advanceRemote(f);
+    const previous = head(f);
+    writeSettings(f, '{"theme":"dark"}\n');
+    runDetached(f);
+    // 잠금을 확인하는 마지막 단계 직전에 죽은 것과 같은 상태: 복원은 끝났지만 결과를 쓰지 못했다.
+    finishApply(f, { install: () => {
+      fs.copyFileSync(stateFilePath(f), `${stateFilePath(f)}.kept`);
+      fs.cpSync(path.join(stateDirOf(f), "auto-update-backup"), path.join(f.root, "backup-kept"), { recursive: true });
+      return 1;
+    } });
+    fs.renameSync(`${stateFilePath(f)}.kept`, stateFilePath(f));
+    fs.cpSync(path.join(f.root, "backup-kept"), path.join(stateDirOf(f), "auto-update-backup"), { recursive: true });
+    assert.deepEqual([head(f), readState(f).install_status, readState(f).checkout_sha, readState(f).previous_sha], [previous, "running", target, previous]);
+    if (!settingsBack) writeSettings(f, '{"theme":"dark","hooks":{}}\n');
+    const now = NOW + 31 * MINUTE;
+    assert.notEqual(runDetached(f, { now, source: "resume" }).message, "", "the state must be shown");
+    const out = fullSession(f, { now }, {});
+    if (settingsBack) {
+      assert.equal(out.status, "succeeded");
+      assert.equal(head(f), target);
+    } else {
+      assert.match(out.message, /자동 갱신 멈춤/);
+      assert.equal(readState(f).install_status, "halted");
+      assert.equal(head(f), previous);
+    }
+  }
+});
+
 test("I4 a killed session leaves nothing that blocks the next update", () => {
   const f = manage(detachedFixture("i4-killed"));
   advanceRemote(f);
