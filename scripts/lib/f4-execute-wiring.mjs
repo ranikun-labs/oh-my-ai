@@ -8,14 +8,15 @@
 // What this module relies on, and enforces:
 // - One process at a time per repository/worktree/state root (run lock). The engine's Checkpoint and Attempt records
 //   are not atomic across processes, so two parallel calls must not both reach the engine.
-// - The state root is the one the operator pinned in the input file (`execution.stateBinding`). A replaced or emptied
-//   state root is refused, because its missing Attempt records would look like "never ran".
+// - The state root is the one the operator pinned in the input file (`execution.stateBinding`); a replaced one is
+//   refused. The pin cannot see that the folder was emptied, so the last Attempt id of every task is also kept outside
+//   it (run history, next to the failure ledger). A task with history but without that Attempt never runs again.
 // - A stored DONE never becomes anything else here (DONE_REGRESSED). The source is read once per call, that reading is
 //   compared with the stored DONE rows first, and every save of the call uses the same reading.
 // - The input file, prompts, evidence and state live outside the places a Writer can write (worktree, temp folders).
 // Jira access is read-only: GET requests to a fixed Atlassian host, with a token taken from the environment only.
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,6 +59,20 @@ export function checkpointScope(objective) {
   }) };
 }
 
+// Jira comment body -> text for the whole-line approval match. Only top-level paragraphs count, and the runs of one
+// paragraph stay on one line, so "**승인** 하지 않음" is not a line "승인". Anything else (quote, code, list, panel,
+// mention, struck-through or code-formatted text) becomes a placeholder that no approval line can equal.
+const OPAQUE = "\uFFFC";
+const PLAIN_MARKS = new Set(["strong", "em", "underline", "textColor"]);
+export function commentText(body) {
+  if (typeof body === "string") return body;
+  if (!isObject(body) || !Array.isArray(body.content)) return "";
+  const inline = node => node?.type === "hardBreak" ? "\n"
+    : node?.type === "text" && typeof node.text === "string" && (node.marks ?? []).every(mark => PLAIN_MARKS.has(mark?.type))
+      ? node.text : OPAQUE;
+  return body.content.map(block => block?.type === "paragraph" ? (block.content ?? []).map(inline).join("") : OPAQUE).join("\n");
+}
+
 // Read-only Jira reader. A scoped read token works only through api.atlassian.com, so the host is fixed here and the
 // input file can choose just the cloud id. Redirects are refused, so the token never reaches another host. Errors
 // carry the HTTP status only.
@@ -87,7 +102,7 @@ export function createJiraReader({ cloudId, email, token, fetchImpl = fetch }) {
         comments.push(...body.comments);
         if (comments.length >= total || body.comments.length === 0) break;
       }
-      return { comments, total };
+      return { comments: comments.map(comment => ({ ...comment, body: commentText(comment?.body) })), total };
     },
   };
 }
@@ -216,6 +231,31 @@ function acquireRunLock(location) {
   } };
 }
 
+// Last started Attempt per task, `{taskId: attemptId}`, for one objective in one repository (every worktree).
+function createRunHistory(anchor, objectiveId, env) {
+  const name = createHash("sha256").update(objectiveId, "utf8").digest("hex");
+  const location = resolveUserLocalStateLocation(anchor, `f4/execute-history-${name}.json`, { env });
+  const load = () => {
+    const raw = readUserLocalState(location);
+    if (raw === null) return {};
+    const record = JSON.parse(raw);
+    if (record?.schema !== "f4-execute-history/v1" || !isObject(record.attempts)) throw new Error("HISTORY_INVALID");
+    return record.attempts;
+  };
+  return {
+    rootPath: location.rootPath,
+    read: () => withPhysicalStateLock(location, load),
+    // Written before the runner is called. A value that changed since `expected` was read means another run started
+    // this task (for example from a second worktree), so this one must not.
+    replace: (taskId, expected, attemptId) => withPhysicalStateLock(location, () => {
+      const attempts = load();
+      if ((attempts[taskId] ?? null) !== expected) throw new Error("HISTORY_CHANGED");
+      publishUserLocalStateAtomically(location, JSON.stringify({ schema: "f4-execute-history/v1", objectiveId,
+        attempts: { ...attempts, [taskId]: attemptId } }));
+    }),
+  };
+}
+
 const doneIds = checkpoint => (checkpoint?.inventory ?? []).filter(row => row.status === "DONE").map(row => row.id);
 
 const samePlan = (left, right) => {
@@ -267,6 +307,11 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
   if (pinned() === null) return finish("BLOCKED", "STATE_BINDING_REQUIRED", { observedStateBinding: binding.value });
   if (!sameF4PhysicalStateBinding(pinned(), binding.value)) return finish("BLOCKED", "STATE_BINDING_MISMATCH");
 
+  let history;
+  try { history = createRunHistory(anchor, objective.objectiveId, env); } catch { return finish("BLOCKED", "RUN_HISTORY_UNAVAILABLE"); }
+  // Inside the state root, the history would disappear together with the records it backs up.
+  if (isInside(physicalPath(stateRoot), history.rootPath)) return finish("BLOCKED", "STATE_ROOT_HOLDS_RUN_HISTORY");
+
   const email = env[JIRA_EMAIL_ENV];
   const token = env[JIRA_TOKEN_ENV];
   if (!nonEmpty(email) || !nonEmpty(token)) {
@@ -298,6 +343,9 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     if (!created.ok) return finish("BLOCKED", "CHECKPOINT_UNAVAILABLE");
     const store = created.value;
     const ledger = createContinuationLedger(stateRoot);
+
+    let ranBefore;
+    try { ranBefore = history.read(); } catch { return finish("BLOCKED", "RUN_HISTORY_UNAVAILABLE"); }
 
     const line = execution.jira.approvalLine.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const observe = createF4SourceObserver({ approvedScope: objective, ownerAccountId: execution.jira.ownerAccountId,
@@ -352,6 +400,7 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       newAttemptId: () => randomUUID(),
       buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
         const approval = readInput().approvals.find(entry => entry?.taskId === taskId);
+        history.replace(taskId, ranBefore[taskId] ?? null, attemptId);
         const { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent, writerCommit } = execution.codex;
         return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
           mode: "NEW", configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent,
@@ -380,12 +429,13 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     // 1. Attempts left by earlier calls. An unproven one stops everything; a finished one must be confirmed first.
     for (const taskId of ids) {
       const attempt = ledger.readAttempt(taskId);
-      if (attempt === null) {
-        if (fs.existsSync(path.join(stateRoot, "f4-continue", `attempt-${taskId}.json`))) {
-          return finish("STOPPED", "ATTEMPT_RECORD_DAMAGED", { taskId });
-        }
-        continue;
-      }
+      const lastRun = ranBefore[taskId] ?? null;
+      // Unreadable, removed, or an older copy. A STARTING Attempt may be newer than the history (crash in between).
+      const damaged = attempt === null
+        ? lastRun !== null || fs.existsSync(path.join(stateRoot, "f4-continue", `attempt-${taskId}.json`))
+        : attempt.state !== "STARTING" && attempt.attemptId !== lastRun;
+      if (damaged) return finish("STOPPED", "ATTEMPT_RECORD_DAMAGED", { taskId, lastAttemptId: lastRun });
+      if (attempt === null) continue;
       if (engine.inspect(taskId).status === "RECOVERY_REQUIRED") {
         return finish("STOPPED", "RECOVERY_REQUIRED", { taskId, attemptId: attempt.attemptId });
       }

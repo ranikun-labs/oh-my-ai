@@ -11,7 +11,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { exitCodeOf, main } from "./f4-e2e-driver.mjs";
-import { createGitHubReader, createJiraReader, JIRA_EMAIL_ENV, JIRA_TOKEN_ENV } from "./lib/f4-execute-wiring.mjs";
+import { commentText, createGitHubReader, createJiraReader, JIRA_EMAIL_ENV, JIRA_TOKEN_ENV } from "./lib/f4-execute-wiring.mjs";
 import { recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 import { CAPABILITIES_FILE } from "./lib/model-policy.mjs";
 
@@ -36,7 +36,7 @@ function depsFor(dir) {
     const [, key, comments] = /\/issue\/([A-Z]+-\d+)(\/comment)?/.exec(url);
     const task = tasks[Object.keys(KEYS).find(id => KEYS[id] === key)];
     if (comments) {
-      const list = task.approved && url.endsWith("startAt=0") ? [{ id: "1", author: { accountId: OWNER }, body: "F4 실행 승인" }] : [];
+      const list = task.approved && url.endsWith("startAt=0") ? [{ id: "1", author: { accountId: OWNER }, body: task.comment ?? "F4 실행 승인" }] : [];
       return json(200, { comments: list, total: commentTotal ?? list.length });
     }
     return json(200, { fields: { updated: task.updated ?? "t0", status: { statusCategory: { key: task.done ? "done" : "new" } } } });
@@ -376,6 +376,55 @@ test("상태 폴더가 바뀌거나 비워지면 처음 실행으로 오인하�
   const r = await f.call();
   assert.deepEqual([r.status, r.code, r.runnerCalls], ["BLOCKED", "STATE_BINDING_MISMATCH", 0], JSON.stringify(r));
   assert.equal(f.spawns(), 1);
+});
+
+test("상태 폴더는 그대로인데 내용만 지워져도 같은 업무를 두 번 실행하지 않는다", async () => {
+  for (const scenario of ["ok", "failed"]) {
+    for (const target of ["state/f4-continue/attempt-A.json", "state/f4-continue", "state/repositories", "state/*"]) {
+      const f = await pinned({ scenario });
+      f.approve("A");
+      await f.call();
+      assert.equal(f.spawns(), 1);
+      const doomed = target === "state/*" ? fs.readdirSync(f.file("state")).map(name => `state/${name}`) : [target];
+      for (const name of doomed) fs.rmSync(f.file(name), { recursive: true });
+      const r = await f.call();
+      assert.deepEqual([r.status, r.runnerCalls], ["STOPPED", 0], `${scenario} ${target} ${JSON.stringify(r)}`);
+      if (target !== "state/repositories") assert.equal(r.code, "ATTEMPT_RECORD_DAMAGED");
+      assert.equal(f.spawns(), 1);
+    }
+  }
+});
+
+test("실행 이력은 상태 폴더 밖에 있어야 하고, 손상되면 시작하지 않는다", async () => {
+  const f = await pinned();
+  f.approve("A");
+  await f.call();
+  const name = fs.readdirSync(f.file("xdg-state"), { recursive: true }).find(entry => /execute-history-[0-9a-f]{64}\.json$/.test(entry));
+  fs.writeFileSync(path.join(f.file("xdg-state"), name), "{broken");
+  assert.equal((await f.call()).code, "RUN_HISTORY_UNAVAILABLE");
+  const inside = await f.call([], { env: { ...depsFor(f.dir).env, XDG_STATE_HOME: f.file("state") } });
+  assert.equal(inside.code, "STATE_ROOT_HOLDS_RUN_HISTORY", JSON.stringify(inside));
+  assert.equal(f.spawns(), 1);
+});
+
+test("서식이 섞인 거부·인용·취소선 댓글을 승인으로 읽지 않는다", async () => {
+  const text = (value, ...marks) => ({ type: "text", text: value, ...(marks.length ? { marks: marks.map(type => ({ type })) } : {}) });
+  const doc = (...content) => ({ type: "doc", version: 1, content });
+  const p = (...content) => ({ type: "paragraph", content });
+  const line = "F4 실행 승인";
+  const f = await pinned();
+  f.approve("A");
+  for (const body of [doc(p(text(line, "strong"), text(" 하지 않음"))), doc(p(text(line, "code"), text("이라고 쓰면 시작합니다"))),
+    doc(p({ type: "mention", attrs: { text: "@x" } }, text(line))), doc(p(text(line, "strike"))), doc(p(text(line, "code"))),
+    doc({ type: "blockquote", content: [p(text(line))] }), doc({ type: "codeBlock", content: [text(line)] })]) {
+    for (const id of ["A", "B", "C"]) f.board(id, { comment: body });
+    const r = await f.call();
+    assert.deepEqual([r.code, r.runnerCalls], ["NO_VERIFIED_READY", 0], JSON.stringify([body, r]));
+  }
+  assert.equal(f.spawns(), 0);
+  assert.equal(commentText(doc(p(text("확인함"), { type: "hardBreak" }, text("F4 ", "strong"), text("실행 승인")))), `확인함\n${line}`);
+  f.board("A", { comment: doc(p(text("확인했습니다.")), p(text(line))) });
+  assert.equal((await f.call()).status, "TASK_FINISHED");
 });
 
 test("Writer가 쓸 수 있는 곳(작업 폴더·임시 폴더)의 입력·프롬프트·상태는 거부한다", async () => {

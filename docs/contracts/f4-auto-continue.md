@@ -311,7 +311,7 @@
 |---|---|
 | `worktreePath` | Writer 작업 폴더. 모든 업무가 같은 폴더를 쓴다 |
 | `stateBinding` | 상태 폴더 고정값. 첫 호출이 `STATE_BINDING_REQUIRED`와 `observedStateBinding`을 돌려주면 운영자가 한 번 복사한다 |
-| `jira` | `cloudId`, `ownerAccountId`, `approvalLine`(Owner 댓글에서 한 줄 전체가 같아야 승인으로 읽는 문구) |
+| `jira` | `cloudId`, `ownerAccountId`, `approvalLine`(Owner 댓글의 본문 문단에서 한 줄 전체가 같아야 승인으로 읽는 문구. 인용·코드·목록·취소선·멘션이 든 줄은 승인으로 읽지 않음) |
 | `github` | `repository`, `base`(이 브랜치로 병합된 PR만 완료 근거) |
 | `codex` | `configuredExecutablePath`, `model`, `effort`, `timeoutMs`, `usageCeilingPercent`, `writerCommit?` |
 | `tasks.<id>` | `branch`(업무마다 다름), `promptFile` |
@@ -319,7 +319,7 @@
 - **Jira 인증**: 환경 변수 `F4_JIRA_READ_EMAIL`, `F4_JIRA_READ_TOKEN`만 읽는다. 읽기 범위 토큰(`read:jira-work`)을 쓴다. 요청은 `api.atlassian.com`에 GET만 보내고 리다이렉트를 따르지 않는다. 토큰은 Codex 환경, 증거, 상태 파일에 넣지 않는다. GitHub는 운영자의 `gh` 로그인으로 GET만 한다.
 - **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
 - **DONE 불변**: 저장된 DONE이 출처에서 DONE이 아니게 되면 `DONE_REGRESSED`로 멈추고 Checkpoint를 바꾸지 않는다.
-- **재개**: 상태 폴더의 경로·inode·생성 시각, 저장소, 작업 폴더가 `stateBinding`과 같을 때만 이어 간다. 다르면 `STATE_BINDING_MISMATCH`다. 비워진 상태 폴더를 "실행한 적 없음"으로 읽지 않기 위해서다. `STARTING`·`UNKNOWN` Attempt는 `RECOVERY_REQUIRED`, 읽을 수 없는 Attempt는 `ATTEMPT_RECORD_DAMAGED`로 멈춘다.
+- **재개**: 상태 폴더의 경로·inode·생성 시각, 저장소, 작업 폴더가 `stateBinding`과 같을 때만 이어 간다. 다르면 `STATE_BINDING_MISMATCH`다. 폴더는 그대로인데 내용만 지워진 경우는 이 값으로 알 수 없다. 그래서 업무별 마지막 실행 번호를 상태 폴더 밖(실패 장부와 같은 위치)에도 남기고, 그 번호의 Attempt가 없거나 다르면 `ATTEMPT_RECORD_DAMAGED`로 멈춘다. 이 이력이 상태 폴더 안에 놓이는 설정은 `STATE_ROOT_HOLDS_RUN_HISTORY`로 거부한다. 같은 목표를 처음부터 다시 하려면 새 `objectiveId`를 쓴다. `STARTING`·`UNKNOWN` Attempt는 `RECOVERY_REQUIRED`, 읽을 수 없는 Attempt는 `ATTEMPT_RECORD_DAMAGED`로 멈춘다.
 - **재시도**: FAILED·BLOCKED 업무는 `--retry <taskId>`로 요청할 때만 다시 실행한다. 새 관찰(승인 거부였으면 다른 승인 revision)과 실패 장부의 허용이 함께 필요하다.
 - **쓰기 분리**: 입력 파일, 프롬프트, 상태, 증거가 작업 폴더나 임시 폴더 안에 있으면 `EXECUTION_PATH_WRITABLE_BY_WRITER`로 시작하지 않는다. Codex `workspace-write`가 그 두 곳에 쓸 수 있어서다.
 - **종료 코드**: `PLANNED`, `TASK_FINISHED`, `GOAL_DONE`, `CONTINUED`만 0이고 나머지는 2다.
@@ -332,7 +332,9 @@
 - 체크 결과가 `skipped`·`neutral`인 PR은 완료로 보지 않는다(기존 observer 기준).
 - 실패하거나 막힌 업무를 두고 뒤의 독립 업무로 넘어가지 않는다.
 - 사용자 Codex 설정이 샌드박스 쓰기 범위를 넓혀 두었으면 위 쓰기 분리 검사가 그 폴더를 알지 못한다.
-- 프로세스 번호가 재사용되면 죽은 실행의 잠금이 살아 있는 것으로 보일 수 있다. 이때는 실행하지 않는 쪽으로 멈춘다.
+- 프로세스 번호가 재사용되거나 호스트 이름이 바뀌면(컨테이너 재생성 등) 죽은 실행의 잠금이 풀리지 않는다. 실행하지 않는 쪽으로 멈추며, 결과의 `holder`가 가리키는 실행이 없는지 사람이 확인해야 한다. 푸는 명령은 없다.
+- 작업 폴더의 현재 브랜치가 `tasks.<id>.branch`와 같은지 확인하지 않는다. 운영자가 다음 업무를 승인하기 전에 맞춘다.
+- 상태 폴더와 실행 이력을 함께 지우면 이전 실행을 알 수 없다.
 
 ## RPL-164 대응 관계
 
