@@ -163,6 +163,8 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
     // 전환 뒤 끊긴 설치. 이미 시험을 통과한 버전이므로 설치만 다시 한다.
     const resume = crashed && targetOf(state) === head;
     if (resume && failedAttempts(state) >= MAX_IMMEDIATE_FAILURES) return halt(stateDir, state, now);
+    // 복원 끝에서 끊겨 HEAD 만 이전 버전일 수 있다. 설정·링크까지 되돌아왔을 때만 실패 1회로 이어 간다.
+    if (crashed && !resume && state.checkout_sha !== head && !matchesBackup(repo, env, stateDir, head)) return halt(stateDir, state, now);
     if (!throttled && !writeStamp(stampPath, now)) return NONE;
 
     let next = null;
@@ -182,7 +184,7 @@ function updateDetached({ repo, target, env, timeoutMs, targetBranch, stateDir, 
 
     const failures = next === targetOf(state) ? failedAttempts(state) : 0;
     if (throttled && failures >= MAX_IMMEDIATE_FAILURES) {
-      const failed = { ...state, install_status: "failed", previous_sha: null, prior: undefined };
+      const failed = { ...state, checkout_sha: head, install_status: "failed", previous_sha: null, prior: undefined };
       if (crashed) writeState(stateDir, failed);
       return statusNote(failed, now);
     }
@@ -260,7 +262,7 @@ function skipReasons(repo, env, timeoutMs, state) {
     // 1 = detached. 사람이 고정한 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
     if (head.status !== 1 || !state) return [];
     const oid = run(["rev-parse", "HEAD"]);
-    if (!oid.ok || state.checkout_sha !== oid.stdout) return [];
+    if (!oid.ok || !managesHead(state, oid.stdout)) return [];
   } else {
     const originHead = run(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
     if (originHead.ok) {
@@ -355,7 +357,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   if (!ownsLock(stateDir, token)) return "";
 
   let exitCode = 1;
-  const moved = start === target || (git(repo, ["checkout", "--detach", "--quiet", target], env, ms).ok && headIs(target));
+  const moved = start === target || (switchTo(repo, target, env) && headIs(target));
   if (moved) {
     state = { ...state, checkout_sha: target };
     writeState(stateDir, state);
@@ -378,7 +380,14 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   } catch {
     restored = false;
   }
-  return settle(restored ? "failed" : "halted", { exit_code: exitCode, ...(restored && { checkout_sha: previous }) });
+  const reason = moved ? undefined : "체크아웃 전환이 거부됨. 설치 저장소의 무시된(ignored) 파일이 새 버전의 파일과 겹치는지 확인한다";
+  if (reason) log(logPath, reason);
+  return settle(restored ? "failed" : "halted", { exit_code: moved ? exitCode : null, reason, ...(restored && { checkout_sha: previous }) });
+}
+
+// git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
+function switchTo(repo, sha, env) {
+  return git(repo, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS).ok;
 }
 
 // 종료 코드 0 뒤의 판정. 설치 중 트리가 바뀌었으면 어느 트리에서 돌았는지 모르므로 unknown, 필수 Skill 등이 덜 연결됐으면 warn.
@@ -488,6 +497,11 @@ function listLinks(repo, env) {
     fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => path.join(dir, entry.name)));
 }
 
+// 백업 뒤 새로 생긴 링크 중 이 저장소를 가리키는 것.
+function addedLinks(repo, env, before) {
+  return listLinks(repo, env).filter((link) => !before.includes(link) && path.resolve(path.dirname(link), fs.readlinkSync(link)).startsWith(`${repo}${path.sep}`));
+}
+
 // 설정에 비밀값이 있을 수 있어 0700/0600 으로 두고 내용은 로그에 쓰지 않는다.
 function takeBackup(repo, env, stateDir, previous) {
   const dir = path.join(stateDir, BACKUP_DIR);
@@ -502,11 +516,12 @@ function takeBackup(repo, env, stateDir, previous) {
     if (before.kind === "file") fs.writeFileSync(path.join(dir, `${runtime}.json`), before.body, { encoding: "latin1", mode: 0o600 });
   }
   const links = listLinks(repo, env);
-  fs.writeFileSync(path.join(dir, "manifest.json"), `${JSON.stringify({ previous_sha: previous, files: files.map(({ file, before }) => ({ file, kind: before.kind })), links }, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, "manifest.json"), `${JSON.stringify({ previous_sha: previous, files: files.map(({ runtime, file, before }) => ({ runtime, file, kind: before.kind, ...(before.kind === "link" && { to: before.body }) })), links }, null, 2)}\n`, { mode: 0o600 });
   return { dir, files, links };
 }
 
-// 전환 전으로 되돌린다. 조건을 먼저 모두 확인하고, 하나라도 어긋나면 아무것도 바꾸지 않고 false(→ halted).
+// 전환 전으로 되돌린다. HEAD·작업 트리·설정 조건이 하나라도 어긋나면 아무것도 바꾸지 않고 false(→ halted).
+// 설정·링크를 먼저 되돌리고 체크아웃을 마지막에 옮긴다. 그 체크아웃이 거부되면 설정은 이전, HEAD 는 새 버전인 채로 false 다.
 function restore({ repo, env, backup, previous, target }) {
   const ms = APPLY_GIT_TIMEOUT_MS;
   const at = (sha) => git(repo, ["rev-parse", "HEAD"], env, ms).stdout === sha && workingTreeIdle(repo, env, ms);
@@ -526,12 +541,21 @@ function restore({ repo, env, backup, previous, target }) {
     fs.chmodSync(tmp, before.mode);
     fs.renameSync(tmp, file);
   }
-  for (const link of listLinks(repo, env)) {
-    const to = path.resolve(path.dirname(link), fs.readlinkSync(link));
-    if (!backup.links.includes(link) && to.startsWith(`${repo}${path.sep}`)) fs.unlinkSync(link);
-  }
+  for (const link of addedLinks(repo, env, backup.links)) fs.unlinkSync(link);
   if (previous === target) return true;
-  return git(repo, ["checkout", "--detach", "--quiet", previous], env, ms).ok && at(previous);
+  return switchTo(repo, previous, env) && at(previous);
+}
+
+// 디스크의 백업과 비교해 설정·링크가 previous 때와 같은지 본다. 확인할 수 없으면 false.
+function matchesBackup(repo, env, stateDir, previous) {
+  try {
+    const dir = path.join(stateDir, BACKUP_DIR);
+    const { previous_sha: sha, files, links } = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+    return sha === previous && addedLinks(repo, env, links).length === 0 && files.every(({ runtime, file, kind, to }) =>
+      sameFile(fileState(file), { kind, body: kind === "file" ? fs.readFileSync(path.join(dir, `${runtime}.json`), "latin1") : to ?? "" }));
+  } catch {
+    return false;
+  }
 }
 
 // 설치기가 백업에서 만들었을 내용을 백업 폴더의 사본에서 다시 만든다.
@@ -628,6 +652,19 @@ function psList() {
 
 // Claude·Codex 실행 파일 또는 옛 실행 형태(node .../cli.js). 넓게 잡는다: 잘못 잡으면 미룰 뿐이지만 놓치면 그 세션의 파일이 바뀐다.
 const AGENT_PROCESS = /(^|\/)(claude|codex)(\s|$)|claude-code\/cli\.js|@openai\/codex/;
+// 셸은 세션이 아니다. `sh -c <스크립트>` 의 스크립트 안에 이름이 들어 있을 뿐이다. 셸이 띄운 세션은 자기 행으로 따로 나온다.
+const SHELL_PROCESS = /^-?(\S*\/)?(sh|bash|zsh|dash|ash|ksh|fish)(\s|$)/;
+
+// npm 으로 설치한 Codex 의 실행 껍데기(node .../@openai/codex/bin/codex.js). ps 에는 심링크 경로(node .../bin/codex)로 나올 수 있어 풀어 본다.
+function isCodexLauncher(args) {
+  const script = /^(?:\S*\/)?node\s+(\S+)/.exec(args)?.[1];
+  if (!script) return false;
+  try {
+    return /\/@openai\/codex\//.test(path.isAbsolute(script) && fs.existsSync(script) ? fs.realpathSync(script) : script);
+  } catch {
+    return false;
+  }
+}
 
 // 같은 사용자의 다른 Claude·Codex 세션이 있거나 알 수 없으면 reason 을 준다.
 // 내 세션(self)은 부모를 따라 올라가 처음 만나는 하나다. 백그라운드에서는 훅이 찾은 값을 받는다.
@@ -635,7 +672,7 @@ function otherSessions({ listProcesses, self }) {
   const rows = new Map();
   for (const line of (listProcesses() ?? "").split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    if (match) rows.set(Number(match[1]), { ppid: Number(match[2]), uid: Number(match[3]), agent: !match[4].startsWith("Z") && AGENT_PROCESS.test(match[5]) });
+    if (match) rows.set(Number(match[1]), { ppid: Number(match[2]), uid: Number(match[3]), args: match[5], agent: !match[4].startsWith("Z") && !SHELL_PROCESS.test(match[5]) && AGENT_PROCESS.test(match[5]) });
   }
   if (rows.size === 0) return { reason: "실행 중인 세션을 확인하지 못함" };
   let own = self;
@@ -643,7 +680,10 @@ function otherSessions({ listProcesses, self }) {
     if (rows.get(pid).agent) own = pid;
   }
   if (!own) return { reason: "이 세션의 프로세스를 찾지 못함" };
-  const others = [...rows].filter(([pid, row]) => row.agent && pid !== own && row.uid === process.getuid()).map(([pid]) => pid);
+  // 바로 위 부모가 내 Codex 를 띄운 껍데기면 같은 세션이다. 그 밖의 조상·Codex 는 다른 세션으로 센다.
+  const parent = rows.get(own)?.ppid;
+  const launcher = /(^|\/)codex(\s|$)/.test(rows.get(own)?.args ?? "") && isCodexLauncher(rows.get(parent)?.args ?? "") ? parent : null;
+  const others = [...rows].filter(([pid, row]) => row.agent && pid !== own && pid !== launcher && row.uid === process.getuid()).map(([pid]) => pid);
   return others.length > 0 ? { reason: `다른 Claude·Codex 세션 ${others.length}개 실행 중(PID ${others.slice(0, 5).join(", ")})` } : { self: own };
 }
 
@@ -664,9 +704,9 @@ function halt(stateDir, state, now) {
   return statusNote(halted, now);
 }
 
-// 이 상태가 관리하는 HEAD 인지. 전환 직후 끊기면 checkout_sha 를 못 고쳤을 수 있어 진행 중이던 대상도 인정한다.
+// 이 상태가 관리하는 HEAD 인지. 전환·복원 직후 끊기면 checkout_sha 를 못 고쳤을 수 있어 진행 중이던 두 버전도 인정한다.
 function managesHead(state, head) {
-  return Boolean(state) && (state.checkout_sha === head || (state.install_status === "running" && state.target_sha === head));
+  return Boolean(state) && (state.checkout_sha === head || (state.install_status === "running" && [state.target_sha, state.previous_sha].includes(head)));
 }
 
 // 마지막으로 시도한 버전. 필드가 없던 옛 상태 파일은 checkout_sha 가 시도한 버전이다.
@@ -703,7 +743,7 @@ function statusNote(state, now) {
   const label = state.install_status === "running" && !isStale(state.started_at, now)
     ? "설치 진행 중, 최신 안전장치 적용 미확정"
     : state.install_status === "failed"
-      ? `설치 실패, 최신 안전장치 미적용 — 로그에서 원인을 해결하면 마지막 시도 6시간 뒤 다시 설치한다 (log: ${state.log_path})`
+      ? `설치 실패, 최신 안전장치 미적용${state.reason ? `(${state.reason})` : ""} — 로그에서 원인을 해결하면 마지막 시도 6시간 뒤 다시 설치한다 (log: ${state.log_path})`
       : state.install_status === "warn"
         ? `설치는 끝났지만 완전한 설치를 확인하지 못함(warn) — ohmyai doctor 로 빠진 항목을 해결한 뒤 make install-shared (log: ${state.log_path})`
         : "설치 상태 불명확, 최신 안전장치 적용 미확정";
