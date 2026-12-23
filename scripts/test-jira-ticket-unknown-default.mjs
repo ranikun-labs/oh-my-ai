@@ -93,6 +93,7 @@ check("실제 응답 형태: 미리보기에 모름을 드러내고 생성·재�
   assert.deepEqual(request.fields, { customfield_10108: { id: "10001" }, customfield_10109: { id: "10101" }, [ASSIGNEE]: [{ id: ACCOUNT }] });
   assert.equal(Object.hasOwn(request, "reporter"), false);
   const created = create(approved);
+  assert.equal(created.required_action.request.view, "full", "기본 보기는 유형·보고자를 뺀다");
   assert.deepEqual(created.required_action.request.fields.slice(-2), [ASSIGNEE, "reporter"], "재조회에 담당자·보고자 포함");
   const done = step("read_result", created.state, { result: saved() });
   assert.equal(done.report.verification_status, "verified", done.report.allowed_next_step);

@@ -1202,7 +1202,7 @@ export function applyJiraCreateResult(state, rawCreated) {
     state.created_issue = { key: created.key, url: created.url };
     state.stage = "task83_await_read";
     return { state, report: state.report, required_action: {
-      type: "jira.read_required", request: { key: created.key, fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS), ...task83ExtraReadFields(state.approved_snapshot)] },
+      type: "jira.read_required", request: { key: created.key, view: "full", fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS), ...task83ExtraReadFields(state.approved_snapshot)] },
     } };
   }
   if (state.target_mode) {
