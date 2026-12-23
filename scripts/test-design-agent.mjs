@@ -132,7 +132,7 @@ test("정상 전 경로: 순서대로 실행하고 증거와 함께 완료된다
   assert.deepEqual(r.step("render").views, ["m375", "d1440", "m375-text2", "d1440-text2", "m375-mode-dark", "m375-state-empty", "m375-state-error"]);
   assert.equal(ai.calls[1].seen.length, 7, "평가 폴더에는 이미지 사본만 있다");
   assert.ok(ai.calls[1].seen.every(name => name.endsWith(".png")));
-  assert.equal(r.run.not_verifiable.length, 4);
+  assert.equal(r.run.not_verifiable.length, 5);
   assert.ok(r.run.not_verifiable.every(item => item.status === "NOT_RUN"));
   assert.equal(r.run.ai_calls[0].requested_model, "m");
   assert.deepEqual(r.run.ai_calls[0].served_models, ["fake-model"]);
@@ -1051,7 +1051,8 @@ test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath];
   const done = run("run", ...base, "--model", "m", "--out", stateRoot, "--json");
   assert.equal(done.status, 0, done.stderr);
-  const { run_dir: runDir } = JSON.parse(done.stdout);
+  const { run_dir: runDir, product_application: application } = JSON.parse(done.stdout);
+  assert.equal(application.status, "NOT_RUN");
   assert.equal(run("verify", runDir).status, 0);
   assert.match(run("status", runDir).stdout, /완료[\s\S]*제품 반영 승인 아님[\s\S]*NOT_RUN/);
   assert.equal(run("run", ...base, "--out", stateRoot).status, 5, "모델이 없으면 멈춘다");
@@ -1061,6 +1062,30 @@ test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   assert.match(preview.stdout, /AI 호출 0회/);
   assert.equal(run("context", "--product", "none", "--screen", "list", "--config", w.configPath).status, 5);
   for (const args of [[], ["nope"], ["run"], ["run", ...base, "--tier", "DEEP"], ["run", ...base, "--resume", "x"], ["verify"]]) assert.equal(run(...args).status, 2, args.join(" "));
+});
+
+test("제품 적용: 디자인 상태와 별개로 항상 NOT_RUN으로 보이고, 이 항목이 없던 이전 기록도 상태와 종료 코드가 같다", async () => {
+  const LINE = /제품 적용: 확인하지 않음\(NOT_RUN\)[^\n]*\n  이어서 남길 것: 적용 대상\(저장소와 파일·화면\), 담당, 관련 이슈, 적용 상태, 검증 증거/g;
+  const check = (runDir, status, code) => {
+    for (const command of ["verify", "status"]) {
+      const human = spawnSync(process.execPath, [cli, command, runDir], { encoding: "utf8" });
+      const json = spawnSync(process.execPath, [cli, command, runDir, "--json"], { encoding: "utf8" });
+      assert.deepEqual([human.status, json.status, human.stdout.match(LINE)?.length], [code, code, 1], command);
+      const { status: shown, product_application: application } = JSON.parse(json.stdout);
+      assert.deepEqual([shown, application.status, application.record.length], [status, "NOT_RUN", 5]);
+    }
+  };
+  for (const [ai, w, status, code] of [[fakeAi(good, pass), world(), "DELIVERED", 0], [fakeAi(good, pass), world({ files: { "strategy.md": "# 제목만\n" } }), "DELIVERED_WITH_LIMITS", 3]]) {
+    const { runDir } = await go(ai, { w });
+    check(runDir, status, code);
+    const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8"));
+    run.not_verifiable = run.not_verifiable.filter(item => item.id !== "product-application");
+    assert.equal(run.not_verifiable.length, 4);
+    fs.writeFileSync(file, JSON.stringify(run));
+    fs.writeFileSync(path.join(runDir, "..", "..", "seals", `${path.basename(runDir)}.json`), JSON.stringify({ run_sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
+    check(runDir, status, code);
+  }
+  check(fresh("no-run"), "INVALIDATED", 1);
 });
 
 test("CLI: 종료 신호를 받으면 AI를 끝내고 이번 실행의 임시 폴더만 지운다", async () => {

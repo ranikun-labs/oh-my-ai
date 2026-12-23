@@ -8,6 +8,8 @@
 //   (b) 기록된 sha256이 실제 파일 해시와 일치하는가
 //   (c) PASS 판정마다 근거(파일 경로 또는 명령)가 있는가
 //   (d) DS 버전을 "승인 버전"과 "원격 최신"으로 구분해 적었는가
+//   (e) "제품 적용 기록" 표에 빠진 항목, 정해지지 않은 상태값, 증거 없는 "병합됨"·"적용 확인됨"이 있는가
+//       표가 없는데 "디자인 상태: 디자인 승인 완료" 줄이 있는가 (이 표기 하나만 본다. 다른 문장에서 승인 여부를 추측하지 않는다)
 // 디자인 품질 판단이나 독립 검수 PASS를 대체하지 않는다. 항상 exit 0이며 차단 옵션은 없다.
 //
 // 기록 파일 형식 (skills/design/references/verdict-format.md, evidence.md 기준):
@@ -16,6 +18,7 @@
 //   근거 블록:     항목 ID: / 상태: / 실행 명령 또는 관찰 방법: / 증거 위치: (줄 단위 "키: 값")
 //   DS 버전 줄:    승인 버전: <태그> <전체 SHA 40자>
 //                  원격 최신: <전체 SHA 40자>
+//   제품 적용 기록: | 적용 대상 | 담당 | 관련 이슈 | 적용 상태 | 검증 증거 |
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,6 +30,11 @@ const FULL_SHA_RE = /\b[a-f0-9]{40}\b/i;
 const CMD_RE = /^(?:node|npm|npx|pnpm|yarn|make|git|bash|sh|vitest|eslint|prettier|tsc|playwright|gh|curl|\.\/)(?:\s|$)/;
 const PATH_RE = /(?:[\w.-]+\/)+[\w.-]+|[\w.-]+\.(?:png|jpe?g|webp|gif|svg|md|json|html|log|txt|mjs|js|ts|sh|css|ya?ml)\b/gi;
 const EMPTY_VALUES = new Set(['', '-', '없음', '해당 없음', 'n/a']);
+
+const APPLICATION_COLUMNS = ['적용 대상', '담당', '관련 이슈', '적용 상태', '검증 증거'];
+const NO_OWNER = '담당 없음';
+const APPLICATION_STATES = [NO_OWNER, '대기', '구현 중', '병합됨', '적용 확인됨'];
+const DESIGN_APPROVED_RE = /^\s*(?:[-*]\s+)?디자인 상태\s*[:：]\s*디자인 승인 완료\s*(?:\([^)]*\))?\s*$/;
 
 const clean = (s) => String(s ?? '').replace(/`/g, '').trim();
 const pathTokens = (t) => [...t.matchAll(PATH_RE)].map((m) => m[0]);
@@ -51,12 +59,13 @@ function parseTables(lines) {
     if (!head.startsWith('|')) continue;
     if (!/^\|?\s*:?-{3,}/.test(lines[i + 1].trim())) continue;
     const header = splitRow(head).map((h) => h.toLowerCase());
+    const headLine = i + 1;
     const rows = [];
     let j = i + 2;
     for (; j < lines.length && lines[j].trim().startsWith('|'); j++) {
       rows.push({ cells: splitRow(lines[j]), lineNo: j + 1 });
     }
-    tables.push({ header, rows });
+    tables.push({ header, rows, lineNo: headLine });
     i = j - 1;
   }
   return tables;
@@ -79,6 +88,61 @@ function parseEvidenceBlocks(lines) {
     if (kv) current.fields[kv[1].trim()] = kv[2].trim();
   });
   return blocks;
+}
+
+const plain = (s) => clean(s).replace(/\*\*/g, '').trim();
+
+// 병합 자체를 가리키는 표기(PR·커밋 링크, 번호, SHA)와 날짜를 빼고도 파일 경로나 링크가 남는지 본다. 내용이 맞는지는 보지 않는다.
+function hasProductEvidence(text) {
+  const rest = text
+    .replace(/(?:https?:\/\/)?[\w.-]+\/[\w.-]+\/[\w.-]+\/(?:pull|commit)\/[\w/#-]+/gi, ' ')
+    .replace(/[\w.-]+\/[\w.-]+(?:#\d+|@[a-f0-9]{7,40}\b)/gi, ' ')
+    .replace(/\d+\/\d+(?:\/\d+)?/g, ' ');
+  return /https?:\/\/\S+/i.test(rest) || pathTokens(rest).length > 0;
+}
+
+function checkProductApplication({ lines, tables, warn }) {
+  const TAG = '제품 적용 기록';
+  const inSection = (lineNo) => {
+    const heading = lines.slice(0, lineNo).findLast((line) => /^#{1,6}\s/.test(line)) ?? '';
+    return heading.replace(/^#+\s*/, '').trim().startsWith(TAG);
+  };
+  const found = tables.filter((t) => t.header.map(plain).includes('적용 상태') || inSection(t.lineNo));
+  if (found.length === 0) {
+    if (lines.some((line) => DESIGN_APPROVED_RE.test(plain(line)))) {
+      warn(TAG, '디자인 승인 완료인데 "제품 적용 기록" 표가 없음. 디자인 승인은 제품 적용 완료가 아니다. 틀은 references/evidence.md를 따른다');
+    }
+    return;
+  }
+  for (const table of found) {
+    const header = table.header.map(plain);
+    const absent = APPLICATION_COLUMNS.filter((name) => !header.includes(name));
+    if (absent.length > 0) warn(TAG, `빠진 항목: ${absent.join(', ')} 칸이 없음 (기록 ${table.lineNo}행)`);
+    if (table.rows.length === 0) warn(TAG, `적용 대상이 한 줄도 없음 (기록 ${table.lineNo}행)`);
+    for (const { cells, lineNo } of table.rows) {
+      const at = `(기록 ${lineNo}행)`;
+      const value = Object.fromEntries(APPLICATION_COLUMNS.filter((name) => header.includes(name)).map((name) => [name, plain(cells[header.indexOf(name)])]));
+      const state = value['적용 상태'];
+      const none = (name) => EMPTY_VALUES.has(value[name].toLowerCase()) || [NO_OWNER, '미정'].includes(value[name]);
+      // "없음"이라고 적은 담당·이슈·증거는 빠뜨린 것이 아니다. 상태와 맞는지는 아래에서 본다.
+      const blank = Object.keys(value).filter((name) => (name === '적용 대상' ? none(name) : ['', '-'].includes(value[name])));
+      if (blank.length > 0) warn(TAG, `빠진 항목: ${blank.join(', ')} ${at}`);
+      if (!state || state === '-') continue;
+      if (!APPLICATION_STATES.includes(state)) {
+        warn(TAG, `정해지지 않은 적용 상태: "${state}". ${APPLICATION_STATES.join(' / ')} 중 하나만 적는다 ${at}`);
+        continue;
+      }
+      const missing = ['담당', '관련 이슈'].filter((name) => name in value && none(name));
+      if (state !== NO_OWNER && missing.length > 0) warn(TAG, `${missing.join(', ')} 칸이 비었으면 적용 상태는 "${NO_OWNER}"이어야 함. 지금은 "${state}" ${at}`);
+      if (!('검증 증거' in value)) continue;
+      const evidence = value['검증 증거'];
+      const lacks = [];
+      if (state === '병합됨' && !/(?:\/pull\/|#)\d+|\bPR\s*\d+/i.test(evidence)) lacks.push('PR 번호나 링크');
+      if (['병합됨', '적용 확인됨'].includes(state) && !FULL_SHA_RE.test(evidence)) lacks.push('병합 SHA(40자)');
+      if (state === '적용 확인됨' && !hasProductEvidence(evidence)) lacks.push('실제 제품에서 확인한 증거(파일 경로나 링크)');
+      if (lacks.length > 0) warn(TAG, `증거 없는 "${state}": 빠진 증거는 ${lacks.join(', ')} ${at}`);
+    }
+  }
 }
 
 function sha256File(file) {
@@ -198,6 +262,9 @@ export function checkDesignEvidence({ artifactDir, recordFile }) {
     if (!FULL_SHA_RE.test(approved[1])) warn('DS 버전', "'승인 버전' 줄에 태그와 전체 SHA(40자)가 없음");
     if (!FULL_SHA_RE.test(latest[1])) warn('DS 버전', "'원격 최신' 줄에 전체 SHA(40자)가 없음");
   }
+
+  // (e) 디자인 승인과 제품 적용을 구분해 적었는지
+  checkProductApplication({ lines, tables, warn });
 
   return warnings;
 }
