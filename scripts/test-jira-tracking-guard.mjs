@@ -1717,6 +1717,18 @@ rpl392Check("a query keeps the refusal when its words, program or environment ar
     assert.equal(denied(cloudPushIn(dir, command.replaceAll("D &&", `${dir} &&`))), true, command);
   }
 });
+// RPL-392 review: a line that redefines a command, or assigns an array element, keeps the refusal. The names do not matter.
+rpl392Check("a query keeps the refusal when the line redefines commands (review, FAIL->PASS)", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  const allowed = ["BASH_CMDS[git]=/x", "BASH_CMDS[ git ]=/x", "BASH_CMDS['git']+=/x", "BASH_ALIASES[git]=x", "OTHER[a]=x", "git() { :; }", "git () { :; }", "git ( ) { :; }", "git()\n{ :; }", "other() { :; }", "cd() { :; }",
+    "time alias git=x", "command -p alias git=x"].filter(before => !denied(cloudPushIn(dir, `${before}; cd ${dir} && git branch`)));
+  allowed.push(...["env 'BASH_FUNC_git%%=() { :; }' bash -c", "bash -ic", "bash -lc", "sudo bash -c"].filter(shell => !denied(cloudPushIn(dir, `${shell} 'cd ${dir} && git branch'`))));
+  assert.deepEqual(allowed, []);
+});
+rpl392Check("a subshell, an array and a plain nested shell are no redefinition", () => {
+  const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+  for (const command of [`(cd ${dir} && git branch)`, `if (cd ${dir}); then git branch; fi`, `DIRS=(a b); cd ${dir} && git branch`, `bash -ec 'cd ${dir} && git branch'`]) assert.equal(denied(cloudPushIn(dir, command)), false, command);
+});
 rpl392Check("a push after a query is judged as before", () => {
   const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
   for (const command of [`cd ${dir} && git branch --show-current && git push origin feat/RPL-392-work`, `cd ${dir} && git fetch origin main && git -C ${dir} push origin feat/no-ticket`,

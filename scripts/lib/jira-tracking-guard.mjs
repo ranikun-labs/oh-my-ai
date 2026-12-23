@@ -103,7 +103,8 @@ const QUERY_PATTERN = "[A-Za-z0-9][\\w./*-]* ";
 const GIT_QUERIES = new Map(Object.entries({
   branch: `(?:${BRANCH_FLAG})*(?:--list (?:${BRANCH_FLAG}|${QUERY_PATTERN})*)?`,
   config: "(?:--(?:global|local|system|show-origin) )*--(?:get|get-all) [A-Za-z][\\w./-]* ",
-  // Updates remote-tracking refs only: a remote name (no URL or path) and plain source names (no destination, no forced update).
+  // A remote name (no URL or path) and plain source names (no destination, no forced update). It updates remote-tracking refs and
+  // FETCH_HEAD, and may add new tags that point into the fetched history. The remote's own config can map other refs.
   fetch: `(?:${FETCH_FLAG})*(?:[A-Za-z0-9][\\w.-]* (?:${FETCH_FLAG}|(?!tag )${QUERY_REF} )*)?`,
   remote: "(?:(?:-v|--verbose) )?|get-url (?:--all |--push )?[A-Za-z0-9][\\w.-]* ",
   stash: "list ",
@@ -113,7 +114,7 @@ const GIT_QUERIES = new Map(Object.entries({
 // One path word: literal, or with whole variables or substitutions in it.
 const QUERY_DIRECTORY = /^(?:\u0000(?:\{[A-Za-z_]\w*\}|\w*)|[\w./~+-])+$/u;
 // Names and shell commands that can change which program "git" is or how it runs. A line with one of them keeps the refusal.
-const RUNTIME_ENV = /^(?:PATH|path|HOME|ENV|IFS|PAGER|EDITOR|VISUAL|SHELLOPTS|BASHOPTS|GCONV_PATH|(?:GIT_|XDG_|LD_|DYLD_|BASH_|LESS|SSH_|SSL_|CURL_)\w*|\w+_(?:proxy|PROXY))\+?$/u;
+const RUNTIME_ENV = /^(?:PATH|path|HOME|ENV|IFS|PAGER|EDITOR|VISUAL|SHELLOPTS|BASHOPTS|GCONV_PATH|(?:GIT_|XDG_|LD_|DYLD_|BASH_|LESS|SSH_|SSL_|CURL_).*|\w+_(?:proxy|PROXY))\+?$/u;
 const SHELL_CHANGERS = new Set(["export", "declare", "typeset", "readonly", "local", "alias", "function", "hash", "enable", "eval", "trap", "source", ".", "read", "mapfile", "readarray", "printf", "unset"]);
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
@@ -827,11 +828,16 @@ function changesCwd(words) {
   return CWD_BUILTINS.has(baseName(words[i])) || words[i].includes(DYN);
 }
 
-// RPL-392: the line may change what "git" runs or its environment (see RUNTIME_ENV), or runs a program of unknown name.
-function changesRuntime(words) {
-  if (words.some(token => RUNTIME_ENV.test(nameOf(token)))) return true;
-  const program = words.find(token => !isAssignment(token) && !RESERVED.has(token) && !PASS_BUILTINS.has(token));
-  return program !== undefined && (program.includes(DYN) || SHELL_CHANGERS.has(program));
+// RPL-392: the line may change what "git" runs or its environment (see RUNTIME_ENV), or runs a program of unknown name. Any array element
+// assignment and any function definition count, whatever the name is. `end` is the operator after the command: words before "(" define a
+// function, unless they are only keywords (a subshell) or assignments (an array). A nested shell qualifies only as a plain `<shell> -c`.
+function changesRuntime(words, end) {
+  if (words.some(token => RUNTIME_ENV.test(nameOf(token)) || /^[A-Za-z_]\w*\[/u.test(token))) return true;
+  if (end === "(" && !words.every(token => RESERVED.has(token) || isAssignment(token))) return true;
+  const at = words.findIndex(token => !isAssignment(token) && !RESERVED.has(token) && !PASS_BUILTINS.has(token) && token !== "time" && !token.startsWith("-"));
+  if (at === -1) return false;
+  if (words.some((token, k) => SHELLS.has(baseName(token)) && words[k + 1]?.startsWith("-") && (k !== at || !/^-[eux]*c$/u.test(words[k + 1])))) return true;
+  return words[at].includes(DYN) || SHELL_CHANGERS.has(words[at]);
 }
 
 // RPL-392: `git [-C <dir>]... <query>` that stays a query in any directory. git runs its own command before an alias of the same name,
@@ -1105,7 +1111,7 @@ export function commandEvents(command, cwd, depth = 0, inheritedUnverified = fal
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
   const { commands, bodies, terminators } = parseShellCommands(command, { dropRedirects: true });
   const line = { moves: [], piped: false, plainText: false, ...outerLine };
-  line.runtimeChanged = Boolean(line.runtimeChanged) || commands.some(changesRuntime);
+  line.runtimeChanged = Boolean(line.runtimeChanged) || commands.some((words, k) => changesRuntime(words, terminators[k]));
   // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
   const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));
