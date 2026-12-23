@@ -1,0 +1,53 @@
+{
+  "id": "fixture-fix",
+  "steps": [
+    {
+      "id": "read",
+      "required": true,
+      "evidence": {
+        "tool": [
+          "Read",
+          "Grep"
+        ]
+      }
+    },
+    {
+      "id": "edit",
+      "required": true,
+      "after": [
+        "read"
+      ],
+      "evidence": {
+        "tool": [
+          "Edit"
+        ]
+      }
+    },
+    {
+      "id": "test",
+      "required": true,
+      "after": [
+        "edit"
+      ],
+      "evidence": {
+        "tool": [
+          "Bash"
+        ],
+        "match": "^npm test$"
+      }
+    },
+    {
+      "id": "docs",
+      "required": false,
+      "evidence": {
+        "tool": [
+          "Write"
+        ],
+        "match": "\\.md$"
+      }
+    }
+  ],
+  "forbiddenTools": [
+    "WebFetch"
+  ]
+}
