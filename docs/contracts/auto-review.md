@@ -11,6 +11,7 @@
 - 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
 - 필요한 변수(Environment `ai-review`의 variables, secret 아님): `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`(선택, 설정 시 교환 본문에 포함), `ANTHROPIC_WORKSPACE_ID`(선택), `AI_REVIEW_MODEL`. 네 변수는 검수 step의 env에만 전달된다. 연결 규칙(federation rule) 설정 시 Owner는 네 변수를 모두 등록한다. 서비스 계정 ID(`ANTHROPIC_SERVICE_ACCOUNT_ID`)가 선택인지는 아직 미확인이라 등록을 권장하며, 코드는 값이 있을 때만 교환 본문에 넣는다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- GitHub 플랫폼 조건: GitHub은 2026-12-02부터 공개 저장소의 `pull_request_target`을 기본 차단한다(근거: https://blog.github.com/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/). 같은 이벤트를 쓰는 다른 워크플로는 동작하지만, 이 워크플로가 허용됐는지는 UNKNOWN이다. 첫 실행 전에 저장소 Actions 설정에서 확인해야 한다.
 - 미검증 항목(완료로 보지 않는다): 실제 연결 규칙(federation rule)의 신뢰 조건, 서비스 계정의 권한 범위, 월간 크레딧 적용 여부는 아직 검증되지 않았다.
 - 실패 처리(유료 호출 0회 경로 포함):
   - 보호 경로·모델·입력 가드 실패: 교환도 호출도 하지 않는다(BLOCKED 또는 NOT_RUN).
@@ -23,7 +24,7 @@
   - JWT 클레임 값(sub·ref·repository 등)과 실제 federation rule 매칭은 첫 교환에서 확인해야 한다. 이번 PR에서는 실제 교환을 하지 않았다(NOT_RUN).
   - GitHub 공식 action(`actions/checkout`, `actions/setup-node`)은 커밋 SHA로 고정했다. checkout은 `11d5960a326750d5838078e36cf38b85af677262`(v4.4.0), setup-node는 `49933ea5288caeca8642d1e84afbd3f7d6820020`(v4.4.0)이며, 둘 다 `git ls-remote https://github.com/actions/<name> refs/tags/v4.4.0`으로 직접 확인한 값이다. 테스트가 `uses:` 줄마다 40자 SHA와 버전 주석이 있는지 단언한다. 이 SHA는 이후 버전 갱신 때 다시 확인해야 한다.
   - 토큰 수명과 job 실행 시간: 교환 1회로 호출 1회를 끝내므로 장시간 갱신 로직은 없다(timeout 10분).
-- 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 base 브랜치 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
+- 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 기본 브랜치(dev) 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
 - 자격 증명 비보존: checkout은 `persist-credentials: false`다. 이후 `git fetch`는 토큰 없이 한다(공개 저장소 전제).
 - 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 라벨을 다시 달아도 같은 HEAD는 재호출 0회다.
@@ -44,13 +45,15 @@
 
 ## 3. 실행 Adapter 설계 비교 (완료 조건 1)
 
-후보 셋을 비교한다. 이번 PoC의 구현 대상은 가드와 결과 계약이며, 실제 Adapter 선택은 별도 승인 후 확정한다.
+후보 셋을 비교한다. 아래 표는 당시 검토 기록으로 남긴다. 현재는 라벨로 발동하는 `.github/workflows/auto-review-advisory.yml`과 `scripts/auto-review-ci.mjs`(Messages API 1회)가 dev에 병합돼 있고, 실제 호출은 0회(NOT_RUN)다.
 
 | 방식 | 장점 | 단점·위험 | 판정 |
 |---|---|---|---|
 | workflow_dispatch + Messages API | 고정 HEAD를 워크플로 입력으로 넘기기 쉽고, Secret은 Actions 환경에만 둔다. 실행 로그가 남는다 | API Key 등록과 workflow 추가가 필요해 별도 승인 경계. 비용이 Actions와 API 두 곳에서 발생 | 1순위 후보(승인 후) |
 | Agent SDK | 도구 호출·추론 설정을 코드로 통제 | 도구 실행 위험·비결정성으로 보류 | 보류 |
 | `claude -p` | 설치가 단순하다 | 추론 강도·실제 적용 모델을 런타임에서 확인하기 어렵다(RPL-544 문제 재발) | 제외 |
+
+현재 채택 상태: 위 표의 `workflow_dispatch`와 API Key 등록 전제는 채택하지 않았다. 현재는 `pull_request_target`의 `labeled` 이벤트(라벨 `ai-review`)와 WIF 인증을 쓰며, 장기 API Key는 등록하지 않는다.
 
 ## 4. 보호 장치 (완료 조건 2, 구현 위치: `scripts/lib/auto-review.mjs`)
 
@@ -99,8 +102,8 @@ PoC 단계 규칙:
 
 ## 6. 남은 Owner Gate
 
-- 연결 규칙(federation rule)·환경 변수 설정(Console·Environment 변수), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
-- workflow_dispatch 추가와 GitHub 설정 변경.
+- WIF 연결 규칙(federation rule)과 Environment 변수 설정(Console·Environment 변수), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
+- Environment `ai-review` 적용(변수·보호 규칙·필수 reviewer)과 Actions 정책(`pull_request_target` 허용) 확인. 운영 세션(RPL-400) 몫이다. 워크플로 파일은 이미 있다.
 - Required Check 지정, 검수 적격성 정책 변경.
 - 위험 등급별 `approved_risk_grade` 승인.
 - 완료 조건 4(GPT 사례 비교)는 실제 API 호출이 필요하므로 이번 범위가 아니다(NOT_RUN).
@@ -132,7 +135,7 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 남은 Owner Gate 4개(dry-run으로 대신하지 못하는 것):
 1. 연결 규칙(federation rule)·환경 변수 설정(WIF, API Key 아님).
 2. 실제 유료 API 호출 승인.
-3. `.github/workflows` 추가(workflow_dispatch 연결).
+3. `ai-review` environment 적용과 Actions 정책 확인. 워크플로 파일은 이미 있다(실행은 NOT_RUN).
 4. 위험 등급별 `approved_risk_grade` 인정 승인.
 
 ## 9. Adapter 준비 코드 (RPL-541, 비보호 경로, `scripts/lib/auto-review-request.mjs`)
@@ -149,8 +152,8 @@ Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·AP
 - 보호 경로 정본: `isProtectedAutoPath(p, policy)`(§4-3). 정책 파일 로드는 `loadAutoReviewPolicy`가 한다. 실패하면 null이고 모든 경로가 보호된다.
 
 NOT_RUN (Owner 승인 전, 이번 범위 밖):
-- 실제 Messages API 호출, API Key 읽기·등록.
-- workflow 추가·실행, GitHub 설정 변경.
+- 실제 Messages API 호출과 WIF 토큰 교환(0회). API Key는 등록하지 않는다(이 경로에서 앞으로도 채택하지 않음).
+- workflow 실행(0회). 워크플로 파일 추가는 끝났다. GitHub 설정 변경(environment 적용 포함)은 하지 않았다.
 - PR 검수 기록 작성, 실패 장부(RPL-534) 쓰기.
 - 실제 모델 추론 강도 관측(`effortObserved`는 항상 null).
 - 이 경로 결과를 독립 검수 증거로 인정하는 것(`CURRENT_ADVISORY_STATUS` 유지).
