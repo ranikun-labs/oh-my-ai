@@ -476,12 +476,21 @@ function switchedBranch(subcommand, rest) {
 
 // RPL-392: the branches HEAD may be on when a push runs, from the branch moves of its command line. `moves.all` has every move so
 // far; `moves.chain` only those that must have succeeded for this command to run (joined with `&&`). null = the branch before the line.
+// A certain move holds only while each later command is known to leave HEAD on its branch. The git commands here are git's own, so no
+// alias can take their names. Any other command (another git command, an alias, a wrapper, an unknown program) may move HEAD.
+const HEAD_KEEPING_GIT = new Set(["add", "commit", "status", "diff", "log", "show", "fetch", "push", "switch", "checkout"]); // the last two are noted as moves
+const HEAD_KEEPING_PROGRAMS = new Set(["true", ":", "echo", "printf"]);
+function keepsHead(words) {
+  if (words[0] !== "git") return HEAD_KEEPING_PROGRAMS.has(words[0]);
+  return HEAD_KEEPING_GIT.has(words[words[1] === "-C" ? 3 : 1]);
+}
 function possibleHeads(moves, where) {
   const same = move => move.cwd === where.cwd && move.gitDir === where.gitDir && move.workTree === where.workTree;
   // A directory inside the other one is probably the same repository. A move in an unknown repository may be in this one.
   const near = move => move.unverified || same(move) || `${where.cwd}/`.startsWith(`${move.cwd}/`) || `${move.cwd}/`.startsWith(`${where.cwd}/`);
   const last = moves.chain.findLastIndex(move => move.certain && !move.unverified && same(move));
-  const names = (last === -1 ? moves.all : moves.chain.slice(last + 1)).filter(near).map(move => move.branch);
+  // After a certain move every later one counts: another path may lead to the same repository.
+  const names = (last === -1 ? moves.all.filter(near) : moves.chain.slice(last + 1)).map(move => move.branch);
   if (last === -1 && !names.length) return undefined;
   return [...new Set([last === -1 ? null : moves.chain[last].branch, ...names])];
 }
@@ -814,7 +823,8 @@ function cloudUnknownEvent(words, cwd, cause) {
 // `git <alias>`: what it runs, from the command line (`-c alias.x=...`) or the target repository's and global config. Returns null when
 // the name is no alias or its alias is not a push. Otherwise { rest } holds the push words of a plain alias. { unverified, body, after }
 // is an alias this guard cannot settle: `body` is the shell line it runs (a `!...` alias, or one that starts with a git global
-// option), null when unknown, and `after` the words that outer aliases add at its end.
+// option), null when unknown, and `after` the words that outer aliases add at its end. { move } holds the words of a plain alias of
+// `switch` or `checkout`: it is no push, but it changes the branch a later push of the line uses.
 function gitAliasPush(target, subcommand, depth = 0) {
   if (BUILTIN_GIT.has(subcommand)) return null;
   if (depth > GIT_ALIAS_MAX_DEPTH) return { unverified: true, body: null, after: [] };
@@ -832,8 +842,10 @@ function gitAliasPush(target, subcommand, depth = 0) {
   if (!words.length) return null;
   const extra = words.slice(1);
   if (words[0] === "push") return { rest: extra };
+  if (words[0] === "switch" || words[0] === "checkout") return { move: words };
   const inner = gitAliasPush(target, words[0], depth + 1);
   if (inner === null) return null;
+  if (inner.move) return { move: [...inner.move, ...extra] };
   return inner.rest ? { rest: [...inner.rest, ...extra] } : { ...inner, after: [...inner.after, ...extra] };
 }
 
@@ -841,7 +853,7 @@ function gitAliasPush(target, subcommand, depth = 0) {
 // for push-guard. `cwd` is the directory they run in. `unverified` stays set for the Jira rules; `settledRepo` tells push-guard that
 // the repository itself is known. `pushUnknown` marks an alias that may push, but whose words cannot be read.
 function aliasPushEvents(alias, rest, target, depth, settledRepo, xargsInput, report) {
-  if (alias === null) return [];
+  if (alias === null || alias.move) return [];
   const carry = extra => report().map(event => ({ ...event, cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, settledRepo, xargsInput, ...extra,
     pushConfig: [...target.pushConfig, ...(extra.pushConfig ?? [])] }));
   if (alias.rest) return carry({ pushArgs: [...alias.rest, ...rest] });
@@ -934,15 +946,15 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
     if (subtree !== null) {
       return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, xargsInput, pushArgs: subtree, ...pushTarget(subtree) }];
     }
-    if (subcommand === "switch" || subcommand === "checkout") {
-      const move = switchedBranch(subcommand, rest);
-      if (move !== null) {
-        const certain = move.certain && !line.skippable && !words.slice(0, i).includes("!");
-        const note = { cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, unverified: target.unverified || inheritedUnverified, branch: move.branch, certain };
-        line.moves.all.push(note);
-        line.moves.chain.push(note);
-      }
-    }
+    const noteMove = (name, moveArgs) => {
+      const move = switchedBranch(name, moveArgs);
+      if (move === null) return;
+      const certain = move.certain && !line.skippable && !words.slice(0, i).includes("!");
+      const note = { cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, unverified: target.unverified || inheritedUnverified, branch: move.branch, certain };
+      line.moves.all.push(note);
+      line.moves.chain.push(note);
+    };
+    if (subcommand === "switch" || subcommand === "checkout") noteMove(subcommand, rest);
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).
@@ -960,6 +972,10 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
       }
       const alias = gitAliasPush(target, subcommand);
       if (alias === null) return [];
+      if (alias.move) {
+        noteMove(alias.move[0], [...alias.move.slice(1), ...rest]);
+        return [];
+      }
       if (alias.unverified) {
         const report = () => cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
         return [...report(), ...aliasPushEvents(alias, rest, target, depth, settledRepo, xargsInput, report)];
@@ -997,6 +1013,11 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
 // branch here says nothing about it. An argument with spaces is a command only when it reads as one from its first word; after `-c`
 // it is a script. Other events of such an argument are dropped: text that merely names git is not a guarded call.
 const PROSE_OPTION = /^--(?:title|body|message|subject|description|comment|summary|notes?|text)(?:=|$)/u; // its value is a sentence
+// Test runners take a test name after these. Other programs use the short ones as plain switches before a command.
+const TEST_NAME_OPTION = /^(?:-t|-k|--test-name-pattern)$/u;
+const TEST_RUNNERS = new Set(["node", "npm", "npx", "pnpm", "yarn", "bun", "jest", "vitest", "mocha", "playwright", "pytest", "python", "python3"]);
+const isProse = (words, k) => PROSE_OPTION.test(words[k]) || PROSE_OPTION.test(words[k - 1]) || /^--test-name-pattern=/u.test(words[k])
+  || (TEST_NAME_OPTION.test(words[k - 1]) && words.slice(0, k).some(token => TEST_RUNNERS.has(baseName(token))));
 // A word that is no git global option between `git` and `push` means the two are separate values, not one git call.
 function hasGitOptionsOnly(words) {
   for (let k = 0; k < words.length && words[k].startsWith("-"); k += 1) {
@@ -1012,6 +1033,10 @@ function carriedPushEvents(words, from, wrapped, depth, cwd, inheritedUnverified
   for (let k = from; k < words.length; k += 1) {
     const name = baseName(words[k]);
     if (wrapped && TEXT_PROGRAMS.has(name)) break;
+    if (/^-(?:exec|ok)(?:dir)?$/u.test(words[k - 1]) && TEXT_PROGRAMS.has(name)) { // `find -exec grep ... ;`: skip to the end of that command
+      while (k < words.length && words[k] !== ";" && words[k] !== "+") k += 1;
+      continue;
+    }
     if (name === "git" && hasGitOptionsOnly(words.slice(k + 1))) {
       const { subcommand, rest } = parseGitGlobals(words.slice(k + 1), cwd);
       if (subcommand === "push" || (subcommand === "subtree" && subtreePushArgs(rest)) || (subcommand?.includes(DYN) && rest[0] === "push")) {
@@ -1020,7 +1045,7 @@ function carriedPushEvents(words, from, wrapped, depth, cwd, inheritedUnverified
     }
     const script = SHELLS.has(name) ? shellScript(words.slice(k + 1)) : null;
     if (script !== null) return [...found, ...pushes(commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged, line))];
-    if (PROSE_OPTION.test(words[k]) || PROSE_OPTION.test(words[k - 1])) continue;
+    if (isProse(words, k)) continue;
     if (/\s/u.test(words[k]) && /\bgit\b/u.test(words[k]) && /\bpush\b/u.test(words[k])) {
       const isScript = /^(?:-[A-Za-z]*c|--command)$/u.test(words[k - 1]) || words[k].startsWith("--command=");
       found.push(...pushes(commandEvents(words[k].replace(/^--[\w-]+=/u, ""), cwd, depth + 1, inheritedUnverified, cwdChanged, { ...line, plainText: !isScript })));
@@ -1052,7 +1077,9 @@ export function commandEvents(command, cwd, depth = 0, inheritedUnverified = fal
   line.moves.chain = [];
   commands.forEach((words, k) => {
     const joint = k === 0 ? "" : terminators[k - 1];
-    if (joint !== "&&") line.moves.chain = [];
+    // A substitution anywhere in the line may run in between, so with one no move is certain.
+    const keeps = bodies.length === 0 && keepsHead(words);
+    if (joint !== "&&" || !keeps) line.moves.chain = [];
     if (joint !== "&&") line.skippable = joint === "||"; // after `a || b &&`, b may not have run
     if (joint === "|") line.piped = true;
     const xargsAt = words.findIndex(isXargs);
@@ -1060,6 +1087,7 @@ export function commandEvents(command, cwd, depth = 0, inheritedUnverified = fal
     for (const event of analyzeWords(words, depth, cwd, unverified, cwdChanged, 0, line)) {
       events.push(event.pushArgs && !event.heads ? { ...event, heads: possibleHeads(line.moves, event) } : event);
     }
+    if (!keeps) line.moves.chain = [];
   });
   line.moves.chain = [];
   for (const body of bodies) events.push(...judgeBody(body));

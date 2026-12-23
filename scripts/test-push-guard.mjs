@@ -213,7 +213,7 @@ if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; c
   const plain = mkdtempSync(path.join(os.tmpdir(), "rpl392-plain-"));
   const git = (...args) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
   git("init", "-q", "-b", "feat/x");
-  const aliases = { pf: "push --force", pq: 'push "--force"', pd: "push origin dev", ps: "push", shf: "!git push --force", shfn: "!f() { git push \"$@\"; }; f", shd: "!git push origin dev", opt: "-c a.b=c push --force", ch: "ps --force", shp: "!git push -u origin HEAD", st: "status", lg: "!git log --oneline", bad: "!echo 'x", status: "push --force" };
+  const aliases = { pf: "push --force", pq: 'push "--force"', pd: "push origin dev", ps: "push", shf: "!git push --force", shfn: "!f() { git push \"$@\"; }; f", shd: "!git push origin dev", opt: "-c a.b=c push --force", ch: "ps --force", shp: "!git push -u origin HEAD", st: "status", lg: "!git log --oneline", bad: "!echo 'x", co: "checkout", sw: "switch -q", s2: "sw", status: "push --force" };
   for (const [name, value] of Object.entries(aliases)) git("config", `alias.${name}`, value);
   const at = (command, cwd = repo) => (evaluatePushGuard(ev(command, cwd), onFeature)?.hookSpecificOutput?.permissionDecision ?? "allow");
   const expectAt = (want, command, cwd) => { const got = at(command, cwd); if (got !== want) { failures += 1; console.error(`별칭: ${want}여야 함(실제 ${got}): ${command}`); } };
@@ -228,6 +228,9 @@ if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; c
   // 명령줄에서 만든 별칭, 디렉터리를 옮긴 줄의 별칭, 저장소를 모를 때
   for (const c of ["git -c alias.x='push --force' x origin feat/x", "git -c alias.x='!git push origin dev' x", "git --config-env=alias.x=V x", "git -c alias.pf=status -c alias.pf='push -f' pf origin feat/x", "cd . && git pf origin feat/x", `cd /tmp && git -C ${repo} pf origin feat/x`]) expectAt("deny", c);
   for (const c of ["git -c alias.x=status x", "cd . && git st", "cd sub && git commit -m x", "git -C $D nosuch", "git -C /no/such/dir nosuch", "git commit -m \"$(cat <<'E'\nit's (a) <( b\nE\n)\"", "echo git pf", "ls ~/git && make", "xargs git < list.txt", "$GIT nosuch"]) expectAt("allow", c);
+  // 별칭으로 브랜치를 옮긴 뒤 현재 브랜치에 기대는 push
+  for (const c of ["git co dev && git push", "git sw dev; git push origin HEAD", "git s2 dev && git push", "git switch -c feat/y && git co dev && git push"]) expectAt("deny", c);
+  for (const c of ["git co feat/y && git push", "git sw -c feat/y && git push origin HEAD", "git co -- dev && git push", "git co dev"]) expectAt("allow", c);
   // 저장소가 아닌 폴더, 없는 폴더, 깨진 설정에서는 push와 무관한 명령을 막지 않는다.
   for (const cwd of [plain, "/no/such/dir"]) for (const c of ["git st", "git nosuch", "git status", "git log -1"]) expectAt("allow", c, cwd);
   // git 조회가 끝나지 않으면: 내장 명령은 조회하지 않으므로 허용, 이름을 모르는 명령은 push일 수 있어 거부한다.
@@ -259,10 +262,10 @@ assert.equal(verdict("cat <<E\na <( b\nE\ngit push origin dev"), "deny");
     expectAll("deny", [`${r} git push`, `${r} git push origin HEAD`], onMaster, "앞말");
   }
   expectAll("deny", ["watch 'git push origin dev'", "flock /tmp/l -c 'cd x && git push -f origin feat/x'", "some-runner --command='git push origin dev'", "setsid bash -c 'git push origin dev'", "docker exec c sh -c 'git push -f origin feat/x'",
-    "trap 'git push origin dev' EXIT", "trap -- 'git push -f origin feat/x' EXIT INT", "cat <<E | bash\nsetsid git push origin dev\nE", "cat <<E\ntext\nE\nsetsid git push origin dev", "x=$((1 << 2))\nsetsid git push origin dev"], onFeature, "앞말");
+    "find . -exec grep x {} \\; -exec git push origin dev \\;", "watch -t 'git push origin dev'", "parallel -k 'git push origin dev'", "trap 'git push origin dev' EXIT", "trap -- 'git push -f origin feat/x' EXIT INT", "cat <<E | bash\nsetsid git push origin dev\nE", "cat <<E\ntext\nE\nsetsid git push origin dev", "x=$((1 << 2))\nsetsid git push origin dev"], onFeature, "앞말");
   // 글자로만 쓰는 인자는 명령이 아니다
   expectAll("allow", ["grep -r git push origin dev", "grep -rn 'git push origin dev' docs", "rg 'git push -f'", "rg git push dev", "echo git push origin dev", "printf '%s' 'git push origin dev'", "git commit -m 'git push origin dev 금지'", "git log --grep 'git push origin dev'",
-    "git log --grep='git push -f'", "sed -n '/git push origin dev/p' f", "timeout 5 rg 'git push origin dev'", "for w in git push dev; do echo $w; done", "gh pr create --title 'RPL-392 git push origin dev'", "some-runner --title 'do not git push origin dev'", "some-runner --title 'git push origin dev 금지'", "some-runner --body='git push origin dev 금지'", "find . -name git -o -name push",
+    "git log --grep='git push -f'", "sed -n '/git push origin dev/p' f", "timeout 5 rg 'git push origin dev'", "for w in git push dev; do echo $w; done", "gh pr create --title 'RPL-392 git push origin dev'", "some-runner --title 'do not git push origin dev'", "some-runner --title 'git push origin dev 금지'", "some-runner --body='git push origin dev 금지'", "find . -name git -o -name push", "find . -exec grep -n git push origin dev {} \\;", "npx jest -t 'git push origin dev'", "pytest -k 'git push origin dev'", "node --test --test-name-pattern 'git push origin dev'",
     "MSG='git push origin dev' make", "apt install git curl", "trap - EXIT", "trap 'rm -f x' EXIT", "cat <<'E'\nplease git push origin dev\nE", "git commit -m \"$(cat <<'E'\nfix the git push guard on dev\nE\n)\"", "cat <<-E\n\tnever git push -f origin x\n\tE\nls"], onFeature, "글자 인자");
   // 2. 같은 줄에서 브랜치를 옮긴 뒤 현재 브랜치에 기대는 push
   for (const p of ["git push", "git push origin", "git push -u origin HEAD", "git push origin @"]) {
@@ -274,6 +277,13 @@ assert.equal(verdict("cat <<E\na <( b\nE\ngit push origin dev"), "deny");
     expectAll("deny", ["git switch -c feat/y;", "git switch -c feat/y || true;", "! git switch -c feat/y &&", "true || git switch -c feat/y &&", "git checkout README.md &&", "git -C /other switch -c feat/y &&"].map((m) => `${m} ${p}`), onMaster, "브랜치 이동(보호 위)");
   }
   for (const opts of [onFeature, onMaster]) expectAll("allow", ["git switch -c feat/RPL-1-x && git push -u origin HEAD:feat/RPL-1-x", "git switch dev && git push origin feat/x"], opts, "첫 push");
+  // 확정한 브랜치는 HEAD를 옮기지 않는다고 아는 명령을 거칠 때만 유지된다. 그 밖의 명령이 끼면 원래 브랜치도 후보로 남는다.
+  for (const p of ["git push", "git push -u origin HEAD"]) {
+    const mid = (m) => `git switch -c feat/y && ${m} && ${p}`;
+    expectAll("deny", ["git co dev", "git sw dev", "git rebase origin/dev dev", "git branch -M dev", "git symbolic-ref HEAD refs/heads/dev", "git stash branch dev", "setsid git switch dev", "flock /tmp/l git checkout dev", "gh pr checkout 1", "git -C /link switch dev",
+      "make x", "./x.sh", "env A=1 git switch dev", "bash -c 'git co dev'", "echo $(git co dev)", "git commit -m \"$(git co dev)\"", "git add <(git co dev)", "git -c a.b=c commit -m x"].map(mid), onMaster, "확정 해제");
+    expectAll("allow", ["git add -A && git commit -m x", "git -C . add a && git status && git diff && git log -1 && git show && git fetch origin && true && echo ok"].map(mid), onMaster, "확정 유지");
+  }
   // 3. 대상 표기와 설정 덮어쓰기
   expectAll("deny", ["git push origin @", "git push origin HEAD:@"], onMaster, "대상 표기");
   expectAll("allow", ["git push origin @"], onFeature, "대상 표기");
