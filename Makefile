@@ -159,6 +159,7 @@ test-jira-ticket-fixtures:
 	node ./scripts/test-jira-ticket-epic-target-create.mjs
 	node ./scripts/test-jira-ticket-web-variant.mjs
 	node ./scripts/test-jira-ticket-create-jira-default.mjs
+	node ./scripts/test-jira-ticket-unknown-default.mjs
 
 test-jira-tracking-guard:
 	node ./scripts/test-jira-tracking-guard.mjs
