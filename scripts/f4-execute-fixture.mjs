@@ -39,7 +39,7 @@ export function depsFor(dir) {
       const list = task.approved && url.endsWith("startAt=0") ? [{ id: "1", author: { accountId: OWNER }, body: task.comment ?? "F4 실행 승인" }] : [];
       return json(200, { comments: list, total: commentTotal ?? list.length });
     }
-    return json(200, { fields: { updated: task.updated ?? "t0", status: { statusCategory: { key: task.done ? "done" : "new" } } } });
+    return json(200, { fields: { updated: task.updated ?? "t0", status: { statusCategory: { key: task.done || task.jiraOnlyDone ? "done" : "new" } } } });
   };
   const githubGet = async resource => {
     const { tasks } = board();
@@ -69,6 +69,15 @@ export function depsFor(dir) {
       for (const file of edits?.[path.basename(cwd)] ?? []) {
         fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
         fs.writeFileSync(path.join(cwd, file), `${file}\n`);
+      }
+      if (hook === "block-usage") {
+        // A folder in the place of the usage record makes that one write fail.
+        const goals = path.join(dir, "state/f4-goals");
+        for (const digest of fs.readdirSync(goals)) {
+          for (const name of fs.readdirSync(path.join(goals, digest))) {
+            if (name.startsWith("run-")) fs.mkdirSync(path.join(goals, digest, name.replace("run-", "usage-")));
+          }
+        }
       }
       if (hook === "finish") {
         const now = board();

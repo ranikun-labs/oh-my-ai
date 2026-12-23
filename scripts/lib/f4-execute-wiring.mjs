@@ -535,7 +535,13 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
         if (execution !== null && execution.attemptId !== attempt.attemptId) return finish("STOPPED", "GOAL_STATE_UNREADABLE", { taskId });
         if (execution !== null) executed.set(taskId, execution);
       }
-      if (!["DISPATCHED", "COMPLETED"].includes(attempt.state) || doneIds(stored.value).includes(taskId)) continue;
+      const settledRun = ["DISPATCHED", "COMPLETED"].includes(attempt.state);
+      // Goal mode: a failed or refused run may have left changes, so its effect on the other tasks is unknown. This does
+      // not depend on the approval version, on the task being in the approval, or on what Jira says apart from DONE.
+      if (goal && !settledRun && !doneIds(stored.value).includes(taskId) && statusOf.get(taskId) !== "DONE") {
+        return finish("STOPPED", "PRIOR_RUN_UNPROVEN", { taskId, attemptId: attempt.attemptId, attemptState: attempt.state });
+      }
+      if (!settledRun || doneIds(stored.value).includes(taskId)) continue;
       if (statusOf.get(taskId) !== "DONE") {
         if (executed.has(taskId) && attempt.state === "COMPLETED") continue;
         return finish("STOPPED", "COMPLETION_NOT_CONFIRMED_BY_SOURCE", { taskId, attemptId: attempt.attemptId });
@@ -636,16 +642,17 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       const { input_tokens: input, output_tokens: output } = runnerResult.usage ?? {};
       const known = Number.isSafeInteger(input) && Number.isSafeInteger(output);
       let code = goalRefusal ?? (dispatched.status === "DISPATCHED" ? null : dispatched.code ?? "DISPATCH_REFUSED");
-      try {
-        records.finishRun({ ...runnerCalls[0], tokens: known ? input + output : null });
-        if (code === null) {
-          const checked = await gate.verifyExecution(gate.taskOf(goal.record, next), runnerResult.writer);
-          code = checked.code ?? (await gate.check()).code;
-          proven = code ? null : checked.evidence;
-        }
-        if (code) records.halt({ taskId: next, attemptId: ran.attemptId, code });
-      } catch { code = "GOAL_STATE_UNREADABLE"; }
-      if (code) return finish("STOPPED", code, ran);
+      if (code === null) {
+        const checked = await gate.verifyExecution(gate.taskOf(goal.record, next), runnerResult.writer);
+        code = checked.code ?? (await gate.check()).code;
+        proven = code ? null : checked.evidence;
+      }
+      try { records.finishRun({ ...runnerCalls[0], tokens: known ? input + output : null }); } catch { code ??= "GOAL_STATE_UNREADABLE"; }
+      if (code) {
+        // If this write fails too, the next call still stops: the Attempt has no EXECUTION_VERIFIED record (step 1).
+        try { records.halt({ taskId: next, attemptId: ran.attemptId, code }); } catch { return finish("STOPPED", code, { ...ran, haltRecorded: false }); }
+        return finish("STOPPED", code, ran);
+      }
     }
     if (dispatched.status !== "DISPATCHED") return finish("STOPPED", goalRefusal ?? dispatched.code ?? "DISPATCH_REFUSED", ran);
     engineObservation = unread(latest.value);

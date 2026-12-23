@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { exitCodeOf } from "./f4-e2e-driver.mjs";
 import { childResult, depsFor, git, NODE, pinned, readJson, until, writeJson } from "./f4-execute-fixture.mjs";
 import { buildCodexExecArgs } from "./lib/cross-runtime-codex-exec.mjs";
-import { budgetProblem, createGoalApprovalGate, GOAL_ACTIONS, GOAL_APPROVAL_SCHEMA, goalApprovalDigest, goalEnvironmentDigest, isSharedImpactPath,
+import { budgetProblem, createGoalApprovalGate, GOAL_ACTIONS, GOAL_APPROVAL_SCHEMA, goalApprovalDigest, goalEnvironmentDigest, goalItemsDigest, isSharedImpactPath,
   pathsOverlap, promptDigest } from "./lib/f4-goal-approval.mjs";
 
 const HOUR = 3_600_000;
@@ -29,7 +29,8 @@ async function goalFixture({ dependsOn = {}, edits = EDITS, change = () => {}, p
   const record = { approval_schema_version: GOAL_APPROVAL_SCHEMA, approval_ref: "goal-approval-1", approval_artifact_version: 1,
     approval_status: "active", approval_type: "execution_scope", approved_actions: [...GOAL_ACTIONS], approved_by: "host-owner",
     approved_at: at(-HOUR), expires_at: at(HOUR),
-    approved_scope: { objective_id: input.objective.objectiveId, scope_revision: input.objective.scopeRevision, repository: "acme/app",
+    approved_scope: { objective_id: input.objective.objectiveId, scope_revision: input.objective.scopeRevision,
+      items_sha256: goalItemsDigest(input.objective.items), repository: "acme/app",
       runtime: { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent },
       environment_sha256: goalEnvironmentDigest({ env, executable: NODE }),
       limits: { max_runs: 3, max_total_tokens: null, max_concurrent_writers: 1 },
@@ -318,6 +319,52 @@ test("실행 직후 기록 전에 죽었거나 기록이 손상되면 이어 가
   writeJson(file, { ...readJson(file), attemptId: "another-attempt" });
   assert.equal((await swapped.call()).code, "GOAL_STATE_UNREADABLE");
   assert.equal(lost.spawns() + broken.spawns() + swapped.spawns(), 3);
+});
+
+test("확인되지 않은 실행이 남아 있으면 출처·승인 버전·기록 손실과 관계없이 다음 업무로 가지 않는다", async () => {
+  const failedA = async () => {
+    const f = await goalFixture();
+    f.control({ scenario: "failed", edits: EDITS });
+    assert.equal((await f.call()).code, "RUNNER_FAILED");
+    f.control({ scenario: "ok", edits: EDITS });
+    f.board("A", { jiraOnlyDone: true });
+    return f;
+  };
+  const stops = async (f, name) => {
+    const r = await f.call();
+    assert.deepEqual([...summary(r), r.taskId], ["STOPPED", "PRIOR_RUN_UNPROVEN", 0, "A"], `${name} ${JSON.stringify(r)}`);
+    assert.equal(f.spawns(), 1, name);
+  };
+  const version = await failedA();
+  version.approveGoal(v => { v.approval_artifact_version = 2; });
+  await stops(version, "새 승인 버전");
+  version.approveGoal(v => { v.approval_artifact_version = 3; v.approved_scope.tasks.shift();
+    for (const entry of v.approved_scope.tasks) entry.independent_of = entry.independent_of.filter(id => id !== "A"); });
+  await stops(version, "A를 뺀 승인");
+  const lost = await failedA();
+  fs.rmSync(path.join(lost.goalDir(), "halt.json"));
+  await stops(lost, "중단 기록이 없는 같은 승인");
+});
+
+test("사용량 기록이 실패해도 중단 기록은 남는다", async () => {
+  const f = await goalFixture();
+  f.control({ scenario: "failed", edits: EDITS, hook: "block-usage" });
+  assert.equal((await f.call()).code, "RUNNER_FAILED");
+  assert.equal(readJson(path.join(f.goalDir(), "halt.json")).code, "RUNNER_FAILED");
+});
+
+test("변경 파일이 많아도 스스로 남긴 실행 기록을 읽는다", async () => {
+  const f = await goalFixture({ edits: { ...EDITS, A: Array.from({ length: 257 }, (_, i) => `src/a/f${i}.txt`) } });
+  assert.deepEqual(summary(await f.call()), ["EXECUTION_VERIFIED", "AWAITING_SOURCE_COMPLETION", 3]);
+});
+
+test("승인 뒤 업무의 의존 관계나 Jira 번호가 바뀌면 멈춘다", async () => {
+  const f = await goalFixture({ dependsOn: { B: ["A"] } });
+  f.input(value => { value.objective.items[1].dependsOn = []; });
+  assert.equal((await f.call()).code, "GOAL_SCOPE_MISMATCH");
+  f.input(value => { value.objective.items[1].dependsOn = ["A"]; value.objective.items[0].primaryJira = "RPL-999"; });
+  assert.equal((await f.call()).code, "GOAL_SCOPE_MISMATCH");
+  assert.equal(f.spawns(), 0);
 });
 
 test("새 승인 버전은 이전 승인의 실행 확인을 물려받지 않는다", async () => {

@@ -24,7 +24,7 @@ export const GOAL_ACTIONS = Object.freeze(["action.files.modify", "action.git.co
 
 const RECORD_KEYS = ["approval_schema_version", "approval_ref", "approval_artifact_version", "approval_status", "approval_type",
   "approved_actions", "approved_by", "approved_at", "expires_at", "approved_scope"];
-const SCOPE_KEYS = ["objective_id", "scope_revision", "repository", "runtime", "environment_sha256", "limits", "tasks"];
+const SCOPE_KEYS = ["objective_id", "scope_revision", "items_sha256", "repository", "runtime", "environment_sha256", "limits", "tasks"];
 const RUNTIME_KEYS = ["configuredExecutablePath", "model", "effort", "timeoutMs", "usageCeilingPercent"];
 const LIMIT_KEYS = ["max_runs", "max_total_tokens", "max_concurrent_writers"];
 const TASK_KEYS = ["task_id", "worktree_path", "branch", "base_revision", "paths", "prompt_sha256", "independent_of"];
@@ -37,6 +37,8 @@ const exactKeys = (value, keys) => isObject(value) && isDeepStrictEqual(Object.k
 const instant = value => typeof value === "string" && INSTANT.test(value) ? Date.parse(value) : Number.NaN;
 
 export const goalApprovalDigest = record => ownerApprovalDigest(record);
+// What the goal says about each task: its order, its Jira issue and what it depends on.
+export const goalItemsDigest = items => promptDigest(JSON.stringify(items.map(item => [item.id, item.primaryJira ?? null, item.dependsOn ?? null])));
 export const promptDigest = text => createHash("sha256").update(text, "utf8").digest("hex");
 
 const isInside = (root, candidate) => {
@@ -130,7 +132,7 @@ export function createGoalApprovalGate({ read, verifyHost, expected, git, policy
     const scope = record.approved_scope;
     const { objective, codex, branches, promptDigests } = expected;
     if (scope.objective_id !== objective.objectiveId || scope.scope_revision !== objective.scopeRevision
-      || scope.repository !== expected.repository) return "GOAL_SCOPE_MISMATCH";
+      || scope.items_sha256 !== goalItemsDigest(objective.items) || scope.repository !== expected.repository) return "GOAL_SCOPE_MISMATCH";
     if (RUNTIME_KEYS.some(key => scope.runtime[key] !== codex[key])) return "GOAL_RUNTIME_CHANGED";
     let environment;
     try { environment = expected.readEnvironment(); } catch { return "GOAL_RUNTIME_CHANGED"; }
@@ -288,7 +290,7 @@ export function createGoalRecords(stateRoot, digest) {
   const readExecution = taskId => {
     const value = read(`execution-${taskId}.json`);
     if (value !== null && (value.state !== "EXECUTION_VERIFIED" || value.taskId !== taskId || !nonEmpty(value.attemptId)
-      || !REVISION.test(value.commit ?? "") || !validPaths(value.paths))) throw new Error("GOAL_RECORD_INVALID");
+      || !REVISION.test(value.commit ?? "") || !Array.isArray(value.paths) || value.paths.length === 0 || !value.paths.every(nonEmpty))) throw new Error("GOAL_RECORD_INVALID");
     return value;
   };
   return Object.freeze({

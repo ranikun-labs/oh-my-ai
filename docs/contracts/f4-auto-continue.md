@@ -317,7 +317,7 @@
 | `tasks.<id>` | `branch`(업무마다 다름), `promptFile` |
 
 - **Jira 인증**: 환경 변수 `F4_JIRA_READ_EMAIL`, `F4_JIRA_READ_TOKEN`만 읽는다. 읽기 범위 토큰(`read:jira-work`)을 쓴다. 요청은 `api.atlassian.com`에 GET만 보내고 리다이렉트를 따르지 않는다. 토큰은 Codex 환경, 증거, 상태 파일에 넣지 않는다. GitHub는 운영자의 `gh` 로그인으로 GET만 한다.
-- **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 저장소 전체에 잠금을 하나 더 두어, 작업 폴더나 상태 폴더가 달라도 `--execute` Writer는 동시에 하나다(RPL-229). 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
+- **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 같은 로컬 저장소에 잠금을 하나 더 두어, 작업 폴더나 상태 폴더가 달라도 `--execute` Writer는 동시에 하나다(RPL-229). 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
 - **DONE 불변**: 저장된 DONE이 출처에서 DONE이 아니게 되면 `DONE_REGRESSED`로 멈추고 Checkpoint를 바꾸지 않는다.
 - **재개**: 상태 폴더의 경로·inode·생성 시각, 저장소, 작업 폴더가 `stateBinding`과 같을 때만 이어 간다. 다르면 `STATE_BINDING_MISMATCH`다. 폴더는 그대로인데 내용만 지워진 경우는 이 값으로 알 수 없다. 그래서 업무별 마지막 실행 번호를 상태 폴더 밖(실패 장부와 같은 위치)에도 남기고, 그 번호의 Attempt가 없거나 다르면 `ATTEMPT_RECORD_DAMAGED`로 멈춘다. 이 이력이 상태 폴더 안에 놓이는 설정은 `STATE_ROOT_HOLDS_RUN_HISTORY`로 거부한다. 같은 목표를 처음부터 다시 하려면 새 `objectiveId`와 빈 상태 폴더(새 `stateBinding`)를 함께 쓴다. `STARTING`·`UNKNOWN` Attempt는 `RECOVERY_REQUIRED`, 읽을 수 없는 Attempt는 `ATTEMPT_RECORD_DAMAGED`로 멈춘다.
 - **재시도**: FAILED·BLOCKED 업무는 `--retry <taskId>`로 요청할 때만 다시 실행한다. 새 관찰(승인 거부였으면 다른 승인 revision)과 실패 장부의 허용이 함께 필요하다.
@@ -357,7 +357,7 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 | `approval_ref`, `approval_artifact_version` | 승인 번호와 버전 |
 | `approved_by`, `approved_at`, `expires_at` | 승인자, 승인 시각, 만료 시각(UTC) |
 | `approved_actions` | 정확히 `action.files.modify`, `action.git.commit`. push·merge·배포는 넣을 수 없다 |
-| `approved_scope` | 목표와 범위 버전, 저장소, Codex 실행 조건, 사용자 설정 해시(`environment_sha256`), 한도(`limits`), 업무 목록(`tasks`) |
+| `approved_scope` | 목표와 범위 버전, 업무 번호·Jira·의존 관계의 해시(`items_sha256`), 저장소, Codex 실행 조건, 사용자 설정 해시(`environment_sha256`), 한도(`limits`), 업무 목록(`tasks`) |
 | `tasks[]` | 업무 번호, 작업 폴더, 브랜치, 시작 커밋, 허용 경로, 프롬프트 해시, `independent_of`(무관하다고 Owner가 밝힌 업무) |
 | `limits` | `max_runs`, `max_total_tokens`(없으면 `null`), `max_concurrent_writers`(항상 1) |
 
@@ -384,6 +384,7 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 | 앞 업무가 의존성·빌드·설정·지침 파일을 바꾸지 않았다 | `SHARED_FILES_CHANGED` |
 | 두 작업 폴더가 승인된 브랜치에 있고 다른 커밋이 없다 | `GOAL_BRANCH_MISMATCH`, `FOREIGN_COMMIT` |
 | 프롬프트, 모델 정책, Codex 설정·실행 파일이 승인 때와 같다 | `GOAL_PROMPT_CHANGED`, `GOAL_RUNTIME_CHANGED` |
+| 확인되지 않은 채 끝난 실행이 목표 안에 없다(승인 버전과 관계없음. 그 업무가 DONE이면 예외) | `PRIOR_RUN_UNPROVEN` |
 | 실행 횟수, 토큰, 남은 시간이 한도 안이다 | `BUDGET_EXCEEDED`, `BUDGET_UNKNOWN`, `GOAL_TIME_INSUFFICIENT` |
 
 - `dependsOn`이 있는 업무는 목표 승인으로 실행하지 않는다. 시작 커밋에 선행 결과가 없기 때문이다. 건별 승인을 쓴다.
@@ -399,6 +400,10 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 - 실행 중 다른 사람이 허용 경로 안의 파일을 저장만 하고 커밋하지 않으면 Codex의 변경과 구분하지 못한다.
 - 같은 컴퓨터 계정의 다른 프로그램은 로컬 기록을 바꿀 수 있다.
 - 건별 승인(1단계)에는 아직 Host 신원 확인이 없다.
+- 실행 잠금은 로컬 저장소와 사용자 상태 폴더(`XDG_STATE_HOME`) 단위다. 같은 GitHub 저장소의 다른 복제본에서 따로 실행하거나 `cross-runtime-codex-run.mjs`를 직접 실행하는 것은 막지 못한다.
+- `environment_sha256`은 모델 정책, 실행 가능 목록, `CODEX_HOME`의 `config.toml`·`AGENTS.md`·`AGENTS.override.md`, Codex 실행 파일의 경로·크기·수정 시각만 본다. 시스템 설정과 그 밖의 파일은 보지 않는다.
+- Host 응답에는 시간 제한이 없다. Host가 답하지 않으면 실행하지 않은 채 기다린다.
+- 승인이 만료되었거나 업무 폴더를 지운 뒤에는 목표 모드로 DONE을 기록할 수 없다. 모든 업무가 병합된 뒤라면 `goalApproval`을 빼고 `approvals: []`로 한 번 실행한다.
 
 ## RPL-164 대응 관계
 
