@@ -132,13 +132,14 @@ ohmyai status
 | `install --apply`, `update --apply` | 필수 Skill 모두 연결 (정책상 일부러 뺀 Codex Skill은 `skip:`) | `OK (...)` | 0 |
 | `install --apply`, `update --apply` | 단계는 끝났지만 필수 Skill 원본이 체크아웃에 없음 (또는 확인 불가) | `WARN (...)` 에 빠진 이름과 다음 행동 | 0 |
 | `install --apply`, `update --apply` | 단계 실패. 같은 이름의 사용자 파일이 있어 연결하지 못한 경우와 `work-start`·`work-assignment`·`ci-watch` 원본 누락 포함 | stderr 에 `PARTIAL` 과 실패 사유 목록 | 1 |
-| `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (아래 줄의 세 Skill 을 뺀 나머지의 원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | `work-start`·`work-assignment`·`ci-watch` 중 하나라도 원본 누락·이름 충돌 | `=== incomplete: ...` | 1 |
 | `doctor` | 누락·충돌이 있어도 보고만 함 | `doctor exit: ...` 와 위쪽의 상태별 안내 | 0. 단 Codex 쪽 `dev-main-flow`·`adaptive-goal-closure`·`engineering-communication-ko` 가 연결되지 않았으면 1 |
 | `doctor --strict` | 누락·충돌·CLI 미준비 | `doctor exit: ... (strict)` | 1 |
 
 - `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
 - Cloud 세션 자동 갱신은 `make install-shared` 의 종료 코드만 본다. 0 이면 `succeeded`, 0 이 아니면 `failed`, 설치 중 체크아웃이 바뀌었으면 `unknown` 으로 기록한다.
-  그래서 필수 Skill 일부가 빠져도 `succeeded` 로 남는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인한다.
+  그래서 `work-start`·`work-assignment`·`ci-watch` 가 빠지면 종료 1이라 `failed` 로 기록하고, 그 밖의 필수 Skill 이 빠지면 `succeeded` 로 남는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인한다.
 
 ## update 동작
 
