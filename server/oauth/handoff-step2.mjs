@@ -12,6 +12,7 @@
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
 import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence, withCarriedGrants } from "./consent-store.mjs";
+import { afterSince, hasDocumentScope } from "./document-scopes.mjs";
 import { cancellationOf, conflictDelay, logGrantHistory, pkFor, readGrantHistory, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const STATE_CHANGED = Symbol("state-changed");
@@ -42,9 +43,10 @@ const isStr = (v) => typeof v === "string" && v !== "";
  * @param {string} options.consentTable 동의 테이블(AuthTx, ClientEpoch, Consent#)
  * @param {(uid: string) => string} [options.interactionKey] interaction 행의 pk. 기본은 oidc-provider 어댑터 키 Interaction#uid다.
  *   로그인 콜백이 읽는 행과 같은 키여야 한다(주입 계약). 다르면 2단계는 거부한다(행을 찾지 못한다).
+ * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633). 켜져 있으면 그 앞의 문서 동의는 재사용하지 않고 이번 동의로 새로 적는다.
  * @param {() => string} options.syncState 시계 판독(clock-sync.mjs). "synced"일 때만 기록한다. 던지거나 다른 값이면 거부한다.
  */
-export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState }) {
+export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState, documentScopesSince = null }) {
   if (typeof interactionKey !== "function") throw new Error("interaction 키 함수가 없다");
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
@@ -167,7 +169,8 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         newRow = [ops.length - 2, ops.length - 1];
       } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
         && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)
-        && (mcpRevokedAfter === undefined || consent.consentedAt > mcpRevokedAfter)) {
+        && (mcpRevokedAfter === undefined || consent.consentedAt > mcpRevokedAfter)
+        && (documentScopesSince === null || !hasDocumentScope(scope.split(" ")) || afterSince(consent.consentedAt, documentScopesSince))) {
         // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
         // 해제 마커가 없고, 재사용 창(8시간) 안이고, 계정의 MCP 차단 시각보다 뒤이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
         bound = { consentRef: consent.consentRef, consentedAt: consent.consentedAt, consentVersion: consent.consentVersion };

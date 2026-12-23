@@ -27,9 +27,7 @@ const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not
 
 // 상호작용(로그인·동의) 수명. ttl.Interaction과 동의 묶기 만료에 같은 값을 쓴다(O472-M01).
 export const CONSENT_INTERACTION_SECONDS = 3600;
-// 문서 권한 스위치가 꺼졌을 때(기본)의 목록. 켜졌을 때는 document-scopes.mjs의 supportedScopes가 정한다.
 export const MCP_SCOPE = "mcp:read";
-export const ALLOWED_CLIENT_SCOPES = Object.freeze([MCP_SCOPE]);
 export const REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60; // 유휴 30일(§4.7 a)
 export const REFRESH_ABSOLUTE_SECONDS = 90 * 24 * 60 * 60; // 절대 90일, iiat 기준
 
@@ -174,20 +172,26 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
   const grantTTL = lifetimes.grantTTL ?? 90 * DAY;
 
   // 이 요청에서 줄 수 있는 권한의 상한. 토큰 발급·갱신에 문서 권한이 걸리면 지금 유효한 동의 기록과 겹치는 것만 준다(RPL-633).
+  // 이 연결이 근거로 삼은 동의(Grant의 동의 시각)도 기준 시각 뒤여야 한다. 같은 앱의 다른 연결이 새로 동의해도 옛 연결은 넓어지지 않는다.
+  // 빠진 권한은 새 refresh token에도 남기지 않는다. 그래서 한 번 좁아진 연결은 다시 동의하기 전에는 넓어지지 않는다.
   // 기록이 없거나 무효면 문서 권한을 뺀다. 기록을 읽지 못하면 503이다. 갱신은 refresh token을 쓰기 전에 여기를 지나므로 다시 시도할 수 있다.
   // mcp:read만 가진 연결은 기록을 더 읽지 않는다(기존 동작 그대로).
   const grantableScope = async (ctx) => {
-    if (!documentScopes) return MCP_SCOPE;
-    if (ctx?.oidc?.route !== "token") return supportedScopes(true).join(" ");
+    if (ctx?.oidc?.route !== "token") return supportedScopes(documentScopes).join(" ");
     const source = ctx.oidc.entities.RefreshToken ?? ctx.oidc.entities.AuthorizationCode;
     if (!source || !hasDocumentScope([...source.scopes])) return MCP_SCOPE;
-    let consented;
+    let consented = [];
     try {
-      consented = await consent.consentedScopes({ accountId: source.accountId, clientId: source.clientId });
+      if (documentScopes) {
+        const generation = await adapter("Grant").grantGeneration(source.grantId);
+        consented = await consent.consentedScopes({ accountId: source.accountId, clientId: source.clientId, grantConsentedAt: generation?.consentedAt });
+      }
     } catch (err) {
       throw err instanceof StorageUnavailableError ? err : new StorageUnavailableError(err);
     }
-    return supportedScopes(true).filter((s) => s === MCP_SCOPE || consented.includes(s)).join(" ");
+    const granted = supportedScopes(true).filter((s) => s === MCP_SCOPE || consented.includes(s));
+    source.scope = [...source.scopes].filter((s) => granted.includes(s)).join(" "); // 라이브러리가 새 refresh token에 이 값을 옮긴다
+    return granted.join(" ");
   };
 
   return {

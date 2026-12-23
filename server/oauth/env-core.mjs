@@ -1,7 +1,7 @@
 // OAuth 설정 중 서비스를 열지 말지를 정하는 부분 (RPL-547). 외부 의존성이 없다.
 // 조립(assemble.mjs)과 조립 전 PRM 응답(lambda-handler.mjs)이 같은 판정을 쓴다.
 
-import { documentScopesEnabled } from "./document-scopes.mjs";
+import { documentScopesSince } from "./document-scopes.mjs";
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -55,7 +55,8 @@ const httpsOrigin = (raw) => {
  * 필수 값과, 틀리면 서비스 전체를 닫는 선택 값을 검사한다. 닫아야 하면 null이다. 값은 밖으로 내보내지 않는다.
  * originInvalid가 true면 호출자는 모든 요청을 403으로 닫는다.
  */
-export function readOAuthCoreEnv(env) {
+export function readOAuthCoreEnv(env, now) {
+  const since = documentScopesSince(env, now);
   const issuer = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.issuer));
   const resourceId = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.resourceId));
   const clientId = nonEmpty(env, OAUTH_ENV_NAMES.clientId);
@@ -79,5 +80,5 @@ export function readOAuthCoreEnv(env) {
   const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
   if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
   const chatgptClientId = chatgptClientIdRaw;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, documentScopes: documentScopesEnabled(env) };
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, documentScopes: since !== null, documentScopesSince: since };
 }

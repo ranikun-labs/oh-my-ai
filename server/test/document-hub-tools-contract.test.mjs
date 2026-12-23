@@ -10,7 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
-import { ALLOWED_CLIENT_SCOPES } from "../oauth/provider-config.mjs";
+import { CLAUDE_CALLBACK_URI, normalizeClientMetadata } from "../oauth/provider-config.mjs";
 import { buildProtectedResourceMetadata } from "../oauth/protected-resource.mjs";
 import { BETA_TOOL_NAMES, createMcpServer } from "../src/app.mjs";
 
@@ -183,7 +183,9 @@ describe("공개 목록은 그대로다", () => {
   });
 
   test("공개 권한은 mcp:read 하나다", () => {
-    assert.deepEqual([...ALLOWED_CLIENT_SCOPES], ["mcp:read"]);
+    const client = (scope) => normalizeClientMetadata({ client_id: "c", redirect_uris: [CLAUDE_CALLBACK_URI], scope }).scope;
+    assert.equal(client("mcp:read"), "mcp:read");
+    for (const extra of ["documents:read", "documents:create"]) assert.throws(() => client(`mcp:read ${extra}`));
     const prm = buildProtectedResourceMetadata({ resourceId: "https://example.test/mcp", issuer: "https://example.test" });
     assert.deepEqual(prm.scopes_supported, ["mcp:read"]);
   });
