@@ -93,7 +93,8 @@ function createScheduledDrain({ env, loadDrainSdk, log }) {
       const { client, commands } = await loadDrainSdk();
       return await createRevokeRetryDrain({ client, commands, tableName: env.OAUTH_TOKEN_TABLE, log })(context);
     } catch (err) {
-      const errorName = /^[A-Za-z]{1,64}$/.test(err?.name ?? "") ? err.name : "unknown";
+      const name = err?.cause?.name ?? err?.name; // 읽기 실패는 저장소 오류로 감싸여 온다. 원래 이름을 남긴다.
+      const errorName = /^[A-Za-z]{1,64}$/.test(name ?? "") ? name : "unknown";
       log({ level: "error", event: "revoke_retry_failed", errorName });
       throw new Error("revoke_retry_failed");
     }
