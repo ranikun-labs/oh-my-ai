@@ -1,0 +1,488 @@
+// RPL-168: `f4-e2e-driver.mjs --execute` wiring, stage 1. It connects the existing parts (F4 engine, Checkpoint store,
+// source observer, Codex Writer runner, repeated-failure ledger) and adds no engine, queue or schedule of its own.
+//
+// One call runs at most ONE task, then returns. A finished task becomes DONE only when a later call reads "Jira done +
+// PR merged + checks green" from the source; that later call then starts the next task. There is no automatic retry:
+// a FAILED or BLOCKED task runs again only when the operator names it (`retryTaskId`).
+//
+// What this module relies on, and enforces:
+// - One process at a time per repository/worktree/state root (run lock). The engine's Checkpoint and Attempt records
+//   are not atomic across processes, so two parallel calls must not both reach the engine.
+// - The state root is the one the operator pinned in the input file (`execution.stateBinding`). A replaced or emptied
+//   state root is refused, because its missing Attempt records would look like "never ran".
+// - A stored DONE never becomes anything else here (DONE_REGRESSED). The source is read once per call, that reading is
+//   compared with the stored DONE rows first, and every save of the call uses the same reading.
+// - The input file, prompts, evidence and state live outside the places a Writer can write (worktree, temp folders).
+// Jira access is read-only: GET requests to a fixed Atlassian host, with a token taken from the environment only.
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { createContinuationLedger, createF4AutoContinue } from "./f4-auto-continue.mjs";
+import { ownerApprovalDigest, runCodexRequest } from "./cross-runtime-codex-runner.mjs";
+import { createF4ScopePreservingCheckpoint } from "./f4-scope-preservation-checkpoint.mjs";
+import { createF4ScopePreservationCheckpointUserLocalStore } from "./f4-scope-preservation-checkpoint-user-local-store.mjs";
+import { f4PhysicalStateBindingFromLocation, sameF4PhysicalStateBinding } from "./f4-physical-state-binding.mjs";
+import { createF4SourceObserver } from "./f4-source-observer.mjs";
+import { checkCodeRetry, checkReleaseBlocker, evaluateScopeFailures, recordFailure, renderCriticalReport,
+  resolveLedgerAnchor } from "./failure-ledger.mjs";
+import { readInstalledCapabilities } from "./model-policy.mjs";
+import { publishUserLocalStateAtomically, readUserLocalState, resolveUserLocalStateLocation,
+  withPhysicalStateLock } from "./user-local-state.mjs";
+
+export const JIRA_EMAIL_ENV = "F4_JIRA_READ_EMAIL";
+export const JIRA_TOKEN_ENV = "F4_JIRA_READ_TOKEN";
+const JIRA_API = "https://api.atlassian.com/ex/jira";
+const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[1-9]\d*$/;
+const CLOUD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GITHUB_REPOSITORY = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+const RUN_LOCK_FILE = "f4/execute-run.json";
+const READ_TIMEOUT_MS = 20_000;
+const MAX_COMMENT_PAGES = 20;
+
+const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const readError = status => Object.assign(new Error("SOURCE_READ_FAILED"), status ? { status } : {});
+
+// The Checkpoint schema has no dependsOn, so the projection gets the scope without it, as the engine does for its own
+// saves. Only a well-formed value is removed: a malformed one stays, so the projection still rejects the scope.
+export function checkpointScope(objective) {
+  const wellFormed = value => Array.isArray(value) && value.every(nonEmpty);
+  return { ...objective, items: objective.items.map(item => {
+    if (!wellFormed(item.dependsOn)) return item;
+    const { dependsOn, ...rest } = item;
+    return rest;
+  }) };
+}
+
+// Read-only Jira reader. A scoped read token works only through api.atlassian.com, so the host is fixed here and the
+// input file can choose just the cloud id. Redirects are refused, so the token never reaches another host. Errors
+// carry the HTTP status only.
+export function createJiraReader({ cloudId, email, token, fetchImpl = fetch }) {
+  const headers = { accept: "application/json",
+    authorization: `Basic ${Buffer.from(`${email}:${token}`, "utf8").toString("base64")}` };
+  async function get(resource) {
+    let response;
+    try {
+      response = await fetchImpl(`${JIRA_API}/${cloudId}/rest/api/3/${resource}`,
+        { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    } catch { throw readError(); }
+    if (response.status !== 200) throw readError(response.status);
+    try { return await response.json(); } catch { throw readError(502); }
+  }
+  return {
+    readJiraIssue: key => get(`issue/${encodeURIComponent(key)}?fields=updated,status`),
+    // Every page is read. If the page limit is hit, `total` stays above the list length and the observer reports
+    // PAGINATION instead of judging from a partial list.
+    async readJiraComments(key) {
+      const comments = [];
+      let total = null;
+      for (let page = 0; page < MAX_COMMENT_PAGES; page += 1) {
+        const body = await get(`issue/${encodeURIComponent(key)}/comment?maxResults=100&startAt=${comments.length}`);
+        if (!Array.isArray(body?.comments) || !Number.isSafeInteger(body.total)) throw readError(502);
+        total = body.total;
+        comments.push(...body.comments);
+        if (comments.length >= total || body.comments.length === 0) break;
+      }
+      return { comments, total };
+    },
+  };
+}
+
+function ghGet(resource) {
+  return new Promise((resolve, reject) => {
+    execFile("gh", ["api", "--method", "GET", resource], { encoding: "utf8", timeout: READ_TIMEOUT_MS,
+      maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) { reject(readError(Number(/\(HTTP (\d{3})\)/.exec(String(stderr))?.[1]) || undefined)); return; }
+      try { resolve(JSON.parse(stdout)); } catch { reject(readError(502)); }
+    });
+  });
+}
+
+// Read-only GitHub reader over the operator's own `gh` login. A task's PR is the single PR from its named branch in
+// this repository into the named base branch. More than one is ambiguous and is reported as unreadable, never guessed.
+export function createGitHubReader({ repository, base, branches, get = ghGet }) {
+  const owner = repository.split("/")[0];
+  return {
+    async prForTask(taskId) {
+      const list = await get(`repos/${repository}/pulls?state=all&per_page=2&base=${encodeURIComponent(base)}`
+        + `&head=${encodeURIComponent(`${owner}:${branches[taskId]}`)}`);
+      if (!Array.isArray(list)) throw readError(502);
+      if (list.length === 0) return null;
+      return list.length === 1 ? { number: list[0]?.number } : {};
+    },
+    readGitHubPull: number => get(`repos/${repository}/pulls/${number}`),
+    readGitHubChecks: sha => get(`repos/${repository}/commits/${sha}/check-runs?per_page=100`),
+  };
+}
+
+function isInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// The real path of a file or directory that may not exist yet: links in its existing ancestors are resolved.
+function physicalPath(candidate) {
+  let existing = path.resolve(candidate);
+  const tail = [];
+  for (;;) {
+    try { return path.join(fs.realpathSync(existing), ...tail); } catch (error) {
+      if (error?.code !== "ENOENT" || path.dirname(existing) === existing) throw error;
+      tail.unshift(path.basename(existing));
+      existing = path.dirname(existing);
+    }
+  }
+}
+
+// Validates `execution` and loads the prompts. Returns {ok:false, code} on the first problem; nothing has run by then.
+function loadConfig({ objective, execution, stateRoot, runDir, inputPath, temporaryRoots }) {
+  const bad = (code, extra = {}) => ({ ok: false, code, ...extra });
+  if (!isObject(execution)) return bad("EXECUTE_WIRING_REQUIRED");
+  const { worktreePath, jira, github, codex, tasks } = execution;
+  if ([stateRoot, runDir, worktreePath].some(value => !nonEmpty(value) || !path.isAbsolute(value))) {
+    return bad("EXECUTION_PATH_INVALID");
+  }
+  if (!isObject(jira) || !CLOUD_ID.test(jira.cloudId ?? "") || !nonEmpty(jira.ownerAccountId)
+    || !nonEmpty(jira.approvalLine) || /[\r\n]/.test(jira.approvalLine)) return bad("EXECUTION_JIRA_INVALID");
+  if (!isObject(github) || !GITHUB_REPOSITORY.test(github.repository ?? "") || !BRANCH.test(github.base ?? "")) {
+    return bad("EXECUTION_GITHUB_INVALID");
+  }
+  // model, effort and the numeric limits are judged by the runner (model policy, request checks). Only presence here.
+  if (!isObject(codex) || [codex.configuredExecutablePath, codex.model, codex.effort].some(value => !nonEmpty(value))
+    || !Number.isInteger(codex.timeoutMs) || !Number.isFinite(codex.usageCeilingPercent)
+    || (codex.writerCommit !== undefined && typeof codex.writerCommit !== "boolean")) return bad("EXECUTION_CODEX_INVALID");
+  if (!isObject(tasks)) return bad("EXECUTION_TASK_INVALID");
+
+  let worktree;
+  try { worktree = fs.realpathSync(worktreePath); } catch { return bad("EXECUTION_PATH_INVALID"); }
+  // The Codex workspace-write sandbox can write the worktree and the temp folders. Anything that decides a later run
+  // (approvals, prompts, state) must therefore live outside both.
+  const guarded = [stateRoot, runDir, ...(inputPath ? [inputPath] : [])];
+  const prompts = {};
+  const branches = {};
+  for (const item of objective.items) {
+    const task = Object.hasOwn(tasks, item.id) ? tasks[item.id] : null;
+    if (!isObject(task) || !BRANCH.test(task.branch ?? "") || !nonEmpty(task.promptFile)
+      || !path.isAbsolute(task.promptFile)) return bad("EXECUTION_TASK_INVALID", { taskId: item.id });
+    if (!JIRA_KEY.test(nonEmpty(item.primaryJira) ? item.primaryJira : item.id)) {
+      return bad("JIRA_KEY_INVALID", { taskId: item.id });
+    }
+    guarded.push(task.promptFile);
+    branches[item.id] = task.branch;
+    try { prompts[item.id] = fs.readFileSync(task.promptFile, "utf8"); } catch { prompts[item.id] = ""; }
+    if (!nonEmpty(prompts[item.id])) return bad("PROMPT_UNREADABLE", { taskId: item.id });
+  }
+  // One branch must not stand for two tasks: one merged PR would then complete both.
+  if (new Set(Object.values(branches)).size !== objective.items.length) return bad("EXECUTION_TASK_INVALID");
+  try {
+    const writable = [worktree, ...temporaryRoots.map(physicalPath)];
+    if (guarded.map(physicalPath).some(file => writable.some(root => isInside(root, file)))) {
+      return bad("EXECUTION_PATH_WRITABLE_BY_WRITER");
+    }
+  } catch { return bad("EXECUTION_PATH_INVALID"); }
+  return { ok: true, worktree, prompts, branches };
+}
+
+// Exclusive run record. The physical state lock is synchronous, so it only guards this read-check-write; the record
+// itself marks the whole asynchronous run. A record whose process is gone on this host is taken over. A live process,
+// another host or an unreadable record refuses the run.
+function acquireRunLock(location) {
+  const token = randomUUID();
+  const mine = { schema: "f4-execute-run/v1", token, pid: process.pid, host: os.hostname() };
+  const outcome = withPhysicalStateLock(location, () => {
+    const raw = readUserLocalState(location);
+    const held = raw === null ? null : JSON.parse(raw);
+    if (held !== null && held.token !== null) {
+      if (held.host !== mine.host || !Number.isSafeInteger(held.pid) || held.pid <= 0) return { ok: false, held };
+      try {
+        process.kill(held.pid, 0);
+        return { ok: false, held };
+      } catch (error) { if (error?.code !== "ESRCH") return { ok: false, held }; }
+    }
+    publishUserLocalStateAtomically(location, JSON.stringify(mine));
+    return { ok: true };
+  });
+  if (!outcome.ok) return outcome;
+  return { ok: true, release() {
+    withPhysicalStateLock(location, () => {
+      const raw = readUserLocalState(location);
+      if (raw !== null && JSON.parse(raw).token === token) {
+        publishUserLocalStateAtomically(location, JSON.stringify({ ...mine, token: null }));
+      }
+    });
+  } };
+}
+
+const doneIds = checkpoint => (checkpoint?.inventory ?? []).filter(row => row.status === "DONE").map(row => row.id);
+
+const samePlan = (left, right) => {
+  const plain = ({ checkpointRevision, ...rest }) => JSON.parse(JSON.stringify(rest));
+  return left !== null && isDeepStrictEqual(plain(left), plain(right));
+};
+
+/**
+ * One `--execute` call. `objective` is already validated by the driver.
+ *   readInput    () => {approvals, stateBinding} read again from the Owner's input file on every use, so a revoked
+ *                approval or a changed pin is seen right before the Writer starts
+ *   retryTaskId  the one FAILED/BLOCKED task the operator asked to run again, or null
+ *   deps         test seams: jiraFetch, githubGet, runnerDeps, temporaryRoots
+ */
+export async function runF4ExecuteOnce({ objective, execution, readInput, stateRoot, runDir, inputPath = null,
+  retryTaskId = null, env = process.env, deps = {} }) {
+  const runnerCalls = [];
+  const finish = (status, code, extra = {}) => ({ mode: "EXECUTE", status, code, runnerCalls: runnerCalls.length, ...extra });
+  const config = loadConfig({ objective, execution, stateRoot, runDir, inputPath,
+    temporaryRoots: deps.temporaryRoots ?? [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])] });
+  if (!config.ok) return finish("BLOCKED", config.code, config.taskId ? { taskId: config.taskId } : {});
+  const { worktree, prompts, branches } = config;
+  const ids = objective.items.map(item => item.id);
+  if (retryTaskId !== null && !ids.includes(retryTaskId)) return finish("STOPPED", "OUT_OF_SCOPE", { taskId: retryTaskId });
+
+  // The failure ledger and the Writer locks stay at their normal location, shared with cross-runtime-codex-run.mjs.
+  // A separate copy per objective would let the same failure be counted from zero again.
+  const ledgerOptions = { env, legacyCwd: worktree };
+  let anchor;
+  try {
+    anchor = resolveLedgerAnchor(worktree);
+    for (const taskId of ids) {
+      const blocked = checkReleaseBlocker(anchor, { scope: taskId }, ledgerOptions);
+      if (blocked.code === "RELEASE_BLOCKER") {
+        return finish("STOPPED", "RELEASE_BLOCKER", { taskId, immediateReport: renderCriticalReport(blocked, {}) });
+      }
+    }
+  } catch { return finish("BLOCKED", "FAILURE_LEDGER_UNAVAILABLE"); }
+
+  // State root pin. The expected value comes from the Owner's input file, never from the state root itself.
+  const stateRootOptions = { stateRootOverride: stateRoot };
+  let lockLocation, binding;
+  try {
+    lockLocation = resolveUserLocalStateLocation(worktree, RUN_LOCK_FILE, stateRootOptions);
+    binding = f4PhysicalStateBindingFromLocation({ ...lockLocation });
+  } catch { return finish("BLOCKED", "STATE_ROOT_UNAVAILABLE"); }
+  if (!binding.ok) return finish("BLOCKED", "STATE_ROOT_UNAVAILABLE");
+  const pinned = () => { try { return readInput().stateBinding ?? null; } catch { return null; } };
+  if (pinned() === null) return finish("BLOCKED", "STATE_BINDING_REQUIRED", { observedStateBinding: binding.value });
+  if (!sameF4PhysicalStateBinding(pinned(), binding.value)) return finish("BLOCKED", "STATE_BINDING_MISMATCH");
+
+  const email = env[JIRA_EMAIL_ENV];
+  const token = env[JIRA_TOKEN_ENV];
+  if (!nonEmpty(email) || !nonEmpty(token)) {
+    return finish("BLOCKED", "JIRA_READ_CREDENTIAL_REQUIRED", { missingEnv: [[JIRA_EMAIL_ENV, email], [JIRA_TOKEN_ENV, token]]
+      .filter(([, value]) => !nonEmpty(value)).map(([name]) => name) });
+  }
+  const installed = readInstalledCapabilities(env);
+  if (installed.state === "invalid") return finish("BLOCKED", "RUNTIME_CAPABILITIES_INVALID");
+
+  let lock;
+  try { lock = acquireRunLock(lockLocation); } catch { return finish("BLOCKED", "EXECUTE_LOCK_UNAVAILABLE"); }
+  if (!lock.ok) {
+    return finish("BLOCKED", "EXECUTE_ALREADY_RUNNING", { holder: { pid: lock.held?.pid ?? null, host: lock.held?.host ?? null } });
+  }
+  try {
+    const result = await runLocked();
+    return { ...result, ...writeEvidence(result) };
+  } finally {
+    lock.release();
+  }
+
+  async function runLocked() {
+    const objectiveId = objective.objectiveId;
+    const created = createF4ScopePreservationCheckpointUserLocalStore({ cwd: worktree, stateRootOptions,
+      userLocalState: { resolveUserLocalStateLocation, readUserLocalState, publishUserLocalStateAtomically, withPhysicalStateLock },
+      expectedPhysicalStateBinding: { ...binding.value },
+      verifyStateRootBinding: request => request.repository_cwd === worktree
+        && sameF4PhysicalStateBinding(pinned(), request.physical_state) });
+    if (!created.ok) return finish("BLOCKED", "CHECKPOINT_UNAVAILABLE");
+    const store = created.value;
+    const ledger = createContinuationLedger(stateRoot);
+
+    const line = execution.jira.approvalLine.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const observe = createF4SourceObserver({ approvedScope: objective, ownerAccountId: execution.jira.ownerAccountId,
+      // The whole line must match, so "승인하지 않음" is not read as "승인".
+      approvalPattern: new RegExp(`^[ \\t]*${line}[ \\t]*$`, "m"),
+      ...createJiraReader({ cloudId: execution.jira.cloudId, email, token, fetchImpl: deps.jiraFetch }),
+      ...createGitHubReader({ repository: execution.github.repository, base: execution.github.base, branches,
+        get: deps.githubGet }) });
+
+    const readHead = ({ worktreePath }) => new Promise((resolve, reject) => {
+      execFile("git", ["-C", worktreePath, "rev-parse", "--verify", "HEAD"], { encoding: "utf8" },
+        (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+    });
+    // Exactly one record per task, for this worktree. Anything else is "no approval".
+    const readOwnerApproval = async ({ taskId }) => {
+      const { approvals } = readInput();
+      const found = Array.isArray(approvals) ? approvals.filter(entry => entry?.taskId === taskId) : [];
+      if (found.length !== 1 || !nonEmpty(found[0].worktreePath)) return null;
+      return fs.realpathSync(found[0].worktreePath) === worktree ? found[0] : null;
+    };
+
+    // The source is read once per call. The engine gets exactly this reading (see engineObservation below).
+    const observed = await observe();
+    if (observed.coverage !== "COMPLETE") {
+      return finish("STOPPED", "PARTIAL_DISCOVERY", { partialReasons: observed.partialReasons });
+    }
+    const statusOf = new Map(observed.observations.map(row => [row.id, row.status]));
+    const read = () => store.readCheckpoint({ objectiveId });
+    let stored = await read();
+    if (!stored.ok) return finish("BLOCKED", "CHECKPOINT_UNAVAILABLE");
+    const regressed = doneIds(stored.value).find(id => statusOf.get(id) !== "DONE");
+    if (regressed !== undefined) {
+      return finish("STOPPED", "DONE_REGRESSED", { taskId: regressed, observedStatus: statusOf.get(regressed) ?? null });
+    }
+    const priorRevision = checkpoint => checkpoint?.sourceCoverage.find(row => row.uri === observed.sourceUri)?.revision ?? null;
+
+    // The engine continues to the next task by itself when a completion is confirmed. Stage 1 starts tasks only at the
+    // one dispatch below, so the engine never sees another READY task:
+    // - while an earlier completion is recorded, READY rows are held as WAITING under a distinct revision;
+    // - after this call's own run, the source counts as unread, so its completion is confirmed by a later call.
+    let engineObservation = null;
+    const holdOthers = checkpoint => ({ ...observed, sourceRevision: `${observed.sourceRevision}/hold`,
+      expectedPriorRevision: priorRevision(checkpoint),
+      observations: observed.observations.map(row => row.status === "READY" ? { ...row, status: "WAITING" } : row) });
+    const unread = checkpoint => ({ ...observed, sourceRevision: null, expectedPriorRevision: priorRevision(checkpoint),
+      coverage: "PARTIAL_DISCOVERY", partialReasons: ["UNKNOWN"], observations: [] });
+
+    let runnerResult = null;
+    const engine = createF4AutoContinue({
+      ledger, checkpointStore: store, approvedScope: objective, readOwnerApproval, readWorktreeHead: readHead,
+      observeSource: async () => engineObservation,
+      newAttemptId: () => randomUUID(),
+      buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
+        const approval = readInput().approvals.find(entry => entry?.taskId === taskId);
+        const { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent, writerCommit } = execution.codex;
+        return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
+          mode: "NEW", configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent,
+          promptText: prompts[taskId], worktreeRoots: [], ...(writerCommit === undefined ? {} : { writerCommit }),
+          writerLease: { taskId, attemptId, worktreePath: approval?.worktreePath, ownerApproval: approval,
+            ownerApprovalRef: ownerApprovalDigest(approval) } };
+      },
+      failureGate: async ({ taskId, invariantKey }) => checkCodeRetry(anchor, { scope: taskId, invariantKey,
+        candidateHeadSha: await readHead({ worktreePath: worktree }) }, ledgerOptions),
+      runner: async request => {
+        if (runnerCalls.length > 0) return { status: "BLOCKED", code: "ONE_TASK_PER_CALL" };
+        runnerCalls.push({ taskId: request.taskId, attemptId: request.attemptId });
+        // `request` is passed as an object, never as JSON: it carries preStartCheck, the engine's last approval and
+        // dependency check right before the Writer starts.
+        runnerResult = await runCodexRequest(request, { ...(deps.runnerDeps ?? {}), env: deps.runnerDeps?.env ?? env,
+          modelPolicyRole: "writer", runtimeCapabilities: installed.value,
+          failureLedger: { record: input => recordFailure(anchor, input, ledgerOptions) },
+          failureGate: () => {
+            const decision = evaluateScopeFailures(anchor, { scope: request.taskId }, ledgerOptions);
+            return decision.status === "ALLOW" ? null : decision;
+          } });
+        return runnerResult;
+      },
+    });
+
+    // 1. Attempts left by earlier calls. An unproven one stops everything; a finished one must be confirmed first.
+    for (const taskId of ids) {
+      const attempt = ledger.readAttempt(taskId);
+      if (attempt === null) {
+        if (fs.existsSync(path.join(stateRoot, "f4-continue", `attempt-${taskId}.json`))) {
+          return finish("STOPPED", "ATTEMPT_RECORD_DAMAGED", { taskId });
+        }
+        continue;
+      }
+      if (engine.inspect(taskId).status === "RECOVERY_REQUIRED") {
+        return finish("STOPPED", "RECOVERY_REQUIRED", { taskId, attemptId: attempt.attemptId });
+      }
+      if (!["DISPATCHED", "COMPLETED"].includes(attempt.state) || doneIds(stored.value).includes(taskId)) continue;
+      if (statusOf.get(taskId) !== "DONE") {
+        return finish("STOPPED", "COMPLETION_NOT_CONFIRMED_BY_SOURCE", { taskId, attemptId: attempt.attemptId });
+      }
+      const event = ledger.readEvent(`cli-runner:cli:${attempt.attemptId}`)?.event ?? null;
+      // A crash right after the run can leave no event. The Attempt still proves the run; only prHead is unknown.
+      if (event === null && attempt.state === "COMPLETED") {
+        return finish("STOPPED", "RECOVERY_REQUIRED", { taskId, attemptId: attempt.attemptId });
+      }
+      engineObservation = holdOthers(stored.value);
+      const settled = await engine.resume(event ?? { source: "cli-runner", eventId: `cli:${attempt.attemptId}`, taskId,
+        attemptId: attempt.attemptId, sourceRevision: attempt.sourceRevision, status: attempt.runnerStatus, prHead: null });
+      stored = await read();
+      if (!stored.ok) return finish("BLOCKED", "CHECKPOINT_UNAVAILABLE");
+      if (!doneIds(stored.value).includes(taskId)) {
+        const step = settled.last ?? settled;
+        return finish("STOPPED", step.code ?? "COMPLETION_NOT_SAVED", { taskId, attemptId: attempt.attemptId });
+      }
+    }
+
+    // 2. Store this reading and choose the next task: the first READY row, passing over rows that never ran and whose
+    // predecessors are not DONE. A READY row that already has an Attempt is never passed over.
+    const current = stored.value;
+    const project = nextReadyId => createF4ScopePreservingCheckpoint({ approvedScope: checkpointScope(objective),
+      currentCheckpoint: current, expectedCheckpointRevision: current?.checkpointRevision ?? null,
+      refresh: { ...observed, expectedPriorRevision: priorRevision(current) }, recentExecution: null, nextReadyId, stopReason: null });
+    const first = project(null);
+    if (!first.ok) return finish("STOPPED", first.reason ?? "CHECKPOINT_REJECTED");
+    const done = new Set(doneIds(first.checkpoint));
+    const waiting = [];
+    let next = null;
+    for (const row of first.checkpoint.inventory.filter(entry => entry.scopeMember && entry.status === "READY")) {
+      const unmet = (objective.items.find(item => item.id === row.id).dependsOn ?? []).filter(dep => !done.has(dep));
+      if (unmet.length === 0 || ledger.readAttempt(row.id) !== null) { next = row.id; break; }
+      waiting.push({ taskId: row.id, dependsOn: unmet });
+    }
+    const projected = next === null ? first : project(next);
+    if (!projected.ok) return finish("STOPPED", projected.reason ?? "CHECKPOINT_REJECTED");
+    if (!samePlan(current, projected.checkpoint)) {
+      const saved = await store.compareAndSetCheckpoint({ objectiveId, expectedRevision: current?.checkpointRevision ?? null,
+        checkpoint: projected.checkpoint });
+      if (!saved.ok) return finish("STOPPED", "CHECKPOINT_CONFLICT");
+    }
+    if (next === null) {
+      if (projected.checkpoint.goalDoneEligible) return finish("GOAL_DONE", null);
+      return waiting.length > 0 ? finish("STOPPED", "DEPENDS_ON_UNFINISHED", { waiting })
+        : finish("STOPPED", projected.checkpoint.stopReason ?? "NO_VERIFIED_READY");
+    }
+    if (retryTaskId !== null && retryTaskId !== next) {
+      return finish("STOPPED", "NOT_AFTER_COMPLETION", { taskId: retryTaskId, blockingTaskId: next });
+    }
+    const prior = ledger.readAttempt(next);
+    if (prior !== null && retryTaskId !== next) {
+      return finish("STOPPED", "RETRY_NOT_REQUESTED", { taskId: next, attemptId: prior.attemptId, attemptState: prior.state,
+        attemptCode: prior.code ?? null });
+    }
+    if (prior === null && retryTaskId === next) return finish("STOPPED", "NO_SETTLED_ATTEMPT", { taskId: next });
+
+    // 3. The normal order is: A finishes, the Owner approves B on the new HEAD, the next call runs B. Until then B gets
+    // no Attempt, so it does not need a retry later. The engine still runs its own approval gate after this.
+    let approval = null;
+    try { approval = await readOwnerApproval({ taskId: next }); } catch { /* reported as required below */ }
+    if (approval === null) return finish("STOPPED", "OWNER_APPROVAL_REQUIRED", { taskId: next });
+    let head = null;
+    try { head = await readHead({ worktreePath: worktree }); } catch { return finish("BLOCKED", "WORKTREE_HEAD_UNREADABLE"); }
+    if (head !== approval.revision) return finish("STOPPED", "OWNER_APPROVAL_STALE", { taskId: next, worktreeHead: head });
+
+    // 4. The one run of this call.
+    const latest = await read();
+    if (!latest.ok || !latest.value) return finish("BLOCKED", "CHECKPOINT_UNAVAILABLE");
+    const dispatched = await engine.dispatch(next, latest.value);
+    const ran = { taskId: next, attemptId: dispatched.attemptId ?? null, runner: runnerResult === null ? null
+      : { status: runnerResult.status ?? null, code: runnerResult.code ?? null, postHead: runnerResult.writer?.postHead ?? null } };
+    if (dispatched.status !== "DISPATCHED") return finish("STOPPED", dispatched.code ?? "DISPATCH_REFUSED", ran);
+    engineObservation = unread(latest.value);
+    const { last } = await engine.onCompletion(dispatched.completion);
+    // The only expected answer is "not confirmed yet". Anything else is reported as it is, never as finished.
+    return last.code === "COMPLETION_NOT_CONFIRMED_BY_SOURCE"
+      ? finish("TASK_FINISHED", "AWAITING_SOURCE_COMPLETION", ran) : finish("STOPPED", last.code ?? last.status, ran);
+  }
+
+  // Ids, states and codes only: no prompt, request body, comment text or token. One file per call.
+  function writeEvidence(result) {
+    const evidencePath = path.join(runDir, `f4-execute-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}.json`);
+    const ledger = createContinuationLedger(stateRoot);
+    const attempts = ids.map(taskId => {
+      const attempt = ledger.readAttempt(taskId);
+      return { taskId, attemptId: attempt?.attemptId ?? null, state: attempt?.state ?? null, code: attempt?.code ?? null };
+    });
+    try {
+      fs.mkdirSync(runDir, { recursive: true });
+      fs.writeFileSync(evidencePath, `${JSON.stringify({ schema: "f4-execute-evidence/v1",
+        objectiveId: objective.objectiveId, result, attempts, calls: runnerCalls }, null, 2)}\n`, { flag: "wx" });
+      return { evidencePath };
+    } catch { return { evidencePath: null, evidenceCode: "EVIDENCE_WRITE_FAILED" }; }
+  }
+}
