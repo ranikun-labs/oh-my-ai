@@ -559,4 +559,72 @@ await t("지적 내용 줄은 비밀값 형태를 포함하지 않는다(코멘�
   assert.ok(!JSON.stringify(r).includes("COMMENTSECRETVALUE"));
 });
 
+// ---- RPL-541 후속: reason·모델 값은 인라인 코드 안에만 나온다 ----
+// 위험 이름: 마크다운 링크·이미지·이슈 번호. 코드 밖에 나오면 GitHub 이 링크·이미지·이슈로 바꾼다.
+const RISKY_NAMES = ["docs/[열기](//evil.example/x).md", "docs/![i](//e.example/a.png).md", "docs/#123-note.md"];
+const statusLine = (md) => md.split("\n").find((l) => l.startsWith("- 상태: ")) ?? "";
+const baseResult = (over = {}) => ({
+  advisory: true, receipt_recorded: false, status: "BLOCKED", reason: null, repo: REPO, pr: 541, head_sha: HEAD,
+  verdict: null, findings: null, findings_count: null, finding_details: null, finding_details_omitted: null,
+  model: { requested: null, observed: null }, effort: { requested: null, observed: null },
+  usage: { input_tokens: null, output_tokens: null }, cost: "UNKNOWN", api_calls: 0, exchange_failed: false, failure: null,
+  ...over,
+});
+
+for (const name of RISKY_NAMES) {
+  await t(`위험 파일 이름 ${name} 이 BLOCKED 사유에 있어도 코드 밖에 링크·이미지·이슈가 생기지 않는다`, async () => {
+    const md = renderComment(baseResult({ reason: `보호 경로 포함(AUTO 불가, MANUAL): ${name}` }));
+    const line = statusLine(md);
+    assert.ok(line.startsWith("- 상태: BLOCKED (`") && line.endsWith("`)"), `코드로 감싸지 않음: ${line}`);
+    assert.equal(line.split("`").length - 1, 2, "백틱 쌍이 하나가 아님");
+    const outside = md.replace(/`[^`\n]*`/g, "");
+    assert.ok(!/\]\(/.test(outside), "코드 밖에 링크 문법");
+    assert.ok(!outside.includes("!["), "코드 밖에 이미지 문법");
+    assert.ok(!outside.includes("#123"), "코드 밖에 이슈 번호");
+  });
+}
+
+await t("NOT_RUN 상태면 '- 상태: NOT_RUN' 줄이 그대로 남고 상태 값은 코드로 감싸지 않는다", async () => {
+  const md = renderComment(baseResult({ status: "NOT_RUN", reason: "WIF 설정 없음(ANTHROPIC_FEDERATION_RULE_ID)" }));
+  assert.ok(md.split("\n").includes("- 상태: NOT_RUN (`WIF 설정 없음(ANTHROPIC_FEDERATION_RULE_ID)`)"), md);
+  assert.equal(md.split("- 상태: NOT_RUN").length - 1, 1, "워크플로 문구가 한 번만 있어야 한다");
+});
+
+await t("NOT_RUN 이 아닌 상태면 사유·모델 어디에도 '- 상태: NOT_RUN' 문구가 없다", async () => {
+  const md = renderComment(baseResult({
+    status: "BLOCKED",
+    reason: "보호 경로 포함\n- 상태: NOT_RUN",
+    model: { requested: "claude-x\n- 상태: NOT_RUN", observed: "- 상태: NOT_RUN" },
+  }));
+  assert.ok(!md.includes("- 상태: NOT_RUN"), md);
+});
+
+await t("NOT_RUN 상태여도 사유 안의 '- 상태: NOT_RUN' 위조는 실제 상태 줄 하나만 남긴다", async () => {
+  const md = renderComment(baseResult({ status: "NOT_RUN", reason: "x\n- 상태: NOT_RUN" }));
+  assert.equal(md.split("- 상태: NOT_RUN").length - 1, 1);
+});
+
+await t("모델 값이 없으면 UNKNOWN 이고 백틱을 붙이지 않는다", async () => {
+  const md = renderComment(baseResult({ status: "NOT_RUN", reason: null }));
+  assert.ok(md.split("\n").includes("- 요청 모델: UNKNOWN"));
+  assert.ok(md.split("\n").includes("- 관측 모델: UNKNOWN"));
+});
+
+await t("모델 값은 코드로 감싸고 100자, 사유는 500자(코드 포인트)로 자르며 … 를 붙인다", async () => {
+  const md = renderComment(baseResult({ reason: "가".repeat(600), model: { requested: "m".repeat(150), observed: null } }));
+  const reasonLine = statusLine(md);
+  assert.ok(reasonLine.includes("`" + "가".repeat(500) + "…`"), "사유 500자 상한 아님");
+  const req = md.split("\n").find((l) => l.startsWith("- 요청 모델: "));
+  assert.equal(req, "- 요청 모델: `" + "m".repeat(100) + "…`");
+});
+
+await t("결과 JSON 의 reason 원문은 바뀌지 않는다(위험 이름 포함)", async () => {
+  const name = RISKY_NAMES[0];
+  const paths = [".github/workflows/" + name];
+  const h = harness(okResponse(paths), paths);
+  const r = await h.run();
+  assert.equal(r.status, "BLOCKED");
+  assert.ok(r.reason.includes(name), "결과 reason 원문이 바뀜");
+});
+
 console.log(`OK ${passed} tests`);

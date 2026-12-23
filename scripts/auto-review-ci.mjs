@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isProtectedAutoPath } from "./lib/auto-review.mjs";
-import { buildReviewRequest, classifyApiFailure, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
+import { buildReviewRequest, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
@@ -208,8 +208,12 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
 export const exitCodeFor = (result) => (result?.status === "ERROR" || result?.exchange_failed === true ? 1 : 0);
 
 const show = (v) => (v === null || v === undefined ? "UNKNOWN" : String(v));
-// 모델 글·파일 경로에서 온 값은 무력화 함수를 거친 뒤에만 코멘트에 싣는다. 값이 없으면 UNKNOWN이다.
-const shownText = (v) => (v === null || v === undefined ? "UNKNOWN" : neutralizeText(String(v)) || "UNKNOWN");
+// 모델 글·파일 경로에서 온 값은 무력화 후 인라인 코드(백틱 한 쌍) 안에만 싣는다. 코드 안에서는 링크·이미지·이슈 번호가 되지 않는다.
+// 값이 없으면 UNKNOWN이고 백틱을 붙이지 않는다. max 는 코드 포인트 기준 상한이다.
+const codeText = (v, max) => {
+  const text = v === null || v === undefined ? "" : clipText(neutralizeText(String(v)), max);
+  return text === "" ? "UNKNOWN" : `\`${text}\``;
+};
 
 // 지적 내용 부분. 지적도 표시할 누락 수도 없으면 아무것도 넣지 않는다.
 function renderFindings(r) {
@@ -234,12 +238,12 @@ export function renderComment(r) {
     `<!-- auto-review-advisory head=${show(r.head_sha)} -->`,
     ADVISORY_HEADLINE,
     "",
-    `- 상태: ${r.status}${r.reason ? ` (${shownText(r.reason)})` : ""}`,
+    `- 상태: ${r.status}${r.reason ? ` (${codeText(r.reason, 500)})` : ""}`,
     `- HEAD SHA: ${show(r.head_sha)}`,
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
-    `- 요청 모델: ${shownText(r.model?.requested)}`,
-    `- 관측 모델: ${shownText(r.model?.observed)}`,
+    `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
+    `- 관측 모델: ${codeText(r.model?.observed, 100)}`,
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
     `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
     "- 비용 금액: UNKNOWN",
