@@ -380,6 +380,12 @@ test("조작은 누를 수 있는 이름으로 남았을 때만 재작성으로 
   await unverified(`<p>${HINT}</p><button>순서 바꾸기</button><!--fake-cut-->`, say("sort", "rephrased", "순서 바꾸기"), 2);
   // 이름 여러 개를 이어 붙인 말은 하나의 조작이 아니다.
   await unverified(`<p>${HINT}</p><button>순서</button><button>바꾸기</button>`, say("sort", "rephrased", "순서 바꾸기"), 2);
+  // 다른 조작 이름의 일부나, 도구가 이미 없다고 한 원문은 근거가 아니다.
+  await unverified(`<p>${HINT}</p><p>주문</p><button>주문 추가</button>`, say("sort", "rephrased", "주문"), 2);
+  await unverified(`<p>${HINT}</p><button>${SORT}</button><!--${["m375", "d1440", "m375-text2", "d1440-text2", "m375-mode-dark"].map(view => `fake-hide=${view}:sort`).join(" ")}-->`, say("sort", "rephrased", `${SORT} ›`), 2);
+  // 앞뒤 기호와 공백만 다르면 같은 이름이다.
+  const marked = await need(fakeAi({ html: html(`<p>${HINT}</p><button>＋ 순서  바꾸기 ›</button>`) }, says(say("sort", "rephrased", "순서 바꾸기"))));
+  assert.equal(marked.run.result, "DELIVERED");
   // 눈에 안 보이는 이름만 있는 버튼도 조작 이름으로 확인된다.
   const icon = await need(fakeAi({ html: html(`<p>${HINT}</p><button aria-label="순서 바꾸기">↕</button>`) }, says(say("sort", "rephrased", "순서 바꾸기"))));
   assert.equal(icon.run.result, "DELIVERED");
@@ -410,7 +416,7 @@ test("같은 id가 여러 상태에 있어도 요약의 분모는 한 번만 센
 });
 
 test("한 화면에서만 빠져도 찾고, 필수 문구를 재지 못했으면 NOT_RUN이다", async () => {
-  const one = await need(fakeAi({ html: html(`${full}<!--fake-hide=d1440:sort-->`) }, says(say("sort", "rephrased", "최신순"))));
+  const one = await need(fakeAi({ html: html(`${full}<!--fake-hide=d1440:sort--><button>최신순</button>`) }, says(say("sort", "rephrased", "최신순"))));
   assert.equal(one.run.result, "DELIVERED");
   assert.deepEqual(one.step("checks").required_not_found[0].views, ["d1440"]);
   for (const mark of ["old=missing", "old=SKIPPED", "old=NOT_RUN", "old=PASS", "novisible"]) {

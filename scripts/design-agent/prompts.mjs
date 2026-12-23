@@ -106,7 +106,7 @@ const MISSING_RULES = `빠진 항목 판정
 - requested: 요청문이 그 항목을 빼거나 바꾸라고 했다. quote에 요청문의 해당 구절을 그대로 옮긴다.
 - rephrased: 표현은 달라졌지만 같은 뜻과 같은 행동이 화면에 남아 있다. quote에 화면에 보이는 글자를 그대로 옮긴다. 적힌 화면 모두에서 보여야 한다.
 - missing: 나머지 전부다. 다른 내용과 뜻이 겹쳐서, 간결하게 하려고, 덜 중요해 보여서 뺀 것도 missing이다. 뜻의 일부만 남았거나 확신이 없어도 missing이다. quote는 빈 문자열로 둔다.
-- 조작은 누를 수 있는 것으로 남아 있어야 한다. 글자만 남고 누를 수 없으면 missing이다. 조작의 rephrased는 quote에 그 버튼·링크·입력의 이름을 옮긴다.
+- 조작은 누를 수 있는 것으로 남아 있어야 한다. 글자만 남고 누를 수 없으면 missing이다. 조작의 rephrased는 quote에 그 버튼·링크·입력의 이름 전체를 옮긴다. 다른 조작 이름의 일부는 근거가 아니다.
 - 인용은 두 글자 이상이고 코드가 실제로 있는지 확인한다. 확인되지 않은 항목은 통과로 세지 않는다.
 - 이 판정은 디자인 품질과 별개다. 문구가 바뀌었다는 이유만으로 issues에 적지 않고, 모두 있다는 이유로 품질을 좋게 보지 않는다.`;
 
@@ -152,6 +152,12 @@ function schemaErrors(value, schema, where) {
 // 뜻이 같은 글자 모양(말줄임표·따옴표·가운뎃점)만 하나로 맞춘다. 그 밖의 글자는 그대로 비교한다.
 const squash = value => value.normalize("NFC").replace(/\s+/g, "").replace(/[…⋯]/g, "...").replace(/[“”„]/g, '"').replace(/[‘’‚]/g, "'").replace(/[•‧∙・･ㆍ]/g, "·");
 const quoted = (quote, source) => squash(quote).length >= 2 && squash(source).includes(squash(quote));
+// 조작 이름은 일부가 아니라 전체가 같아야 한다. 앞뒤 기호와 공백, 글자 모양 차이만 봐준다.
+const bareName = value => squash(value).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+/** 원문과 같은 이름인지. {{이름}} 자리는 아무 값이나 된다. 측정 도구가 이미 없다고 한 이름이라 재작성의 근거가 될 수 없다. */
+const sameAsOriginal = (quote, original) => new RegExp(`^${original.split(/\{\{[^{}]*\}\}/).map(part => squash(part).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".+")}$`, "u").test(squash(quote))
+  || bareName(quote) === bareName(original);
+const isControlName = (quote, original, names) => bareName(quote) !== "" && !sameAsOriginal(quote, original) && names.some(name => bareName(name) === bareName(quote));
 
 /**
  * 빠진 항목마다 답이 정확히 하나 있고 인용이 실제로 있는지 확인한다. 진짜 누락만 필수 결함이 된다.
@@ -172,7 +178,7 @@ export function judgeMissing(answers, { missing, screens, inRequest, strict }) {
       verified = inRequest(item, quote);
       if (!verified && strict) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
     } else if (verdict === "rephrased" && item.kind === "action") {
-      verified = item.views.every(view => screens[view].actions.some(name => quoted(quote, name)));
+      verified = item.views.every(view => isControlName(quote, item.text, screens[view].actions));
     } else if (verdict === "rephrased") {
       const unseen = item.views.filter(view => !quoted(quote, screens[view].text));
       verified = unseen.length === 0;
