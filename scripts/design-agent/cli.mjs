@@ -74,6 +74,16 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = id => reasons.find(item => item.id === id)?.reason?.replace(/\s+/g, " ").slice(0, 200);
       for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${item.verified ? why[item.verdict] : `${why[item.verdict]}이라고 했으나 확인하지 못함(결함)`}${item.quote ? ` → "${item.quote}"` : ""}${said(item.id) ? `. 평가자 이유: ${said(item.id)}` : ""}`);
     }
+    const of = id => run.steps.find(step => step.version === run.final_version && (Array.isArray(id) ? id : [id]).includes(step.id));
+    const claims = of("checks")?.claims;
+    if (claims) {
+      lines.push(`실행기가 확인한 것: 화면 ${of("render")?.views?.length ?? 0}개 측정, 평가자가 연 이미지 ${of("evaluate")?.images_read?.length ?? 0}장, 인용 ${claims.quotes.length}개 중 원문 확인 ${claims.quotes.filter(item => item.verified).length}개`);
+      if (claims.status !== "provided") lines.push("  제작 AI가 추가한 기능과 근거를 적지 않음");
+      const basis = { request: "요청", source: "제품 자료", proposal: "신규 제안" };
+      for (const item of claims.additions) lines.push(`  추가 항목(제작 AI가 적은 근거): ${item.name}, ${basis[item.basis]}${item.source_given === false ? "(그 자료를 넣은 적 없음)" : item.basis === "proposal" && item.shown_as_proposal !== true ? "(화면의 제안 표시를 코드가 확인하지 못함)" : ""}`.replace(/\s+/g, " "));
+      const said = of(["produce", "revise"])?.producer_statement;
+      if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
+    }
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
