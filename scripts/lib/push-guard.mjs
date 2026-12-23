@@ -8,7 +8,7 @@
 //   5. 해석 실패(따옴표 미종결 등)이거나 대상 저장소를 확정할 수 없는 push — fail-closed 차단
 //
 // 하지 않는 것: `gh api .../merge` 판정은 RPL-332(허용)·RPL-366(검수 영수증)이 맡는다. 겹치면 결정이 엇갈리므로 손대지 않는다.
-// 한계: 스크립트 파일·git alias·다른 런타임 subprocess는 못 본다. 최종 방어는 GitHub Ruleset(master).
+// 한계: 스크립트 파일·cd로 옮겨 간 저장소에만 있는 git alias·다른 런타임 subprocess는 못 본다. 최종 방어는 GitHub Ruleset(master).
 //
 // 공용 파서는 #244 jira-tracking-guard.mjs의 export만 쓴다(그 파일은 수정하지 않는다: RPL-371과 충돌 방지).
 
@@ -212,7 +212,9 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
   const cwd = event?.cwd || process.cwd();
   // RPL-392: 한 정규식으로 이으면 긴 입력에서 제곱 시간이 걸린다. 첫 단어를 찾고 그 뒤만 본다.
   const follows = (first, second) => { const at = command.search(first); return at >= 0 && second.test(command.slice(at)); };
-  if (!follows(/\bgit\b/u, /\bpush\b/u) && !follows(/\bgh\b/u, /\bmerge\b/u)) return null;
+  const named = follows(/\bgit\b/u, /\bpush\b/u) || follows(/\bgh\b/u, /\bmerge\b/u);
+  // RPL-392: 글자에 push가 없어도 git 별칭이 push일 수 있어 분석한다. 분석기는 git 내장 명령이면 별칭을 조회하지 않는다.
+  if (!named && !/\bgit\b/u.test(command)) return null;
 
   let commands;
   let events;
@@ -220,6 +222,8 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     commands = collectCommands(command);
     events = commandEvents(command, cwd);
   } catch (error) {
+    // push를 적지 않은 명령은 해석 실패만으로 막지 않는다. 시간이 모자라 별칭을 확인하지 못한 경우는 push일 수 있어 거부한다.
+    if (!named && error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") return null;
     return denyOutput(`명령을 해석할 수 없어 차단합니다: ${String(error?.message ?? error).slice(0, 80)}`);
   }
 
@@ -243,7 +247,7 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     if (prog !== "git") continue;
     const sub = gitSubcommandIndex(words);
     // RPL-392: xargs는 입력을 인자로 바꾼다. 하위 명령이나 push 인자가 거기서 오면 알 수 없으므로 거부한다.
-    if (words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput(XARGS_INPUT_REASON);
+    if (named && words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput(XARGS_INPUT_REASON);
     if (sub < 0 || words[sub] !== "push") continue;
     const denied = judgePush(words.slice(sub + 1), gitTargetDir(words, cwd), branchOf);
     if (denied) return denied;
@@ -252,14 +256,15 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
   // RPL-392: 공용 분석기가 찾은 push를 다시 판정한다. 위 경로가 감싸는 명령의 옵션을 몰라 git을 못 찾아도 여기서 막는다.
   // 분석기가 '미확인 실행'으로 바꾼 이벤트도 찾은 push 인자를 그대로 싣고 있으므로 이벤트 이름으로 거르지 않는다.
   for (const ev of events) {
-    if (ev.xargsInput) return denyOutput(XARGS_INPUT_REASON);
+    if (ev.xargsInput && (named || ev.pushArgs)) return denyOutput(XARGS_INPUT_REASON);
+    if (ev.pushUnknown) return denyOutput("git 별칭이 push를 하는지 확인할 수 없어 차단합니다. 별칭 대신 git push를 직접 쓰세요");
     if (!ev.pushArgs) continue;
     const denied = judgePush(ev.pushArgs, ev.gitDir || ev.workTree ? null : ev.cwd, branchOf);
     if (denied) return denied;
     if ((ev.branches ?? []).some((b) => PROTECTED_BRANCHES.has(b))) return denyOutput("보호 브랜치 직접 push는 차단합니다");
     // 대상 저장소를 확정하지 못했을 때는 현재 브랜치에 기대는 push만 차단한다.
     // 브랜치가 이름으로 명시됐고 보호 브랜치가 아니면 저장소를 몰라도 판정에 지장이 없다 (검수 MINOR 4).
-    if (ev.unverified && usesCurrentBranch(ev.pushArgs)) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
+    if (ev.unverified && !ev.settledRepo && usesCurrentBranch(ev.pushArgs)) return denyOutput(`push 대상 저장소를 확인할 수 없어 차단합니다${ev.reason ? `: ${ev.reason}` : ""}`);
   }
   return null;
 }

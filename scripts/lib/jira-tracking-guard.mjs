@@ -82,6 +82,12 @@ const isChangingEnv = name => isTargetEnvName(name) || name === "HOME" || name =
 const isLineEnvName = name => isChangingEnv(name);
 // Read-only git subcommands: they cannot write a remote, so an unknown alias or directory does not change their verdict.
 const READ_ONLY_GIT = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "cat-file", "grep", "version", "help"]);
+// RPL-392: git runs its own commands before it looks at an alias, so an alias with one of these names never runs and needs no lookup.
+// A name missing here only costs one lookup. Commands git has deprecated are left out, because git may let an alias replace them.
+const BUILTIN_GIT = new Set([...READ_ONLY_GIT, "add", "am", "apply", "archive", "bisect", "branch", "bundle", "check-ignore", "checkout", "cherry", "cherry-pick",
+  "clean", "clone", "commit", "commit-tree", "config", "diff-index", "diff-tree", "fetch", "for-each-ref", "format-patch", "fsck", "gc", "hash-object", "init", "ls-remote",
+  "ls-tree", "maintenance", "merge", "merge-base", "merge-tree", "mv", "name-rev", "notes", "pull", "push", "range-diff", "read-tree", "rebase", "reflog", "remote",
+  "reset", "restore", "rev-list", "revert", "rm", "show-ref", "stash", "submodule", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree", "write-tree"]);
 // A value the hook cannot turn into one path: empty, shell-expanded, or a tilde the shell may expand.
 const isUnresolvedValue = value => value === "" || value.includes(DYN) || value.startsWith("~");
 const nameOf = token => (token.includes("=") ? token.slice(0, token.indexOf("=")) : token);
@@ -378,7 +384,7 @@ function pushTarget(args) {
 // overrides the environment value (git's own precedence). An unresolved value (`$`, `~`, empty) or an unmodelled GIT_* name
 // makes the target unverified: the caller must block it rather than guess.
 function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
-  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, configOverride: false, aliasOverride: false, envOverride: false };
+  const target = { cwd, gitDir: null, workTree: null, unverified: false, reason: null, aliases: null, configOverride: false, aliasOverride: false, envOverride: false };
   let gitDirOpt = null;
   let workTreeOpt = null;
   const cwdOpts = [];
@@ -393,7 +399,12 @@ function parseGitGlobals(args, cwd, env = {}, cwdChanged = false) {
         : token.startsWith("-c") ? token.slice(2) : null;
     if (configArg !== null) {
       target.configOverride = true;
-      if (/^alias\./iu.test(configArg)) target.aliasOverride = true;
+      if (/^alias\./iu.test(configArg)) {
+        target.aliasOverride = true;
+        const at = configArg.indexOf("=");
+        const fromEnv = token.startsWith("--config-env"); // the value is the name of a variable, so the alias is unknown
+        target.aliases = { ...target.aliases, [configArg.slice("alias.".length, at === -1 ? undefined : at).toLowerCase()]: at === -1 || fromEnv ? DYN : configArg.slice(at + 1) };
+      }
     }
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const name = eq === -1 ? token : token.slice(0, eq);
@@ -690,24 +701,46 @@ function cloudUnknownEvent(words, cwd, cause) {
   return unknownEvent(words, cwd, cause).map(event => ({ ...event, cloudDeny: true, cloudDenyReason: cause }));
 }
 
-// `git <alias>` that expands to push. Looked up in the target repository's config (and global config). A shell alias
-// (`!...`) cannot be read here, so it is unverified. Returns null when the name is not a push alias.
-function gitAliasPush(target, subcommand, depth) {
-  if (depth > GIT_ALIAS_MAX_DEPTH) return { unverified: true };
-  const base = ["-C", target.cwd];
-  if (target.gitDir) base.push(`--git-dir=${target.gitDir}`);
-  if (target.workTree) base.push(`--work-tree=${target.workTree}`);
-  const value = gitQuery([...base, "config", "--get", `alias.${subcommand}`], target.cwd);
+// `git <alias>`: what it runs, from the command line (`-c alias.x=...`) or the target repository's and global config. Returns null when
+// the name is no alias or its alias is not a push. Otherwise { rest } holds the push words of a plain alias. { unverified, body, after }
+// is an alias this guard cannot settle: `body` is the shell line it runs (a `!...` alias, or one that starts with a git global
+// option), null when unknown, and `after` the words that outer aliases add at its end.
+function gitAliasPush(target, subcommand, depth = 0) {
+  if (BUILTIN_GIT.has(subcommand)) return null;
+  if (depth > GIT_ALIAS_MAX_DEPTH) return { unverified: true, body: null, after: [] };
+  // A repository path with an expansion is unknown (and git cannot be asked for it): only the user's own config is read then.
+  const known = ![target.cwd, target.gitDir, target.workTree].some(value => value?.includes(DYN));
+  const base = known ? ["-C", target.cwd] : [];
+  if (known && target.gitDir) base.push(`--git-dir=${target.gitDir}`);
+  if (known && target.workTree) base.push(`--work-tree=${target.workTree}`);
+  const value = target.aliases?.[subcommand.toLowerCase()] ?? gitQuery([...base, "config", "--get", `alias.${subcommand}`], known ? target.cwd : "/");
   if (value === null) return null;
-  if (value.startsWith("!")) return { unverified: true };
-  // RPL-392 (review R7-01, round 8): an alias that starts with a git global option (`-c k=v push`) cannot be read as a plain
-  // subcommand. It is unknown, not a non-push command, so it is refused rather than skipped.
-  if (value.startsWith("-")) return { unverified: true };
-  const words = value.split(/\s+/u).filter(Boolean);
-  const first = words.findIndex(token => !token.startsWith("-"));
-  if (first === -1) return null;
-  if (words[first] === "push") return { rest: words.slice(first + 1) };
-  return gitAliasPush({ ...target }, words[first], depth + 1);
+  if (value.includes(DYN)) return { unverified: true, body: null, after: [] };
+  if (value.startsWith("!")) return { unverified: true, body: value.slice(1), after: [] };
+  if (value.startsWith("-")) return { unverified: true, body: `git ${value}`, after: [] };
+  const words = value.split(/\s+/u).map(word => word.replace(/["'\\]/gu, "")).filter(Boolean);
+  if (!words.length) return null;
+  const extra = words.slice(1);
+  if (words[0] === "push") return { rest: extra };
+  const inner = gitAliasPush(target, words[0], depth + 1);
+  if (inner === null) return null;
+  return inner.rest ? { rest: [...inner.rest, ...extra] } : { ...inner, after: [...inner.after, ...extra] };
+}
+
+// RPL-392: the pushes an alias makes when it runs in an unsettled context. They are reported as unknown events that carry `pushArgs`
+// for push-guard. `cwd` is the directory they run in. `unverified` stays set for the Jira rules; `settledRepo` tells push-guard that
+// the repository itself is known. `pushUnknown` marks an alias that may push, but whose words cannot be read.
+function aliasPushEvents(alias, rest, target, depth, settledRepo, xargsInput, report) {
+  if (alias === null) return [];
+  const carry = extra => report().map(event => ({ ...event, cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, settledRepo, xargsInput, ...extra }));
+  if (alias.rest) return carry({ pushArgs: [...alias.rest, ...rest] });
+  if (alias.body === null) return carry({ pushUnknown: true });
+  let inner;
+  try { inner = commandEvents(alias.body, target.cwd, depth + 1); } catch { return /\bpush\b/u.test(alias.body) ? carry({ pushUnknown: true }) : []; }
+  return inner.flatMap(event => {
+    if (event.pushArgs) return carry({ pushArgs: [...event.pushArgs, ...alias.after, ...rest] });
+    return event.pushUnknown || event.xargsInput ? carry({ pushUnknown: true }) : [];
+  });
 }
 
 // `inheritedCwd`: an earlier statement in the line changed the directory (see changesCwd).
@@ -785,16 +818,24 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd = fal
     if (subcommand !== "push") {
       // RPL-392 (review R7-01, round 8): an alias defined on the command line (`-c alias.x=...`) is not in the repository config
       // that gitAliasPush reads, so its content is unknown and refused (fail closed).
-      if (target.aliasOverride) return cloudUnknownEvent(words.slice(i), cwd, "git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
+      const settledRepo = !(cwdChanged || target.unverified || inheritedUnverified);
+      const reportAlias = cause => {
+        const report = () => cloudUnknownEvent(words.slice(i), cwd, cause);
+        return [...report(), ...aliasPushEvents(gitAliasPush(target, subcommand), rest, target, depth, settledRepo, xargsInput, report)];
+      };
+      if (target.aliasOverride) return reportAlias("git -c alias 설정으로 정의된 별칭의 실행 내용을 확인할 수 없음");
       // RPL-392 (R9, R10): a changed directory, a changed environment or an unverified line hides which alias runs. Only fixed
       // read-only subcommands pass. The rest is unknown, and a cloud session refuses it (R10: the context is not fixed).
       if (cwdChanged || target.unverified || inheritedUnverified || target.envOverride) {
         if (READ_ONLY_GIT.has(subcommand)) return [];
-        return cloudUnknownEvent(words.slice(i), cwd, "cd·환경 변수 변경 등으로 실행 문맥이 확정되지 않아 git 별칭 여부를 확인할 수 없음");
+        return reportAlias("cd·환경 변수 변경 등으로 실행 문맥이 확정되지 않아 git 별칭 여부를 확인할 수 없음");
       }
-      const alias = gitAliasPush(target, subcommand, 0);
+      const alias = gitAliasPush(target, subcommand);
       if (alias === null) return [];
-      if (alias.unverified) return cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
+      if (alias.unverified) {
+        const report = () => cloudUnknownEvent(words.slice(i), cwd, "git alias가 셸 명령(`!`)이라 실행 내용을 확인할 수 없음");
+        return [...report(), ...aliasPushEvents(alias, rest, target, depth, settledRepo, xargsInput, report)];
+      }
       const pushArgs = [...alias.rest, ...rest];
       return [{ program, action: "git push", ...target, unverified: inheritedUnverified, xargsInput, pushArgs, ...pushTarget(pushArgs), via: subcommand }];
     }

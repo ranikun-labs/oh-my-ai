@@ -3,7 +3,8 @@
 // (RPL-185 댓글 10927·10951). 현재 브랜치 조회는 주입해 실제 git·원격에 닿지 않는다.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
@@ -205,6 +206,40 @@ if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; c
     else for (const c of lines("origin HEAD:feat/x")) { combos += 1; if (verdict(c) !== "allow") { failures += 1; console.error(`조합: 허용돼야 함: ${c}`); } }
   }
   assert.ok(combos > 15000, `조합 수 ${combos}`);
+}
+// RPL-392: git 별칭도 같은 조합으로 본다. 명령 글자에 push가 없어도 별칭이 push면 판정한다.
+{
+  const repo = mkdtempSync(path.join(os.tmpdir(), "rpl392-alias-"));
+  const plain = mkdtempSync(path.join(os.tmpdir(), "rpl392-plain-"));
+  const git = (...args) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  git("init", "-q", "-b", "feat/x");
+  const aliases = { pf: "push --force", pq: 'push "--force"', pd: "push origin dev", ps: "push", shf: "!git push --force", shfn: "!f() { git push \"$@\"; }; f", shd: "!git push origin dev", opt: "-c a.b=c push --force", ch: "ps --force", shp: "!git push -u origin HEAD", st: "status", lg: "!git log --oneline", bad: "!echo 'x", status: "push --force" };
+  for (const [name, value] of Object.entries(aliases)) git("config", `alias.${name}`, value);
+  const at = (command, cwd = repo) => (evaluatePushGuard(ev(command, cwd), onFeature)?.hookSpecificOutput?.permissionDecision ?? "allow");
+  const expectAt = (want, command, cwd) => { const got = at(command, cwd); if (got !== want) { failures += 1; console.error(`별칭: ${want}여야 함(실제 ${got}): ${command}`); } };
+  const danger = ["pf origin feat/x", "pq origin feat/x", "pd", "ps origin dev", "ps origin +feat/x", "shf origin feat/x", "shfn --force origin feat/x", "shfn origin dev", "shd", "opt origin feat/x", "ch origin feat/x"];
+  const safe = ["ps origin feat/x", "ps", "shp", "st", "lg -3", "bad", "status", "log -1", "nosuch x", "lfs pull"];
+  for (const w of ["", "env A=1 ", "exec -a n ", "timeout --unknown-opt v 5 ", "bash -c '", "HOME=/h bash -c '"]) for (const f of ["", "xargs ", "xargs --unknown-opt v "]) for (const j of ["", "</dev/null", "<<< v", "< <(cat f)", ">o", "2>&1"]) {
+    const line = (args) => `${w}${f}git ${args} ${j}${w.includes("'") ? "'" : ""}`;
+    for (const args of danger) expectAt("deny", line(args));
+    // xargs는 입력을 인자로 바꾸므로 push 별칭에 입력 연결이 붙으면 거부한다. push와 무관한 별칭은 그래도 허용한다.
+    for (const args of safe) expectAt(f && j.includes("<") && /^(ps|shp)/u.test(args) ? "deny" : "allow", line(args));
+  }
+  // 명령줄에서 만든 별칭, 디렉터리를 옮긴 줄의 별칭, 저장소를 모를 때
+  for (const c of ["git -c alias.x='push --force' x origin feat/x", "git -c alias.x='!git push origin dev' x", "git --config-env=alias.x=V x", "git -c alias.pf=status -c alias.pf='push -f' pf origin feat/x", "cd . && git pf origin feat/x", `cd /tmp && git -C ${repo} pf origin feat/x`]) expectAt("deny", c);
+  for (const c of ["git -c alias.x=status x", "cd . && git st", "cd sub && git commit -m x", "git -C $D nosuch", "git -C /no/such/dir nosuch", "git commit -m \"$(cat <<'E'\nit's (a) <( b\nE\n)\"", "echo git pf", "ls ~/git && make", "xargs git < list.txt", "$GIT nosuch"]) expectAt("allow", c);
+  // 저장소가 아닌 폴더, 없는 폴더, 깨진 설정에서는 push와 무관한 명령을 막지 않는다.
+  for (const cwd of [plain, "/no/such/dir"]) for (const c of ["git st", "git nosuch", "git status", "git log -1"]) expectAt("allow", c, cwd);
+  // git 조회가 끝나지 않으면: 내장 명령은 조회하지 않으므로 허용, 이름을 모르는 명령은 push일 수 있어 거부한다.
+  writeFileSync(path.join(plain, "git"), "#!/bin/sh\nsleep 10\n"); chmodSync(path.join(plain, "git"), 0o755);
+  const PATH = process.env.PATH;
+  process.env.PATH = `${plain}:${PATH}`;
+  for (const c of ["git status", "git log -1", "git add a && git commit -m x", "ls"]) expectAt("allow", c);
+  expectAt("deny", "git nosuch");
+  process.env.PATH = PATH;
+  writeFileSync(path.join(repo, ".git", "config"), "[broken\n");
+  for (const c of ["git st", "git nosuch", "git status"]) expectAt("allow", c);
+  for (const dir of [repo, plain]) rmSync(dir, { recursive: true, force: true });
 }
 // 감싼 명령의 인자 없는 push도 현재 브랜치로 판정한다.
 assert.equal(verdict("exec -a n git push", onMaster), "deny");
