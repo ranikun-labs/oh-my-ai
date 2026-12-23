@@ -606,7 +606,7 @@ git_hook_scope_note() {
       say "      run make install-shared in the main checkout instead"
       ;;
     external)
-      say "skip: git pre-commit hook is not linked because git uses a hooks folder outside this checkout ($(git_hook_path))"
+      say "skip: git pre-commit hook is not linked because git uses a hooks folder other than this repository's .git/hooks ($(git_hook_path))"
       say "      link $REPO/hooks/pre-commit there yourself if you want it"
       ;;
   esac
