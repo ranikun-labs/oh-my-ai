@@ -1,6 +1,6 @@
 // RPL-633: 문서 허브 도구 처리기 시험. 진짜 허브 대신 메모리에 만든 가짜 허브를 쓴다.
 // 가짜 허브의 결과는 실제 저장소의 정합성을 증명하지 않는다.
-// 이 파일은 CI에서 돌지 않는다. 직접 실행한다: cd server && npm ci && node --test test/document-hub-runtime.test.mjs
+// CI에서는 scripts/test-server-modules.mjs가 이 파일을 찾아 실행한다.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
