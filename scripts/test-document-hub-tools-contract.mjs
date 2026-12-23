@@ -134,7 +134,7 @@ test("배포 묶음에 없다: 문서 허브 파일이 어느 배포 스크립�
   const files = ["contracts", "scripts", "server"].flatMap(dir => fs.readdirSync(path.join(repoRoot, dir), { recursive: true })
     .map(f => `${dir}/${String(f).split(path.sep).join("/")}`))
     .filter(f => !f.includes("node_modules/") && /document[-_]?hub/i.test(f));
-  for (const f of ["contracts/document-hub-tools.schema.json"]) assert.ok(files.includes(f), f);
+  for (const f of ["contracts/document-hub-tools.schema.json", "server/document-hub/tools.mjs"]) assert.ok(files.includes(f), f);
   for (const script of ["server/deploy/lambda-pilot.sh", "server/deploy/oauth-lambda-deploy.sh", "scripts/deploy/build-package.sh"]) {
     const block = /^PACKAGE_PATHS=\(([\s\S]*?)\)/m.exec(read(script));
     const packaged = block[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean);
