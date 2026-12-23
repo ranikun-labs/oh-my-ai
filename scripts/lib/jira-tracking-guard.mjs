@@ -4,6 +4,7 @@
 // Not a Jira writer: hooks cannot call MCP tools, so PR links are handed back as an instruction.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { isAmbiguousRemote } from "./remote-redaction.mjs";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
@@ -962,11 +963,17 @@ export function resolveGuardContext(target, options = {}) {
 //   "owner/repo": a GitHub repository on the github.com host (the pinned host, see slugFromRemoteUrl).
 //   EXTERNAL_OWNER: any other host (for example evil.com or a non-GitHub alias). Not Ranikun, so cloud enforcement skips it.
 //   An unparseable github.com form stays unknown (null), so it is still enforced.
+//   An address whose host cannot be read for certain and may be github.com stays unknown too (hasUnclearOwner).
 export const EXTERNAL_OWNER = "(external)";
+export const UNCLEAR_OWNER_HINT = "원격 주소에서 저장소 소유자를 확정할 수 없어 검사 대상으로 봅니다. 외부 저장소라면 주소에서 인증 정보를 빼거나 URL 인코딩한 뒤 다시 실행하세요.";
+export function hasUnclearOwner(url) {
+  return isAmbiguousRemote(url) && /@github\.com(?::\d+)?[:/]/iu.test(url);
+}
 export function remoteOwnerOf(url) {
   if (typeof url !== "string" || url.trim() === "") return null;
   const slug = slugFromRemoteUrl(url);
   if (slug !== null) return slug;
+  if (hasUnclearOwner(url)) return null;
   const host = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/\s]+@)?([^:/\s]+)/iu.exec(url.trim());
   return host && host[1].toLowerCase() === "github.com" ? null : EXTERNAL_OWNER;
 }
@@ -1313,12 +1320,19 @@ function branchNameVerdicts(target, ctx) {
   return out;
 }
 
-function cloudPrCreateDenial(target) {
+// RPL-392: how to fix the address, added to a denial that applies only because the owner is unclear. The address is never shown.
+function unclearOwnerNote(ctx) {
+  if (!ctx || ctx.optedIn || ctx.ownerSlug !== null || ctx.pushRemote?.includes(DYN)) return "";
+  const remote = ctx.pushRemote ?? "origin";
+  return hasUnclearOwner(gitQuery(["remote", "get-url", "--push", remote], ctx.where) ?? remote) ? ` ${UNCLEAR_OWNER_HINT}` : "";
+}
+
+function cloudPrCreateDenial(target, ownerNote = "") {
   const how = "`gh pr create --title \"... (RPL-123)\"` 처럼 제목에 RPL 키를 리터럴로 넣으세요 (REST는 `-f title=\"... (RPL-123)\"`)";
   const problem = target.createUnverified ? target.createReason : (target.titleCheck?.problem ?? null);
-  if (problem) return deny(`클라우드 세션 PR 생성 차단 (RPL-311): ${problem}. ${how}. ${TICKET_CHOICE_HINT}`);
+  if (problem) return deny(`클라우드 세션 PR 생성 차단 (RPL-311): ${problem}. ${how}. ${TICKET_CHOICE_HINT}${ownerNote}`);
   if (!findRplKeys(target.titleCheck?.title).size) {
-    return deny(`클라우드 세션에서는 PR 제목에 RPL 키가 있어야 PR 생성을 허용합니다 (RPL-311, 브랜치명은 검사하지 않음). ${how}. ${TICKET_CHOICE_HINT}`);
+    return deny(`클라우드 세션에서는 PR 제목에 RPL 키가 있어야 PR 생성을 허용합니다 (RPL-311, 브랜치명은 검사하지 않음). ${how}. ${TICKET_CHOICE_HINT}${ownerNote}`);
   }
   return null;
 }
@@ -1415,20 +1429,20 @@ function evaluateBashCommand(event, command, options) {
     // RPL-392 (round 8, Owner-approved direction "대상을 명시한 push만 허용"): a push into a managed repository names its remote and
     // branch refspec. An implicit push (no refspec) is refused; the destination is never inferred for a managed repository.
     if (nameCtx && target.action === "git push" && target.implicit && isEnforcedContext(nameCtx, cloud)) {
-      return deny(`관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x${expansionNote}`);
+      return deny(`관리 대상 저장소로 가는 push는 remote와 브랜치 refspec을 명시해야 합니다 (RPL-392). 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x${expansionNote}${unclearOwnerNote(nameCtx)}`);
     }
     if (nameCtx && target.action === "git push" && nameCtx.implicitUnresolved && isEnforcedContext(nameCtx, cloud)) {
       return deny("push 대상(remote·브랜치)을 확정할 수 없어 차단합니다 (RPL-392). 추적 대상이 없는 암묵적 push입니다. 명시적 remote와 refspec으로 다시 실행하세요. 예: git push -u origin feat/RPL-1-x:feat/RPL-1-x");
     }
     if (nameCtx && BRANCH_RULE_ACTIONS.has(target.action) && isEnforcedContext(nameCtx, cloud)) {
       for (const verdict of branchNameVerdicts(target, nameCtx)) {
-        if (verdict.deny) return deny(verdict.deny + expansionNote);
+        if (verdict.deny) return deny(verdict.deny + expansionNote + unclearOwnerNote(nameCtx));
         warnings.push(verdict.warn);
       }
     }
     // RPL-311 PR-title rule: a cloud session checks PR creation only in an enforced repository (external repositories are excluded).
     if (target.action === "gh pr create" && cloud && (target.unverified || isEnforcedContext(nameCtx, cloud))) {
-      const denial = cloudPrCreateDenial(target);
+      const denial = cloudPrCreateDenial(target, unclearOwnerNote(nameCtx));
       if (denial) return denial;
       continue;
     }
@@ -1457,7 +1471,7 @@ function evaluateBashCommand(event, command, options) {
     }
     if (missing.length) {
       const shown = missing.map(branch => branch || "(확인 불가)").join(", ");
-      return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}${expansionNote}`);
+      return deny(`연결된 RPL 키가 없어 ${target.action}(대상 브랜치: ${shown})를 차단합니다 (RPL-166). 브랜치명 또는 명령(PR 제목·본문)에 RPL 키가 있어야 합니다. ${TICKET_CHOICE_HINT}${expansionNote}${unclearOwnerNote(ctx)}`);
     }
   }
   return warnings.length ? { systemMessage: warnings.join("\n") } : null;
