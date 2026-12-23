@@ -175,32 +175,46 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
   } catch {
     payload = null;
   }
-  if (!res.ok) {
-    const message = typeof payload?.error?.message === "string" ? payload.error.message : "";
-    return out({ status: "ERROR", reason: `API 오류 상태 ${res.status}`, api_calls: 1, failure: classifyApiFailure({ status: res.status, message }) });
-  }
-
-  const parsed = parseReviewResponse(payload, built.meta.changedPaths);
   const intOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
-  const usage = { input_tokens: intOrNull(payload?.usage?.input_tokens), output_tokens: intOrNull(payload?.usage?.output_tokens) };
-  if (parsed.status !== "OK") {
-    return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
+  // 토큰 수는 예외가 나도 얻을 수 있는 만큼 읽는다(호출은 이미 1회 끝났다).
+  const readUsage = (p) => {
+    try {
+      return { input_tokens: intOrNull(p?.usage?.input_tokens), output_tokens: intOrNull(p?.usage?.output_tokens) };
+    } catch {
+      return { input_tokens: null, output_tokens: null };
+    }
+  };
+  // RPL-541 R1: 응답을 받은 뒤의 처리(검증·정리·결과 만들기)가 어떤 예외를 내도 호출 1회, 마커, 토큰 수를 남긴다.
+  // 예외 원문은 결과·코멘트에 싣지 않는다(고정 사유만).
+  try {
+    if (!res.ok) {
+      const message = typeof payload?.error?.message === "string" ? payload.error.message : "";
+      return out({ status: "ERROR", reason: `API 오류 상태 ${res.status}`, api_calls: 1, failure: classifyApiFailure({ status: res.status, message }) });
+    }
+
+    const parsed = parseReviewResponse(payload, built.meta.changedPaths);
+    const usage = readUsage(payload);
+    if (parsed.status !== "OK") {
+      return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
+    }
+    const c = parsed.counts;
+    return out({
+      status: "COMPLETED",
+      reason: parsed.reason,
+      api_calls: 1,
+      verdict: parsed.verdict,
+      findings: c,
+      findings_count: c.blocker + c.major + c.minor,
+      finding_details: parsed.findings,
+      finding_details_omitted: parsed.findingsOmitted,
+      // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
+      model: { requested: model, observed: parsed.model },
+      effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
+      usage,
+    });
+  } catch {
+    return out({ status: "ERROR", reason: "응답 처리 중 예외(원문은 기록하지 않음)", api_calls: 1, usage: readUsage(payload), model: { requested: model, observed: null } });
   }
-  const c = parsed.counts;
-  return out({
-    status: "COMPLETED",
-    reason: parsed.reason,
-    api_calls: 1,
-    verdict: parsed.verdict,
-    findings: c,
-    findings_count: c.blocker + c.major + c.minor,
-    finding_details: parsed.findings,
-    finding_details_omitted: parsed.findingsOmitted,
-    // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
-    model: { requested: model, observed: parsed.model },
-    effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
-    usage,
-  });
 }
 
 // ERROR 와 WIF 교환 실패만 종료 코드 1(코멘트 step 은 if: always() 라 그래도 실행된다). 교환 실패는 NOT_RUN 이어도 초록으로 숨기지 않는다.
