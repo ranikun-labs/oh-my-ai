@@ -40,6 +40,19 @@ jobs:
           marker="<!-- auto-review-advisory head=${HEAD_SHA} -->"
           hits=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"${marker}\")) and ((.body | contains(\"- 상태: NOT_RUN\")) | not)) | .id")
           if [ -n "$hits" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+      # RPL-541 DELTA: 같은 PR 의 가장 최근 COMPLETED 검수 HEAD 를 찾는다(봇이 쓴 코멘트의 첫 줄 마커만, 유료 호출 아님).
+      # 조회 실패·없음·형식 오류면 빈 값이고, 호출 step 은 전체 검수로 진행한다. 이 step 은 실패로 끝나지 않는다.
+      - name: 이전 검수 HEAD 찾기
+        id: prev
+        if: steps.dedupe.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          rows=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq '.[] | select(.user.login == "github-actions[bot]") | select((.body | split("\n") | .[0]) | test("^<!-- auto-review-advisory head=[0-9a-f]{40} -->$")) | select(.body | split("\n") | index("- 상태: COMPLETED")) | "\(.id) \(.body | split("\n") | .[0] | capture("head=(?<h>[0-9a-f]{40})") | .h)"') || rows=""
+          prev=$(printf '%s' "$rows" | sort -n | tail -n 1 | cut -d ' ' -f 2)
+          if ! printf '%s' "$prev" | grep -Eq '^[0-9a-f]{40}$'; then prev=""; fi
+          echo "prev_head=${prev}" >> "$GITHUB_OUTPUT"
       # 보안: 검수 스크립트는 신뢰된 기본 브랜치의 고정 SHA(github.sha, pull_request_target 에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head 는 git 객체로만 가져와 diff 입력으로만 쓰고 실행하지 않는다.
       # 외부 action 은 커밋 SHA 로 고정한다(태그 v4.4.0, git ls-remote 로 직접 확인). 임의 버전 변경 없음.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -91,8 +104,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # RPL-541 DELTA: 이전 검수 HEAD(없으면 빈 값, --prev 를 생략해 전체 검수). run 에는 식을 넣지 않고 env 로만 넘긴다.
+          PREV_HEAD: ${{ steps.prev.outputs.prev_head }}
           OUT_DIR: ${{ runner.temp }}
-        run: node scripts/auto-review-ci.mjs --repo "$REPO" --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --out-json "$OUT_DIR/auto-review.json" --out-md "$OUT_DIR/auto-review.md" > /dev/null
+        run: node scripts/auto-review-ci.mjs --repo "$REPO" --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" ${PREV_HEAD:+--prev "$PREV_HEAD"} --out-json "$OUT_DIR/auto-review.json" --out-md "$OUT_DIR/auto-review.md" > /dev/null
       # RPL-541: 새 코멘트를 만들지 않고, 선점 때 만든 같은 코멘트를 결과로 고친다(PATCH). NOT_RUN 결과면 중복 확인 규칙대로 재실행이 가능하다.
       - name: 검수 결과 기록
         id: record
