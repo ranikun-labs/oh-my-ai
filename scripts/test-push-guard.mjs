@@ -262,27 +262,30 @@ assert.equal(verdict("cat <<E\na <( b\nE\ngit push origin dev"), "deny");
     expectAll("deny", [`${r} git push`, `${r} git push origin HEAD`], onMaster, "앞말");
   }
   expectAll("deny", ["watch 'git push origin dev'", "flock /tmp/l -c 'cd x && git push -f origin feat/x'", "some-runner --command='git push origin dev'", "setsid bash -c 'git push origin dev'", "docker exec c sh -c 'git push -f origin feat/x'",
-    "find . -exec grep x {} \\; -exec git push origin dev \\;", "watch -t 'git push origin dev'", "parallel -k 'git push origin dev'", "trap 'git push origin dev' EXIT", "trap -- 'git push -f origin feat/x' EXIT INT", "cat <<E | bash\nsetsid git push origin dev\nE", "cat <<E\ntext\nE\nsetsid git push origin dev", "x=$((1 << 2))\nsetsid git push origin dev"], onFeature, "앞말");
+    "find . -exec grep x {} \\; -exec git push origin dev \\;", "watch -t 'git push origin dev'", "npx concurrently -k 'git push origin dev'", "yarn concurrently -k 'git push origin dev'", "docker exec -t node 'git push origin dev'", "node run.js -t 'git push origin dev'", "some-runner --test-name-pattern 'git push origin dev'", "parallel -k 'git push origin dev'", "trap 'git push origin dev' EXIT", "trap -- 'git push -f origin feat/x' EXIT INT", "cat <<E | bash\nsetsid git push origin dev\nE", "cat <<E\ntext\nE\nsetsid git push origin dev", "x=$((1 << 2))\nsetsid git push origin dev"], onFeature, "앞말");
   // 글자로만 쓰는 인자는 명령이 아니다
   expectAll("allow", ["grep -r git push origin dev", "grep -rn 'git push origin dev' docs", "rg 'git push -f'", "rg git push dev", "echo git push origin dev", "printf '%s' 'git push origin dev'", "git commit -m 'git push origin dev 금지'", "git log --grep 'git push origin dev'",
-    "git log --grep='git push -f'", "sed -n '/git push origin dev/p' f", "timeout 5 rg 'git push origin dev'", "for w in git push dev; do echo $w; done", "gh pr create --title 'RPL-392 git push origin dev'", "some-runner --title 'do not git push origin dev'", "some-runner --title 'git push origin dev 금지'", "some-runner --body='git push origin dev 금지'", "find . -name git -o -name push", "find . -exec grep -n git push origin dev {} \\;", "npx jest -t 'git push origin dev'", "pytest -k 'git push origin dev'", "node --test --test-name-pattern 'git push origin dev'",
+    "git log --grep='git push -f'", "sed -n '/git push origin dev/p' f", "timeout 5 rg 'git push origin dev'", "for w in git push dev; do echo $w; done", "gh pr create --title 'RPL-392 git push origin dev'", "some-runner --title 'do not git push origin dev'", "some-runner --title 'git push origin dev 금지'", "some-runner --body='git push origin dev 금지'", "find . -name git -o -name push", "find . -exec grep -n git push origin dev {} \\;", "jest -t 'git push origin dev'", "npm test -- -t 'git push origin dev'", "npm run test -- -t 'git push origin dev'", "python3 -m pytest -k 'git push origin dev'", "pytest -k 'git push origin dev'", "node --test --test-name-pattern 'git push origin dev'",
     "MSG='git push origin dev' make", "apt install git curl", "trap - EXIT", "trap 'rm -f x' EXIT", "cat <<'E'\nplease git push origin dev\nE", "git commit -m \"$(cat <<'E'\nfix the git push guard on dev\nE\n)\"", "cat <<-E\n\tnever git push -f origin x\n\tE\nls"], onFeature, "글자 인자");
   // 2. 같은 줄에서 브랜치를 옮긴 뒤 현재 브랜치에 기대는 push
   for (const p of ["git push", "git push origin", "git push -u origin HEAD", "git push origin @"]) {
     expectAll("deny", ["git switch dev &&", "git checkout dev &&", "git switch dev;", "git checkout main\n", "git checkout -B dev &&", "git switch -Cmaster &&", "git switch --force-create=dev &&", "git switch --track origin/dev &&", "git switch - &&", "git checkout - &&", "git switch $B &&",
       "git checkout @{-1} &&", "git checkout -q dev -- &&", "git switch -c feat/y && git switch dev &&", "true && git switch dev || true;", "bash -c 'git switch dev';", "env A=1 git switch dev &&", "if git switch dev; then", "x=$(git switch dev);"].map((m) => `${m} ${p}${m.startsWith("if ") ? "; fi" : ""}`), onFeature, "브랜치 이동");
-    expectAll("allow", ["git switch -c feat/y &&", "git checkout -b feat/y origin/dev &&", "git switch feat/y;", "git switch dev && git pull && git switch -c feat/y &&", "git checkout -- dev &&", "git checkout dev -- f &&", "git checkout README.md &&", "git -C /other switch dev &&"].map((m) => `${m} ${p}`), onFeature, "브랜치 이동");
-    // 보호 브랜치 위: 새 브랜치로 옮긴 것이 확실할 때만 허용한다
-    expectAll("allow", [`git switch -c feat/y && ${p}`, `git switch -c feat/y && git commit -m x && ${p}`], onMaster, "브랜치 이동(보호 위)");
-    expectAll("deny", ["git switch -c feat/y;", "git switch -c feat/y || true;", "! git switch -c feat/y &&", "true || git switch -c feat/y &&", "git checkout README.md &&", "git -C /other switch -c feat/y &&"].map((m) => `${m} ${p}`), onMaster, "브랜치 이동(보호 위)");
+    expectAll("allow", ["git switch -c feat/y &&", "git checkout -b feat/y origin/dev &&", "git switch feat/y;", "git checkout -- dev &&", "git checkout dev -- f &&", "git checkout README.md &&", "git -C /other switch dev &&"].map((m) => `${m} ${p}`), onFeature, "브랜치 이동");
+    // 이동은 후보를 늘리기만 한다. 보호 브랜치에서 시작한 줄은 무엇으로 옮겨도 대상을 적지 않은 push를 거부한다.
+    expectAll("deny", ["git switch -c feat/y &&", "git switch -c feat/y && git commit -m x &&", "git switch -c feat/y;", "git switch -c feat/y || true;", "! git switch -c feat/y &&", "true || git switch -c feat/y &&", "git checkout README.md &&", "git -C /other switch -c feat/y &&"].map((m) => `${m} ${p}`), onMaster, "브랜치 이동(보호 위)");
+    // 이동 대상을 가리는 확장·출력 연결, 뒤에서 도는 이동
+    expectAll("deny", ["git checkout dev > $F &&", "git checkout dev 2>$F &&", "git checkout dev >> $F;", "git checkout $X dev &&", "git checkout dev $X &&", "git checkout dev -- $X &&", "git checkout dev -- > $F &&", "git checkout dev < $F &&", "git checkout dev &", "true && git switch dev &", "echo dev | xargs git checkout &&"].map((m) => `${m} ${p}`), onFeature, "가려진 이동");
   }
   for (const opts of [onFeature, onMaster]) expectAll("allow", ["git switch -c feat/RPL-1-x && git push -u origin HEAD:feat/RPL-1-x", "git switch dev && git push origin feat/x"], opts, "첫 push");
-  // 확정한 브랜치는 HEAD를 옮기지 않는다고 아는 명령을 거칠 때만 유지된다. 그 밖의 명령이 끼면 원래 브랜치도 후보로 남는다.
+  // 새 브랜치로 옮긴 뒤 무엇이 끼든, 보호 브랜치에서 시작했으면 거부하고 대상을 적으면 허용한다.
   for (const p of ["git push", "git push -u origin HEAD"]) {
     const mid = (m) => `git switch -c feat/y && ${m} && ${p}`;
     expectAll("deny", ["git co dev", "git sw dev", "git rebase origin/dev dev", "git branch -M dev", "git symbolic-ref HEAD refs/heads/dev", "git stash branch dev", "setsid git switch dev", "flock /tmp/l git checkout dev", "gh pr checkout 1", "git -C /link switch dev",
-      "make x", "./x.sh", "env A=1 git switch dev", "bash -c 'git co dev'", "echo $(git co dev)", "git commit -m \"$(git co dev)\"", "git add <(git co dev)", "git -c a.b=c commit -m x"].map(mid), onMaster, "확정 해제");
-    expectAll("allow", ["git add -A && git commit -m x", "git -C . add a && git status && git diff && git log -1 && git show && git fetch origin && true && echo ok"].map(mid), onMaster, "확정 유지");
+      "make x", "./x.sh", "env A=1 git switch dev", "bash -c 'git co dev'", "echo $(git co dev)", "git commit -m \"$(git co dev)\"", "git add <(git co dev)", "git -c a.b=c commit -m x"].map(mid), onMaster, "이동 뒤 다른 명령");
+    const work = ["git add -A && git commit -m x", "git -C . add a && git status && git diff && git log -1 && git show && git fetch origin && true && echo ok"];
+    expectAll("deny", work.map(mid), onMaster, "이동 뒤 다른 명령");
+    for (const named of ["git push -u origin HEAD:feat/y", "git push -u origin feat/y"]) expectAll("allow", work.map((m) => `git switch -c feat/y && ${m} && ${named}`), onMaster, "대상을 적은 push");
   }
   // 3. 대상 표기와 설정 덮어쓰기
   expectAll("deny", ["git push origin @", "git push origin HEAD:@"], onMaster, "대상 표기");

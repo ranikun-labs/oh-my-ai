@@ -205,7 +205,7 @@ function judgePush(args, dir, headsOf) {
     if (dir === null) return denyOutput("push 대상 저장소(--git-dir·--work-tree·GIT_DIR·셸 확장)를 확정할 수 없어 현재 브랜치를 판정할 수 없습니다. 대상 브랜치를 이름으로 명시하세요");
     for (const branch of headsOf(dir)) {
       if (!branch || branch.includes(SUBSTITUTION)) return denyOutput("push 대상(현재 브랜치)을 확인할 수 없어 차단합니다. 대상 브랜치를 이름으로 명시하세요");
-      if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다. 같은 줄에서 브랜치를 바꿨다면 대상 브랜치를 이름으로 명시하세요`);
+      if (PROTECTED_BRANCHES.has(branch)) return denyOutput(`현재 브랜치(${branch})로 가는 보호 브랜치 직접 push는 차단합니다. 작업 브랜치로 보내려면 대상을 이름으로 적으세요(예: git push -u origin HEAD:<작업 브랜치>)`);
     }
   }
   const hit = targets.find((t) => PROTECTED_BRANCHES.has(t));
@@ -257,10 +257,7 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     // RPL-392: xargs는 입력을 인자로 바꾼다. 하위 명령이나 push 인자가 거기서 오면 알 수 없으므로 거부한다.
     if (named && words.xargsInput && (sub < 0 || words[sub] === "push" || words[sub].includes("<"))) return denyOutput(XARGS_INPUT_REASON);
     if (sub < 0 || words[sub] !== "push") continue;
-    // RPL-392: 같은 줄에서 브랜치를 바꾼 push의 현재 브랜치는 순서를 아는 아래 분석기 판정에 맡긴다.
-    const args = words.slice(sub + 1);
-    const moved = events.some((ev) => ev.heads && ev.pushArgs.length === args.length && ev.pushArgs.every((a, k) => a === args[k]));
-    const denied = judgePush(args, gitTargetDir(words, cwd), (dir) => (moved ? [] : [branchOf(dir)]));
+    const denied = judgePush(words.slice(sub + 1), gitTargetDir(words, cwd), (dir) => [branchOf(dir)]);
     if (denied) return denied;
   }
 

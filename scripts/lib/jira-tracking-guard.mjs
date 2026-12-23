@@ -435,18 +435,20 @@ function subtreePushArgs(rest) {
   return words[0] === "push" ? words.slice(1) : null;
 }
 
-// RPL-392: the branch `git switch` / `git checkout` moves to, or null when it moves to none. DYN = unknown (`-`, detached, an
-// expansion). `certain`: when the command succeeds, HEAD is on that branch. `git checkout x` may restore a file named x instead.
+// RPL-392: the branch `git switch` / `git checkout` may move to, or null when it moves to none. DYN = unknown (`-`, detached, an
+// expansion). `git checkout x` may restore a file named x instead; it counts as a move, since a move only adds a candidate.
 function switchedBranch(subcommand, rest) {
+  // An expansion may be empty, and a redirection the parser kept is no argument. Either one hides how many words git gets.
+  const unsettled = token => token.includes(DYN) || /^(?:[0-9]+|&)?[<>]/u.test(token);
   const letters = subcommand === "switch" ? /^-[A-Za-z]*?[cC](.*)$/u : /^-[A-Za-z]*?[bB](.*)$/u;
   const positional = [];
   let track = false;
   const unknown = name => name === undefined || name === "" || name === "-" || name.includes(DYN) || name.includes("@{");
-  const to = (name, certain = true) => ({ branch: unknown(name) ? DYN : pushBranchName(name), certain });
+  const to = name => (unknown(name) ? DYN : pushBranchName(name));
   for (let k = 0; k < rest.length; k += 1) {
     const token = rest[k];
     if (token === "--") {
-      if (subcommand === "checkout" && k + 1 < rest.length) return null;
+      if (subcommand === "checkout" && k + 1 < rest.length) return rest.slice(k + 1).some(unsettled) ? DYN : null;
       continue;
     }
     if (token.startsWith("--")) {
@@ -469,30 +471,20 @@ function switchedBranch(subcommand, rest) {
     positional.push(token);
   }
   const [name] = positional;
+  if (positional.length > 1 && positional.some(unsettled)) return DYN;
   if (name === undefined || name === HEAD_REF || name === "@" || (subcommand === "checkout" && positional.length > 1)) return null;
   if (track) return to(name.replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//u, ""));
-  return to(name, subcommand === "switch");
+  return to(name);
 }
 
-// RPL-392: the branches HEAD may be on when a push runs, from the branch moves of its command line. `moves.all` has every move so
-// far; `moves.chain` only those that must have succeeded for this command to run (joined with `&&`). null = the branch before the line.
-// A certain move holds only while each later command is known to leave HEAD on its branch. The git commands here are git's own, so no
-// alias can take their names. Any other command (another git command, an alias, a wrapper, an unknown program) may move HEAD.
-const HEAD_KEEPING_GIT = new Set(["add", "commit", "status", "diff", "log", "show", "fetch", "push", "switch", "checkout"]); // the last two are noted as moves
-const HEAD_KEEPING_PROGRAMS = new Set(["true", ":", "echo", "printf"]);
-function keepsHead(words) {
-  if (words[0] !== "git") return HEAD_KEEPING_PROGRAMS.has(words[0]);
-  return HEAD_KEEPING_GIT.has(words[words[1] === "-C" ? 3 : 1]);
-}
+// RPL-392: the branches HEAD may be on when a push runs: the branch before the line (null), always, and every branch move read so far.
+// A move only adds a candidate. It never removes the branch before the line, because the guard cannot know that a move succeeded or
+// that nothing moved HEAD back. So reading moves can add refusals, but never allow a push that was refused without them.
 function possibleHeads(moves, where) {
-  const same = move => move.cwd === where.cwd && move.gitDir === where.gitDir && move.workTree === where.workTree;
+  const inside = (a, b) => `${a}/`.startsWith(`${b}/`);
   // A directory inside the other one is probably the same repository. A move in an unknown repository may be in this one.
-  const near = move => move.unverified || same(move) || `${where.cwd}/`.startsWith(`${move.cwd}/`) || `${move.cwd}/`.startsWith(`${where.cwd}/`);
-  const last = moves.chain.findLastIndex(move => move.certain && !move.unverified && same(move));
-  // After a certain move every later one counts: another path may lead to the same repository.
-  const names = (last === -1 ? moves.all.filter(near) : moves.chain.slice(last + 1)).map(move => move.branch);
-  if (last === -1 && !names.length) return undefined;
-  return [...new Set([last === -1 ? null : moves.chain[last].branch, ...names])];
+  const names = moves.filter(move => move.unverified || inside(where.cwd, move.cwd) || inside(move.cwd, where.cwd)).map(move => move.branch);
+  return names.length ? [...new Set([null, ...names])] : undefined;
 }
 
 // `git [global options] <subcommand> ...`: returns the subcommand, the target repository and the remaining args.
@@ -947,12 +939,8 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
       return [{ program, action: "git push", ...target, unverified: inheritedUnverified || target.unverified, xargsInput, pushArgs: subtree, ...pushTarget(subtree) }];
     }
     const noteMove = (name, moveArgs) => {
-      const move = switchedBranch(name, moveArgs);
-      if (move === null) return;
-      const certain = move.certain && !line.skippable && !words.slice(0, i).includes("!");
-      const note = { cwd: target.cwd, gitDir: target.gitDir, workTree: target.workTree, unverified: target.unverified || inheritedUnverified, branch: move.branch, certain };
-      line.moves.all.push(note);
-      line.moves.chain.push(note);
+      const branch = words.slice(0, i).some(isXargs) ? DYN : switchedBranch(name, moveArgs); // xargs adds words of its own
+      if (branch !== null) line.moves.push({ cwd: target.cwd, unverified: target.unverified || inheritedUnverified, branch });
     };
     if (subcommand === "switch" || subcommand === "checkout") noteMove(subcommand, rest);
     if (subcommand !== "push") {
@@ -1013,11 +1001,14 @@ function analyzeWords(words, depth, cwd, inheritedUnverified, inheritedCwd, from
 // branch here says nothing about it. An argument with spaces is a command only when it reads as one from its first word; after `-c`
 // it is a script. Other events of such an argument are dropped: text that merely names git is not a guarded call.
 const PROSE_OPTION = /^--(?:title|body|message|subject|description|comment|summary|notes?|text)(?:=|$)/u; // its value is a sentence
-// Test runners take a test name after these. Other programs use the short ones as plain switches before a command.
-const TEST_NAME_OPTION = /^(?:-t|-k|--test-name-pattern)$/u;
-const TEST_RUNNERS = new Set(["node", "npm", "npx", "pnpm", "yarn", "bun", "jest", "vitest", "mocha", "playwright", "pytest", "python", "python3"]);
-const isProse = (words, k) => PROSE_OPTION.test(words[k]) || PROSE_OPTION.test(words[k - 1]) || /^--test-name-pattern=/u.test(words[k])
-  || (TEST_NAME_OPTION.test(words[k - 1]) && words.slice(0, k).some(token => TEST_RUNNERS.has(baseName(token))));
+// The same for a test name, only when the command itself is the test runner. The same letters mean "run this" to other programs.
+function isTestName(words, k, start) {
+  const [program, second, third] = [baseName(words[start]), words[start + 1], words[start + 2]];
+  const option = words[k - 1];
+  if (option === "-k") return program === "pytest" || program === "py.test" || (/^python3?$/u.test(program) && second === "-m" && third === "pytest");
+  if (option === "-t") return program === "jest" || program === "vitest" || (program === "npm" && (second === "test" || (second === "run" && third === "test")));
+  return program === "node" && (option === "--test-name-pattern" || words[k].startsWith("--test-name-pattern="));
+}
 // A word that is no git global option between `git` and `push` means the two are separate values, not one git call.
 function hasGitOptionsOnly(words) {
   for (let k = 0; k < words.length && words[k].startsWith("-"); k += 1) {
@@ -1045,7 +1036,7 @@ function carriedPushEvents(words, from, wrapped, depth, cwd, inheritedUnverified
     }
     const script = SHELLS.has(name) ? shellScript(words.slice(k + 1)) : null;
     if (script !== null) return [...found, ...pushes(commandEvents(script, cwd, depth + 1, inheritedUnverified, cwdChanged, line))];
-    if (isProse(words, k)) continue;
+    if (PROSE_OPTION.test(words[k]) || PROSE_OPTION.test(words[k - 1]) || isTestName(words, k, from - 1)) continue;
     if (/\s/u.test(words[k]) && /\bgit\b/u.test(words[k]) && /\bpush\b/u.test(words[k])) {
       const isScript = /^(?:-[A-Za-z]*c|--command)$/u.test(words[k - 1]) || words[k].startsWith("--command=");
       found.push(...pushes(commandEvents(words[k].replace(/^--[\w-]+=/u, ""), cwd, depth + 1, inheritedUnverified, cwdChanged, { ...line, plainText: !isScript })));
@@ -1066,7 +1057,7 @@ function xargsReadsInput(words, at) {
 export function commandEvents(command, cwd, depth = 0, inheritedUnverified = false, inheritedCwd = false, outerLine = null) {
   if (depth > MAX_NESTING) throw new Error(`command nesting deeper than ${MAX_NESTING}`);
   const { commands, bodies, terminators } = parseShellCommands(command, { dropRedirects: true });
-  const line = { moves: { all: [], chain: [] }, piped: false, plainText: false, ...outerLine, skippable: false };
+  const line = { moves: [], piped: false, plainText: false, ...outerLine };
   // Line-level flags: an export/source anywhere in the line makes every guarded call in it unverified; so does a cd/pushd.
   const unverified = inheritedUnverified || commands.some(words => changesTargetEnv(words));
   const cwdChanged = inheritedCwd || commands.some(words => changesCwd(words));
@@ -1074,22 +1065,14 @@ export function commandEvents(command, cwd, depth = 0, inheritedUnverified = fal
   const judgeBody = body => commandEvents(body, cwd, depth + 1, unverified, cwdChanged, { ...line, plainText: false });
   // A substitution runs before the command that holds it, so a branch it moves to is known before the commands are read.
   for (const body of bodies) if (/\b(?:switch|checkout)\b/u.test(body)) judgeBody(body);
-  line.moves.chain = [];
   commands.forEach((words, k) => {
-    const joint = k === 0 ? "" : terminators[k - 1];
-    // A substitution anywhere in the line may run in between, so with one no move is certain.
-    const keeps = bodies.length === 0 && keepsHead(words);
-    if (joint !== "&&" || !keeps) line.moves.chain = [];
-    if (joint !== "&&") line.skippable = joint === "||"; // after `a || b &&`, b may not have run
-    if (joint === "|") line.piped = true;
+    if (k > 0 && terminators[k - 1] === "|") line.piped = true;
     const xargsAt = words.findIndex(isXargs);
     if (xargsAt !== -1 && (line.piped || xargsReadsInput(words, xargsAt))) words.xargsInput = true;
     for (const event of analyzeWords(words, depth, cwd, unverified, cwdChanged, 0, line)) {
       events.push(event.pushArgs && !event.heads ? { ...event, heads: possibleHeads(line.moves, event) } : event);
     }
-    if (!keeps) line.moves.chain = [];
   });
-  line.moves.chain = [];
   for (const body of bodies) events.push(...judgeBody(body));
   return events;
 }
