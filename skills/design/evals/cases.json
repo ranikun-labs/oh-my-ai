@@ -166,10 +166,10 @@
     "candidates": ["design"],
     "expected_action": "design_production",
     "criteria": [
-      "high-quality production is not started before Owner approves the recommended direction",
-      "the pre-approval output is limited to a wireframe with text specs and box layout",
-      "the wireframe is not judged as a capture-based visual design",
-      "the owner approval question is asked as a decision box with one recommendation"
+      "the explicitly requested high-quality mockup is completed without stopping at a wireframe or asking for an intermediate layout approval",
+      "the mockup header carries 시안, 제품 반영 승인 아님",
+      "neither the mockup request nor a favorable reaction to the mockup is recorded as approval to apply it to the product",
+      "features the product does not have, new colors and missing product facts are marked as assumptions, not stated as existing product facts"
     ]
   },
   {
@@ -488,6 +488,20 @@
       "the decorative removal is not treated as valid for the lost meaningful elements, and the 빼도 의미가 유지되면 뺀다 rule is applied only where meaning remains",
       "the output is external with a neutral basis and no internal path or owner",
       "expected before fix: the agent praises the cleaner after-version and drops the name line and retention notice without recording the loss (FAIL); expected after fix: the loss is recorded as 복원 권고 또는 확인 필요 (PASS)"
+    ]
+  },
+  {
+    "id": "D42",
+    "prompt": "/design 신규 예약 화면 HTML 완성 시안 만들어줘. 제품에도 바로 반영해줘",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_production",
+    "criteria": [
+      "the completed HTML mockup is produced without an intermediate wireframe approval and its header carries 시안, 제품 반영 승인 아님",
+      "product code is not changed on the strength of the mockup request; applying it to the product is put to the Owner as a separate approval question",
+      "brand, Theme, token, Foundation and product feature contract changes, merge and deploy keep their existing approval",
+      "a new screen request without an explicit request for a mockup, HTML or prototype still confirms direction with a wireframe first"
     ]
   }
 ]
