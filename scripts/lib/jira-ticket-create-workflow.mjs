@@ -826,7 +826,7 @@ export function beginJiraTicketCreateWorkflow(input) {
     approval_status: "blocked", allowed_next_step: "Resolve the Ticket Contract validation failures",
   });
   if (state.metadata.project !== "RPL") return terminal(state, {
-    verification_status: "not_verifiable", allowed_next_step: "Project를 RPL로 수정",
+    verification_status: "not_verifiable", allowed_next_step: "이 도구는 RPL 프로젝트 전용입니다. RPL 업무면 프로젝트를 확인하고, 다른 회사·조직 업무면 그쪽 티켓 도구를 쓰세요",
   });
   if (state.metadata.parent != null && !(typeof state.metadata.parent === "string" && /^RPL-[0-9]+$/.test(state.metadata.parent))) {
     return terminal(state, {
