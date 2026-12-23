@@ -237,7 +237,7 @@
 
 - **실행 검증 없음**: 실제 Codex App Server 연동은 WSL 기기에서 미검증이다. 상태: NOT_RUN.
 - **신뢰된 reader 필수**: `observeSource`에 신뢰된 Jira/GitHub reader를 주입해야 한다. 없으면 DONE을 확인할 수 없어 진행하지 않는다 (fail closed).
-- **프로세스 간 원자성은 보장하지 않는다 (알려진 한계)**: 직렬화는 프로세스 안의 taskId별 promise chain만 한다. Attempt 쓰기는 읽기 → 비교 → rename 순서라, 두 orchestrator 프로세스가 같은 Attempt나 Checkpoint를 동시에 바꾸면 경쟁할 수 있다. 임시 파일명은 pid + randomUUID로 유일하므로 임시 파일 충돌은 없다. 다만 비교-교체 자체는 원자적이지 않으므로 단일 Main orchestrator를 전제한다. 추천 후속: RPL-95 atomic record provider로 옮긴다.
+- **프로세스 간 원자성은 보장하지 않는다 (알려진 한계)**: 직렬화는 프로세스 안의 taskId별 promise chain만 한다. Attempt 쓰기는 읽기 → 비교 → rename 순서라, 두 orchestrator 프로세스가 같은 Attempt나 Checkpoint를 동시에 바꾸면 경쟁할 수 있다. 임시 파일명은 pid + randomUUID로 유일하므로 임시 파일 충돌은 없다. 다만 비교-교체 자체는 원자적이지 않으므로 단일 Main orchestrator를 전제한다. 추천 후속: RPL-95 atomic record provider로 옮긴다. `--execute` 경로는 아래 "--execute 1단계"의 실행 잠금으로 이 전제를 강제한다. 라이브러리를 직접 부르는 코드에는 적용되지 않는다.
 - **Checkpoint 저장 응답 유실**: 저장 후 응답이 유실되면 재조회로 저장 여부를 확인한다 (처리 순서 7). 재조회도 실패하면 이벤트가 `SAVING`으로 남고, `resume()`이 저장 여부를 다시 판정한다. 저장 전 실패였다면 한 번 재저장한다.
 - **dispatch 후 중단**: runner가 돌기 전에 죽으면 Attempt는 `STARTING`으로 남는다. `resume()`과 `dispatch()` 모두 `RECOVERY_REQUIRED`로 멈추고 runner를 다시 부르지 않는다. 사람이 실행 여부를 확인해야 한다.
 - **runner 결과 기록 전 중단**: runner가 결과를 준 뒤 Attempt를 `DISPATCHED`로 기록하기 전에 죽으면 `STARTING`으로 남는다. 위와 같이 복구 필요로 멈춘다.
@@ -298,6 +298,41 @@
 - 명시 `dispatch()`는 Checkpoint의 `nextReadyId`만 받는다. 그 업무가 뒤에 적힌 업무에 의존하면 둘 다 명시로 시작할 수 없다. 승인 범위의 업무는 선행 업무부터 적는다.
 - 독립성은 `dependsOn`으로만 판정한다. 명시되지 않은 파일 충돌·공유 worktree는 판정하지 않는다. 같은 worktree에 두 업무를 동시에 두지 않는 것은 #239 Writer lock이 막는다.
 - 실제 App Server·Codex 연동에서의 동작은 검증하지 않았다 (NOT_RUN).
+
+## --execute 1단계 (RPL-168)
+
+`node scripts/f4-e2e-driver.mjs --execute --input <파일>`은 입력에 `execution` 블록이 있을 때 실제 Checkpoint 저장소, Jira·GitHub 읽기, Codex Runner, 실패 장부를 이 엔진에 연결한다(`scripts/lib/f4-execute-wiring.mjs`). 블록이 없으면 `EXECUTE_WIRING_REQUIRED`로 끝난다.
+
+**한 번 호출에 업무는 최대 1건이다.** Codex가 끝나면 `TASK_FINISHED`로 돌아온다. 그 업무는 아직 DONE이 아니다. 다음 호출이 "Jira 완료 + PR 병합 + 체크 전부 success"를 읽었을 때 DONE으로 저장하고, 다음 업무를 고른다. 호출 사이에 Owner가 새 HEAD로 다음 업무를 승인한다.
+
+`execution` 필드:
+
+| 필드 | 뜻 |
+|---|---|
+| `worktreePath` | Writer 작업 폴더. 모든 업무가 같은 폴더를 쓴다 |
+| `stateBinding` | 상태 폴더 고정값. 첫 호출이 `STATE_BINDING_REQUIRED`와 `observedStateBinding`을 돌려주면 운영자가 한 번 복사한다 |
+| `jira` | `cloudId`, `ownerAccountId`, `approvalLine`(Owner 댓글에서 한 줄 전체가 같아야 승인으로 읽는 문구) |
+| `github` | `repository`, `base`(이 브랜치로 병합된 PR만 완료 근거) |
+| `codex` | `configuredExecutablePath`, `model`, `effort`, `timeoutMs`, `usageCeilingPercent`, `writerCommit?` |
+| `tasks.<id>` | `branch`(업무마다 다름), `promptFile` |
+
+- **Jira 인증**: 환경 변수 `F4_JIRA_READ_EMAIL`, `F4_JIRA_READ_TOKEN`만 읽는다. 읽기 범위 토큰(`read:jira-work`)을 쓴다. 요청은 `api.atlassian.com`에 GET만 보내고 리다이렉트를 따르지 않는다. 토큰은 Codex 환경, 증거, 상태 파일에 넣지 않는다. GitHub는 운영자의 `gh` 로그인으로 GET만 한다.
+- **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
+- **DONE 불변**: 저장된 DONE이 출처에서 DONE이 아니게 되면 `DONE_REGRESSED`로 멈추고 Checkpoint를 바꾸지 않는다.
+- **재개**: 상태 폴더의 경로·inode·생성 시각, 저장소, 작업 폴더가 `stateBinding`과 같을 때만 이어 간다. 다르면 `STATE_BINDING_MISMATCH`다. 비워진 상태 폴더를 "실행한 적 없음"으로 읽지 않기 위해서다. `STARTING`·`UNKNOWN` Attempt는 `RECOVERY_REQUIRED`, 읽을 수 없는 Attempt는 `ATTEMPT_RECORD_DAMAGED`로 멈춘다.
+- **재시도**: FAILED·BLOCKED 업무는 `--retry <taskId>`로 요청할 때만 다시 실행한다. 새 관찰(승인 거부였으면 다른 승인 revision)과 실패 장부의 허용이 함께 필요하다.
+- **쓰기 분리**: 입력 파일, 프롬프트, 상태, 증거가 작업 폴더나 임시 폴더 안에 있으면 `EXECUTION_PATH_WRITABLE_BY_WRITER`로 시작하지 않는다. Codex `workspace-write`가 그 두 곳에 쓸 수 있어서다.
+- **종료 코드**: `PLANNED`, `TASK_FINISHED`, `GOAL_DONE`, `CONTINUED`만 0이고 나머지는 2다.
+
+1단계의 한계:
+
+- 실제 Codex와 실제 Jira 토큰으로는 실행하지 않았다(NOT_RUN). 테스트는 `scripts/fake-codex.mjs`와 가짜 Jira·GitHub 응답을 쓴다.
+- `RECOVERY_REQUIRED`를 푸는 명령은 없다. 사람이 확인해야 한다.
+- 출처는 호출마다 한 번 읽는다. 읽은 뒤 Codex 시작 전에 Jira·GitHub가 바뀌면 다음 호출에서 드러난다. 승인 기록과 HEAD는 시작 직전에 다시 읽는다.
+- 체크 결과가 `skipped`·`neutral`인 PR은 완료로 보지 않는다(기존 observer 기준).
+- 실패하거나 막힌 업무를 두고 뒤의 독립 업무로 넘어가지 않는다.
+- 사용자 Codex 설정이 샌드박스 쓰기 범위를 넓혀 두었으면 위 쓰기 분리 검사가 그 폴더를 알지 못한다.
+- 프로세스 번호가 재사용되면 죽은 실행의 잠금이 살아 있는 것으로 보일 수 있다. 이때는 실행하지 않는 쪽으로 멈춘다.
 
 ## RPL-164 대응 관계
 
