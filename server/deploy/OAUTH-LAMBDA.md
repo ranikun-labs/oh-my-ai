@@ -46,7 +46,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | E15 | 재사용 탐지 시 grant 폐기 | `server/oauth/provider-config.mjs` (`createProviderConfig`의 `adapter("Grant").revokeByGrantId` 호출), `dynamo-adapter.mjs` (`revokeByGrantId`) | 예 | 위 E10·E11·E12 경로로 이어진다 |
 | E16 | 인가 코드·세션·인터랙션 모델 (oidc-provider 내부) | `server/oauth/provider-config.mjs` (`createProviderConfig`의 `ctx.oidc.session.loginTs`), 어댑터 팩토리 `dynamo-adapter.mjs` (`createDynamoAdapterFactory`) | 예 (모델 목록은 provider 기동 뒤 확인) | **UNKNOWN**: `Session#`·`Interaction#` 호출 여부는 실행 로그로만 확인 가능 |
 | E17 | uid·userCode 인덱스 질의 | `dynamo-adapter.mjs` (`findByUid`의 `uid-index`, `findByUserCode`의 `userCode-index`, 질의 `findOneByIndex`) | `uid-index`는 **필수**, `userCode-index`는 제외 | R7-m1 정정: `uid-index`는 `provider.js:457`(interaction 읽기)과 `token_helpers.js:13`(`checkSessionBinding`)에서 쓰인다고 읽힌다. 자세한 경로는 §3 B-2를 본다. `userCode-index`는 device flow를 쓰지 않아 제외 |
-| E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs` (`runRevokeRetryScheduled`, Query `revoke-retry-index`), `dynamo-adapter.mjs` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | **아님** (미연결) | `scheduled-drain.mjs` 머리 주석: 배포 연결은 "CICD 세션 몫, NOT_RUN". `lambda-handler.mjs`는 이 모듈을 import하지 않는다. 연결하면 §3-E 추가 필요 |
+| E18 | 예약 drain (폐기 재시도 재처리) | `server/oauth/scheduled-drain.mjs` (`runRevokeRetryScheduled`, Query `revoke-retry-index`), `dynamo-adapter.mjs` (`drainRevokeRetries`, `RevokeRetry#` Get·Update·Delete) | 예약 이벤트일 때만 (기본 꺼짐) | `lambda-handler.mjs`가 `scheduled-event.mjs`의 판정으로 HTTP와 다른 분기로 보낸다. `OAUTH_REVOKE_RETRY_ENABLED=true`일 때만 처리한다. 권한은 §3 B-3, 이벤트 모양과 주기는 `server/deploy/README.md`의 "RevokeRetry 예약 실행" |
 | E19 | 서명 키 (Parameter Store) | `server/oauth/keys.mjs` (`loadProviderKeys`, `readRequired`의 `getParameter` 호출), `server/oauth/handler.mjs` (`createOAuthService`) | 조립 후 (SSM 기본 구현 연결됨) | `getParameter`는 주입이며, 운영 기본값은 `lambda-handler.mjs`의 `defaultLoadGetParameter`(`@aws-sdk/client-ssm`)다. SSM 읽기 권한은 IAM 적용 때 §3-F에 추가해야 한다 |
 | E20 | 함수 자체 로그 | AWS Lambda 기본 실행 로그 (코드에 명시 호출 없음) | 예 | 로그 그룹 `/aws/lambda/<이름>`에 `CreateLogStream`·`PutLogEvents` 필요 |
 | E21 | 저장소 테이블 이름 (`oauth-state`) | `server/deploy/README.md:153` (`oauth-state`의 sparse GSI `revoke-retry-index`) | — | 테이블 이름 자체는 환경변수로 받는다 |
@@ -85,7 +85,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `AuthorizationCode#` | 토큰 | Get, Put, Update(소비), Delete | 예(발급 `issueCodeGuarded`) | `dynamo-adapter.mjs`의 `issueCodeGuarded`(발급 TransactWrite: 코드 Put + 다른 항목 ConditionCheck), `consume`(소비 Update), `destroy`(Delete) |
 | `Grant#` | 토큰 | Get, Put, Update(폐기 표시), ConditionCheck | 예(발급 시 동의 테이블 `Consent#` Update, 계정 상태 테이블 ConditionCheck와 함께 Put, 코드·회전 트랜잭션의 ConditionCheck) | `consent-store.mjs` `createGrantBacklink`(Grant Put은 `extraItems`), `dynamo-adapter.mjs`의 `issueCodeGuarded`·`upsert`(ConditionCheck), `revokeGrantRecord`·`drainRevokeRetries`(폐기 Update). `Grant#`의 `destroy`는 Delete 대신 폐기 표시라 `Grant#`에 Delete는 없다 |
 | `GrantHistory#` | 토큰 | Get, Update, ConditionCheck | 예(Grant 발급에서 Update, 새 동의와 연결 해제에서 ConditionCheck) | `dynamo-adapter.mjs` `readGrantHistory`(Get)·`grantHistoryUpdate`, `backlink-proof.mjs` `createLostConsentGrantLister`(Get), `consent-store.mjs` `record`·`disconnect`, `handoff-step2.mjs`(RPL-619). Delete는 없다. **연결 해제가 꺼져 있어도 발급에 필요하다. 이 버전을 배포하기 전에 권한을 넣는다. 빠지면 새 연결이 실패한다** |
-| `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `dynamo-adapter.mjs`의 `markRevokeRetry`(Put·Get), `setMarkerTtl`(Update), `drainRevokeRetries`(드레인 Get·Update·Delete). 질의는 §B의 `revoke-retry-index`(드레인 연결 뒤) |
+| `RevokeRetry#` | 토큰 | Get, Put, Update, Delete | 아니오 | `dynamo-adapter.mjs`의 `markRevokeRetry`(Put·Get), `setMarkerTtl`(Update), `drainRevokeRetries`(드레인 Get·Update·Delete). 질의는 §B-3의 `revoke-retry-index` |
 | `RevokedChain#` | 토큰 | Get, Put, ConditionCheck | 예(회전의 ConditionCheck, 폐기 표식 Put) | `dynamo-adapter.mjs`의 `upsert`(회전 ConditionCheck), `rawGet`(Get), `revokeRefreshTokenRequest`(TransactWrite Put) |
 | `Session#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | oidc-provider 내부 모델. `Session.findByUid` → 어댑터 `findByUid`(`dynamo-adapter.mjs`) → `uid-index` Query(§B-2, 필수). 어댑터 `upsert`(Put)·`find`(Get)·`destroy`(Delete). **Delete는 oidc-provider가 부른다**: `node_modules/oidc-provider/lib/actions/end_session.js:169`(`session.destroy()`) |
 | `Interaction#` | 토큰 | Get, Put, Delete, **Query(`uid-index`)** | 아니오 | 세션이 있는 interaction을 읽을 때 `provider.js:457`이 `Session.findByUid`를 부른다(§B-2, 필수). **재개 때 `node_modules/oidc-provider/lib/actions/authorization/resume.js:73`(`interactionSession.destroy()`)이 어댑터 `destroy`→Delete를 부른다.** 질의는 `uid-index`(§B-2) |
@@ -184,6 +184,21 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 `userCode-index`는 계속 제외한다. device flow(`urn:ietf:params:oauth:grant-type:device_code`)를 쓰지 않기 때문이다(클라이언트 `grant_types`는 `authorization_code`·`refresh_token`뿐, `assemble.mjs`의 `clients`). 어댑터의 `findByUserCode`(`dynamo-adapter.mjs`)를 부르는 경로가 없다는 것은 코드 검색 기준이다. 이전 JSON에 있던 `userCode-index` 항목은 지웠다.
 
+### B-3. 예약 폐기 재처리: `revoke-retry-index` Query (E18, 계약 §17.2.c.1 h)
+
+```json
+{
+  "Sid": "OAuthStateRevokeRetryIndexQuery",
+  "Effect": "Allow",
+  "Action": "dynamodb:Query",
+  "Resource": "arn:aws:dynamodb:<REGION>:<ACCOUNT_ID>:table/<OAUTH_TOKEN_TABLE>/index/revoke-retry-index"
+}
+```
+
+- 새로 필요한 실행 역할 권한은 이것 하나다. 표식·Grant의 Get·Update, 표식·토큰의 Delete는 §3 A에, 토큰 정리의 `grantId-index` Query는 §3 B에 이미 있다. 계정 상태·핸드오프 테이블과 Parameter Store는 쓰지 않는다.
+- 예약(Scheduler) 역할은 이 함수 하나에 대한 `lambda:InvokeFunction`만 갖는다. DynamoDB 권한은 없다.
+- 이 권한 없이 스위치를 켜면 실행이 실패로 끝난다(`revoke_retry_failed`). 인덱스 결과는 후보일 뿐이며 판정은 원본을 강한 일관성으로 다시 읽어서 한다.
+
 ### C. 계정 상태 테이블 (쓰기 없음: GetItem + 발급 트랜잭션의 ConditionCheckItem)
 
 > **R6-m1 정정.** 코드 발급 트랜잭션(`dynamo-adapter.mjs` `issueCodeGuarded`, `assemble.mjs` `issueGuard`)이 이 테이블 항목을 `ConditionCheck`(`mcpRevokedAfter` 비교)한다. Grant 발급 트랜잭션(`consent-store.mjs` `createGrantBacklink`)도 같다(RPL-631). 그래서 `GetItem`만으로는 부족하고 `ConditionCheckItem`이 필요하다. 이전 초안은 `GetItem`만 있었다. 이 테이블에 쓰는 코드는 없다.
@@ -229,7 +244,6 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 ### E. 현재 허용하지 않는 것
 
 - `dynamodb:Scan`, `BatchGetItem`, `BatchWriteItem`: Lambda 요청 경로에는 없다. `Scan`은 활성화 전 점검 도구(`createBacklinkProof`, `backlink-proof.mjs`)만 쓴다. 운영자 명령 `server/deploy/scripts/backlink-proof.mjs`로만 돌리고 Lambda에서는 호출되지 않는다(§3 A-2). 실행 역할에 `Scan`은 계속 넣지 않는다.
-- `RevokeRetry#*`의 `Query` (`revoke-retry-index` GSI): 없다. 드레인 연결 때 추가 (E18).
 - `ssm:*`, `kms:*`: 이번 초안에 없다. 키 연결 PR에서 추가 (F).
 - `iam:*`, `lambda:*`: 없다.
 
@@ -237,7 +251,6 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 
 - `ssm:GetParameter` on 서명 키 Parameter 두 개의 ARN (이름은 **UNKNOWN**, 연결 PR에서 정한다). E19.
 - SecureString을 고객 관리형 KMS 키로 암호화하면 `kms:Decrypt`를 그 키 하나로 한정. 키 ARN은 **UNKNOWN**.
-- 드레인 연결 시 E18의 `Query` (`revoke-retry-index`)와 `RevokeRetry#` 항목 Get·Update·Delete.
 
 ## 4. 배포 역할 (GitHub OIDC 역할)에 더할 문장 초안
 
@@ -312,6 +325,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_ORIGIN`, `OAUTH_DISCONNECT_RETURN_URL` | `assemble.mjs` | 선택, 둘이 함께. 연결 해제용. 주지 않으면 함수에 있던 값을 유지한다. 쓰기 전에 서버와 같은 검사(`readOAuthEnv`)로 확인한다 |
 | `OAUTH_DISCONNECT_ENABLED` | `assemble.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 정확히 `true`(켜기) 또는 `false`(끄기)만 받는다. 주지 않으면 함수의 현재 상태를 유지한다. `true`면 위 주소 두 개와 아래 허용 계정을 같은 명령에 함께 준다. 꺼짐→켜짐은 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM` 확인 표시가 필요하다(아래 "연결 해제 켜기 전 조건"). `false`면 스위치를 빼고, 주소는 모양이 맞을 때만 남긴다(없거나 깨졌거나 한쪽뿐이면 넣지 않는다). 켜진 함수의 주소가 일부만 있거나 읽을 수 없으면 쓰기 전에 중단한다 |
 | `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES` | `assemble.mjs`, `disconnect-allowlist.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택. 연결 해제를 처리할 계정. 계정 해시의 쉼표 목록 또는 단독 `all`. 스위치가 `true`여도 이 값이 없거나, 비었거나, 형식이 틀리거나, `all`과 해시가 섞이면 연결 해제 세 경로만 503이다(로그인·토큰은 그대로). 주지 않으면 함수에 있던 값을 유지한다. 값을 바꾸면 확인 표시가 필요하다(아래 "연결 해제 허용 계정") |
+| `OAUTH_REVOKE_RETRY_ENABLED` | `scheduled-event.mjs`, `lambda-handler.mjs` (RPL-448 M-20), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 예약 폐기 재처리 스위치. 서버는 정확히 `true`만 켜짐으로 본다. 배포 스크립트는 `true` 또는 `false`만 받고, 주지 않으면 함수의 현재 상태를 유지한다. 색인과 §3 B-3 권한을 적용한 뒤에 켠다 |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
@@ -408,4 +422,4 @@ Owner 승인 전 필요한 것:
 
 - MCP 함수에 `OAUTH_MCP_AUTH`를 켜면 MCP 함수도 토큰·계정 테이블을 읽는다 (`server/src/lambda.mjs`, `server/oauth/runtime-verifier.mjs`). 그 권한은 MCP 실행 역할 쪽의 별도 초안이 필요하다. 이 문서는 OAuth 함수만 다룬다.
 - 커스텀 도메인(PR #465)은 이 경로와 겹치지 않는다. 그 PR의 `lambda-pilot.sh` 변경과 충돌하지 않도록 이 경로는 별도 스크립트로 만들었다. 공개 노출 연결은 후속 PR이다.
-- 드레인 (`scheduled-drain.mjs`) 연결은 CICD 몫이다 (NOT_RUN).
+- 예약 폐기 재처리의 색인·권한·예약 생성은 platform-infra 몫이다. 실제 AWS에서의 동작은 확인하지 않았다 (NOT_RUN).

@@ -700,9 +700,25 @@ test("연결 해제 스위치가 false인 함수는 false를 넣지 않아도 �
   assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
 });
 
-// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
+test("예약 폐기 재처리 스위치: 기본 꺼짐, 켜짐은 다음 배포에도 유지, false로만 끄고, 다른 값은 AWS 호출 없이 거부한다", () => {
+  const KEY = "OAUTH_REVOKE_RETRY_ENABLED";
+  for (const [current, input, expected] of [
+    [null, {}, undefined], [{}, {}, undefined], [{ [KEY]: "false" }, {}, undefined], [{ [KEY]: "TRUE" }, {}, undefined],
+    [{}, { [KEY]: "true" }, "true"], [{ [KEY]: "true" }, {}, "true"], [{ [KEY]: "true" }, { [KEY]: "false" }, undefined],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.vars[KEY], expected, JSON.stringify([current, input]));
+    assert.match(r.stderr, expected === "true" ? /예약 폐기 재처리: 켜짐/ : /예약 폐기 재처리: 꺼짐/);
+  }
+  const bad = runWithFunction({}, { [KEY]: "on" });
+  assert.notEqual(bad.status, 0);
+  assert.equal(/CALL /.test(bad.calls), false);
+});
+
+// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs·scheduled-event.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
 test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트의 목록과 환경 파일 쓰기에 있다", () => {
-  const assembleSrc = ["assemble.mjs", "env-core.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
+  const assembleSrc = ["assemble.mjs", "env-core.mjs", "scheduled-event.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
   const serverNames = [...new Set([...assembleSrc.matchAll(/"(OAUTH_[A-Z_]+)"/g)].map((m) => m[1]))].sort();
   const sh = fs.readFileSync(SCRIPT, "utf8");
   const m = /SERVER_ENV_NAMES=\(([^)]*)\)/.exec(sh);
