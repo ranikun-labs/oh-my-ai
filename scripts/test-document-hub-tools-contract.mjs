@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-633: 문서 허브 도구 6개의 계약 구조 시험. 네트워크·설치 패키지 없이 CI에서 돈다.
 // 1) 도구·권한·표시 고정, 2) 수정·삭제·이동·계정 입력 없음, 3) 모든 객체가 모르는 항목을 거부,
-// 4) 신뢰하지 않는 자료 표시, 5) 오류 코드, 6) 공개 서버에 등록되지 않았고 배포 묶음에 없음.
+// 4) 신뢰하지 않는 자료 표시, 5) 오류 코드, 6) 기본은 꺼짐이고 공개 권한은 그대로이며, MCP 서버 묶음에만 있음.
 // 실제 값으로 하는 스키마 검사와 tools/list 비교는 server/test/document-hub-tools-contract.test.mjs가 한다.
 // 등록 여부와 배포 묶음은 설치 패키지 없이도 드러나도록 여기서도 확인한다.
 // (scripts/는 server/를 import하지 않는다. 여기서는 server 파일을 글로만 읽는다).
@@ -119,26 +119,37 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
   }
 });
 
-test("공개 서버에 등록되지 않았다: 서버가 문서 허브 코드를 부르지 않고 공개 권한은 그대로다", () => {
+test("기본은 꺼짐이다: 문서 허브 코드는 스위치 뒤에서만 읽고 공개 권한은 그대로다", () => {
   const files = fs.readdirSync(path.join(repoRoot, "server"), { recursive: true })
     .map(f => String(f).split(path.sep).join("/"))
     .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f));
   assert.ok(files.includes("src/app.mjs") && files.includes("oauth/provider-config.mjs"));
-  for (const f of files) assert.doesNotMatch(read(`server/${f}`), /document[-_]?hub|documents:(read|create)/i, f);
+  // 연결하는 파일은 이것뿐이다. 배포 스크립트의 묶음 목록은 아래 시험이 본다.
+  const wired = ["src/app.mjs", "src/document-hub-switch.mjs", "src/lambda.mjs"];
+  const mentions = files.filter(f => /document[-_]?hub|documents:(read|create)/i.test(read(`server/${f}`).replace(/^PACKAGE_PATHS=\([\s\S]*?\)/m, "")));
+  assert.deepEqual(mentions.sort(), wired);
+  // 정적으로 읽으면 꺼져 있어도 함께 실린다. lambda.mjs가 필요할 때만 읽는다.
+  assert.doesNotMatch(read("server/src/app.mjs"), /document-hub\/(tools|lambda-hub)/);
+  assert.doesNotMatch(read("server/src/lambda.mjs"), /^import .*\/document-hub\//m);
+  assert.match(read("server/src/document-hub-switch.mjs"), /oauthMode !== true \|\| env\?\.\[DOCUMENT_HUB_TOOLS_ENV\] !== "on"/);
   assert.match(read("server/oauth/provider-config.mjs"), /^export const ALLOWED_CLIENT_SCOPES = Object\.freeze\(\[MCP_SCOPE\]\);$/m);
   for (const f of ["provider-config", "protected-resource"]) assert.match(read(`server/oauth/${f}.mjs`), /^export const MCP_SCOPE = "mcp:read";$/m);
   assert.match(read("server/oauth/protected-resource.mjs"), /scopes_supported: \[MCP_SCOPE\]/);
 });
 
-test("배포 묶음에 없다: 문서 허브 파일이 어느 배포 스크립트의 묶음 목록에도 들어가지 않는다", () => {
+test("배포 묶음: 실행에 필요한 문서 허브 파일은 MCP 서버 묶음에만 있고 로그인 서버 묶음에는 없다", () => {
   const files = ["contracts", "scripts", "server"].flatMap(dir => fs.readdirSync(path.join(repoRoot, dir), { recursive: true })
     .map(f => `${dir}/${String(f).split(path.sep).join("/")}`))
-    .filter(f => !f.includes("node_modules/") && /document[-_]?hub/i.test(f));
-  for (const f of ["contracts/document-hub-tools.schema.json", "server/document-hub/tools.mjs"]) assert.ok(files.includes(f), f);
-  for (const script of ["server/deploy/lambda-pilot.sh", "server/deploy/oauth-lambda-deploy.sh", "scripts/deploy/build-package.sh"]) {
+    .filter(f => !f.includes("node_modules/") && /document[-_]?hub/i.test(f) && /\.\w+$/.test(f));
+  const runtime = ["contracts/document-hub-tools.schema.json", "server/document-hub/lambda-hub.mjs", "server/document-hub/tools.mjs",
+    "server/src/document-hub-switch.mjs"];
+  const expected = {
+    "server/deploy/lambda-pilot.sh": runtime, "scripts/deploy/build-package.sh": runtime, "server/deploy/oauth-lambda-deploy.sh": [],
+  };
+  for (const [script, wanted] of Object.entries(expected)) {
     const block = /^PACKAGE_PATHS=\(([\s\S]*?)\)/m.exec(read(script));
     const packaged = block[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean);
     assert.ok(packaged.includes("server/package.json"), `${script}: 묶음 목록을 읽지 못했다`);
-    assert.deepEqual(files.filter(f => packaged.some(p => f === p || f.startsWith(`${p}/`))), [], script);
+    assert.deepEqual(files.filter(f => packaged.some(p => f === p || f.startsWith(`${p}/`))).sort(), wanted, script);
   }
 });

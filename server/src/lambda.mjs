@@ -22,11 +22,14 @@ import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
 import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
+import { readDocumentHubConfig } from "./document-hub-switch.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
 const MISCONFIGURED_MESSAGE = "서버 설정이 올바르지 않습니다.";
 const INTERNAL_MESSAGE = "서버 내부 오류";
+/** 허브가 답하지 않아도 오류 안내를 만들어 보낼 시간(ms). 함수 제한 시간에서 남겨 둔다. */
+const REPLY_RESERVE_MS = 1000;
 // Web transport가 읽는 요청 헤더만 옮긴다. authorization은 transport가 쓰지 않으므로 넘기지 않는다.
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "mcp-protocol-version", "mcp-session-id", "last-event-id"];
 
@@ -133,13 +136,34 @@ function once(load) {
 }
 
 /** MCP 처리 모듈. 동시 실행 슬롯(gate)은 여기서 한 번 만들어 인스턴스마다 하나를 유지한다. */
-async function loadMcpRuntime() {
-  const [{ WebStandardStreamableHTTPServerTransport }, { createMcpServer }, { createTechHiveGate }] = await Promise.all([
+async function loadMcpRuntime(documentHubConfig, loadLambdaSdk) {
+  const [{ WebStandardStreamableHTTPServerTransport }, { createMcpServer }, { createTechHiveGate }, documentHub] = await Promise.all([
     import("@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"),
     import("./app.mjs"),
     import("./tools/tech-hive-check.mjs"),
+    documentHubConfig === null ? null : loadDocumentHub(documentHubConfig, loadLambdaSdk),
   ]);
-  return { Transport: WebStandardStreamableHTTPServerTransport, createMcpServer, techHiveGate: createTechHiveGate() };
+  return { Transport: WebStandardStreamableHTTPServerTransport, createMcpServer, techHiveGate: createTechHiveGate(), documentHub };
+}
+
+/** 문서 허브 도구(RPL-633). 준비하지 못하면 이 도구들만 빼고 나머지는 그대로 쓴다. 이용자 정보는 여기에 두지 않는다. */
+async function loadDocumentHub({ functionName }, loadLambdaSdk) {
+  try {
+    const [{ createDocumentHubHandlers, DOCUMENT_HUB_TOOL_DEFINITIONS }, { createLambdaHub }] = await Promise.all([
+      import("../document-hub/tools.mjs"),
+      import("../document-hub/lambda-hub.mjs"),
+    ]);
+    const hub = await createLambdaHub({ functionName, loadLambdaSdk });
+    return { definitions: DOCUMENT_HUB_TOOL_DEFINITIONS, handlers: createDocumentHubHandlers({ hub }) };
+  } catch {
+    return null;
+  }
+}
+
+/** 허브 호출에 쓸 수 있는 남은 시간을 돌려주는 함수. 실행 환경이 알려 주지 않으면 undefined다(처리기의 기본 한도를 쓴다). */
+function remainingMsOf(context) {
+  if (typeof context?.getRemainingTimeInMillis !== "function") return undefined;
+  return () => context.getRemainingTimeInMillis() - REPLY_RESERVE_MS;
 }
 
 /** Content-Length를 정수로 바꾼다. 숫자가 아니면 undefined (실제 바이트 검사가 맡는다). */
@@ -167,7 +191,7 @@ function protectedResourceResponse(prmBody) {
   return { statusCode: 200, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }, body: prmBody };
 }
 
-async function handleEvent(event, guard, serverOptions, oauth, prmBody, mcpRuntime) {
+async function handleEvent(event, context, guard, serverOptions, oauth, prmBody, mcpRuntime) {
   const headers = event.headers ?? {};
   const http = event.requestContext?.http ?? {};
   const verdict = guard.check({
@@ -215,8 +239,9 @@ async function handleEvent(event, guard, serverOptions, oauth, prmBody, mcpRunti
     body: bodyBytes,
   });
 
-  const { Transport, createMcpServer, techHiveGate } = await mcpRuntime();
-  const server = createMcpServer({ ...requestOptions, techHiveGate });
+  const { Transport, createMcpServer, techHiveGate, documentHub } = await mcpRuntime();
+  // 계정(requestOptions.auth)은 이 요청에서만 쓰는 서버에 넣는다. 함께 쓰는 documentHub에는 넣지 않는다.
+  const server = createMcpServer({ ...requestOptions, techHiveGate, documentHub, remainingMs: remainingMsOf(context) });
   const transport = new Transport({
     sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
     enableJsonResponse: true,      // SSE 대신 JSON 한 번 응답
@@ -260,10 +285,12 @@ export function createLambdaHandler(env = {}, options = {}) {
     return misconfigured;
   }
   const serverOptions = { env };
-  const mcpRuntime = once(loadMcpRuntime);
-  const lambdaHandler = async (event) => {
+  // options.loadLambdaSdk: 시험용 주입점.
+  const documentHubConfig = readDocumentHubConfig(env, { oauthMode });
+  const mcpRuntime = once(() => loadMcpRuntime(documentHubConfig, options.loadLambdaSdk));
+  const lambdaHandler = async (event, context) => {
     try {
-      return await handleEvent(event ?? {}, guard, serverOptions, oauth, prmBody, mcpRuntime);
+      return await handleEvent(event ?? {}, context, guard, serverOptions, oauth, prmBody, mcpRuntime);
     } catch {
       // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
       return rpcError(500, -32603, INTERNAL_MESSAGE);
@@ -276,7 +303,7 @@ export function createLambdaHandler(env = {}, options = {}) {
 // 람다 진입점. 처음 호출될 때 process.env로 한 번만 만든다. OAuth 모드면 그때 검증기 설정을 검사하고, 잘못됐으면 500으로 닫힌다.
 let defaultHandlerPromise;
 const defaultHandler = () => (defaultHandlerPromise ??= buildDefaultHandler(process.env));
-export const handler = (event) => defaultHandler().then((h) => h(event));
+export const handler = (event, context) => defaultHandler().then((h) => h(event, context));
 
 /**
  * 기본 handler를 만든다. 검증기 설정이 없거나 잘못됐으면 createLambdaHandler가 모든 요청을 500으로 닫는다.

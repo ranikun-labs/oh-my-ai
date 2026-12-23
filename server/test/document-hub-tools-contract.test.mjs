@@ -1,5 +1,5 @@
 // RPL-633: 문서 허브 도구 계약을 실제 값과 MCP SDK로 확인한다. 저장소·네트워크 없음.
-// 도구는 아직 서버에 등록하지 않는다. 오류 전달 시험만 시험 안에서 임시 서버를 만든다.
+// 도구는 스위치가 켜져야 등록된다(document-hub-wiring.test.mjs). 오류 전달 시험만 시험 안에서 임시 서버를 만든다.
 // CI에서는 scripts/test-server-modules.mjs가 이 파일을 찾아 실행한다.
 // 구조 시험은 scripts/test-document-hub-tools-contract.mjs다. 설치 패키지 없이 돈다.
 import assert from "node:assert/strict";
@@ -160,12 +160,13 @@ describe("출력", () => {
 describe("공개 목록은 그대로다", () => {
   const BETA = ["harness_route", "harness_procedure", "harness_check"];
   const DEFAULT = ["model_policy", "tech_hive_check_draft", ...BETA];
-  // 나중에 쓸 스위치 이름을 미리 켜도 지금은 아무것도 등록되지 않는다.
+  // 스위치 값만으로는 등록되지 않는다. 로그인을 확인한 람다 연결부가 허브 연결을 넘겨야 한다.
+  const ON = { OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: "example-document-hub" };
   const cases = [
     [{}, DEFAULT],
-    [{ DOCUMENT_HUB_TOOLS: "on" }, DEFAULT],
+    [ON, DEFAULT],
     [{ OH_MY_AI_BETA_MODE: "1" }, BETA],
-    [{ OH_MY_AI_BETA_MODE: "1", DOCUMENT_HUB_TOOLS: "on" }, BETA],
+    [{ OH_MY_AI_BETA_MODE: "1", ...ON }, BETA],
   ];
   test("tools/list와 tools/call에 문서 허브 도구가 없다", async () => {
     for (const [env, expected] of cases) {

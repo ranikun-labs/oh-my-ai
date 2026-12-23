@@ -22,12 +22,14 @@ const ZIP_ROOTS = zipBlock ? zipBlock[1].trim().split(/\s+/) : [];
 // 런타임에 항상 필요한 파일. JSON 계약·설정은 import 로 드러나지 않으므로 목록으로 강제한다.
 const REQUIRED = [
   "server/src",
+  "server/document-hub",
   "server/package.json",
   "server/package-lock.json",
   "scripts/lib",
   "contracts/model-policy.schema.json",
   "contracts/tech-hive-check.schema.json",
   "contracts/knowledge-resolve.schema.json",
+  "contracts/document-hub-tools.schema.json",
   "config/knowledge-repos.json",
 ];
 
@@ -58,7 +60,7 @@ describe("배포 패키지 목록 (lambda-pilot.sh)", () => {
     assert.ok(ZIP_ROOTS.length > 0, "zip 대상 디렉터리를 읽지 못했다");
   });
 
-  test("필수 파일(계약 3개·설정·서버 소스·scripts/lib)이 모두 PACKAGE_PATHS에 있고 저장소에 실제로 있다", () => {
+  test("필수 파일(계약·설정·서버 소스·scripts/lib)이 모두 PACKAGE_PATHS에 있고 저장소에 실제로 있다", () => {
     for (const rel of REQUIRED) {
       assert.ok(PACKAGE_PATHS.includes(rel), `PACKAGE_PATHS 에 없다: ${rel}`);
       assert.ok(fs.existsSync(path.join(repoRoot, rel)), `저장소에 없다: ${rel}`);
@@ -275,5 +277,18 @@ describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
     for (const name of ["model_policy", "tech_hive_check_draft", "knowledge_resolve"]) {
       assert.ok(tools.includes(name), `스테이지에서 도구가 빠졌다: ${name} (목록: ${tools.join(", ")})`);
     }
+
+    // 문서 허브 도구(RPL-633)는 준비에 실패하면 조용히 빠진다. 켠 상태로 실제 SDK까지 읽어 목록에 나오는지 본다. AWS는 부르지 않는다.
+    const { createLambdaHandler } = await import(pathToFileURL(path.join(stage, "server", "src", "lambda.mjs")).href);
+    const handler = createLambdaHandler({
+      OAUTH_MCP_AUTH: "on", OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.test/prm", REMOTE_HARNESS_ALLOWED_HOSTS: "mcp.example.test",
+      OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: "example-document-hub",
+    }, { verifyAccess: async () => ({ ok: true, accountId: "acct", clientId: "c", grantId: "g", scope: "mcp:read" }) });
+    const listed = await handler({
+      rawPath: "/mcp", requestContext: { http: { method: "POST", sourceIp: "203.0.113.10" } },
+      headers: { host: "mcp.example.test", authorization: "Bearer test", "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(JSON.parse(listed.body).result.tools.filter(t => t.name.startsWith("document_hub_")).length, 6);
   });
 });
