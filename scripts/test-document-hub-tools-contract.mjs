@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// RPL-633: 문서 허브 도구 6개의 계약 구조 시험. 네트워크·설치 패키지 없이 CI에서 돈다.
+// 1) 도구·권한·표시 고정, 2) 수정·삭제·이동·계정 입력 없음, 3) 모든 객체가 모르는 항목을 거부,
+// 4) 신뢰하지 않는 자료 표시, 5) 오류 코드, 6) 공개 서버 코드에 아직 연결되지 않음.
+// 실제 값으로 하는 스키마 검사와 tools/list 비교는 server/test/document-hub-tools-contract.test.mjs가 한다
+// (scripts/는 server/를 import하지 않는다. 여기서는 server 파일을 글로만 읽는다).
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = rel => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+const contract = JSON.parse(read("contracts/document-hub-tools.schema.json"));
+const byName = Object.fromEntries(contract.tools.map(t => [t.name, t]));
+
+// 도구별 [권한, 생성 여부, 입력 이름 전체]. 입력을 늘리려면 이 표도 함께 바꿔야 한다.
+const EXPECTED = {
+  document_hub_category_list: ["documents:read", false, []],
+  document_hub_category_create: ["documents:create", true, ["name", "request_id"]],
+  document_hub_search: ["documents:read", false, ["category_id", "cursor", "limit", "query"]],
+  document_hub_get: ["documents:read", false, ["document_id", "expected_version", "max_chars", "offset"]],
+  document_hub_create: ["documents:create", true, ["category_id", "content", "request_id", "title"]],
+  document_hub_usage: ["documents:read", false, []],
+};
+
+/** 스키마 안의 모든 하위 스키마를 [경로, 스키마]로 돌려준다. */
+function walk(schema, where, out = []) {
+  out.push([where, schema]);
+  for (const [key, sub] of Object.entries(schema.properties ?? {})) walk(sub, `${where}.${key}`, out);
+  if (schema.items) walk(schema.items, `${where}[]`, out);
+  return out;
+}
+const allSchemas = () => [
+  ...walk(contract.error, "error"),
+  ...contract.tools.flatMap(t => [...walk(t.input, `${t.name}.input`), ...walk(t.output, `${t.name}.output`)]),
+];
+
+test("도구는 정해진 6개뿐이고 이름은 규칙과 길이를 지킨다", () => {
+  assert.deepEqual(contract.tools.map(t => t.name), Object.keys(EXPECTED));
+  for (const { name } of contract.tools) {
+    assert.match(name, /^[a-z]+(?:_[a-z]+)+$/);
+    assert.ok(name.length <= 64);
+    assert.doesNotMatch(name, /update|edit|rename|delete|remove|move|overwrite|replace|upsert|bulk|batch/);
+  }
+  assert.equal(contract.status, "draft_not_registered");
+});
+
+test("권한과 도구 표시가 조회·생성 구분과 맞는다", () => {
+  assert.deepEqual(Object.keys(contract.scopes), ["documents:read", "documents:create"]);
+  for (const [name, [scope, creates]] of Object.entries(EXPECTED)) {
+    const t = byName[name];
+    assert.deepEqual(t.required_scopes, [scope], name);
+    assert.ok(t.title.length > 0 && t.description.length > 0 && t.description.length <= 1024, name);
+    assert.deepEqual(t.annotations, {
+      title: t.title, readOnlyHint: !creates, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+    }, name);
+  }
+});
+
+test("입력은 정해진 이름뿐이다: 계정·덮어쓰기·이동·여러 건 입력이 없다", () => {
+  for (const [name, [, , inputs]] of Object.entries(EXPECTED)) {
+    assert.deepEqual(Object.keys(byName[name].input.properties).sort(), inputs, name);
+  }
+  // 문서 ID나 버전을 받는 생성 도구는 곧 수정 도구가 된다.
+  for (const name of ["document_hub_create", "document_hub_category_create"]) {
+    for (const key of Object.keys(byName[name].input.properties)) assert.doesNotMatch(key, /^(document_id|expected_version|version|id)$/);
+    assert.ok(byName[name].input.required.includes("request_id"), `${name}: request_id 필수`);
+  }
+  for (const [where] of allSchemas()) assert.doesNotMatch(where, /owner|account|tenant|user_?id/i);
+});
+
+test("모든 객체가 모르는 항목을 거부하고, 필수 항목은 실제로 정의돼 있다", () => {
+  // 검사기마다 지원이 다른 키워드는 쓰지 않는다. 새 키워드는 실행 코드의 검사기가 지원하는지 보고 추가한다.
+  const allowed = new Set(["type", "const", "enum", "minLength", "maxLength", "pattern", "format", "minimum", "maximum",
+    "maxItems", "items", "properties", "required", "additionalProperties", "default", "description"]);
+  for (const [where, schema] of allSchemas()) {
+    for (const key of Object.keys(schema)) assert.ok(allowed.has(key), `${where}: ${key}`);
+    if (schema.type === "object") {
+      assert.equal(schema.additionalProperties, false, where);
+      for (const key of schema.required ?? []) assert.ok(schema.properties[key], `${where}.${key}`);
+    }
+    if (schema.type === "array") assert.ok(schema.maxItems > 0, `${where}: maxItems`);
+    if (schema.pattern) assert.doesNotThrow(() => { new RegExp(schema.pattern, "u"); new RegExp(schema.pattern); }, where);
+  }
+});
+
+test("성공 출력은 버전과 상태를 갖고, 사용자 글이 있으면 믿지 않는 자료 표시가 필수다", () => {
+  for (const t of contract.tools) {
+    const { properties, required } = t.output;
+    assert.deepEqual(properties.tool_schema_version, { const: contract.tool_schema_version });
+    assert.deepEqual(properties.status, { const: "ok" });
+    const hasUserText = walk(t.output, "o").some(([where]) => /\.(title|name|content)$/.test(where));
+    assert.equal(hasUserText, t.name !== "document_hub_usage", t.name);
+    if (hasUserText) {
+      assert.deepEqual(properties.content_trust, { const: "untrusted_user_data" }, t.name);
+      assert.ok(required.includes("content_trust"), t.name);
+    }
+    // 본문은 조회 도구만 돌려준다.
+    const hasBody = walk(t.output, "o").some(([where]) => /\.(content|body|excerpt|snippet)$/.test(where));
+    assert.equal(hasBody, t.name === "document_hub_get", t.name);
+    assert.ok(Number.isInteger(t.max_response_bytes), t.name);
+  }
+});
+
+test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만 쓴다", () => {
+  const codes = contract.error.properties.code.enum;
+  assert.deepEqual(Object.keys(contract.error_actions), codes);
+  assert.deepEqual([...new Set(contract.tools.flatMap(t => t.error_codes))].sort(), [...codes].sort(), "쓰이지 않거나 정의되지 않은 코드");
+  for (const t of contract.tools) {
+    for (const code of ["INVALID_REQUEST", "RECONNECT_REQUIRED", "RATE_LIMITED", "TEMPORARILY_UNAVAILABLE"]) assert.ok(t.error_codes.includes(code), t.name);
+    // 저장 여부를 모른다는 오류는 생성 도구에만 있다.
+    const creates = EXPECTED[t.name][1];
+    for (const code of ["RESULT_UNKNOWN", "IDEMPOTENCY_KEY_REUSED"]) assert.equal(t.error_codes.includes(code), creates, `${t.name} ${code}`);
+  }
+});
+
+test("공개 서버에 연결되지 않았다: 도구 이름과 새 권한이 server 코드에 없고 공개 권한은 그대로다", () => {
+  const files = fs.readdirSync(path.join(repoRoot, "server"), { recursive: true })
+    .map(f => String(f).split(path.sep).join("/"))
+    .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f));
+  assert.ok(files.includes("src/app.mjs") && files.includes("oauth/provider-config.mjs"));
+  for (const f of files) assert.doesNotMatch(read(`server/${f}`), /document_hub_|documents:(read|create)|document-hub-tools/, f);
+  assert.match(read("server/oauth/provider-config.mjs"), /^export const ALLOWED_CLIENT_SCOPES = Object\.freeze\(\[MCP_SCOPE\]\);$/m);
+  for (const f of ["provider-config", "protected-resource"]) assert.match(read(`server/oauth/${f}.mjs`), /^export const MCP_SCOPE = "mcp:read";$/m);
+  assert.match(read("server/oauth/protected-resource.mjs"), /scopes_supported: \[MCP_SCOPE\]/);
+});
