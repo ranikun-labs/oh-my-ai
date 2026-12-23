@@ -68,12 +68,16 @@
    - 성공 → 이벤트 `SAVED`.
    - 실패(CAS 거부 또는 throw) → Checkpoint를 다시 읽는다. `checkpointRevision === expectedRevision + 1`이고, task 행이 DONE이고, `recentExecution`(primaryJira, writer, prHead)이 이 이벤트와 같으면 **저장된 것으로 인정**하고 계속한다 (중복 저장 없음). 그 밖이면 `STOPPED / CHECKPOINT_CONFLICT`. 이벤트는 `SAVING`으로 남아 `resume()`이 처리한다.
 8. `nextReadyId`가 null이면 `GOAL_DONE` (goalDoneEligible) 또는 `STOPPED(stopReason)`. GOAL_DONE만 이벤트를 `CONTINUED`로 기록하고, 나머지 STOPPED는 `SAVED`로 남겨 `resume()` 대상이 되게 한다.
-9. `nextReadyId`가 있으면 `dispatch()`를 호출한다. dispatch가 runner를 부르기 전에 이벤트를 `CONTINUED` (`next = {taskId, attemptId}`)로 기록한다.
+9. `nextReadyId`가 있으면 `dispatch()`를 호출한다. 의존성 규칙(아래)으로 거부되면 건너뛰고 "막힌 업무 분리" 절의 방식으로 다음 후보를 고른다. dispatch가 runner를 부르기 전에 이벤트를 `CONTINUED` (`next = {taskId, attemptId}`)로 기록한다.
 10. 동기 CLI 결과가 `SUCCEEDED`이면 그 completion을 같은 순서로 반복한다. 반복 상한은 `approvedScope.items.length`다.
 
 `dispatch(taskId)`:
 
 - Checkpoint inventory에서 `scopeMember`이고 `READY`인 행만 허용한다. 아니면 `STOPPED / NOT_APPROVED_READY`.
+- **의존성 규칙 (RPL-168)**: 자동 연쇄와 명시 dispatch 모두, 승인 범위의 `dependsOn` 배열이 명시되어 있고 그 안의 모든 업무가 **저장된 Checkpoint**에서 `DONE`일 때만 실행한다. `[]`는 의존성이 없다는 뜻이다. 호출자가 넘긴 Checkpoint나 이벤트 값은 쓰지 않는다.
+  - `dependsOn`이 없거나 형식이 틀리면 `STOPPED / DEPENDENCY_UNKNOWN`. 승인 범위에 없는 업무를 가리키거나 아직 `DONE`이 아니면 `STOPPED / DEPENDS_ON_UNFINISHED`. Checkpoint를 읽지 못하면 `STOPPED / CHECKPOINT_UNAVAILABLE`.
+  - 확인 시점: ① Attempt 생성 전(또는 기존 Attempt 교체 직전) ② 승인 확인 뒤 runner 호출 직전 ③ Writer 직전의 `preStartCheck`. ①에서 거부되면 Attempt를 만들거나 바꾸지 않는다. ②·③에서 거부되면 Attempt를 `BLOCKED`와 해당 코드로 남긴다.
+  - 기존 Attempt가 있어 재실행 대상이 아니면 기존 응답(`ALREADY_DISPATCHED`, `RECOVERY_REQUIRED`)이 먼저다.
 - Attempt를 `STARTING`으로 O_EXCL 생성한다 (runner 호출 전). 기존 Attempt가 `STARTING`이면 `STOPPED / RECOVERY_REQUIRED` (runner를 부르지 않는다). 기존 Attempt가 `FAILED` 또는 `BLOCKED`이고 **sourceRevision이 달라진 새 READY 관측이 있을 때만** compare-and-replace로 덮어쓴다. 그 밖이면 `STOPPED / ALREADY_DISPATCHED`.
 - 호출자가 준 `link`로 이벤트에 `next = {taskId, attemptId}`를 기록한다. 실패하면 runner를 부르지 않고 `STOPPED / EVENT_LINK_FAILED`.
 - `runner(buildRequest(...))`를 호출한다. 예외, null, `INDETERMINATE`는 `UNKNOWN`으로 남기고 `RESULT_UNKNOWN`으로 멈춘다.
@@ -278,12 +282,12 @@
 완료 뒤 다음 READY 업무의 dispatch가 막히면(`WRITER_CONFLICT`, `RUNNER_BLOCKED`, `RESULT_UNKNOWN`, `RUNNER_FAILED`, `OWNER_APPROVAL_*`) 전체를 멈추지 않고 그 업무만 막힌 것으로 본다.
 
 - 막힌 업무의 Attempt는 `BLOCKED`/`UNKNOWN`/`FAILED`로 남고, 자동 체인은 그 업무를 다시 dispatch하지 않는다. `RESULT_UNKNOWN`도 자동 재시도하지 않는다.
-- 다음 후보는 승인 범위 안의 `READY` 업무 중에서 고른다. 한 업무는 **`dependsOn` 배열이 명시되어 있고, 그 안의 모든 업무가 저장된 Checkpoint에서 `DONE`일 때만** 실행한다.
+- 다음 후보는 승인 범위 안의 `READY` 업무 중에서 고른다. 위 `dispatch(taskId)`의 의존성 규칙을 똑같이 적용한다. 순서상 다음 업무가 의존성으로 거부된 경우에도 이 절차로 다음 후보를 고른다. 거부된 업무는 Attempt가 없으므로 선행 업무가 `DONE`이 된 뒤 같은 체인에서 실행될 수 있다.
   - `dependsOn`이 없거나 형식이 잘못된 업무 → `DEPENDENCY_UNKNOWN`으로 건너뛰고 실행하지 않는다 (의존 관계가 확인되지 않으면 독립으로 보지 않는다).
   - `dependsOn`에 아직 `DONE`이 아닌 업무가 있으면 → `DEPENDS_ON_UNFINISHED`로 건너뛴다 (막힌 업무에 의존하는 업무도 여기 해당한다).
   - 관측(source)에서 `READY`가 아니면 → `NOT_READY_IN_SOURCE`로 건너뛴다.
 - 후보가 없으면 `stopCode: "NO_INDEPENDENT_READY"`로 멈추고, `blocked`(막힌 업무 목록)와 `skipped`(건너뛴 업무와 사유)를 반환한다. `dispatched`는 기존 호출자 호환을 위해 처음 막힌 결과를 그대로 담는다.
-- `dependsOn`은 승인 범위(`approvedScope.items[]`)의 선택 필드이며 이 모듈만 읽는다. Checkpoint 투영에는 전달하지 않는다 (RPL-120 스키마 불변).
+- `dependsOn`은 승인 범위(`approvedScope.items[]`)의 필드이며 이 모듈만 읽는다. 없는 업무는 실행하지 않는다. Checkpoint 투영에는 전달하지 않는다 (RPL-120 스키마 불변).
 - 장부 정지 규칙(RPL-534)은 그대로다. 첫 후보가 `FAILED`였던 Attempt이면 `FAILURE_LEDGER_*` 판정을 먼저 받는다. 이 판정이 `ALLOW`여도 `FAILED` 업무는 재실행하지 않는다.
 - 명시 `dispatch()`(Owner/운영자)의 재dispatch 규칙(새 READY 관측 필요)은 바꾸지 않는다. 자동 체인만 막힌 업무를 건너뛴다.
 
@@ -291,6 +295,7 @@
 
 - **Checkpoint 행 상태는 `READY`로 남는다.** `BLOCKED` 기록은 Attempt 장부(`attempt-<taskId>.json`의 `state`, `code`)에만 있다. Checkpoint 행의 `status`는 신뢰된 source 관측으로만 바뀌므로, 이 모듈이 직접 `BLOCKED`로 바꾸지 않는다. 행 상태를 BLOCKED로 남기는 것은 Owner 결정 사항이다.
 - 막힌 업무에 대한 approval 재관측이나 Writer lock 해제는 자동으로 일어나지 않는다.
+- 명시 `dispatch()`는 Checkpoint의 `nextReadyId`만 받는다. 그 업무가 뒤에 적힌 업무에 의존하면 둘 다 명시로 시작할 수 없다. 승인 범위의 업무는 선행 업무부터 적는다.
 - 독립성은 `dependsOn`으로만 판정한다. 명시되지 않은 파일 충돌·공유 worktree는 판정하지 않는다. 같은 worktree에 두 업무를 동시에 두지 않는 것은 #239 Writer lock이 막는다.
 - 실제 App Server·Codex 연동에서의 동작은 검증하지 않았다 (NOT_RUN).
 

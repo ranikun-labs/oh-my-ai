@@ -25,9 +25,9 @@ function objectiveFixture() {
     source: { uri: "https://ranikunlabs.atlassian.net/browse/RPL-120", revision: "fixture/rev-1", coverage: "COMPLETE" },
     requiredSources: [{ uri: ISSUE_URI }],
     items: [
-      { id: "A", primaryJira: "A", owner: "A" },
-      { id: "B", primaryJira: "B", owner: "B" },
-      { id: "C", primaryJira: "C", owner: "C" },
+      { id: "A", primaryJira: "A", owner: "A", dependsOn: [] },
+      { id: "B", primaryJira: "B", owner: "B", dependsOn: [] },
+      { id: "C", primaryJira: "C", owner: "C", dependsOn: [] },
     ],
   };
 }
@@ -205,7 +205,10 @@ test("(h) dry-run 기본 HEAD 판정은 실제 git worktree HEAD와 승인 revis
 
 // RPL-168: 승인 범위의 업무에 dependsOn이 있어도 첫 Checkpoint가 저장되고, 막힌 업무와 독립된 업무만 이어진다.
 function withDependsOn(f, deps) {
-  f.objective.items = f.objective.items.map(item => (item.id in deps ? { ...item, dependsOn: deps[item.id] } : item));
+  f.objective.items = f.objective.items.map(({ dependsOn, ...item }) => {
+    const next = item.id in deps ? deps[item.id] : dependsOn;
+    return next === undefined ? item : { ...item, dependsOn: next };
+  });
   return f;
 }
 function blockedB({ deps, statuses }) {
@@ -245,7 +248,7 @@ test("(dep2) B가 막히면 B에 의존하는 D는 건너뛰고 독립된 C만 �
 });
 
 test("(dep3) 의존 정보가 없는 업무는 막힌 업무와 독립으로 보지 않아 실행하지 않는다", async () => {
-  const f = blockedB({ statuses: { A: "READY", B: "READY", C: "READY" }, deps: { A: [], B: ["A"] } });
+  const f = blockedB({ statuses: { A: "READY", B: "READY", C: "READY" }, deps: { A: [], B: ["A"], C: undefined } });
   const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
   assert.equal(r.status, "STOPPED");
   assert.deepEqual(f.runs, ["A"]);

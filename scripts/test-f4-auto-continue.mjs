@@ -31,6 +31,8 @@ const succeed = () => ({ status: "SUCCEEDED" });
 const projectable = scope => ({ ...scope, items: scope.items.map(({ dependsOn, ...item }) => item) });
 const scopeWithDeps = rows => ({ ...approvedScope, items: rows.map(([id, dependsOn]) => ({ id, primaryJira: id, owner: id,
   ...(dependsOn === undefined ? {} : { dependsOn }) })) });
+// The engine never runs a task without a declared dependsOn, so the default fixture declares every task independent.
+const independentScope = scopeWithDeps([["A", []], ["B", []], ["C", []]]);
 const WT = "/nonexistent/wt";
 const HEAD0 = "a".repeat(40);
 const approvalFor = (taskId, revision) => ({ taskId, worktreePath: WT, revision, scope: ["scripts/"] });
@@ -52,7 +54,7 @@ const observationsOf = statuses => Object.keys(statuses).map(id => ({ id, status
 
 // statuses: initial source truth per task id. plan: per-task runner behavior (default SUCCEEDED).
 // A SUCCEEDED runner run also marks its task DONE in the source, as a real completed Writer would.
-function build({ statuses, plan = {}, failureGate, failureLedger, scope = approvedScope }) {
+function build({ statuses, plan = {}, failureGate, failureLedger, scope = independentScope }) {
   const ledger = createContinuationLedger(fs.mkdtempSync(path.join(root, "state-")));
   // Owner-recorded approvals, all at the current HEAD (the approval gate passes unless a test changes these).
   const head = { value: HEAD0 };
@@ -584,7 +586,7 @@ await test("R3 pre-write save failure: 실제 source observer(in-memory expected
   let attempts = 0;
   // Owner approvals at the current HEAD for every task (the approval gate passes; it is not what this test covers).
   const approvals = Object.fromEntries(Object.keys(statuses).map(id => [id, approvalFor(id, HEAD0)]));
-  const engine = createF4AutoContinue({ ledger, checkpointStore: store, approvedScope, observeSource: observer,
+  const engine = createF4AutoContinue({ ledger, checkpointStore: store, approvedScope: independentScope, observeSource: observer,
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => ({ taskId, attemptId, sourceRevision,
       checkpointRevision: checkpoint.checkpointRevision,
       writerLease: { taskId, attemptId, worktreePath: WT, ownerApproval: approvals[taskId],
@@ -1040,6 +1042,141 @@ await test("RPL-168 의존 정보 없음: 막힌 B 뒤의 READY E에 의존 정�
   assert.equal(h.calls.some(request => request.taskId === "E"), false, "E is not dispatched without dependency info");
   assert.equal(h.ledger.readAttempt("B").state, "UNKNOWN");
   assert.equal(h.calls.filter(request => request.taskId === "B").length, 1, "UNKNOWN B is never retried");
+});
+
+// RPL-168: dependsOn is enforced on every path that can start a task, from the STORED Checkpoint.
+const storedStatus = (h, id, status) => {
+  h.store.value = { ...h.store.value, inventory: h.store.value.inventory.map(row => (row.id === id ? { ...row, status } : row)) };
+};
+const ranIds = h => h.calls.map(call => call.taskId);
+
+await test("RPL-168 의존성 1 자동 연쇄: 순서상 앞선 B가 C를 기다리면 C를 먼저 실행하고 C가 DONE이 된 뒤 B를 한 번 실행한다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["C"]], ["C", ["A"]]]), statuses: { A: "READY", B: "READY", C: "READY" } });
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.deepEqual(ranIds(h), ["A", "C", "B"]);
+  assert.deepEqual(res.steps[0].skipped, [{ taskId: "B", reason: "DEPENDS_ON_UNFINISHED", dependsOn: ["C"] }]);
+  assert.equal(res.steps.at(-1).status, "GOAL_DONE");
+});
+
+await test("RPL-168 의존성 2 자동 연쇄: 선행 업무가 끝나지 않으면 B를 실행하지 않고 Attempt도 만들지 않으며 resume도 같다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["C"]], ["C", []]]), statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  const res = await h.engine.onCompletion(completionA);
+  assert.deepEqual(ranIds(h), ["A"]);
+  assert.equal(h.ledger.readAttempt("B"), null);
+  assert.equal(res.last.dispatched.code, "DEPENDS_ON_UNFINISHED", JSON.stringify(res.last));
+  assert.equal(res.last.stopCode, "NO_INDEPENDENT_READY");
+  const next = h.reboot();
+  await next.engine.resume(completionA);
+  assert.deepEqual(next.calls, []);
+  assert.equal(h.ledger.readAttempt("B"), null);
+});
+
+const badDependsOn = [["없음", undefined, "DEPENDENCY_UNKNOWN"], ["null", null, "DEPENDENCY_UNKNOWN"],
+  ["문자열", "A", "DEPENDENCY_UNKNOWN"], ["객체", {}, "DEPENDENCY_UNKNOWN"], ["빈 문자열", [""], "DEPENDENCY_UNKNOWN"],
+  ["숫자", [1], "DEPENDENCY_UNKNOWN"], ["빈 칸이 있는 배열", new Array(1), "DEPENDENCY_UNKNOWN"],
+  ["없는 업무", ["Z"], "DEPENDS_ON_UNFINISHED"], ["자기 자신", ["SELF"], "DEPENDS_ON_UNFINISHED"]];
+for (const [label, value, code] of badDependsOn) {
+  await test(`RPL-168 의존성 3 잘못된 의존 정보(${label}): 자동·명시 dispatch 모두 runner 0회, Attempt 없음`, async () => {
+    const depsFor = id => (label === "자기 자신" ? [id] : value);
+    const auto = build({ scope: scopeWithDeps([["A", []], ["B", depsFor("B")], ["C", ["B"]]]),
+      statuses: { A: "READY", B: "READY", C: "READY" } });
+    const res = await auto.engine.onCompletion(await startA(auto));
+    assert.deepEqual(ranIds(auto), ["A"]);
+    assert.equal(auto.ledger.readAttempt("B"), null);
+    assert.equal(res.last.dispatched.code, code, JSON.stringify(res.last));
+
+    const explicit = build({ scope: scopeWithDeps([["A", depsFor("A")], ["B", []], ["C", []]]),
+      statuses: { A: "READY", B: "READY", C: "READY" } });
+    const refused = await explicit.engine.dispatch("A", explicit.store.value);
+    assert.equal(refused.status, "STOPPED");
+    assert.equal(refused.code, code, JSON.stringify(refused));
+    assert.deepEqual(explicit.calls, []);
+    assert.equal(explicit.ledger.readAttempt("A"), null);
+  });
+}
+
+await test("RPL-168 의존성 4 호출자 Checkpoint 불신: 호출자 사본에서 선행 업무를 DONE으로 바꿔도 저장본 기준으로 거부한다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", ["B"]], ["B", []], ["C", []]]), statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const forged = { ...h.store.value, inventory: h.store.value.inventory.map(row => (row.id === "B" ? { ...row, status: "DONE" } : row)) };
+  const refused = await h.engine.dispatch("A", forged);
+  assert.equal(refused.code, "DEPENDS_ON_UNFINISHED");
+  const stale = await h.engine.dispatch("A", { ...forged, checkpointRevision: forged.checkpointRevision - 1 });
+  assert.equal(stale.code, "CHECKPOINT_STALE");
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.ledger.readAttempt("A"), null);
+  storedStatus(h, "B", "DONE");
+  assert.equal((await h.engine.dispatch("A", h.store.value)).status, "DISPATCHED", "저장본에서 DONE이면 실행한다");
+});
+
+await test("RPL-168 의존성 5 승인 확인 대기 중 선행 업무가 DONE에서 벗어나면 runner를 부르지 않는다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["A"]], ["C", []]]), statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  const approval = h.approvals.B;
+  Object.defineProperty(h.approvals, "B", { get() { storedStatus(h, "A", "READY"); return approval; } });
+  const res = await h.engine.onCompletion(completionA);
+  assert.deepEqual(ranIds(h), ["A"]);
+  assert.equal(h.ledger.readAttempt("B").state, "BLOCKED");
+  assert.equal(h.ledger.readAttempt("B").code, "DEPENDS_ON_UNFINISHED");
+  assert.deepEqual(res.steps[0].blocked.map(item => [item.taskId, item.code]), [["B", "DEPENDS_ON_UNFINISHED"]]);
+});
+
+await test("RPL-168 의존성 6 Writer 직전 재확인: runner 준비 중 선행 업무가 바뀌면 preStartCheck가 막고 의존성 코드로 남긴다", async () => {
+  let started = 0;
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["A"]], ["C", []]]), statuses: { A: "READY", B: "READY", C: "WAITING" },
+    plan: { B: async request => {
+      storedStatus(h, "A", "READY");
+      if (!(await request.preStartCheck())) return { status: "BLOCKED", code: "OWNER_APPROVAL_CHANGED" };
+      started += 1;
+      return succeed();
+    } } });
+  const res = await h.engine.onCompletion(await startA(h));
+  assert.equal(started, 0, "Writer는 시작하지 않는다");
+  assert.equal(h.ledger.readAttempt("B").code, "DEPENDS_ON_UNFINISHED");
+  assert.equal(res.steps[0].dispatched.code, "DEPENDS_ON_UNFINISHED");
+});
+
+await test("RPL-168 의존성 7 재dispatch: 새 READY 관측이 있어도 선행 업무가 DONE이 아니면 기존 Attempt를 바꾸지 않는다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["A"]], ["C", []]]), statuses: { A: "READY", B: "READY", C: "WAITING" },
+    plan: { B: () => ({ status: "FAILED" }) } });
+  await h.engine.onCompletion(await startA(h));
+  const before = h.ledger.readAttempt("B");
+  assert.equal(before.state, "FAILED");
+  h.store.value = { ...h.store.value, inventory: h.store.value.inventory.map(row => (row.id === "B" ? { ...row, sourceRevision: "rev-new" } : row)) };
+  storedStatus(h, "A", "READY");
+  const refused = await h.engine.dispatch("B", h.store.value);
+  assert.equal(refused.code, "DEPENDS_ON_UNFINISHED", JSON.stringify(refused));
+  assert.deepEqual(h.ledger.readAttempt("B"), before);
+  assert.deepEqual(ranIds(h), ["A", "B"]);
+  storedStatus(h, "A", "DONE");
+  await h.engine.dispatch("B", h.store.value);
+  assert.deepEqual(ranIds(h), ["A", "B", "B"], "선행 업무가 DONE이면 기존 재dispatch 규칙을 그대로 따른다");
+});
+
+await test("RPL-168 의존성 8 Checkpoint를 읽지 못하면 어느 확인 시점이든 runner를 부르지 않는다", async () => {
+  // 명시 dispatch의 읽기 순서: 1 호출자 revision 대조, 2 Attempt 생성 전, 3 runner 직전.
+  for (const failAt of [2, 3]) {
+    const h = build({ statuses: { A: "READY", B: "READY", C: "READY" } });
+    const read = h.store.readCheckpoint;
+    let reads = 0;
+    h.store.readCheckpoint = async () => ((reads += 1) === failAt ? { ok: false } : read());
+    const refused = await h.engine.dispatch("A", h.store.value);
+    assert.equal(refused.code, "CHECKPOINT_UNAVAILABLE", `failAt ${failAt}`);
+    assert.deepEqual(h.calls, []);
+    assert.equal(h.ledger.readAttempt("A")?.state ?? null, failAt === 2 ? null : "BLOCKED");
+  }
+});
+
+await test("RPL-168 의존성 9 crash 뒤 resume: 의존 관계가 끝난 B는 정확히 한 번만 실행한다", async () => {
+  const h = build({ scope: scopeWithDeps([["A", []], ["B", ["A"]], ["C", ["B"]]]), statuses: { A: "READY", B: "READY", C: "WAITING" } });
+  const completionA = await startA(h);
+  h.store.failReads = 1;
+  await h.engine.onCompletion(completionA);
+  assert.deepEqual(ranIds(h), ["A"]);
+  const next = h.reboot();
+  await next.engine.resume(completionA);
+  await next.engine.resume(completionA);
+  assert.deepEqual(next.calls.map(call => call.taskId), ["B"]);
 });
 
 // RPL-240: operator re-observation. B runs once and settles FAILED/BLOCKED/UNKNOWN; A is already DONE.
