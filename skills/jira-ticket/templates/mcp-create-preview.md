@@ -29,6 +29,12 @@
 - Default unknown (§8.3 only: field ID and handling; Assignee account ID when sent):
 - Reporter (§8.3, default unknown: expected login account ID; "로그인 계정으로 Jira가 채움, 생성 뒤 같은 계정인지 확인"):
 
+Bug only (§8.3-X):
+
+- Current behavior / Expected behavior / Reproduction:
+- Start Date and basis (사용자 지정 or 등록 요청일):
+- Assignee basis (사용자 지정) and looked-up account ID:
+
 All Target values except Technical Labels are minimum Create input,
 except Priority when it is not on the live Create screen (RPL-569). Missing,
 whitespace-only, or `Not Verifiable` values stop with `Mutation: 0`.

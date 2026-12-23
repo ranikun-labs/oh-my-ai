@@ -68,7 +68,7 @@ Node·Shell 실행이 가능한 Runtime(Claude Code, Codex 등)에서는 (a)가 
 - 최소 입력 7종: Project, Issue Type, Summary, Assignee, Priority, Product, Primary Repository.
 - 단, 실제 Create Metadata에 `priority` 필드가 없으면 Priority는 요구하지 않고 요청에도 넣지 않는다(RPL-569).
 - Assignee·Labels도 화면에 없으면 요청에서 빼고, Preview와 최종 보고에 보내지 않은 필드로 적는다.
-- 화면이 Product `customfield_10108`·Component `customfield_10109`를 필수로 요구하면 이 경로로 만들지 않는다(Create 0). Task는 SKILL.md E.2 §8.3 경로를 쓰고, 그 밖의 유형은 유형별 활성화(Owner 결정)가 필요하다. 이슈 유형 ID는 Preview와 요청에 넣는다.
+- 화면이 Product `customfield_10108`·Component `customfield_10109`를 필수로 요구하면 이 경로로 만들지 않는다(Create 0). Task는 SKILL.md E.2 §8.3 경로를, Bug는 E.3 §8.3-X 경로를 쓰고, 그 밖의 유형은 유형별 활성화(Owner 결정)가 필요하다. 이슈 유형 ID는 Preview와 요청에 넣는다.
 - Area는 최소 입력이 아니다.
 - Area가 없으면 Description에 Not Verifiable로 적고, Create를 차단하지 않는다.
 - 필수 필드 누락 시 Create 0이다.
