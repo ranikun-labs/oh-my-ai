@@ -150,22 +150,26 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 
 ## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
 
-- 코드: `server/oauth/scheduled-drain.mjs`. 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
+- 코드: `server/oauth/scheduled-drain.mjs`(처리), `scheduled-event.mjs`(이벤트 판정), `lambda-handler.mjs`(진입 분기). 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
 - Scheduler 입력 모양(고정): `{"source":"aws.scheduler","task":"revoke-retry-drain"}`
-- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초.
-- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라 생성은 CICD 세션 몫이다. 이 코드는 아직 Lambda 핸들러에 연결되지 않았다(NOT_RUN).
+- 스위치: `OAUTH_REVOKE_RETRY_ENABLED`. 정확히 `true`일 때만 처리한다. 기본은 꺼짐이며, 꺼져 있으면 예약이 불러도 저장소를 읽거나 쓰지 않고 `revoke_retry_disabled` 로그만 남긴다. `oauth-lambda-deploy.sh`는 이 값을 주지 않으면 함수의 현재 상태를 유지하고, `false`로 끈다.
+- 켜는 순서: 색인 → 실행 역할의 색인 `Query` 권한 → 스위치 `true` → 예약 생성. 색인이나 권한이 없으면 실행이 실패로 끝난다.
+- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초. 함수에 남은 시간이 더 짧으면 그보다 2초 먼저 멈추고 남은 후보를 다음 실행으로 넘긴다.
+- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라(색인·권한·예약) 생성은 platform-infra 몫이다. 실제 AWS에서의 동작은 확인하지 않았다(NOT_RUN).
 - 구조화 로그(한 줄 JSON):
   - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `candidates`, `pages`, `stoppedBy`
+  - `revoke_retry_failed`: 실행 전체가 실패했다. 호출도 실패로 끝나 Lambda `Errors`에 잡힌다. 오류 이름만 남기고 원문은 남기지 않는다.
+  - `revoke_retry_invalid_scope`: 재시도 이유나 범위가 불완전한 표식이다. 폐기도 삭제도 하지 않고 남긴다. `grantIdHash`만 남긴다. 사람이 확인해야 한다.
   - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
 - 경보 지표(제안):
   - 주 경보: `revoke_retry_run` 로그의 `stuck > 0`. 실행마다 다시 계산되므로 경보 기록이나 해제가 실패해도 영구히 빠지지 않는다.
   - 보조 지표: 로그 메트릭 필터 `revoke_retry_stuck` 발생 수(표식당 1회). 경보 기록이 실패하면 빠질 수 있어 보조로만 쓴다.
-  - Lambda `Errors` 알람, `Invocations` 0 알람(N시간 지속, N은 CICD에서 정한다).
+  - Lambda `Errors` 알람, 미실행 알람(N시간 지속, N은 인프라 PR에서 정한다). 이 함수는 HTTP 요청도 처리하므로 함수의 `Invocations`만으로는 예약이 멈춘 것을 알 수 없다. `revoke_retry_run` 로그 건수가 N시간 동안 0인지로 본다.
 - 운영 전제:
   - 쓰기 제한은 요청 건수 기준이며, 항목 1KB 이하를 가정한다. DEV에서 실측한다.
   - 20초와 쓰기 제한은 실행 한 번 안에서만 지키는 상한이다. 여러 실행이 겹치면 합산은 넘을 수 있다.
-  - Lambda timeout은 20초보다 넉넉하게 잡는다(CICD에서 정한다).
-  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(CICD가 적용한다).
+  - 지금 함수 제한 시간은 10초(`oauth-lambda-deploy.sh`)라서 실행 한 번은 약 8초까지만 처리한다. 계약의 20초는 상한이므로 어기지 않으며, 남은 후보는 다음 실행이 처리한다. 20초를 모두 쓰려면 함수 제한 시간을 22초보다 길게 잡아야 한다. HTTP 요청에도 적용되는 값이라 별도로 정한다.
+  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(인프라가 적용한다). 실패한 표식은 다음 예약이 다시 처리한다.
 - 인프라 적용 전 확인: `retryPending`이 없는 기존 표식이 0건인지 확인한다. 0건이 아니면 Owner 승인을 받아 일회성 변환을 한 뒤 색인을 적용한다.
 
 ## OAuth Lambda 배포 경로 (기본 꺼짐, RPL-521)
