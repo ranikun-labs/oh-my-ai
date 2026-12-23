@@ -49,7 +49,7 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
   return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks }; });
 const fail = views.flatMap(v => v.checks).filter(c => c.level === "fail" && c.status === "FAIL").length;
-fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), views, summary: { fail, notice: 1, notRun: 0 } }));
+fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), blockedRequests: n("ext") ? [{ view: "m375", url: "https://example.invalid/a.css" }] : [], views, summary: { fail, notice: 1, notRun: 0 } }));
 process.exitCode = fail ? 1 : 0;`;
 
 const REQUEST = "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요 비밀문장-7731";
@@ -256,7 +256,7 @@ test("측정 도구가 정상 종료해도 증거가 맞지 않으면 NOT_RUN �
   };
   for (const change of [
     (_, { outDir }) => { fs.rmSync(path.join(outDir, "result.json")); return false; },
-    result => { result.views.pop(); }, result => { result.inputSha256 = "0".repeat(64); }, result => { result.toolSha256 = "0".repeat(64); },
+    result => { result.views.pop(); }, result => { delete result.blockedRequests; }, result => { result.inputSha256 = "0".repeat(64); }, result => { result.toolSha256 = "0".repeat(64); },
     result => { result.configSha256 = "x"; }, result => { result.views[0].measured.elements = 0; }, result => { result.views[0].width = 1; },
     (_, { outDir }) => { fs.appendFileSync(path.join(outDir, "m375.png"), "x"); },
     result => { result.views[0].checks.shift(); }, result => { result.views[0].checks[1].status = "SKIPPED"; },
@@ -276,6 +276,14 @@ test("상태 속성만 바꾸고 화면이 같으면 불합격(states-identical)
   const r = await go(fakeAi(same, pass, { html: html("<!--fake-same=1--><p>수정</p>") }, pass));
   assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
   assert.deepEqual(r.run.open_defects.map(defect => [defect.check, defect.view]), [["states-identical", "m375-state-empty"], ["states-identical", "m375-state-error"]]);
+});
+
+test("막힌 외부 요청이 있으면 불합격(external-request)이고, 고치면 완료된다", async () => {
+  const outside = html("<!--fake-ext=1-->");
+  const left = await go(fakeAi({ html: outside }, pass, { html: `${outside} ` }, pass));
+  assert.equal(left.run.result, "DELIVERED_WITH_LIMITS");
+  assert.equal(left.run.open_defects[0].check, "external-request");
+  assert.equal((await go(fakeAi({ html: outside }, pass, good, pass))).run.result, "DELIVERED");
 });
 
 test("제작 AI가 만든 기록·승인 파일은 쓰이지 않는다", async () => {
