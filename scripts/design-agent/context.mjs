@@ -30,7 +30,25 @@ const strings = value => Array.isArray(value) && value.length > 0 && value.every
 const has = (object, key) => isObject(object) && Object.hasOwn(object, key) && isObject(object[key]);
 const ID = /^[A-Za-z0-9_-]{1,40}$/;
 
-export function loadConfig(file) {
+/** 저장소가 놓인 위치가 다른 환경에서도 같은 설정을 쓰게 한다. 모든 절대 경로 repo를 <루트>/<폴더 이름>으로 바꾼다. */
+function relocateRepos(config, root) {
+  if (!path.isAbsolute(root)) block("repos_root_invalid", "OH_MY_AI_DESIGN_REPOS_ROOT는 절대 경로여야 합니다.");
+  const origin = new Map();
+  const visit = value => {
+    if (value === null || typeof value !== "object") return;
+    // 상대 경로는 그대로 두어 기존 검사가 거절하게 한다.
+    if (typeof value.repo === "string" && path.isAbsolute(value.repo)) {
+      const from = path.resolve(value.repo), name = path.basename(from);
+      if (name === "" || (origin.get(name) ?? from) !== from) block("repos_root_invalid", `폴더 이름이 없거나 같은 이름의 저장소가 둘 이상입니다: ${name}`);
+      origin.set(name, from);
+      value.repo = path.join(path.resolve(root), name);
+    }
+    Object.values(value).forEach(visit);
+  };
+  visit(config);
+}
+
+export function loadConfig(file, reposRoot = process.env.OH_MY_AI_DESIGN_REPOS_ROOT) {
   if (!file) block("config_missing", "비공개 설정 파일(--config)이 없습니다.");
   let bytes, config;
   try { bytes = fs.readFileSync(file); } catch { block("config_missing", "비공개 설정 파일을 읽을 수 없습니다."); }
@@ -42,7 +60,8 @@ export function loadConfig(file) {
   for (const [key, value] of Object.entries(limits)) {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) block("config_invalid", `limits.${key}는 0보다 큰 수여야 합니다.`);
   }
-  return { ...config, limits, sha256: sha256(bytes) };
+  if (reposRoot) relocateRepos(config, reposRoot);
+  return { ...config, limits, repos_root: reposRoot || null, sha256: sha256(bytes) };
 }
 
 export function selectProduct(config, productId, screenId) {

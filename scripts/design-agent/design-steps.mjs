@@ -98,14 +98,14 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       if (!(error instanceof BlockedError)) throw error;
       early = error;
     }
-    // 기록 위치는 제품 저장소와 design-system 저장소 안에 둘 수 없다.
-    const readOnly = [...repos, ...[config?.designSystem.repo].filter(repo => repo && isGitRepo(repo))];
+    // 기록 위치는 제품 저장소와 design-system 저장소 안에 둘 수 없다. 없는 저장소는 context 단계가 BLOCKED로 알린다.
+    const readOnly = [...repos, config?.designSystem.repo].filter(repo => repo && isGitRepo(repo));
     const record = createRunRecord({ stateRoot, protectedRepos: readOnly });
     const { run } = record;
     Object.assign(run.workflow, runnerVersion());
     Object.assign(run, {
       product: productId, screen: screenId, request: { sha256: sha256(String(request ?? "")), chars: String(request ?? "").length },
-      config_sha256: config?.sha256 ?? null, limits: config?.limits ?? null, not_verifiable: NOT_VERIFIABLE,
+      config_sha256: config?.sha256 ?? null, repos_root: config?.repos_root ?? null, limits: config?.limits ?? null, not_verifiable: NOT_VERIFIABLE,
       approval: { type: "mockup", status: "NOT_REQUIRED", reason: "완성 HTML 시안 실행. 제품 반영 승인이 아님" },
     });
     const limits = config?.limits;
@@ -152,7 +152,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           const dir = path.join(scratch, "tool");
           tool = extractMeasureTool({ repo, sha: reader.pin(repo, ref), dir });
           await probeMeasure({ measure, tool, dir, timeoutMs: Math.max(1, measureMs()) });
-          return { status: "PASS", detail: { measure_tool: { sha: tool.sha, sha256: tool.sha256 } } };
+          return { status: "PASS", detail: { measure_tool: { repo, sha: tool.sha, sha256: tool.sha256 } } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
           run.blocked = { code: error.code, message: error.message };
