@@ -76,7 +76,9 @@ function checkClaims(dir, run, step, known) {
   if (!step.claims) return [];
   try {
     const name = `versions/v${step.version}/claims.json`;
-    const valid = claimsRecordValid({ bytes: known.has(name) ? readRegular(path.join(dir, name)) : null, recorded: step.claims, stepStatus: step.status, openDefects: step.version === run.final_version ? run.open_defects : null });
+    // 남은 결함은 그 판의 평가까지 끝나야 정해진다. 평가가 예산·거부로 멈춘 실행은 위조가 아니라 끝나지 않은 것이다.
+    const settled = step.version === run.final_version && run.steps.some(item => item.id === "evaluate" && item.version === step.version && ["PASS", "FAIL"].includes(item.status));
+    const valid = claimsRecordValid({ bytes: known.has(name) ? readRegular(path.join(dir, name)) : null, recorded: step.claims, stepStatus: step.status, openDefects: settled ? run.open_defects : null });
     return valid ? [] : [`claims_v${step.version}:judgement_changed`];
   } catch { return [`claims_v${step.version}:judgement_unreadable`]; }
 }

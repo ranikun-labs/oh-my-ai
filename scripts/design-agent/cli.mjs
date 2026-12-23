@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
+import { parseClaims } from "./claims.mjs";
 import { BlockedError } from "./context.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { verifyRun } from "./evidence.mjs";
@@ -77,10 +78,14 @@ function summarize({ status, run, runDir, reasons = [] }) {
     const of = id => run.steps.find(step => step.version === run.final_version && (Array.isArray(id) ? id : [id]).includes(step.id));
     const claims = of("checks")?.claims;
     if (claims) {
-      lines.push(`실행기가 확인한 것: 화면 ${of("render")?.views?.length ?? 0}개 측정, 평가자가 연 이미지 ${of("evaluate")?.images_read?.length ?? 0}장, 인용 ${claims.quotes.length}개 중 원문 확인 ${claims.quotes.filter(item => item.verified).length}개`);
+      lines.push(`실행기가 확인한 것: 화면 ${of("render")?.views?.length ?? 0}개 측정, 평가자가 연 이미지 ${of("evaluate")?.images_read?.length ?? 0}장, 인용 ${claims.quotes.length}개 중 ${claims.quotes.filter(item => item.verified).length}개는 넣어 준 자료에 같은 문장이 있음(근거로 맞는지는 별개)`);
       if (claims.status !== "provided") lines.push("  제작 AI가 추가한 기능과 근거를 적지 않음");
+      if (claims.skipped.quotes + claims.skipped.additions > 0) lines.push(`  코드가 읽지 못한 항목: 인용 ${claims.skipped.quotes}개, 추가 항목 ${claims.skipped.additions}개`);
+      // 이름은 run.json에 옮기지 않고 제작 AI가 쓴 파일에서 읽는다.
+      let written = [];
+      try { written = parseClaims(fs.readFileSync(path.join(runDir, `versions/v${run.final_version}/claims.json`))).additions; } catch { /* 파일이 없거나 바뀐 것은 verify가 알린다 */ }
       const basis = { request: "요청", source: "제품 자료", proposal: "신규 제안" };
-      for (const item of claims.additions) lines.push(`  추가 항목(제작 AI가 적은 근거): ${item.name}, ${basis[item.basis]}${item.source_given === false ? "(그 자료를 넣은 적 없음)" : item.basis === "proposal" && item.shown_as_proposal !== true ? "(화면의 제안 표시를 코드가 확인하지 못함)" : ""}`.replace(/\s+/g, " "));
+      for (const item of claims.additions) lines.push(`  추가 항목(제작 AI가 적은 근거): ${written.find(row => row.position === item.position)?.name.slice(0, 80) ?? `${item.position}번째`}, ${basis[item.basis]}${item.source_given === false ? "(그 자료를 넣은 적 없음)" : item.basis === "proposal" && item.shown_as_proposal !== true ? "(화면의 제안 표시를 코드가 확인하지 못함)" : ""}`.replace(/\s+/g, " "));
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
