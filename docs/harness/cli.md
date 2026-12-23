@@ -134,7 +134,7 @@ ohmyai status
 | `install --apply`, `update --apply` | 단계 실패. 같은 이름의 사용자 파일이 있어 연결하지 못한 경우와 `work-start`·`work-assignment`·`ci-watch` 원본 누락 포함 | stderr 에 `PARTIAL` 과 실패 사유 목록 | 1 |
 | `install --apply`, `update --apply` | 단계는 끝났지만 커밋 전 훅(`.git/hooks/pre-commit`)을 연결하지 못함 (원본 없음, 훅 폴더에 쓸 수 없음) | `WARN (...)` | 0 |
 | `setup.sh --install-shared` (`make install-shared`) | 위와 같이 커밋 전 훅을 연결하지 못함 | `Git pre-commit hook: incomplete`, `done with warnings` | 0 |
-| `setup.sh --install-shared` (`make install-shared`) | 커밋 전 훅 자리에 깨진 링크가 있음 (보존하고 `FAIL:` 로 보고) | `=== incomplete: ...` | 1 |
+| `setup.sh --install-shared` (`make install-shared`) | 커밋 전 훅 원본은 있는데 훅 자리에 깨진 링크가 있음 (보존하고 `FAIL:` 로 보고) | `=== incomplete: ...` | 1 |
 | `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (아래 줄의 세 Skill 을 뺀 나머지의 원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
 | `setup.sh --install-shared` (`make install-shared`) | `work-start`·`work-assignment`·`ci-watch` 중 하나라도 원본 누락·이름 충돌 | `=== incomplete: ...` | 1 |
 | `install`, `doctor --strict` | 커밋 전 훅을 일부러 걸지 않음: 사용자 훅 보존, 연결된 worktree, git 저장소 아님, `core.hooksPath` 등 체크아웃 밖의 훅 폴더 | 안내 줄 | 훅 때문에 실패하지 않음 |
