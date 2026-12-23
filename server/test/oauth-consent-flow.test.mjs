@@ -89,7 +89,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
     getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now, nowMs,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
-    loginLoadInteraction, loginStep2: createHandoffStep2({ client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}`,
+    loginLoadInteraction, loginStep2: createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}`,
       // 운영 loginDepsFromEnv와 같은 S6 확인기(열거 증명 + revoked 확인). 주입이 없으면 해제 마커가 있는 재동의는 거부된다(fail-closed).
       familyComplete: createFamilyCompletion({
         enumerate: createBacklinkEnumerator({ client: ddb.client, commands, grantTable: TABLE, consentTable: CONSENT }),

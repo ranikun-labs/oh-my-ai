@@ -96,7 +96,7 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
   const make = (consumer, extra = {}) => createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => interactionRec(),
-    step2: { commit: async () => ({ ok: true }) },
+    step2: { clockReady: () => true, commit: async () => ({ ok: true }) },
     now: () => NOW,
     ...extra,
   });
@@ -292,7 +292,7 @@ describe("scope 결합 (계약 §10.2 #116 G5, 미발효 · RPL-447)", () => {
     const handler = createLoginInteractionHandler({
       consumer: { consume: async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID, scope: handoffScope }) },
       callbackPath: CB, nonceParam: "bridge", loadInteraction: async () => rec(interactionScope),
-      step2: { commit: async () => { counts.step2 += 1; return { ok: true }; } },
+      step2: { clockReady: () => true, commit: async () => { counts.step2 += 1; return { ok: true }; } },
       finishInteraction: async () => { counts.finish += 1; return { statusCode: 302, headers: {} }; },
       now: () => NOW,
     });

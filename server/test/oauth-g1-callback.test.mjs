@@ -6,6 +6,7 @@ import { pkFor, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
 import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
 import { authTxKey, consentKey } from "../oauth/consent-store.mjs";
+import { createClockMonitor } from "../oauth/clock-sync.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
@@ -24,7 +25,7 @@ const COOKIE = `_interaction=${UID}; __Host-devai_bind=${BIND_SECRET}`;
 
 // 저장소와 핸들러를 만든다. 옵션으로 상황(세대 고정·기존 동의)을 바꾼다.
 // 핸드오프는 Core가 동의 화면 확정 뒤에만 기록한다(계약 §10.2 2단계, R2-3). 여기서는 그 확정 뒤 상태를 만든다.
-function setup({ cookie = COOKIE, pinned = false, consentVersion, consentExtra = {}, account = {} } = {}) {
+function setup({ cookie = COOKIE, pinned = false, consentVersion, consentExtra = {}, account = {}, syncState = () => "synced" } = {}) {
   const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]), [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
   ddb.rawPut(HANDOFF, {
     nonceHash: sha256Hex(NONCE), purpose: LOGIN_BRIDGE_PURPOSE, scope: "mcp:read", accountId: ACCOUNT, clientId: CLIENT, interactionUid: UID,
@@ -39,7 +40,7 @@ function setup({ cookie = COOKIE, pinned = false, consentVersion, consentExtra =
     ddb.rawPut(CONS, { pk: consentKey(ACCOUNT, CLIENT), accountId: ACCOUNT, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion, ...consentExtra });
   }
   const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED", ...account }) });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: (...args) => syncState(...args), client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   const finished = [];
   const handler = createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
@@ -135,5 +136,78 @@ describe("RPL-631 · 콜백은 동의 시각과 계정의 차단 시각을 비�
     const consent = ddb.rawGet(CONS, { pk: consentKey(ACCOUNT, CLIENT) });
     assert.equal(consent.consentedAt, NOW - 2);
     assert.notEqual(consent.consentVersion, "v-old");
+  });
+});
+
+describe("RPL-557 · 콜백은 소비 전과 동의 기록 직전에 시계 판독을 확인한다", () => {
+  /** 실제 판독기와 가짜 시계. ms(벽시계, monotonic)만큼 움직인다. */
+  function monitor() {
+    const c = { wall: 1_000_000, mono: 0n };
+    const m = createClockMonitor({ now: () => c.wall, hrtime: () => c.mono });
+    return { m, move: (wall, mono) => { c.wall += wall; c.mono += BigInt(mono) * 1_000_000n; } };
+  }
+  const BAD = {
+    "역행": () => { const { m, move } = monitor(); m.beginInvocation(); return { m, spoil: () => move(-1, 0) }; },
+    "불연속": () => { const { m, move } = monitor(); m.beginInvocation(); return { m, spoil: () => move(10_001, 0) }; },
+    "판독기 예외": () => { let bad = false; return { m: { state: () => { if (bad) throw new Error("clock read failed"); return "synced"; } }, spoil: () => { bad = true; } }; },
+  };
+  const untouched = (ddb) => {
+    assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACCOUNT, CLIENT) }), undefined, "동의 기록이 없다");
+    assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX) }).closedAt, undefined, "인가 트랜잭션이 그대로다");
+    assert.equal(ddb.rawGet(STATE, { pk: pkFor("Interaction", UID) }).handoffConsumedAt, undefined);
+  };
+
+  test("정상: 벽시계와 monotonic이 함께 가면 통과한다", async () => {
+    const { m, move } = monitor();
+    m.beginInvocation();
+    move(8_000, 8_000);
+    const { handler, req, finished } = setup({ syncState: () => m.state() });
+    assert.equal((await handler(req())).statusCode, 302);
+    assert.equal(finished.length, 1);
+  });
+
+  for (const [name, make] of Object.entries(BAD)) {
+    test(`소비 전 ${name}: 503이고 핸드오프가 남아 같은 요청을 다시 쓸 수 있다`, async () => {
+      const { m, spoil } = make();
+      let read = () => m.state();
+      const { ddb, handler, req, finished } = setup({ syncState: () => read() });
+      spoil();
+      const res = await handler(req());
+      assert.equal(res.statusCode, 503);
+      assert.equal(JSON.parse(res.body).error, "StorageUnavailable");
+      assert.equal(res.headers["retry-after"], "5");
+      assert.equal(finished.length, 0);
+      assert.equal(handoffRow(ddb).consumedAt, undefined);
+      untouched(ddb);
+      read = () => "synced";
+      assert.equal((await handler(req())).statusCode, 302);
+    });
+
+    test(`소비 뒤 ${name}: 동의 기록과 세션 없이 새 /authorize를 안내한다`, async () => {
+      const { m, spoil } = make();
+      const { ddb, handler, req, finished } = setup({ syncState: () => m.state() });
+      ddb.client.hook = async (command, input) => { if (command === "GetCommand" && input.Key?.pk === authTxKey(TX)) spoil(); };
+      const res = await handler(req());
+      assert.equal(res.statusCode, 403);
+      assert.match(res.body, /새 \/authorize/);
+      assert.equal(finished.length, 0);
+      assert.equal(handoffRow(ddb).consumedAt, NOW);
+      untouched(ddb);
+    });
+  }
+
+  test("요청 기준점이 없으면 소비하지 않는다", async () => {
+    const { m } = monitor();
+    const { ddb, handler, req } = setup({ syncState: () => m.state() });
+    assert.equal((await handler(req())).statusCode, 503);
+    assert.equal(handoffRow(ddb).consumedAt, undefined);
+  });
+
+  test("판독기가 없으면 2단계를, 시계 확인이 없는 2단계로는 콜백을 만들 수 없다", () => {
+    const { ddb } = setup();
+    assert.throws(() => createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS }), /syncState/);
+    assert.throws(() => createLoginInteractionHandler({
+      consumer: {}, callbackPath: CB, nonceParam: "bridge", loadInteraction: async () => undefined, step2: { commit: async () => ({ ok: true }) }, finishInteraction: async () => ({}),
+    }), /2단계/);
   });
 });

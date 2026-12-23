@@ -78,7 +78,7 @@ export function readOAuthEnv(env) {
  * defaultLoadDeps(lambda-handler.mjs)가 운영 클라이언트로 부르고, 시험도 같은 함수로 조립한다.
  * @returns {object} loginBridge·loginCallbackPath·loginNonceParam·loginLoadInteraction·loginStep2 (없으면 {})
  */
-export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now() }) {
+export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState }) {
   const tokenTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.tokenTable);
   const consentTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.consentTable);
   const statusTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.accountStatusTable);
@@ -104,7 +104,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState }),
   };
 }
 

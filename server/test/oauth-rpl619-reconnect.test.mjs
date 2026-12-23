@@ -90,7 +90,7 @@ async function world({ before } = {}) {
   const familyComplete = createFamilyCompletion({ enumerate, confirmRevoked });
   const store = createConsentStore({ client, commands, tableName: b.consents, now, nowMs, syncState: SYNCED, familyComplete, grantTable: b.tokens });
   const service = createDisconnectService({ consent: store, familyRevoke: createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked, listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: b.tokens, consentTable: b.consents }) }), store: { client, commands, tableName: b.tokens }, now });
-  const step2 = createHandoffStep2({ client, commands, stateTable: b.tokens, consentTable: b.consents, familyComplete, clock: now, nowMs });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client, commands, stateTable: b.tokens, consentTable: b.consents, familyComplete, clock: now, nowMs });
   const grants = createDynamoAdapterFactory({ client, commands, tableName: b.tokens, now, grantBacklink: createGrantBacklink({ client, commands, tableName: b.consents, accountStatusTable: b.accounts, now, syncState: SYNCED }) })("Grant");
   const tx = (n) => `tx-619-${n}-0000000000`;
   const account = async () => (await b.client.send(new commands.GetCommand({ TableName: b.accounts, Key: { accountId: ACC }, ConsistentRead: true })))?.Item;
