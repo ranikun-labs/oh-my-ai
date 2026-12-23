@@ -162,7 +162,7 @@ function runDoctor(env) {
   }
   for (const name of remoteNames) {
     const url = gitTry(["remote", "get-url", name], toplevel) ?? "";
-    out(`Remote ${name}:`);
+    out(`Remote ${sanitizeUrl(name)}:`); // a remote can be named with a URL
     if (!mapping.ok) {
       out("  Rule: UNKNOWN (config not loaded)");
       continue;

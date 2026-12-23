@@ -665,6 +665,20 @@ test("RPL-608: pre-commit does not print credentials when the remote name itself
   noSynth(ambiguous, "ambiguous");
 });
 
+test("RPL-608: doctor does not print credentials when a remote name itself is a URL", () => {
+  writeConfig(baseConfig());
+  const repo = makeRepo({ origin: "https://github.com/acme-work/repo" });
+  for (const name of ["https://user:SYNTH_a@example.invalid/o/r", ...Object.values(SYNTH_AMBIGUOUS)]) {
+    git(repo, ["config", `remote.${name}.url`, "https://github.com/acme-work/repo"]);
+  }
+  const run = runCli(["doctor"], { cwd: repo, env: envFor() });
+  assert.equal(run.status, 0);
+  noSynth(run, "doctor");
+  assert.match(run.stdout, /^Remote origin:$/m);
+  assert.match(run.stdout, /^Remote https:\/\/example\.invalid\/o\/r:$/m);
+  assert.equal(run.stdout.match(/^Remote .*:$/gm).length, 2 + Object.keys(SYNTH_AMBIGUOUS).length, "every remote is still listed");
+});
+
 // ---------- runner ----------
 
 let failed = 0;
