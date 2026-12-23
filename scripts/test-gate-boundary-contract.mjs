@@ -35,6 +35,11 @@ check("실제 강제 장치 5개는 Owner 보호 대상이다", () => {
     assert.equal(isOwnerConfirmPath(f, policy), true, f);
   }
 });
+check("F4 실행 엔진·승인 판단·Codex 실행기는 Owner 보호 대상이다(RPL-229)", () => {
+  for (const f of ["scripts/lib/f4-auto-continue.mjs", "scripts/lib/f4-goal-approval.mjs", "scripts/lib/f4-execute-wiring.mjs", "scripts/lib/f4-source-observer.mjs", "scripts/lib/cross-runtime-codex-exec.mjs", "scripts/lib/cross-runtime-codex-runner.mjs", "scripts/f4-e2e-driver.mjs"]) {
+    assert.equal(isOwnerConfirmPath(f, policy), true, f);
+  }
+});
 check("분류되지 않은 새 강제 장치는 기본 보호된다(fail-closed)", () => {
   assert.equal(isOwnerConfirmPath("scripts/new-enforce-hook.mjs", policy), true);
   assert.equal(isOwnerConfirmPath("scripts/lib/new-deny-guard.mjs", policy), true);

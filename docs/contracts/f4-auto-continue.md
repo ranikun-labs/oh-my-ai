@@ -317,12 +317,12 @@
 | `tasks.<id>` | `branch`(업무마다 다름), `promptFile` |
 
 - **Jira 인증**: 환경 변수 `F4_JIRA_READ_EMAIL`, `F4_JIRA_READ_TOKEN`만 읽는다. 읽기 범위 토큰(`read:jira-work`)을 쓴다. 요청은 `api.atlassian.com`에 GET만 보내고 리다이렉트를 따르지 않는다. 토큰은 Codex 환경, 증거, 상태 파일에 넣지 않는다. GitHub는 운영자의 `gh` 로그인으로 GET만 한다.
-- **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
+- **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 저장소 전체에 잠금을 하나 더 두어, 작업 폴더나 상태 폴더가 달라도 `--execute` Writer는 동시에 하나다(RPL-229). 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
 - **DONE 불변**: 저장된 DONE이 출처에서 DONE이 아니게 되면 `DONE_REGRESSED`로 멈추고 Checkpoint를 바꾸지 않는다.
 - **재개**: 상태 폴더의 경로·inode·생성 시각, 저장소, 작업 폴더가 `stateBinding`과 같을 때만 이어 간다. 다르면 `STATE_BINDING_MISMATCH`다. 폴더는 그대로인데 내용만 지워진 경우는 이 값으로 알 수 없다. 그래서 업무별 마지막 실행 번호를 상태 폴더 밖(실패 장부와 같은 위치)에도 남기고, 그 번호의 Attempt가 없거나 다르면 `ATTEMPT_RECORD_DAMAGED`로 멈춘다. 이 이력이 상태 폴더 안에 놓이는 설정은 `STATE_ROOT_HOLDS_RUN_HISTORY`로 거부한다. 같은 목표를 처음부터 다시 하려면 새 `objectiveId`와 빈 상태 폴더(새 `stateBinding`)를 함께 쓴다. `STARTING`·`UNKNOWN` Attempt는 `RECOVERY_REQUIRED`, 읽을 수 없는 Attempt는 `ATTEMPT_RECORD_DAMAGED`로 멈춘다.
 - **재시도**: FAILED·BLOCKED 업무는 `--retry <taskId>`로 요청할 때만 다시 실행한다. 새 관찰(승인 거부였으면 다른 승인 revision)과 실패 장부의 허용이 함께 필요하다.
 - **쓰기 분리**: 입력 파일, 프롬프트, 상태, 증거가 작업 폴더나 임시 폴더 안에 있으면 `EXECUTION_PATH_WRITABLE_BY_WRITER`로 시작하지 않는다. Codex `workspace-write`가 그 두 곳에 쓸 수 있어서다.
-- **종료 코드**: `PLANNED`, `TASK_FINISHED`, `GOAL_DONE`, `CONTINUED`만 0이고 나머지는 2다.
+- **종료 코드**: `PLANNED`, `TASK_FINISHED`, `EXECUTION_VERIFIED`, `GOAL_DONE`, `CONTINUED`만 0이고 나머지는 2다.
 
 1단계의 한계:
 
@@ -335,6 +335,70 @@
 - 프로세스 번호가 재사용되거나 호스트 이름이 바뀌면(컨테이너 재생성 등) 죽은 실행의 잠금이 풀리지 않는다. 실행하지 않는 쪽으로 멈추며, 결과의 `holder`가 가리키는 실행이 없는지 사람이 확인해야 한다. 푸는 명령은 없다.
 - 작업 폴더의 현재 브랜치가 `tasks.<id>.branch`와 같은지 확인하지 않는다. 운영자가 다음 업무를 승인하기 전에 맞춘다.
 - 상태 폴더와 실행 이력을 함께 지우면 이전 실행을 알 수 없다.
+
+## 목표 단위 승인 (RPL-229)
+
+Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 업무를 차례로 실행한다. 업무마다 다시 승인받는 일을 줄이기 위한 것이다. 입력 파일에 `approvals` 대신 `goalApproval`을 넣고 `--execute`로 실행한다. 판단은 `scripts/lib/f4-goal-approval.mjs`에 모여 있다.
+
+**지금은 실제로 쓸 수 없다.** Owner 신원을 확인해 주는 Host 연결(`deps.verifyOwnerApproval`)이 아직 없다. CLI는 이 연결을 넘기지 않으므로 항상 `OWNER_IDENTITY_UNVERIFIED`로 멈춘다.
+
+바뀌지 않는 것:
+
+- DONE은 여전히 Jira 완료 + PR 병합 + CI 성공이다.
+- 건별 승인(1단계)의 승인 규칙과 Checkpoint 상태값은 그대로다.
+
+### 승인 기록
+
+필드 이름은 Foundation `execution-policy-contract`(draft)를 따른다. 정의되지 않은 필드가 있거나 빠진 필드가 있으면 거부한다.
+
+| 필드 | 내용 |
+|---|---|
+| `approval_schema_version`, `approval_type`, `approval_status` | `f4-goal-approval/v1`, `execution_scope`, `active` |
+| `approval_ref`, `approval_artifact_version` | 승인 번호와 버전 |
+| `approved_by`, `approved_at`, `expires_at` | 승인자, 승인 시각, 만료 시각(UTC) |
+| `approved_actions` | 정확히 `action.files.modify`, `action.git.commit`. push·merge·배포는 넣을 수 없다 |
+| `approved_scope` | 목표와 범위 버전, 저장소, Codex 실행 조건, 사용자 설정 해시(`environment_sha256`), 한도(`limits`), 업무 목록(`tasks`) |
+| `tasks[]` | 업무 번호, 작업 폴더, 브랜치, 시작 커밋, 허용 경로, 프롬프트 해시, `independent_of`(무관하다고 Owner가 밝힌 업무) |
+| `limits` | `max_runs`, `max_total_tokens`(없으면 `null`), `max_concurrent_writers`(항상 1) |
+
+### Owner 신원
+
+- 승인 기록은 주장일 뿐이다. Host가 "인증된 Owner가 정확히 이 내용을 승인했고 지금도 유효하다"고 답해야 효력이 생긴다.
+- Host에는 승인 번호, 버전, 내용 해시, 목표, 범위 버전, 승인자, 만료를 넘긴다. 답은 `verified: true`, `status: "active"`, 인증된 `owner_id`와 같은 값들을 담아야 한다. 하나라도 다르거나 오류가 나면 거부한다.
+- Host는 요청 값을 그대로 돌려주면 안 된다. 자신이 보관한 승인과 대조해야 한다. 이것은 Host 구현의 책임이며 F4가 확인할 수 없다.
+- 승인은 시작할 때, Writer 시작 직전, 커밋 직전, 실행 뒤에 다시 확인한다.
+- Jira 댓글은 읽지 않는다. F4는 신원 확인 기능을 직접 만들지 않는다.
+
+### 실행 확인 (`EXECUTION_VERIFIED`)
+
+승인된 실행기가 시작 커밋 위에 커밋 하나를 만들었고, 바뀐 파일이 모두 허용 경로 안이며 보호 파일이 아니라는 뜻이다. 업무 완료가 아니다. `<stateRoot>/f4-goals/<승인 해시>/`에만 기록하고 Checkpoint에는 넣지 않는다.
+
+### 다음 업무를 시작하는 조건
+
+이 승인으로 앞서 실행한 **모든** 업무에 대해 아래를 확인한다. 하나라도 확인하지 못하면 멈춘다. 업무마다 작업 폴더가 따로이고 시작 커밋이 승인 때 고정되므로, 앞 업무의 미병합 코드는 다음 업무에 들어가지 않는다.
+
+| 확인 | 멈춤 코드 |
+|---|---|
+| 서로 `dependsOn`에 없고, Owner가 `independent_of`에 적었다 | `INDEPENDENCE_UNKNOWN` |
+| 허용 경로와 실제 변경 파일이 겹치지 않는다 | `PATHS_OVERLAP` |
+| 앞 업무가 의존성·빌드·설정·지침 파일을 바꾸지 않았다 | `SHARED_FILES_CHANGED` |
+| 두 작업 폴더가 승인된 브랜치에 있고 다른 커밋이 없다 | `GOAL_BRANCH_MISMATCH`, `FOREIGN_COMMIT` |
+| 프롬프트, 모델 정책, Codex 설정·실행 파일이 승인 때와 같다 | `GOAL_PROMPT_CHANGED`, `GOAL_RUNTIME_CHANGED` |
+| 실행 횟수, 토큰, 남은 시간이 한도 안이다 | `BUDGET_EXCEEDED`, `BUDGET_UNKNOWN`, `GOAL_TIME_INSUFFICIENT` |
+
+- `dependsOn`이 있는 업무는 목표 승인으로 실행하지 않는다. 시작 커밋에 선행 결과가 없기 때문이다. 건별 승인을 쓴다.
+- 보호 파일이 범위에 있으면 목표 전체를 시작하지 않는다(`GOAL_PROTECTED_PATH`). 실행 중 새로 생기면 커밋하지 않는다.
+- 시작한 실행이 확인되지 않으면 그 승인은 끝난다(`GOAL_HALTED`). 자동 재시도는 없다. 새 승인 버전으로도 같은 업무를 다시 실행하지 않는다. 사람이 확인한 뒤 건별 승인과 `--retry`를 쓴다.
+
+### 한계
+
+- 실제 Codex, Jira 토큰, Host로는 실행하지 않았다(NOT_RUN). Codex에 넘기는 쓰기 제한 설정의 실제 효과도 확인하지 않았다.
+- "의미상 무관함"은 코드로 증명할 수 없다. Owner가 `independent_of`로 밝힌 것을 믿고, 코드는 파일·커밋·환경 겹침만 확인한다.
+- 공용 파일 판정은 파일 이름 목록이다. 목록에 없는 공용 파일은 Owner의 `independent_of`에 달려 있다.
+- 토큰 수는 실행 뒤에야 알 수 있어 마지막 한 번은 한도를 넘을 수 있다.
+- 실행 중 다른 사람이 허용 경로 안의 파일을 저장만 하고 커밋하지 않으면 Codex의 변경과 구분하지 못한다.
+- 같은 컴퓨터 계정의 다른 프로그램은 로컬 기록을 바꿀 수 있다.
+- 건별 승인(1단계)에는 아직 Host 신원 확인이 없다.
 
 ## RPL-164 대응 관계
 

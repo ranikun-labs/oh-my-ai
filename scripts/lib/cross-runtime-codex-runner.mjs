@@ -686,6 +686,7 @@ async function runCodexWriterCore(input, deps = {}) {
   try { request = snapshotRequest(input); } catch { return blocked("REQUEST_INVALID"); }
   // Function callbacks are captured once at entry, not re-read from the caller.
   const preStartCheck = request && typeof request === "object" ? request.preStartCheck : undefined;
+  const preCommitCheck = request && typeof request === "object" ? request.preCommitCheck : undefined;
   const fs = deps.fs || fsDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const paths = platform === "win32" ? path.win32 : path.posix;
@@ -1015,6 +1016,13 @@ async function runCodexWriterCore(input, deps = {}) {
         retryAllowed: false, outOfScope: outOfScope.slice(0, 50), changedCount: changed.length };
     }
     if (request.writerCommit === true && outcome.status === "SUCCEEDED") {
+      // RPL-229: the caller's last word before the commit, e.g. an approval revoked during the run. Only `true` passes.
+      // A refusal leaves the changes uncommitted for a human and is never retried by itself.
+      if (preCommitCheck !== undefined) {
+        let approved = false;
+        try { approved = (await preCommitCheck.call(request, Object.freeze([...changed]))) === true; } catch {}
+        if (!approved) return { ...outcome, status: "INDETERMINATE", code: "WRITER_COMMIT_REFUSED", retryAllowed: false };
+      }
       return commitVerified(outcome, ownerApproval.scope);
     }
     return outcome;
