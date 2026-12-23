@@ -16,6 +16,7 @@ import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { BIND_COOKIE_NAME } from "./bind.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { hasDocumentScope, supportedScopes } from "./document-scopes.mjs";
 
 // 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
 // 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
@@ -26,6 +27,7 @@ const ACCOUNT_DENIAL_REASONS = new Set(["account_not_active", "dev_ai_access_not
 
 // 상호작용(로그인·동의) 수명. ttl.Interaction과 동의 묶기 만료에 같은 값을 쓴다(O472-M01).
 export const CONSENT_INTERACTION_SECONDS = 3600;
+// 문서 권한 스위치가 꺼졌을 때(기본)의 목록. 켜졌을 때는 document-scopes.mjs의 supportedScopes가 정한다.
 export const MCP_SCOPE = "mcp:read";
 export const ALLOWED_CLIENT_SCOPES = Object.freeze([MCP_SCOPE]);
 export const REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60; // 유휴 30일(§4.7 a)
@@ -34,15 +36,17 @@ export const REFRESH_ABSOLUTE_SECONDS = 90 * 24 * 60 * 60; // 절대 90일, iiat
 /**
  * 클라이언트 메타데이터 정규화. 정적 등록과 CIMD(동적 메타데이터)가 이 함수를 함께 쓴다(g).
  * - scope는 MCP_SCOPE 부분집합만 허용한다. 생략하면 MCP_SCOPE로 채운다(scope 검사 우회 방지, F1).
+ * - 문서 권한 스위치(RPL-633, 기본 꺼짐)가 켜지면 문서 권한도 등록할 수 있다. mcp:read 없는 등록은 거부한다.
  * - openid가 들어 있으면 거부한다. ID Token 서명 설정은 ES256만 허용한다.
  */
-export function normalizeClientMetadata(meta) {
+export function normalizeClientMetadata(meta, { documentScopes = false } = {}) {
   if (!meta || typeof meta !== "object" || typeof meta.client_id !== "string" || meta.client_id === "") {
     throw new Error("클라이언트 메타데이터에 client_id가 없다");
   }
   const text = meta.scope === undefined ? "" : String(meta.scope).trim();
   const scopes = text === "" ? [MCP_SCOPE] : text.split(/\s+/);
-  if (scopes.some((s) => !ALLOWED_CLIENT_SCOPES.includes(s))) throw new Error("클라이언트 메타데이터에 허용되지 않은 scope가 있다");
+  const allowed = supportedScopes(documentScopes);
+  if (!scopes.includes(MCP_SCOPE) || scopes.some((s) => !allowed.includes(s))) throw new Error("클라이언트 메타데이터에 허용되지 않은 scope가 있다");
   if (meta.id_token_signed_response_alg !== undefined && meta.id_token_signed_response_alg !== "ES256") {
     throw new Error("ID Token 서명 설정은 ES256 외에는 허용하지 않는다");
   }
@@ -52,7 +56,7 @@ export function normalizeClientMetadata(meta) {
   const loopback = meta.redirect_uris.some(isLoopbackRedirectUri);
   return {
     ...meta,
-    scope: MCP_SCOPE,
+    scope: allowed.filter((s) => scopes.includes(s)).join(" "),
     id_token_signed_response_alg: "ES256",
     ...(loopback ? { application_type: "native" } : {}),
   };
@@ -100,8 +104,16 @@ const DAY = 24 * 60 * 60;
 // 세션을 쓰므로 이 창 안에서만 허용된다. 창이 길수록 직전 사용자의 세션이 남는 시간이 길다.
 export const LOGIN_FRESH_SECONDS_DEFAULT = 300;
 
-export function buildInteractionPolicy(consent, { loginFreshSeconds = LOGIN_FRESH_SECONDS_DEFAULT, now = () => Math.floor(Date.now() / 1000) } = {}) {
+export function buildInteractionPolicy(consent, { loginFreshSeconds = LOGIN_FRESH_SECONDS_DEFAULT, now = () => Math.floor(Date.now() / 1000), documentScopes = false } = {}) {
   const policy = interactionPolicy.base();
+  // 연결에는 mcp:read가 있어야 한다. 문서 권한만 요청하면 동의 화면으로 보내기 전에 끝낸다(RPL-633, 인증 계약 부록 T.5).
+  if (documentScopes) {
+    policy.get("login").checks.add(new interactionPolicy.Check("document_scope_alone", "mcp:read is required", "invalid_scope", (ctx) => {
+      const requested = [...ctx.oidc.requestParamScopes];
+      if (hasDocumentScope(requested) && !requested.includes(MCP_SCOPE)) throw new errors.InvalidScope("mcp:read is required with document scopes", MCP_SCOPE);
+      return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+    }));
+  }
   // 세션이 있어도 로그인이 신선하지 않으면 로그인 프롬프트를 요청한다(Identity 로그인 브리지로 간다). loginTs가 없으면 오래된 것으로 본다(fail-closed).
   // 동의 재사용(화면 생략)은 아래 consent 프롬프트 몫이라 그대로다. 이 검사는 "어느 계정인가"만 매번 Identity가 정하게 한다.
   policy.get("login").checks.add(new interactionPolicy.Check(
@@ -146,26 +158,44 @@ export function buildInteractionPolicy(consent, { loginFreshSeconds = LOGIN_FRES
   return policy;
 }
 
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, authStartRecorder }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, authStartRecorder, documentScopes = false }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   if (authStartRecorder !== undefined && typeof authStartRecorder !== "function") throw new Error("인가 시작 기록 주입이 함수가 아니다");
-  const normalized = clients.map(normalizeClientMetadata);
+  const normalized = clients.map((c) => normalizeClientMetadata(c, { documentScopes }));
   if (!isLoadedProviderKeys(keys)) throw new Error("Provider 키는 loadProviderKeys를 거친 값이어야 한다(로더 우회 금지)");
   if (typeof adapter !== "function") throw new Error("어댑터 팩토리가 없다");
   if (!consent || typeof consent.hasExplicitConsent !== "function") throw new Error("동의 저장소 주입이 없다");
   if (typeof consent.hasReusableConsent !== "function") throw new Error("재사용 가능한 동의 판정 주입이 없다");
+  if (documentScopes && typeof consent.consentedScopes !== "function") throw new Error("동의한 권한 읽기 주입이 없다");
   if (!accountStore || typeof accountStore.getAccountStatus !== "function") throw new Error("계정 상태 저장소 주입이 없다");
 
   const accessTokenTTL = lifetimes.accessTokenTTL ?? 30 * 60;
   const refreshTokenTTL = lifetimes.refreshTokenTTL ?? 90 * DAY; // 절대 수명 상한(§4.7). 유휴 30일 판정은 verify 쪽이 아니라 후속 PR (NOT_RUN).
   const grantTTL = lifetimes.grantTTL ?? 90 * DAY;
 
+  // 이 요청에서 줄 수 있는 권한의 상한. 토큰 발급·갱신에 문서 권한이 걸리면 지금 유효한 동의 기록과 겹치는 것만 준다(RPL-633).
+  // 기록이 없거나 무효면 문서 권한을 뺀다. 기록을 읽지 못하면 503이다. 갱신은 refresh token을 쓰기 전에 여기를 지나므로 다시 시도할 수 있다.
+  // mcp:read만 가진 연결은 기록을 더 읽지 않는다(기존 동작 그대로).
+  const grantableScope = async (ctx) => {
+    if (!documentScopes) return MCP_SCOPE;
+    if (ctx?.oidc?.route !== "token") return supportedScopes(true).join(" ");
+    const source = ctx.oidc.entities.RefreshToken ?? ctx.oidc.entities.AuthorizationCode;
+    if (!source || !hasDocumentScope([...source.scopes])) return MCP_SCOPE;
+    let consented;
+    try {
+      consented = await consent.consentedScopes({ accountId: source.accountId, clientId: source.clientId });
+    } catch (err) {
+      throw err instanceof StorageUnavailableError ? err : new StorageUnavailableError(err);
+    }
+    return supportedScopes(true).filter((s) => s === MCP_SCOPE || consented.includes(s)).join(" ");
+  };
+
   return {
     // 상호작용(로그인·동의) 화면 경로. /authorize가 상호작용을 만들 때 이 함수가 불린다(라이브러리가 저장 뒤 await한다).
     // 인가 요청의 시작 시각을 처음 본 /authorize에 요청 키로 묶는다(O472-M01). 재개 때는 이미 묶여 있으면 바뀌지 않는다.
     // 경로는 설정이 있으면 그 값, 없으면 provider 기본값(/interaction/:uid)과 같다.
     interactions: {
-      policy: buildInteractionPolicy(consent, { loginFreshSeconds: lifetimes.loginFreshSeconds ?? LOGIN_FRESH_SECONDS_DEFAULT, now }),
+      policy: buildInteractionPolicy(consent, { loginFreshSeconds: lifetimes.loginFreshSeconds ?? LOGIN_FRESH_SECONDS_DEFAULT, now, documentScopes }),
       url: async (ctx, interaction) => {
         // 인가 트랜잭션의 시작은 최초 /authorize에서만 묶는다. 재개(route "resume")는 기록을 새로 만들지 않는다(만료된 트랜잭션을 되살리지 않는다, D8).
         // 트랜잭션 식별자는 서버가 만든 interaction cid다(D6). 로그인·재개에서 그대로 운반된다.
@@ -185,7 +215,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       long: { httpOnly: true, sameSite: "lax", secure: true, signed: true },
       short: { httpOnly: true, sameSite: "lax", secure: true, signed: true },
     },
-    scopes: [MCP_SCOPE],
+    scopes: supportedScopes(documentScopes),
     claims: {},
     responseTypes: ["code"],
     pkce: { required: () => true, methods: ["S256"] },
@@ -262,7 +292,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
         useGrantedResource: async () => true,
         getResourceServerInfo: async (ctx, indicator) => {
           if (indicator !== resourceId) throw new errors.InvalidTarget();
-          return { scope: MCP_SCOPE, audience: resourceId, accessTokenFormat: "opaque", accessTokenTTL };
+          return { scope: await grantableScope(ctx), audience: resourceId, accessTokenFormat: "opaque", accessTokenTTL };
         },
       },
     },
