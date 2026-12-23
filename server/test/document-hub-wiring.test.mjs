@@ -185,10 +185,12 @@ describe("스위치", () => {
     await client.close();
   });
 
-  test("SDK를 읽지 못하면 문서 도구만 빠지고 나머지는 그대로다", async () => {
+  test("SDK를 읽지 못하면 문서 도구만 빠지고 나머지는 그대로이며, 고정 코드를 한 번 남긴다", async (t) => {
+    const log = t.mock.method(console, "log", () => {});
     const handler = makeHandler(ON, { loadLambdaSdk: async () => { throw new Error("비밀 경로"); } });
     assert.deepEqual(await names(handler), BASE_TOOLS);
     assert.equal((await rpc(handler, "alice", "initialize", INIT)).instructions, SERVER_INSTRUCTIONS);
+    assert.deepEqual(log.mock.calls.map(c => c.arguments), [['{"level":"error","event":"document_hub_prepare_failed","code":"HUB_PREPARE_FAILED"}']]);
   });
 });
 

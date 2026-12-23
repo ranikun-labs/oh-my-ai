@@ -22,7 +22,7 @@ import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
 import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
-import { readDocumentHubConfig } from "./document-hub-switch.mjs";
+import { logHubFailure, logHubPrepareFailure, readDocumentHubConfig } from "./document-hub-switch.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -149,13 +149,14 @@ async function loadMcpRuntime(documentHubConfig, loadLambdaSdk) {
 /** 문서 허브 도구(RPL-633). 준비하지 못하면 이 도구들만 빼고 나머지는 그대로 쓴다. 이용자 정보는 여기에 두지 않는다. */
 async function loadDocumentHub({ functionName }, loadLambdaSdk) {
   try {
-    const [{ createDocumentHubHandlers, DOCUMENT_HUB_TOOL_DEFINITIONS }, { createLambdaHub, logHubFailure }] = await Promise.all([
+    const [{ createDocumentHubHandlers, DOCUMENT_HUB_TOOL_DEFINITIONS }, { createLambdaHub }] = await Promise.all([
       import("../document-hub/tools.mjs"),
       import("../document-hub/lambda-hub.mjs"),
     ]);
     const hub = await createLambdaHub({ functionName, loadLambdaSdk });
     return { definitions: DOCUMENT_HUB_TOOL_DEFINITIONS, handlers: createDocumentHubHandlers({ hub, onHubFailure: logHubFailure }) };
   } catch {
+    logHubPrepareFailure();
     return null;
   }
 }
