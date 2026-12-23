@@ -201,7 +201,7 @@ ohmyai status
 
 설치본이 DEV인지 PROD인지 정하고 확인한다. 정하기: `ohmyai config set update.channel dev`. 확인: `ohmyai doctor` 의 `=== 업데이트 채널 ... ===` 절.
 
-**지금은 저장과 표시만 한다.** `ohmyai update` 와 자동 갱신의 대상은 이 값으로 바뀌지 않는다. 문서 유효 판정(`knowledge resolve`)과 모델 정책도 채널과 무관하다.
+고정(detached) 설치본의 자동 갱신은 이 값으로 기준 브랜치를 정한다. **수동 명령 `ohmyai update` 와 브랜치를 체크아웃한 설치본의 자동 갱신은 이 값을 아직 따르지 않는다.** 문서 유효 판정(`knowledge resolve`)과 모델 정책도 채널과 무관하다.
 
 **`dev`에서 달라지는 것은 문서 조회의 "검토 중" 표시 하나다(RPL-608).** 문서 저장소 `dev`에만 있거나 `dev`에서 바뀐 문서의 개수를 `knowledge resolve` 끝에 한 줄로 알리고, 목록은 `--include-draft`일 때 보여 준다. `knowledge show`는 main 본문만 보여 주고 `dev` 변경은 있다고만 알린다. json에는 `in_review` 필드가 더해진다. `dev`를 읽지 못하면 "확인 못 함"으로 쓰고 main 결과는 그대로다. 채널이 미설정·`prod`이거나 `doctor`에서 `확인 못 함`이면 출력이 바뀌지 않는다.
 
@@ -215,6 +215,20 @@ ohmyai status
 | 설치 커밋이 기준 브랜치 이력에 없음 | `WARN` 과 두 SHA. 로컬에서 만든 커밋이나 작업 브랜치도 여기에 든다 |
 | 설정 파일이 깨짐(직접 적은 잘못된 채널 값 포함) | 미설정과 같게 보고 `WARN` |
 
+고정 설치본의 자동 갱신(`OH_MY_AI_AUTO_UPDATE=1`)은 새 버전을 받은 뒤 다시 판정해 다음과 같이 동작한다.
+
+| 상황 | 자동 갱신 |
+|---|---|
+| `dev`, 설치본이 `origin/dev` 의 이전 버전 | `origin/dev` 로 갱신 |
+| `prod`, 준비됨, 설치본이 `origin/main` 의 이전 버전 | `origin/main` 으로 갱신 |
+| 미설정 | 기존 기준 `origin/master`. 설치본이 그 이력에 없으면 옮기지 않고 채널을 정하는 방법을 알린다 |
+| PROD 미준비, 기준 확인 못 함, 설치본이 기준 이력에 없음, 설정 파일이 깨짐 | 체크아웃·설치·설정을 바꾸지 않고 이유를 한 줄 알린다 |
+| 옮길 버전이나 지금 버전이 `update.channel` 을 아는지 확인되지 않음 | 위와 같음(모르는 버전은 설정 파일 전체를 무시한다) |
+| 시험하는 동안 채널 설정이 바뀜 | 미루고 다음 새 세션에 다시 본다 |
+
+- 채널을 바꿔도 되돌아가지 않는다. `dev` 에서 `prod` 로 바꾸면 `origin/main` 이 지금 설치본을 포함할 때까지 그대로 있는다.
+- 한계: 승격이 merge commit 이면 승격 전 중간 `dev` 커밋도 `origin/main` 의 이력이다. 그 커밋의 설치본은 `prod` 에서 불일치가 아니라 이전 버전으로 보이고, 다음 갱신 때 `origin/main` 으로 옮겨진다.
+- 이력을 일부만 받은(얕은) 클론에서 이력 관계를 확인하지 못하면 옮기지 않는다.
 - PROD 준비 여부는 `origin/main` 에 `scripts/lib/update-channel.mjs` 가 있는지로 판단한다.
 - 로컬에 이미 받아 둔 ref 만 본다. `doctor` 가 새로 받지 않으므로 기준 SHA 는 최신이 아닐 수 있다.
 - 채널 `WARN` 은 `doctor` 와 `doctor --strict` 의 종료 코드를 바꾸지 않는다.

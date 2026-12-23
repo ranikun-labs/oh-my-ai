@@ -30,7 +30,7 @@ function readChannel(env) {
 }
 
 /**
- * state 가 "ready" 일 때만 ref·refSha 를 갱신 대상으로 써도 된다. 그 밖에는 갱신하지 않는다.
+ * 갱신은 state 가 "ready" 이고 installed 가 "same" 또는 "behind" 일 때만 허용한다. ready 여도 mismatch·unknown 이면 옮기지 않는다.
  *  - unset: 채널 미설정. 설정 파일이 깨진 경우도 같으며 이때 configError 가 있다.
  *  - ready: 기준 ref 를 확인했다(prod 는 그 ref 에 채널 기능이 들어 있음까지).
  *  - not-ready: prod 인데 origin/main 에 채널 기능이 아직 없다.
@@ -63,11 +63,24 @@ export function resolveUpdateChannel({ repoRoot, env = process.env }) {
   base.refSha = ref.out;
   base.installed = compareInstalled(git, base.headSha, base.refSha);
   if (channel === "prod") {
-    const marker = git(["ls-tree", "--full-tree", "--name-only", base.refSha, "--", CHANNEL_MARKER]);
-    if (marker.status !== 0) return { ...base, reason: `${base.ref} 의 내용을 읽지 못함` };
-    if (marker.out !== CHANNEL_MARKER) return { ...base, state: "not-ready", reason: `${base.ref} 에 채널 기능이 아직 없음` };
+    const supported = hasMarker(git, base.refSha);
+    if (supported === null) return { ...base, reason: `${base.ref} 의 내용을 읽지 못함` };
+    if (!supported) return { ...base, state: "not-ready", reason: `${base.ref} 에 채널 기능이 아직 없음` };
   }
   return { ...base, state: "ready" };
+}
+
+/**
+ * 그 커밋의 하네스가 update.channel 설정을 아는지 본다. 모르는 버전은 이 키가 든 설정 파일 전체를 거부한다.
+ * @returns {boolean|null} null 은 확인하지 못함
+ */
+export function supportsUpdateChannel({ repoRoot, env = process.env, sha }) {
+  return hasMarker(gitIn(repoRoot, env), sha);
+}
+
+function hasMarker(git, sha) {
+  const marker = git(["ls-tree", "--full-tree", "--name-only", sha, "--", CHANNEL_MARKER]);
+  return marker.status === 0 ? marker.out === CHANNEL_MARKER : null;
 }
 
 function sameDir(a, b) {
