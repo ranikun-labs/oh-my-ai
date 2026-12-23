@@ -134,6 +134,10 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
   const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
   if (!fetched.ok) return NONE;
+  // 앞서 있거나 갈라졌으면 옮길 것이 없다. 뒤처졌을 때만 파일에 손댄다.
+  const upstream = git(repo, ["rev-parse", "--verify", "--quiet", "@{u}^{commit}"], env, timeoutMs);
+  if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) return NONE;
+  if (!git(repo, ["merge-base", "--is-ancestor", "HEAD", upstream.stdout], env, timeoutMs).ok) return NONE;
   const move = () => git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
   if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) return NONE;
   const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
@@ -395,38 +399,68 @@ function switchTo(repo, sha, env) {
 const HOOK_ENTRY = "scripts/oh-my-ai.mjs";
 
 // 진입 파일을 먼저 한 번에(rename) 바꿔 두고 옮긴다. git 은 이미 새 버전인 파일을 다시 쓰지 않는다.
-// 거부되면 진입 파일도 되돌린다. 깨끗한 작업 트리에서만 부른다. 수동 갱신(ohmyai update --apply)도 쓴다.
-// move 는 rev 로 옮기는 git 명령을 실행하고 { ok } 를 돌려준다. 그 결과를 그대로 돌려준다.
+// 수동 갱신(ohmyai update --apply)도 쓴다. 뒤로 가는 이동(복원)도 있으므로 방향은 부르는 쪽이 정한다.
+// move 는 rev 로 옮기는 git 명령을 실행하고 { ok } 를 돌려준다. HEAD 가 실제로 rev 가 됐을 때만 ok 다.
 export function moveTo(repo, rev, move, env, timeoutMs) {
-  const entryTo = (commit) => {
-    try {
-      return placeEntry(repo, commit, env, timeoutMs);
-    } catch {
-      return false;
-    }
-  };
-  const result = entryTo(rev) ? move() : { ok: false, err: `could not prepare ${HOOK_ENTRY}` };
-  if (!result.ok) entryTo("HEAD");
-  return result;
+  const run = (args) => git(repo, args, env, timeoutMs);
+  const commit = (name) => run(["rev-parse", "--verify", "--quiet", `${name}^{commit}`]).stdout;
+  const [from, to] = [commit("HEAD"), commit(rev)];
+  let undo = null;
+  try {
+    if (from && to) undo = placeEntry(repo, from, to, run, env, timeoutMs);
+  } catch {
+    undo = null;
+  }
+  if (!undo) return { ok: false, err: `${HOOK_ENTRY} has local changes or could not be prepared` };
+  const result = move();
+  const head = commit("HEAD");
+  if (head === to) return result;
+  if (head === from) undo();
+  return result.ok ? { ok: false, err: `HEAD did not move to ${to}` } : result;
 }
 
-function placeEntry(repo, rev, env, timeoutMs) {
-  const run = (args) => git(repo, args, env, timeoutMs);
-  const [, mode, blob] = /^(100\d{3}) blob ([0-9a-f]+)\t/.exec(run(["ls-tree", "--full-tree", rev, "--", HOOK_ENTRY]).stdout) ?? [];
-  if (!mode) return false;
-  if (run(["ls-files", "--stage", "--", HOOK_ENTRY]).stdout.startsWith(`${mode} ${blob} 0\t`)) return true;
-  // 줄바꿈 변환까지 git 이 꺼낼 때와 같게, git 이 만든 임시 파일을 쓴다.
-  if (!run(["update-index", "--cacheinfo", `${mode},${blob},${HOOK_ENTRY}`]).ok) return false;
-  const temp = run(["checkout-index", "--temp", "--", HOOK_ENTRY]).stdout.split("\t")[0];
-  if (!temp) return false;
-  const file = path.join(repo, temp);
-  try {
-    fs.chmodSync(file, (mode === "100755" ? 0o777 : 0o666) & ~process.umask());
-    fs.renameSync(file, path.join(repo, HOOK_ENTRY));
-    return true;
-  } finally {
-    fs.rmSync(file, { force: true });
+// 진입 파일을 from 에서 to 버전으로 바꾸고 되돌리는 함수를 준다. 사용자가 고친 흔적이 있으면 아무것도 바꾸지 않고 null 이다.
+function placeEntry(repo, from, to, run, env, timeoutMs) {
+  const file = path.join(repo, HOOK_ENTRY);
+  const [old, next] = [from, to].map((commit) => /^(100\d{3}) blob ([0-9a-f]+)\t/.exec(run(["ls-tree", "--full-tree", commit, "--", HOOK_ENTRY]).stdout)?.slice(1));
+  if (!old || !next) return null;
+  if (old.join() === next.join()) return () => {};
+  // 바이트 그대로 다룬다. 줄바꿈 등의 변환은 git 이 꺼내고 넣을 때와 같게 맡긴다.
+  const raw = (args, input) => spawnSync("git", args, { cwd: repo, env: withoutGitRepo(env), input, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 });
+  const isBlob = (body, blob) => raw(["hash-object", `--path=${HOOK_ENTRY}`, "--stdin"], body).stdout?.toString().trim() === blob;
+  const setIndex = ([mode, blob]) => run(["update-index", "--cacheinfo", `${mode},${blob},${HOOK_ENTRY}`]).ok;
+  const indexIs = ([mode, blob]) => run(["ls-files", "--stage", "--", HOOK_ENTRY]).stdout.startsWith(`${mode} ${blob} 0\t`);
+  // 지금 내용이 expected 일 때만 바꾼다.
+  const swap = (expected, body, mode) => {
+    const temp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temp, body, { flag: "wx" });
+      fs.chmodSync(temp, mode);
+      if (!fs.lstatSync(file).isFile() || !fs.readFileSync(file).equals(expected)) return false;
+      fs.renameSync(temp, file);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  };
+
+  const out = raw(["cat-file", "--filters", `${to}:${HOOK_ENTRY}`]);
+  if (out.status !== 0 || !isBlob(out.stdout, next[1])) return null;
+  const mode = (next[0] === "100755" ? 0o777 : 0o666) & ~process.umask();
+  const before = { body: fs.readFileSync(file), mode: fs.lstatSync(file).mode & 0o777 };
+  const status = run(["status", "--porcelain", "--", HOOK_ENTRY]);
+  if (!status.ok || status.stdout !== "" || !indexIs(old) || !isBlob(before.body, old[1])) return null;
+  if (!setIndex(next)) return null;
+  if (!swap(before.body, out.stdout, mode)) {
+    setIndex(old);
+    return null;
   }
+  return () => {
+    swap(out.stdout, before.body, before.mode);
+    if (indexIs(next)) setIndex(old);
+  };
 }
 
 // 종료 코드 0 뒤의 판정. 설치 중 트리가 바뀌었으면 어느 트리에서 돌았는지 모르므로 unknown, 필수 Skill 등이 덜 연결됐으면 warn.
