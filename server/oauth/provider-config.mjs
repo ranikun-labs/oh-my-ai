@@ -218,8 +218,12 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
       } else {
         // /auth 세션 재사용: 생성(로그인) 시각이 8시간을 넘었으면 거부하고, 차단 시각과 비교한다.
         const loginTs = ctx?.oidc?.session?.loginTs;
-        if (typeof loginTs !== "number" || t - loginTs > SESSION_ABSOLUTE_SECONDS) return undefined;
-        if (!judgeAccount(status, { at: loginTs }).ok) return undefined;
+        if (typeof loginTs !== "number" || t - loginTs > SESSION_ABSOLUTE_SECONDS || !judgeAccount(status, { at: loginTs }).ok) {
+          // 재개 요청은 로그인 화면으로 돌아가지 않으므로 여기서 끝낸다. 등록된 redirect_uri로 access_denied와 원래 state를 돌려준다.
+          // 새 /authorize는 계정 없이 이어져 로그인부터 다시 한다.
+          if (ctx?.oidc?.result) throw new errors.AccessDenied();
+          return undefined;
+        }
       }
       return { accountId, claims: async () => ({}) };
     },
