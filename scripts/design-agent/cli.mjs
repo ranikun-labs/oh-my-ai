@@ -63,6 +63,12 @@ function summarize({ status, run, runDir, reasons = [] }) {
       lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${defect.id === "notice" ? "알림 문제" : defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
+    const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
+    if (judged) {
+      lines.push(`필수 문구·조작 ${run.required.length}개 중 원문이 없는 항목 ${judged.length}개(디자인 품질과 별개)`);
+      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)" };
+      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${why[item.verdict]}${item.quote ? ` → "${item.quote}"` : ""}`);
+    }
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
@@ -86,6 +92,7 @@ function printContext(info) {
     `이름 ${info.name.join(" / ")}, 모드 ${info.modes.join(", ")}, 상태 ${info.states.join(", ")}`,
     `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
+    ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
     `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${item.matched.join("; ")})`).join(", ")}`.trimEnd(),

@@ -70,6 +70,28 @@ export function selectProduct(config, productId, screenId) {
   return { product, screen: { ...screen, states: [...new Set(states)] } };
 }
 
+const REQUIRED_ID = /^[A-Za-z0-9._-]{1,80}$/;
+
+/** 화면에 있어야 하는 문구·조작 목록(선택). 원본 파일에 그 문구가 그대로 없으면 낡은 목록이므로 AI를 부르기 전에 멈춘다. */
+function readRequired(screen, bundle) {
+  const items = screen.required ?? [];
+  if (!Array.isArray(items)) block("config_invalid", "required는 목록이어야 합니다.");
+  const byId = new Map(), seen = new Set();
+  return items.map(item => {
+    if (!isObject(item) || !REQUIRED_ID.test(item.id ?? "") || !["text", "action"].includes(item.kind)
+      || typeof item.text !== "string" || item.text.replace(/\{\{[^{}]*\}\}/g, "").trim() === "" || item.text.length > 500) block("config_invalid", "required 항목에는 id, state, kind(text|action), text, source가 필요합니다.");
+    if (!screen.states.includes(item.state)) block("config_invalid", `required ${item.id}의 state가 화면 states에 없습니다.`);
+    const first = byId.get(item.id) ?? item;
+    if (seen.has(`${item.id}\0${item.state}`) || first.kind !== item.kind || first.text !== item.text) block("config_invalid", `required id가 겹칩니다: ${item.id}`);
+    byId.set(item.id, first);
+    seen.add(`${item.id}\0${item.state}`);
+    if (!bundle.add("required", item.source, { inject: false }).text.includes(item.text)) {
+      block("required_text_stale", `필수 문구 목록이 원본과 다릅니다: ${item.id}. 원본 파일을 확인해 목록을 고치세요.`);
+    }
+    return { id: item.id, state: item.state, kind: item.kind, text: item.text };
+  });
+}
+
 /** 고정 SHA 읽기. 같은 저장소의 같은 ref는 실행 동안 한 번만 푼다. */
 export function createSourceReader(config) {
   const refs = new Map();
@@ -327,7 +349,7 @@ export function collectContext({ config, reader, productId, screenId }) {
     if (sources.length === 0) missing.push(kind);
     for (const source of sources) bundle.add(kind, source);
   }
-  return { productId, screenId, product, screen, colors, missing, bundle };
+  return { productId, screenId, product, screen, colors, missing, bundle, required: readRequired(screen, bundle) };
 }
 
 export function collectKnowledge({ config, context, request }) {
