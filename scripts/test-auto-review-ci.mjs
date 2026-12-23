@@ -1087,4 +1087,71 @@ await t("워크플로 호출 step: PREV_HEAD 를 env 로 받고 run 에 --prev �
   assert.ok(steps.indexOf(prevStep) < steps.indexOf(callStep), "이전 검수 조회가 호출 뒤에 있다");
 });
 
+// ---- RPL-541 DELTA 실제 경로: 실제 결과 본문(renderComment·선점 step)을 실제 워크플로 jq 식에 넣고, 고른 HEAD 로 다음 실행이 DELTA 가 되는지 잇는다 ----
+function apiFetch(apiResp) {
+  return async (url) => {
+    if (String(url).startsWith(TOKEN_REQ_URL)) return jsonOk({ value: JWT });
+    if (String(url) === OAUTH_URL) return jsonOk({ access_token: ACCESS });
+    return apiResp;
+  };
+}
+await t("워크플로 실제 경로: 실제 COMPLETED·ERROR·BLOCKED·NOT_RUN·STARTED 본문 중 COMPLETED 만 고르고, 그 HEAD 로 다음 실행이 DELTA 가 된다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const heads = [];
+  for (let k = 1; k <= 6; k += 1) heads.push(repo.commit({ [`src/f${k}.mjs`]: `export const f${k} = ${k};\n` }, `feat c${k}`));
+  const [h1, h2, h3, h4, h5, h6] = heads;
+  const git = realGit(repo.dir);
+
+  const completed = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h1, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(completed.status, "COMPLETED", completed.reason);
+  const errored = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h2, baseSha: b0, env: WIF_ENV, fetchImpl: apiFetch(failResponse(500)), git });
+  assert.equal(errored.status, "ERROR", errored.reason);
+  const blocked = await runAutoReviewCi({ repo: "", pr: 541, headSha: h3, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(blocked.status, "BLOCKED", blocked.reason);
+  const notRun = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h4, baseSha: b0, env: {}, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(notRun.status, "NOT_RUN", notRun.reason);
+  const started = runStep(reserve, { values: { ...baseValues, "github.event.pull_request.head.sha": h5 } }).calls[0].body;
+  assert.ok(started.includes("- 상태: STARTED"), started);
+
+  const hasDeltaTrap = "8".repeat(40);
+  const comments = [
+    { id: 10, user: { login: "github-actions[bot]" }, body: renderComment(completed) },
+    { id: 20, user: { login: "github-actions[bot]" }, body: renderComment(errored) },
+    { id: 30, user: { login: "github-actions[bot]" }, body: renderComment(blocked) },
+    { id: 40, user: { login: "github-actions[bot]" }, body: renderComment(notRun) },
+    { id: 50, user: { login: "github-actions[bot]" }, body: started },
+    // 첫 상태 줄이 NOT_RUN 이고 뒤쪽 줄에만 COMPLETED 문자열이 있는 글은 완료 검수가 아니다.
+    { id: 60, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${hasDeltaTrap} -->\nADVISORY\n- 상태: NOT_RUN (x)\n지적 글: - 상태: COMPLETED\n` },
+    // 사람 글은 제외된다.
+    { id: 70, user: { login: "someone" }, body: renderComment(completed).replaceAll(h1, h6) },
+  ];
+  const list = runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: (() => { const d = mkdtempSync(join(tmpdir(), "rpl541-jq-")); const f = join(d, "c.json"); writeFileSync(f, JSON.stringify(comments)); return f; })() });
+  assert.equal(list.code, 0, list.stderr);
+  assert.equal(list.outputs.prev_head, h1, "실제 COMPLETED 본문이 선택되지 않았다");
+
+  const next = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h6, baseSha: b0, prevSha: list.outputs.prev_head, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(next.status, "COMPLETED", next.reason);
+  assert.equal(next.scope.kind, "DELTA", next.scope.reason);
+  assert.equal(next.scope.prev_head, h1);
+});
+
+await t("워크플로 실제 경로: CRLF 로 저장된 완료 본문도 마커와 상태 줄을 읽는다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const h1 = repo.commit({ "src/a.mjs": "a\n" }, "c1");
+  const h2 = repo.commit({ "src/b.mjs": "b\n" }, "c2");
+  const done = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h1, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git: realGit(repo.dir) });
+  assert.equal(done.status, "COMPLETED", done.reason);
+  const crlf = renderComment(done).replaceAll(h1, h2).replace(/\n/g, "\r\n");
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-crlf-"));
+  const f = join(dir, "c.json");
+  writeFileSync(f, JSON.stringify([{ id: 10, user: { login: "github-actions[bot]" }, body: crlf }]));
+  const list = runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f });
+  assert.equal(list.code, 0, list.stderr);
+  assert.equal(list.outputs.prev_head, h2);
+});
+
 console.log(`OK ${passed} tests`);

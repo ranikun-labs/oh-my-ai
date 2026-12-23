@@ -49,7 +49,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          rows=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq '.[] | select(.user.login == "github-actions[bot]") | select((.body | split("\n") | .[0]) | test("^<!-- auto-review-advisory head=[0-9a-f]{40} -->$")) | select(.body | split("\n") | index("- 상태: COMPLETED")) | "\(.id) \(.body | split("\n") | .[0] | capture("head=(?<h>[0-9a-f]{40})") | .h)"') || rows=""
+          # 첫 줄 마커(CRLF 허용)와, 본문에서 처음 나오는 "- 상태: " 줄이 COMPLETED 이거나 "COMPLETED (" 로 시작하는 경우만 고른다. 뒤쪽 줄의 문자열은 보지 않는다.
+          rows=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq '.[] | select(.user.login == "github-actions[bot]") | select((.body | split("\n") | .[0] | rtrimstr("\r")) | test("^<!-- auto-review-advisory head=[0-9a-f]{40} -->$")) | select(([(.body | split("\n"))[] | rtrimstr("\r") | select(startswith("- 상태: "))] | .[0] // "") as $s | ($s == "- 상태: COMPLETED" or ($s | startswith("- 상태: COMPLETED ("))) ) | "\(.id) \(.body | split("\n") | .[0] | rtrimstr("\r") | capture("head=(?<h>[0-9a-f]{40})") | .h)"') || rows=""
           prev=$(printf '%s' "$rows" | sort -n | tail -n 1 | cut -d ' ' -f 2)
           if ! printf '%s' "$prev" | grep -Eq '^[0-9a-f]{40}$'; then prev=""; fi
           echo "prev_head=${prev}" >> "$GITHUB_OUTPUT"
