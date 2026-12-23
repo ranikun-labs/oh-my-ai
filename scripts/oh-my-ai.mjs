@@ -18,7 +18,7 @@ import {
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { evaluateKoreanReportGuard } from "./lib/korean-report-guard.mjs";
 import { evaluateOwnerHandoffAdvisory } from "./lib/owner-handoff-stop-advisory.mjs";
-import { evaluateBareReferenceAdvisory } from "./lib/bare-reference-stop-advisory.mjs";
+import { bareReferenceNextTurnNotice, evaluateBareReferenceAdvisory } from "./lib/bare-reference-stop-advisory.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
 import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
@@ -411,7 +411,9 @@ function runHook(args) {
     writeMergedCodexPromptOutput(codexCheckpointOutput, result.stdout);
   } else {
     // RPL-389: Claude는 훅 응답 JSON이 하나여야 하므로 routing 출력에 알림을 합친다.
-    process.stdout.write(mergeClaudeDecisionNotice(result.stdout, decisionNoticeFor(input)));
+    // RPL-351: 직전 답변의 설명 없는 참조도 같은 JSON으로 AI에게 알린다(advisory, 막지 않음).
+    const notice = [decisionNoticeFor(input), bareReferenceNextTurnNotice(input, process.env)].filter(Boolean).join("\n\n");
+    process.stdout.write(mergeClaudePromptNotice(result.stdout, notice));
   }
   if (result.status !== 0 || result.error) {
     logHookFailure({
@@ -499,7 +501,7 @@ function decisionNoticeFor(input) {
   }
 }
 
-function mergeClaudeDecisionNotice(stdout, notice) {
+function mergeClaudePromptNotice(stdout, notice) {
   if (!notice) return stdout || "";
   let parsed = {};
   if (stdout && stdout.trim()) {
