@@ -62,7 +62,7 @@ export async function callOnce({ adapter, budget, request, onRecord = () => {} }
 
 /**
  * 형식 오류만 새 작업 폴더에서 1회 다시 부른다.
- * prepare()는 새 workDir을 만들고, accept(result, workDir)는 결과를 검사해 값을 돌려주거나 FormatError를 던진다.
+ * prepare()는 새 workDir을 만들고, accept(result, workDir, attempt)는 결과를 검사해 값을 돌려주거나 FormatError를 던진다.
  */
 export async function callWithFormatRetry({ adapter, budget, request, prepare, accept, onRecord = () => {} }) {
   let last;
@@ -72,7 +72,7 @@ export async function callWithFormatRetry({ adapter, budget, request, prepare, a
     last = await callOnce({ adapter, budget, request: { ...request, workDir, attempt }, onRecord: value => { entry = value; onRecord(value); } });
     if (last.status === "OK") {
       try {
-        return { status: "OK", value: accept(last, workDir), attempt };
+        return { status: "OK", value: accept(last, workDir, attempt), attempt };
       } catch (error) {
         const status = error instanceof FormatError ? "FORMAT_ERROR" : error instanceof UnverifiedError ? "UNKNOWN" : "FAILED";
         last = { ...last, status, reason: error.message };

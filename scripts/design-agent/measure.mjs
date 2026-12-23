@@ -115,7 +115,7 @@ const externalRequests = result => result.blockedRequests.map(item => ({
  * 설정이 요구했는데 도구가 이 검사를 하지 않았으면(옛 버전 등) 통과가 아니라 notRun이다.
  */
 export function judgeRequired({ result, config }) {
-  const missing = new Map(), visible = {}, truncated = [], notRun = [];
+  const missing = new Map(), screens = {}, notRun = [];
   let expected = 0;
   for (const wanted of config.views.filter(view => view.expectTexts?.length > 0)) {
     expected += wanted.expectTexts.length;
@@ -127,19 +127,23 @@ export function judgeRequired({ result, config }) {
     else if (!known || check.truncated || (check.status === "FAIL") !== (findings.length > 0)) notRun.push(`${wanted.id}:expected-text:contradiction`);
     else if (typeof view.visibleText !== "string") notRun.push(`${wanted.id}:expected-text:visible_text_missing`);
     else {
-      visible[wanted.id] = view.visibleText;
-      if (view.visibleTextTruncated) truncated.push(wanted.id);
+      screens[wanted.id] = {
+        text: view.visibleText, textCut: Boolean(view.visibleTextTruncated),
+        // 실제로 보이는 조작의 이름. 도구가 주지 않았거나 잘렸으면 없는 이름을 확인할 수 없다.
+        actions: Array.isArray(view.visibleActions) ? view.visibleActions.filter(name => typeof name === "string") : [],
+      };
       for (const id of new Set(findings.map(item => item.id))) {
         const { kind, text } = wanted.expectTexts.find(item => item.id === id);
-        const item = missing.get(id) ?? { id, kind, text, states: [], views: [] };
+        const item = missing.get(id) ?? { id, kind, text, states: [], views: [], details: {} };
         const state = wanted.expectAttrs["data-state"];
         if (!item.states.includes(state)) item.states.push(state);
         item.views.push(wanted.id);
+        item.details[wanted.id] = clip(findings.find(row => row.id === id).detail, 200);
         missing.set(id, item);
       }
     }
   }
-  return { expected, missing: [...missing.values()], visible, truncated, notRun };
+  return { expected, missing: [...missing.values()], screens, notRun };
 }
 
 /** 검사별 결과를 결함·알림으로 바꾼다. 필수 검사가 없거나 실행되지 않았으면 notRun에 남는다. */

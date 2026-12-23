@@ -57,7 +57,7 @@ const describeDefect = defect => (defect.check
   ? `- [기계 검사 ${defect.check}] 화면 ${defect.view}, 요소 ${defect.selector || "(페이지)"} ${defect.text ? `"${defect.text}"` : ""} ${defect.detail}${defect.exceptionId ? ` (예외 제안 ${defect.exceptionId})` : ""}`
   : `- [평가 ${defect.id}] ${defect.area ? `${defect.area}: ` : ""}${defect.reason}`);
 
-const missingLine = item => `- ${JSON.stringify({ id: item.id, 종류: item.kind === "action" ? "조작(버튼·링크 등)" : "문구", 상태: item.states, 화면: item.views, 원문: item.text })}`;
+const missingLine = item => `- ${JSON.stringify({ id: item.id, 종류: item.kind === "action" ? "조작(버튼·링크 등)" : "문구", 상태: item.states, 화면: item.views, 원문: item.text, "코드가 본 이유": item.details })}`;
 
 export function revisePrompt({ context, request, defects, images }) {
   const required = defects.filter(defect => defect.required).map(defect => defect.required);
@@ -106,7 +106,8 @@ const MISSING_RULES = `빠진 항목 판정
 - requested: 요청문이 그 항목을 빼거나 바꾸라고 했다. quote에 요청문의 해당 구절을 그대로 옮긴다.
 - rephrased: 표현은 달라졌지만 같은 뜻과 같은 행동이 화면에 남아 있다. quote에 화면에 보이는 글자를 그대로 옮긴다. 적힌 화면 모두에서 보여야 한다.
 - missing: 나머지 전부다. 다른 내용과 뜻이 겹쳐서, 간결하게 하려고, 덜 중요해 보여서 뺀 것도 missing이다. 뜻의 일부만 남았거나 확신이 없어도 missing이다. quote는 빈 문자열로 둔다.
-- 인용은 두 글자 이상이고 코드가 실제로 있는지 확인한다. 없는 말을 적으면 평가 전체가 무효다.
+- 조작은 누를 수 있는 것으로 남아 있어야 한다. 글자만 남고 누를 수 없으면 missing이다. 조작의 rephrased는 quote에 그 버튼·링크·입력의 이름을 옮긴다.
+- 인용은 두 글자 이상이고 코드가 실제로 있는지 확인한다. 확인되지 않은 항목은 통과로 세지 않는다.
 - 이 판정은 디자인 품질과 별개다. 문구가 바뀌었다는 이유만으로 issues에 적지 않고, 모두 있다는 이유로 품질을 좋게 보지 않는다.`;
 
 export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [] }) {
@@ -148,41 +149,49 @@ function schemaErrors(value, schema, where) {
   ];
 }
 
-const squash = value => value.normalize("NFC").replace(/\s+/g, "");
-const longEnough = quote => squash(quote).length >= 2;
-const quoted = (quote, source) => longEnough(quote) && squash(source).includes(squash(quote));
+// 뜻이 같은 글자 모양(말줄임표·따옴표·가운뎃점)만 하나로 맞춘다. 그 밖의 글자는 그대로 비교한다.
+const squash = value => value.normalize("NFC").replace(/\s+/g, "").replace(/[…⋯]/g, "...").replace(/[“”„]/g, '"').replace(/[‘’‚]/g, "'").replace(/[•‧∙・･ㆍ]/g, "·");
+const quoted = (quote, source) => squash(quote).length >= 2 && squash(source).includes(squash(quote));
 
 /**
  * 빠진 항목마다 답이 정확히 하나 있고 인용이 실제로 있는지 확인한다. 진짜 누락만 필수 결함이 된다.
- * 화면 인용이 보이지 않아도 틀렸다고 할 수 없는 경우(화면 글자가 상한에서 잘림, 조작 이름이 aria-label에만 있음)는
- * 형식 오류 대신 확인 불가(verified: false)로 두고, 통과로 세지 않는다.
- * request가 null이면(끝난 기록을 다시 확인할 때) 요청문 인용은 대조할 원문이 없어 건너뛴다.
+ * - 문구는 보이는 글자에서, 조작은 보이는 조작의 이름에서만 확인한다. 버튼이 사라지고 글자만 남은 것은 조작이 아니다.
+ * - 확인하지 못한 항목은 verified: false로 두고 통과로 세지 않는다. strict(첫 답)일 때 화면이나 요청문에 없는 문구 인용은
+ *   형식 오류로 한 번 다시 묻는다. 다시 답해도 틀리면 평가 전체가 아니라 그 항목만 확인 불가로 남긴다.
+ * - inRequest(item, quote)는 요청문 인용이 맞는지 답한다. 끝난 기록을 다시 볼 때는 요청 원문이 없어 기록된 결과를 쓴다.
  */
-export function judgeMissing(answers, { missing, visible, truncated, request }) {
+export function judgeMissing(answers, { missing, screens, inRequest, strict }) {
   if (answers.length !== missing.length || !missing.every(item => answers.filter(answer => answer.id === item.id).length === 1)) {
     throw new FormatError("missing_answers_incomplete");
   }
   const judged = missing.map(item => {
     const { verdict, quote, reason } = answers.find(answer => answer.id === item.id);
     if (reason.trim() === "") throw new FormatError(`missing_reason_empty:${item.id}`);
-    if (verdict === "requested" && request !== null && !quoted(quote, request)) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
-    const unseen = verdict === "rephrased" ? item.views.filter(view => !quoted(quote, visible[view])) : [];
-    if (unseen.length > 0 && (!longEnough(quote) || (item.kind !== "action" && !unseen.every(view => truncated.includes(view))))) {
-      throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
+    let verified = true;
+    if (verdict === "requested") {
+      verified = inRequest(item, quote);
+      if (!verified && strict) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
+    } else if (verdict === "rephrased" && item.kind === "action") {
+      verified = item.views.every(view => screens[view].actions.some(name => quoted(quote, name)));
+    } else if (verdict === "rephrased") {
+      const unseen = item.views.filter(view => !quoted(quote, screens[view].text));
+      verified = unseen.length === 0;
+      if (strict && unseen.some(view => !screens[view].textCut)) throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
     }
-    return { ...item, verdict, quote, reason, verified: unseen.length === 0 };
+    return { ...item, verdict, quote, reason, verified };
   });
-  const defects = judged.filter(item => item.verdict === "missing" || !item.verified).map(({ id, kind, text: original, states, views, reason, verdict, quote }) => ({
-    id: "G1", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, evidence: views.map(view => `${view}.png`), key: `required|${id}`,
-    ...(verdict === "missing"
-      ? { status: "FAIL", reason: `상태 ${states.join(", ")}에서 "${original}" 빠짐. ${reason}`, required: { id, kind, text: original, states, views } }
-      : { status: "UNKNOWN", fixable: false, reason: `상태 ${states.join(", ")}의 "${original}"을(를) "${quote}"(으)로 바꿨다고 했으나 화면 글자로 확인하지 못함` }),
-  }));
+  const defects = judged.filter(item => item.verdict === "missing" || !item.verified).map(({ id, kind, text: original, states, views, details, reason, verdict, quote }) => {
+    const where = `상태 ${states.join(", ")}`;
+    const common = { id: "G1", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, evidence: views.map(view => `${view}.png`), key: `required|${id}` };
+    if (verdict === "missing") return { ...common, status: "FAIL", reason: `${where}에서 "${original}" 빠짐. ${reason}`, required: { id, kind, text: original, states, views, details } };
+    const claim = verdict === "requested" ? "요청에 따라 바꿨다고 했으나 인용한 말을 요청문에서" : `"${quote}"(으)로 바꿨다고 했으나 ${kind === "action" ? "누를 수 있는 조작으로" : "화면 글자로"}`;
+    return { ...common, status: "UNKNOWN", fixable: false, reason: `${where}의 "${original}": ${claim} 확인하지 못함` };
+  });
   return { judged, defects };
 }
 
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(output, { images, exceptions, readFiles, required = null, request = "" }) {
+export function acceptEvaluation(output, { images, exceptions, readFiles, required = null, request = "", strict = true }) {
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
@@ -196,7 +205,7 @@ export function acceptEvaluation(output, { images, exceptions, readFiles, requir
   for (const item of [...output.gates, ...output.issues]) {
     if (!item.evidence.every(file => images.includes(file))) throw new FormatError("evaluation_evidence_unknown_file");
   }
-  const lost = required ? judgeMissing(output.missing, { ...required, request }) : { judged: [], defects: [] };
+  const lost = required ? judgeMissing(output.missing, { ...required, strict, inRequest: (_, quote) => quoted(quote, request) }) : { judged: [], defects: [] };
   // 제안된 예외만 받는다. 같은 예외에 채택과 거절이 함께 있으면 채택하지 않는다.
   const votes = id => output.exceptions.filter(item => item.id === id);
   const adopted = exceptions.map(item => item.id).filter(id => votes(id).length > 0 && votes(id).every(item => item.adopt));
