@@ -1,6 +1,6 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
-import { EXPRESSION_KIND, PRODUCT_KINDS, colorTable } from "./context.mjs";
+import { EXPRESSION_KIND, PRODUCT_KINDS, colorTable, sha256 } from "./context.mjs";
 
 const KIND_LABEL = {
   nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)",
@@ -56,7 +56,16 @@ const absentRules = ({ expression = [] }) => expression.filter(rule => rule.stat
 const expressionBlock = (context, rules) => ["<강약·표현 강도>", ...rules, ...absentRules(context), "</강약·표현 강도>"].join("\n");
 /** 요청대로 만들었는데 정본 규칙과 부딪치는 지적. 시안을 고칠지 규칙을 넓힐지는 사람이 정하므로 자동으로 고치지 않고 남긴다. */
 const RULE_CONFLICT = "규칙 충돌";
-const isConflict = defect => defect.id === "must" && defect.area.trim().startsWith(RULE_CONFLICT);
+const squeezed = value => value.replace(/\s+/g, "");
+/** 띄어쓰기나 이름이 조금 달라도, 시킨 대로 "규칙을 넓힐지"를 물었으면 충돌로 본다. */
+const isConflict = issue => issue.severity === "must" && (squeezed(issue.area).includes(squeezed(RULE_CONFLICT)) || squeezed(issue.fix).includes("규칙을넓힐지"));
+/** 평가 답에 적힌 규칙 충돌. 같은 글은 한 건이다. */
+export function ruleConflicts(output) {
+  const found = output.issues.filter(isConflict)
+    // carry: 다음 판 평가가 말하지 않아도 남는다. 풀렸는지는 사람이 정한다.
+    .map(issue => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `conflict|${sha256(squeezed(`${issue.area}|${issue.fix}`)).slice(0, 16)}`, fixable: false, carry: true }));
+  return found.filter((item, index) => found.findIndex(other => other.key === item.key) === index);
+}
 
 export function producePrompt({ context, request }) {
   return [
@@ -81,7 +90,7 @@ export function revisePrompt({ context, request, defects, images }) {
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
     images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
-    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && defect.id !== "context" && !isConflict(defect) && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
+    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && defect.id !== "context" && !defect.carry && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
     required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
     ROLE_LIMITS, HTML_RULES, CLAIM_RULES, `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
@@ -267,7 +276,8 @@ export function acceptEvaluation(output, { images, exceptions, readFiles, requir
   const defects = [
     ...lost.defects,
     ...output.gates.filter(gate => gate.status !== "PASS").map(gate => ({ id: gate.id, status: gate.status, area: "", reason: gate.reason, evidence: gate.evidence, key: gate.id, fixable: gate.status === "FAIL" })),
-    ...output.issues.filter(issue => issue.severity === "must").map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })).map(defect => (isConflict(defect) ? { ...defect, fixable: false } : defect)),
+    ...ruleConflicts(output),
+    ...output.issues.filter(issue => issue.severity === "must" && !isConflict(issue)).map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),
     // 평가자가 문제라고 한 측정 알림은 다른 항목이 PASS여도 남은 결함으로 전달한다. 이것만으로 수정을 시작하지는 않는다.
     // 근거 알림은 "알 수 없음"도 확인되지 않은 채로 전달한다.
     ...output.notices.filter(notice => notice.verdict === "issue" || (notice.verdict === "unknown" && claimAnswers.some(item => notice.check === "claim" && item.id === notice.view))).map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),

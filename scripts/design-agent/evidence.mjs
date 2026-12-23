@@ -8,7 +8,7 @@ import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "
 import { contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
-import { judgeMissing } from "./prompts.mjs";
+import { judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -133,6 +133,15 @@ function contextGapsValid(dir, run) {
   } catch { return false; }
 }
 
+/** 최종 판까지의 평가에 적힌 규칙 충돌은 모두 남은 결함에 있어야 한다. 이 기준을 넣기 전의 기록은 그대로 둔다. */
+function ruleConflictsKept(dir, run) {
+  if (!Array.isArray(run.expression_rules)) return true;
+  try {
+    return run.steps.filter(step => step.id === "evaluate" && step.version <= run.final_version && ["PASS", "FAIL"].includes(step.status))
+      .every(step => ruleConflicts(JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)))).every(item => run.open_defects.some(defect => defect.key === item.key)));
+  } catch { return false; }
+}
+
 /** 하나라도 어긋나면 INVALIDATED. 끝나지 않은 실행은 INCOMPLETE다. */
 export function verifyRun(runDir) {
   const invalid = (reasons, run = null) => ({ status: "INVALIDATED", reasons, run });
@@ -148,6 +157,7 @@ export function verifyRun(runDir) {
     } catch { reasons.push("seal_missing"); }
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
+    if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (run.product_applied !== false) reasons.push("product_applied_changed");
     if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt }) !== run.result) reasons.push("result_mismatch");
     return reasons.length > 0 ? invalid(reasons, run) : { status: run.result, reasons: [], run };
