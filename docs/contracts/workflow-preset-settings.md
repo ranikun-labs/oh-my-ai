@@ -46,6 +46,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 - `merge_methods.integration`: 통합 브랜치 병합 방식. 값은 `rebase`만 유효하다.
 - `integration_path_guard.repos.<repo>.allow_globs`: 경로 허용 목록. `platform-infra`는 `docs/**`, `README.md`만 허용한다. 목록 밖 파일이 있으면 Owner 확인 대상이며, 확인 창 조건(같은 HEAD의 검수 기록, 체크 통과, 표준 명령)을 모두 통과할 때만 확인 창으로 넘긴다.
 - `owner_approval.repos.<repo>.logins`: Owner 승인 병합 켜기. 빈 목록은 꺼짐이며, 이 경우 AI는 병합을 실행하지 않는다. 보호 경로 PR은 확인 카드 조건을 모두 통과할 때만 Claude Code 확인 창으로 넘기고, Owner가 허용하면 AI가 같은 HEAD를 rebase 병합한다.
+- `owner_ask_optional_checks.repos.<repo>`: 취소돼도 Owner 확인 창을 막지 않을 선택 검사 목록. 항목은 `name`, `basis`, `applies_from`(UTC)이 모두 있어야 한다. 기본값은 빈 목록이다. 형식이 틀리면 목록 전체를 버리고 정책 경고를 내며, 경고가 있으면 확인 창을 만들지 않는다. AI 자동 병합·`pr-finish`·CLI에는 쓰지 않는다. 판정 규칙은 `docs/contracts/review-merge-responsibility.md` 7절.
 - `delta.boundary_paths`, `delta.owner_confirm_paths`, `delta.owner_confirm_exceptions`: 경계 파일과 Owner 확인 경로 목록. 실제 판정 정본은 코드(`isOwnerConfirmPath`, `scripts/lib/merge-boundary.mjs`)다. 문장과 코드가 다르면 더 엄격한 쪽을 따른다.
 
 규칙:

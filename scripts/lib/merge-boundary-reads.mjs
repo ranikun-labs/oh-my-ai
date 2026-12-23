@@ -133,11 +133,30 @@ function ghReader(budgetMs) {
     if (l < 150) throw new Error("시간 예산 부족");
     return l;
   };
-  return (args) => new Promise((resolve, reject) => {
+  const gh = (args, capMs = Infinity) => new Promise((resolve, reject) => {
     execFile("gh", ["api", ...args], {
-      encoding: "utf8", timeout: left(), killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024,
+      encoding: "utf8", timeout: Math.min(left(), capMs), killSignal: "SIGKILL", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024,
     }, (err, out) => (err ? reject(err) : resolve(out)));
   });
+  gh.remainingMs = () => deadline - Date.now();
+  return gh;
+}
+
+// RPL-401: 확인 창의 선택 검사 예외에 필요한 두 읽기(서버 필수 체크 목록, 이전 시도까지의 체크 런).
+// 등록된 검사가 실제로 cancelled 일 때만 읽는다. 실패·시간 초과는 null 이고, 다시 읽지 않는다(호출자는 엄격한 판정을 쓴다).
+const OPTIONAL_READ_CAP_MS = 1200;
+const RECHECK_RESERVE_MS = 700; // 뒤에 남은 PR 상세 재확인 몫. 추가 읽기가 이 시간을 쓰지 못하게 한다.
+async function readOptionalFacts(gh, repo, sha, baseRef, checks, names) {
+  const runs = Array.isArray(checks?.check_runs) ? checks.check_runs : [];
+  if (names.length === 0 || !runs.some((c) => c?.conclusion === "cancelled" && names.includes(c?.name))) return null;
+  const cap = Math.min(OPTIONAL_READ_CAP_MS, gh.remainingMs() - RECHECK_RESERVE_MS);
+  if (typeof baseRef !== "string" || cap < 100) return null;
+  const read = (endpoint) => gh([endpoint], cap).then((t) => JSON.parse(t)).catch(() => null);
+  const [rules, attempts] = await Promise.all([
+    read(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}?per_page=100`),
+    read(`repos/${repo}/commits/${sha}/check-runs?filter=all&per_page=100`),
+  ]);
+  return { baseRef, rules, attempts };
 }
 
 // pr-finish 의 순차 읽기가 쓰는 에픽 사실 묶음. 훅의 readAll 과 같은 함수로 읽는다.
@@ -147,7 +166,7 @@ export async function readEpicFacts(repo, detail, epics, budgetMs) {
   return { epicSync, epicHistory };
 }
 
-export async function readAll(repo, pr, sha, budgetMs, epics = []) {
+export async function readAll(repo, pr, sha, budgetMs, epics = [], optionalNames = []) {
   const gh = ghReader(budgetMs);
   const listPaged = async (endpoint) => {
     const rows = [];
@@ -176,10 +195,12 @@ export async function readAll(repo, pr, sha, budgetMs, epics = []) {
     return { ok: false, error: `필수 읽기 실패: ${failed.join("; ")}` };
   }
   // 2차(동시): 첫 PR 상세의 base·head SHA 로 비교를 읽고, 같은 PR 의 파일 목록을 읽는다. base 가 에픽이면 동기화 사실도 읽는다(RPL-629).
-  const [compare, files, epicSync] = await Promise.allSettled([
+  // 등록된 선택 검사가 취소됐으면 그 판정에 필요한 사실도 함께 읽는다(RPL-401).
+  const [compare, files, epicSync, optional] = await Promise.allSettled([
     gh([`${base}/compare/${before.value.base.sha}...${before.value.head.sha}`, "--jq", ".status"]).then((t) => t.trim()),
     gh([`${base}/pulls/${pr}/files`, "--paginate", "--jq", PR_FILES_JQ]),
     readEpicSync(gh, repo, before.value),
+    readOptionalFacts(gh, repo, sha, before.value?.base?.ref, checks.status === "fulfilled" ? checks.value : null, optionalNames),
   ]);
   if (compare.status !== "fulfilled" || files.status !== "fulfilled") {
     const failed = [compare, files].filter((r) => r.status !== "fulfilled").map((r) => String(r.reason?.message ?? r.reason));
@@ -201,23 +222,30 @@ export async function readAll(repo, pr, sha, budgetMs, epics = []) {
     epicHistory: epicHistory.status === "fulfilled" ? epicHistory.value : null,
     comments: comments.status === "fulfilled" && Array.isArray(comments.value) ? comments.value : null,
     checks: checks.status === "fulfilled" && checks.value && typeof checks.value === "object" ? checks.value : null,
+    optional: optional.status === "fulfilled" ? optional.value : null,
   };
 }
 
 // 직접 실행된 경우에만 동작한다(부모가 execFileSync 로 부른다).
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  // --epic-facts <repo> <HEAD> <base 이름> <base SHA> <예산 ms> <에픽 목록>, 그 밖은 위 인자 + 선택 인자 <에픽 목록(쉼표)>.
+  // --epic-facts <repo> <HEAD> <base 이름> <base SHA> <예산 ms> <에픽 목록>, 그 밖은 위 인자 + 선택 인자 <에픽 목록(쉼표)> <선택 검사 이름 JSON 배열>.
   const epicMode = process.argv[2] === "--epic-facts";
   const args = process.argv.slice(epicMode ? 3 : 2);
   const [repo, pr, sha, budget] = epicMode ? [args[0], "0", args[1], args[4]] : args;
   const epics = (args[epicMode ? 5 : 4] ?? "").split(",").filter(Boolean);
-  if (!epics.every((e) => EPIC_NAME_RE.test(e)) || (epicMode && !SHA_RE.test(args[3] ?? "")) || !REPO_RE.test(repo ?? "") || !/^\d+$/.test(pr ?? "") || !SHA_RE.test(sha ?? "") || !/^\d+$/.test(budget ?? "")) {
+  let optionalNames = null;
+  try {
+    optionalNames = JSON.parse((epicMode ? "" : args[5]) || "[]");
+  } catch {
+    optionalNames = null;
+  }
+  if (!Array.isArray(optionalNames) || !optionalNames.every((n) => typeof n === "string") || !epics.every((e) => EPIC_NAME_RE.test(e)) || (epicMode && !SHA_RE.test(args[3] ?? "")) || !REPO_RE.test(repo ?? "") || !/^\d+$/.test(pr ?? "") || !SHA_RE.test(sha ?? "") || !/^\d+$/.test(budget ?? "")) {
     process.stdout.write(JSON.stringify({ ok: false, error: "인자 형식 오류" }));
     process.exit(0);
   }
   const read = epicMode
     ? readEpicFacts(repo, { head: { sha }, base: { ref: args[2], sha: args[3] } }, epics, Number(budget))
-    : readAll(repo, pr, sha, Number(budget), epics);
+    : readAll(repo, pr, sha, Number(budget), epics, optionalNames);
   read
     .then((r) => process.stdout.write(JSON.stringify(r)))
     .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String(e?.message ?? e) })));

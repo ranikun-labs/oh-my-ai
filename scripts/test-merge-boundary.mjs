@@ -299,4 +299,64 @@ else process.exit(1);
   assert.deepEqual(failures, [], `RPL-612 실패 ${failures.length}건`);
 }
 
+
+// 7. RPL-401: 선택 검사 목록(owner_ask_optional_checks)의 형식. 깨지면 목록 전체를 버리고 정책 경고를 낸다.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl401-optional-"));
+  const raw = JSON.parse(fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  const E = { name: "sample-optional", basis: "근거", applies_from: "2026-01-10T00:00:00Z" };
+  const load = (value) => {
+    const p = path.join(tmp, "policy.json");
+    const next = { ...raw, owner_ask_optional_checks: value };
+    if (value === undefined) delete next.owner_ask_optional_checks;
+    fs.writeFileSync(p, JSON.stringify(next));
+    return loadBranchPolicy(p, { trust: "file" });
+  };
+  const entries = (bp, repo = REPO) => bp.optionalChecks?.repos?.[repo];
+  const failures = [];
+  const check = (name, fn) => {
+    try { fn(); ok(name); } catch (e) { failures.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  check("선택 검사: 저장소의 실제 정책은 빈 목록이고 경고가 없다", () => {
+    assert.deepEqual(raw.owner_ask_optional_checks, { repos: {} });
+    assert.deepEqual(file.optionalChecks, { repos: {} });
+    assert.deepEqual(file.warnings, []);
+  });
+  check("선택 검사: 키가 없으면 빈 목록(경고 없음)", () => {
+    const bp = load(undefined);
+    assert.deepEqual(bp.optionalChecks, { repos: {} });
+    assert.deepEqual(bp.warnings, []);
+  });
+  check("선택 검사: 올바른 항목은 그 저장소에만 읽힌다", () => {
+    const bp = load({ repos: { [REPO]: [E] } });
+    assert.deepEqual(bp.warnings, []);
+    assert.deepEqual(entries(bp), [{ name: E.name, basis: E.basis, appliesFrom: E.applies_from }]);
+    assert.equal(entries(bp, "ranikun-labs/other"), undefined);
+  });
+  const one = (over) => ({ repos: { [REPO]: [{ ...E, ...over }] } });
+  const bad = {
+    "null": null, "배열": [], "repos 없음": {}, "모르는 키": { repos: {}, x: 1 }, "repos 배열": { repos: [] }, "목록이 객체": { repos: { [REPO]: {} } }, "저장소 이름 오류": { repos: { bad: [E] } },
+    "이름 없음": one({ name: "" }), "근거 없음": one({ basis: " " }), "근거 키 없음": { repos: { [REPO]: [{ name: E.name, applies_from: E.applies_from }] } },
+    "시각 없음": { repos: { [REPO]: [{ name: E.name, basis: E.basis }] } }, "시각 형식 오류": one({ applies_from: "2026-01-10" }), "없는 날짜": one({ applies_from: "2026-02-30T00:00:00Z" }), "시간대 표기": one({ applies_from: "2026-01-10T00:00:00+09:00" }),
+    "항목의 모르는 키": one({ extra: 1 }), "문자열 항목": { repos: { [REPO]: ["sample-optional"] } }, "와일드카드": one({ name: "sample-*" }), "앞뒤 공백": one({ name: " sample" }), "제어 문자": one({ name: "a\nb" }), "긴 이름": one({ name: "a".repeat(101) }),
+    "중복": { repos: { [REPO]: [E, E] } }, "한 저장소만 깨짐": { repos: { [REPO]: [E], "ranikun-labs/other": [{}] } },
+  };
+  for (const [name, value] of Object.entries(bad)) {
+    check(`선택 검사 형식 오류(${name}): 목록 전체를 버리고 경고`, () => {
+      const bp = load(value);
+      assert.deepEqual(bp.optionalChecks, { repos: {} });
+      assert.ok(bp.warnings.some((w) => w.startsWith("owner_ask_optional_checks:")), JSON.stringify(bp.warnings));
+    });
+  }
+  check("선택 검사: 안전·승인·규칙·보안·권한·비밀값·마이그레이션 검사와 알려진 필수 체크는 등록할 수 없다", () => {
+    for (const name of ["rules-snapshot-owner-approval", "rules-snapshot-owner-approval-pr", "validate-source", "All scripts/test-* on Node 22", "Security scan", "auth-tests", "permission-check", "secret-scan", "db-migration", "Agent Manifest Guard", "CodeQL"]) {
+      const bp = load(one({ name }));
+      assert.deepEqual(bp.optionalChecks, { repos: {} }, name);
+      assert.equal(bp.warnings.length, 1, name);
+    }
+  });
+  fs.rmSync(tmp, { recursive: true, force: true });
+  assert.deepEqual(failures, [], `RPL-401 정책 형식 실패 ${failures.length}건`);
+}
+
 console.log(`test-merge-boundary: ${n} checks passed`);
