@@ -716,9 +716,34 @@ test("예약 폐기 재처리 스위치: 기본 꺼짐, 켜짐은 다음 배포�
   assert.equal(/CALL /.test(bad.calls), false);
 });
 
-// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs·scheduled-event.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
+test("문서 권한 스위치와 기준 시각: 입력이 없으면 유지하고, 켤 때는 기준 시각을 새로 받고, off로만 끈다 (RPL-633)", () => {
+  const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
+  const at = (offset) => String(Math.floor(Date.now() / 1000) + offset);
+  const [old, recent] = [at(-9000), at(-60)];
+  for (const [current, input, expected] of [
+    [null, {}, []], [{}, {}, []], [{ [S]: "ON", [T]: old }, {}, []], [{ [T]: old }, {}, []],
+    [{}, { [S]: "on", [T]: recent }, ["on", recent]],
+    [{ [S]: "on", [T]: old }, {}, ["on", old]],
+    [{ [S]: "on", [T]: old }, { [S]: "on" }, ["on", old]],
+    [{ [S]: "on", [T]: old }, { [T]: recent }, ["on", recent]],
+    [{ [S]: "on", [T]: old }, { [S]: "off" }, []],
+    [{ [S]: "on", [T]: "broken" }, { [S]: "off" }, []],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.equal(r.status, 0, `${JSON.stringify([current, input])} ${r.stderr}`);
+    assert.deepEqual([r.vars[S], r.vars[T]].filter((v) => v !== undefined), expected, JSON.stringify([current, input]));
+    assert.match(r.stderr, expected.length ? /문서 권한: 켜짐/ : /문서 권한: 꺼짐/);
+  }
+  for (const [current, input] of [
+    [{}, { [S]: "true" }], [{}, { [S]: "on" }], [{ [T]: old }, { [S]: "on" }], [{}, { [T]: recent }], [{}, { [S]: "off", [T]: recent }],
+    ...["today", `${recent}000`, `0${recent}`, at(3600)].map((bad) => [{}, { [S]: "on", [T]: bad }]),
+    [{ [S]: "on", [T]: recent }, { [T]: old }], [{ [S]: "on", [T]: "broken" }, {}], [{ [S]: "on" }, {}],
+  ]) assertRefused(runWithFunction(current, input), /OAUTH_DOCUMENT_SCOPES/, JSON.stringify([current, input]));
+});
+
+// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs·scheduled-event.mjs·document-scopes.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
 test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트의 목록과 환경 파일 쓰기에 있다", () => {
-  const assembleSrc = ["assemble.mjs", "env-core.mjs", "scheduled-event.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
+  const assembleSrc = ["assemble.mjs", "env-core.mjs", "scheduled-event.mjs", "document-scopes.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
   const serverNames = [...new Set([...assembleSrc.matchAll(/"(OAUTH_[A-Z_]+)"/g)].map((m) => m[1]))].sort();
   const sh = fs.readFileSync(SCRIPT, "utf8");
   const m = /SERVER_ENV_NAMES=\(([^)]*)\)/.exec(sh);

@@ -18,6 +18,7 @@ import { createRuntimeVerifier } from "../oauth/runtime-verifier.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const SWITCH = "OAUTH_DOCUMENT_SCOPES";
+const SINCE = "OAUTH_DOCUMENT_SCOPES_SINCE"; // 이 시각 이후의 동의만 문서 권한으로 인정한다
 const ISSUER = "https://auth.example.test";
 const RESOURCE = "https://mcp.example.test/mcp";
 const CLIENT = "devai-claude";
@@ -32,7 +33,8 @@ const baseEnv = {
   OAUTH_ACCOUNT_STATUS_TABLE: STATUS, OAUTH_CONSENT_TABLE: CONSENT, OAUTH_PROVIDER_JWK_PARAM: "jwk", OAUTH_COOKIE_KEYS_PARAM: "cookie",
   OAUTH_CONSENT_PATH: "/oauth-consent", OAUTH_IDENTITY_LOGIN_URL: LOGIN, OAUTH_HANDOFF_TABLE: HANDOFF,
 };
-const envOf = (value) => (value === undefined ? baseEnv : { ...baseEnv, [SWITCH]: value });
+const START = Math.floor(Date.now() / 1000);
+const envOf = (value, since = String(START)) => ({ ...baseEnv, ...(value === undefined ? {} : { [SWITCH]: value }), ...(since === null ? {} : { [SINCE]: since }) });
 const words = (s) => String(s ?? "").split(" ").filter(Boolean).sort();
 const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
 const paramOf = (loc, name) => { try { return new URL(loc).searchParams.get(name); } catch { return null; } };
@@ -51,8 +53,9 @@ async function world() {
   const nowMs = () => Date.now() + w.shift * 1000;
   const syncState = () => "synced";
   const { client } = ddb;
-  w.assemble = async (value) => {
-    const env = envOf(value);
+  w.now = now;
+  w.assemble = async (value, since) => {
+    const env = envOf(value, since);
     const { handler, consentStore } = await assembleOAuthLambda(env, {
       getParameter: async (n) => values[n], dynamoClient: client, commands, syncState, now, nowMs,
       ...loginDepsFromEnv(env, { client, commands, now, nowMs, syncState }),
@@ -63,7 +66,7 @@ async function world() {
   w.on = await w.assemble("on");
   w.off = await w.assemble(undefined);
   w.consent = () => ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT) });
-  w.verify = async (value, raw) => (await createRuntimeVerifier(envOf(value), { loadSdk: async () => ({ client, commands }), now }))(raw);
+  w.verify = async (value, raw, since) => (await createRuntimeVerifier(envOf(value, since), { loadSdk: async () => ({ client, commands }), now }))(raw);
 
   /** 앱의 연결 시작 → Identity 로그인·동의 화면 앞까지. */
   w.begin = async (handler, scope) => {
@@ -305,7 +308,7 @@ describe("켜짐: 동의 기록보다 넓은 토큰이 나오지 않는다", () 
 
   test("동의 판정: 요청한 권한이 모두 기록에 있어야 하고, 꺼짐이면 문서 권한은 인정하지 않는다", () => {
     const rec = (scope) => ({ accountId: "a", clientId: "c", resource: RESOURCE, consentedAt: 100, scope });
-    const ok = (saved, scope, documentScopes) => isValidConsent(rec(saved), {}, { now: 110, accountId: "a", clientId: "c", resource: RESOURCE, scope, documentScopes });
+    const ok = (saved, scope, on, since = 99) => isValidConsent(rec(saved), {}, { now: 110, accountId: "a", clientId: "c", resource: RESOURCE, scope, documentScopesSince: on ? since : null });
     assert.equal(ok(WIDE_SAVED, WIDE, true), true);
     assert.equal(ok(WIDE_SAVED, MCP, true), true);
     assert.equal(ok(MCP, WIDE, true), false);
@@ -315,6 +318,96 @@ describe("켜짐: 동의 기록보다 넓은 토큰이 나오지 않는다", () 
     assert.equal(ok(WIDE_SAVED, WIDE, false), false);
     assert.equal(ok(WIDE_SAVED, "documents:read", undefined), false);
     assert.equal(ok(WIDE_SAVED, MCP, false), true);
+    assert.equal(ok(WIDE_SAVED, WIDE, true, 100), false, "기준과 같은 시각");
+    assert.equal(ok(WIDE_SAVED, MCP, true, 100), true, "mcp:read는 기준 시각을 보지 않는다");
+  });
+});
+
+describe("기준 시각: 그 뒤의 동의만 문서 권한으로 인정한다 (제안, 발효 전)", () => {
+  const BAD = { 없음: null, 빈값: "", 문자: "today", "ISO 형식": "2026-12-24T00:00:00Z", 밀리초: String(START * 1000), 소수: `${START}.5`, 음수: `-${START}`, 공백: ` ${START}`, "앞의 0": `0${START}`, 미래: String(START + 3600) };
+  for (const [name, since] of Object.entries(BAD)) {
+    test(`${name}: on이어도 켜진 것으로 보지 않고 mcp:read는 그대로다`, async () => {
+      const w = await world();
+      const wide = await w.connect(w.on, WIDE);
+      const handler = await w.assemble("on", since);
+      const prm = [protectedResourceBodyFromEnv(envOf("on", since)), (await get(handler, "/.well-known/oauth-protected-resource")).body];
+      for (const body of prm) assert.deepEqual(JSON.parse(body).scopes_supported, [MCP]);
+      assert.equal((await w.verify("on", wide.access_token, since)).scope, MCP);
+      assert.equal((await w.refresh(handler, wide.refresh_token)).body.scope, MCP);
+      assert.equal((await w.connect(handler, MCP)).scope, MCP);
+    });
+  }
+
+  test("껐다가 새 기준 시각으로 켜면 옛 문서 동의가 되살아나지 않고, 다시 동의하면 생긴다", async () => {
+    const w = await world();
+    const old = await w.connect(w.on, WIDE);
+    w.shift += 60;
+    const since = String(w.now());
+    const again = await w.assemble("on", since);
+    w.shift += 1;
+    const v = await w.verify("on", old.access_token, since);
+    assert.deepEqual([v.ok, v.scope], [true, MCP]);
+    const r = await w.refresh(again, old.refresh_token);
+    assert.equal(r.body.scope, MCP);
+    // 8시간 안의 같은 권한이어도 기준 시각 앞의 동의는 다시 쓰지 않고, 방금 누른 허용으로 새로 적는다.
+    const before = w.consent().consentedAt;
+    const fresh = await w.connect(again, WIDE);
+    assert.deepEqual(words(fresh.scope), words(WIDE));
+    assert.ok(w.consent().consentedAt > before);
+    assert.deepEqual(words((await w.verify("on", fresh.access_token, since)).scope), words(WIDE));
+    assert.equal((await w.refresh(again, r.body.refresh_token)).body.scope, MCP, "다른 연결의 새 동의로 옛 연결이 넓어지지 않는다");
+  });
+
+  test("다시 켠 뒤 다른 연결이 먼저 동의해도, 그동안 갱신하지 않은 옛 연결은 넓어지지 않는다", async () => {
+    const w = await world();
+    const idle = await w.connect(w.on, WIDE);
+    w.shift += 60;
+    const again = await w.assemble("on", String(w.now()));
+    await w.connect(again, WIDE);
+    assert.equal((await w.refresh(again, idle.refresh_token)).body.scope, MCP);
+  });
+
+  test("경계: 기준과 같은 시각의 동의와 토큰은 인정하지 않고 1초 뒤부터 인정한다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    const { consentedAt } = w.consent();
+    const issuedAt = w.ddb.rawGet(TOKEN, { pk: pkFor("AccessToken", sha256Hex(t.access_token)) })?.issuedAt ?? w.now();
+    assert.equal((await w.verify("on", t.access_token, String(issuedAt))).scope, MCP);
+    assert.deepEqual(words((await w.verify("on", t.access_token, String(issuedAt - 1))).scope), words(WIDE));
+    const later = await w.assemble("on", String(consentedAt - 1));
+    const r = await w.refresh(later, t.refresh_token);
+    assert.deepEqual(words(r.body.scope), words(WIDE));
+    const same = await w.assemble("on", String(consentedAt));
+    assert.equal((await w.refresh(same, r.body.refresh_token)).body.scope, MCP);
+  });
+});
+
+describe("한 번 좁아진 연결은 다른 연결의 동의로 넓어지지 않는다", () => {
+  test("좁아진 상태로 갱신한 연결은 다른 연결이 넓게 동의해도 mcp:read다", async () => {
+    const w = await world();
+    const wide = await w.connect(w.on, WIDE);
+    await w.connect(w.on, MCP);
+    const narrowed = await w.refresh(w.on, wide.refresh_token);
+    assert.equal(narrowed.body.scope, MCP);
+    await w.connect(w.on, WIDE);
+    assert.equal((await w.refresh(w.on, narrowed.body.refresh_token)).body.scope, MCP);
+  });
+
+  test("꺼진 동안 갱신하거나 code를 바꾼 연결의 새 refresh token에는 문서 권한이 남지 않는다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    const a = await w.refresh(w.off, t.refresh_token);
+    assert.equal((await w.refresh(w.on, a.body.refresh_token)).body.scope, MCP);
+    const flow = await w.begin(w.on, WIDE);
+    const b = await w.exchange(flow, await w.allow(flow), w.off);
+    assert.equal((await w.refresh(w.on, b.body.refresh_token)).body.scope, MCP);
+  });
+
+  test("앱이 이번만 좁게 갱신한 것은 동의를 줄이지 않는다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    const r = await w.refresh(w.on, t.refresh_token, { scope: MCP });
+    assert.deepEqual(words((await w.refresh(w.on, r.body.refresh_token)).body.scope), words(WIDE));
   });
 });
 

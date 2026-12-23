@@ -132,12 +132,12 @@ test("기본은 꺼짐이다: 문서 허브 코드는 스위치 뒤에서만 읽
   assert.doesNotMatch(read("server/src/app.mjs"), /document-hub\/(tools|lambda-hub)/);
   assert.doesNotMatch(read("server/src/lambda.mjs"), /^import .*\/document-hub\//m);
   assert.match(read("server/src/document-hub-switch.mjs"), /oauthMode !== true \|\| env\?\.\[DOCUMENT_HUB_TOOLS_ENV\] !== "on"/);
-  assert.match(read("server/oauth/provider-config.mjs"), /^export const ALLOWED_CLIENT_SCOPES = Object\.freeze\(\[MCP_SCOPE\]\);$/m);
+  assert.match(read("server/oauth/provider-config.mjs"), /normalizeClientMetadata\(meta, \{ documentScopes = false \} = \{\}\)/);
   for (const f of ["provider-config", "protected-resource"]) assert.match(read(`server/oauth/${f}.mjs`), /^export const MCP_SCOPE = "mcp:read";$/m);
   // 문서 권한 이름은 document-scopes.mjs 한 곳에만 있다. 꺼짐(기본)이면 공개 권한은 mcp:read 하나다.
   assert.match(read("server/oauth/protected-resource.mjs"), /scopes_supported: supportedScopes\(documentScopes\)/);
   const scopes = read("server/oauth/document-scopes.mjs");
-  assert.match(scopes, /documentScopesEnabled = \(env\) => env\?\.\[DOCUMENT_SCOPES_ENV_NAME\] === "on";/);
+  assert.match(scopes, /env\?\.\[DOCUMENT_SCOPES_ENV_NAME\] !== "on"/);
   assert.match(scopes, /supportedScopes = \(documentScopes = false\) => \(documentScopes === true \? \[MCP_SCOPE, \.\.\.DOCUMENT_SCOPES\] : \[MCP_SCOPE\]\);/);
 });
 

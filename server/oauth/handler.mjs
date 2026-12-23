@@ -30,7 +30,7 @@ export function isRevocationPath(rawUrl) {
  * @param {string} deps.resourceId MCP 리소스 식별자
  * @param {{client: object, commands: object, tableName: string, accountStatusTable: string}} deps.dynamo
  * @param {{hasExplicitConsent: Function}} deps.consent
- * @param {boolean} [deps.documentScopes] 문서 권한 스위치(RPL-633, 기본 꺼짐)
+ * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, 없으면 꺼짐)
  * @param {() => number} [deps.now]
  */
 export async function createOAuthService(deps) {
@@ -42,7 +42,7 @@ export async function createOAuthService(deps) {
     client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, accountStatusTable: deps.dynamo.accountStatusTable,
   });
   const config = createProviderConfig({
-    documentScopes: deps.documentScopes === true, clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
+    documentScopes: typeof deps.documentScopesSince === "number", clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
   });
   const provider = new Provider(deps.issuer, config);
   const providerCallback = provider.callback();
@@ -54,6 +54,6 @@ export async function createOAuthService(deps) {
       const run = () => runInRotationScope(() => providerCallback(req, res));
       return isRevocationPath(req.url) ? runInRevocationScope(run) : run();
     },
-    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", documentScopes: deps.documentScopes === true, now }),
+    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", documentScopesSince: deps.documentScopesSince ?? null, now }),
   };
 }

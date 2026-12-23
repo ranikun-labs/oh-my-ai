@@ -12,14 +12,14 @@
 //   OAUTH_CONSENT_TABLE        동의 기록 테이블 이름
 //   OAUTH_PROVIDER_JWK_PARAM   Provider 개인키 Parameter 이름
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
-// 선택: OAUTH_DOCUMENT_SCOPES  문서 권한 스위치. 정확히 "on"일 때만 켜진다(RPL-633, 발효 전, 기본 꺼짐, document-scopes.mjs).
+// 선택: OAUTH_DOCUMENT_SCOPES, OAUTH_DOCUMENT_SCOPES_SINCE  문서 권한 스위치와 기준 시각(RPL-633, 발효 전, 기본 꺼짐, document-scopes.mjs).
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
-import { supportedScopes } from "./document-scopes.mjs";
+import { afterSince, documentScopesSince, supportedScopes } from "./document-scopes.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
@@ -59,8 +59,8 @@ const UNAVAILABLE_BODY = { error: "ServiceUnavailable", error_description: "서�
  * env를 검사해 설정을 돌려준다. 하나라도 없거나 잘못되면 null이다. 오류 내용과 값은 밖으로 내보내지 않는다.
  * @returns {object|null}
  */
-export function readOAuthEnv(env) {
-  const core = readOAuthCoreEnv(env);
+export function readOAuthEnv(env, now) {
+  const core = readOAuthCoreEnv(env, now);
   if (core === null) return null;
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
   const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
@@ -106,7 +106,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState, documentScopesSince: documentScopesSince(env, now()) }),
   };
 }
 
@@ -141,7 +141,7 @@ function unavailableHandler() {
  * @returns {Promise<{handler: Function, service: object|null}>}
  */
 export async function assembleOAuthLambda(env, deps) {
-  const cfg = readOAuthEnv(env ?? {});
+  const cfg = readOAuthEnv(env ?? {}, deps?.now?.());
   if (cfg === null) return { handler: unavailableHandler(), service: null };
   if (cfg.originInvalid) {
     // OAUTH_ORIGIN 형식 오류: 모든 요청을 403으로 닫는다(설정 오류, 원인 값은 응답에 넣지 않는다).
@@ -180,8 +180,9 @@ export async function assembleOAuthLambda(env, deps) {
         const status = await readStore.getAccountStatus(accountId);
         return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE });
       },
-      // 지금 유효한 동의에 적힌 권한(RPL-633). 해제·차단됐거나 기록이 없으면 빈 목록이다. 토큰의 문서 권한은 이 목록을 넘지 못한다.
-      consentedScopes: async ({ accountId, clientId }) => {
+      // 지금 유효한 동의에 적힌 권한(RPL-633). 해제·차단됐거나, 기록이 없거나, 이 연결의 동의가 기준 시각 뒤가 아니면 빈 목록이다. 토큰의 문서 권한은 이 목록을 넘지 못한다.
+      consentedScopes: async ({ accountId, clientId, grantConsentedAt }) => {
+        if (!afterSince(grantConsentedAt, cfg.documentScopesSince)) return [];
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
         return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE }) ? record.scope.split(/\s+/) : [];
@@ -198,7 +199,7 @@ export async function assembleOAuthLambda(env, deps) {
           if (grantGeneration === null || record?.consentedAt === undefined || grantGeneration.consentedAt !== record.consentedAt
             || grantGeneration.consentVersion === undefined || grantGeneration.consentVersion !== record.consentVersion) return false;
         }
-        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopes: cfg.documentScopes });
+        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopesSince: cfg.documentScopesSince });
         // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
         if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
           issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: record.consentVersion, epoch: await consentStore.readClientEpoch(clientId) });
@@ -208,7 +209,7 @@ export async function assembleOAuthLambda(env, deps) {
     };
     const service = await createOAuthService({
       issuer: cfg.issuer,
-      documentScopes: cfg.documentScopes,
+      documentScopesSince: cfg.documentScopesSince,
       clients,
       resourceId: cfg.resourceId,
       getParameter: deps.getParameter,
@@ -310,7 +311,7 @@ export async function assembleOAuthLambda(env, deps) {
       : undefined;
     const consentHandler = cfg.consentPath
       ? createConsentHandler({
-        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopes: cfg.documentScopes,
+        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopesSince: cfg.documentScopesSince,
       })
       : undefined;
     const interactionHandler = deps.interactionHandler ?? (async (ctx) => {

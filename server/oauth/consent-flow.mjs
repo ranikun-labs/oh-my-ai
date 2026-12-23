@@ -33,10 +33,10 @@ const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-aft
  * @param {(accountId: string) => Promise<object|undefined|null>} deps.accountStatusOf 계정 상태 읽기(ConsistentRead)
  * @param {() => number} deps.now OAuth 시계(초)
  * @param {string|null} [deps.reconsentUrl] Identity 재동의 경로(https). 없으면 재동의 필요 시 access_denied로 끝낸다.
- * @param {boolean} [deps.documentScopes] 문서 권한 스위치(RPL-633, 기본 꺼짐)
+ * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐)
  * @param {Function} [deps.loginStart] 로그인 시작(login-start.mjs). 없으면 로그인 프롬프트는 503이다.
  */
-export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopes = false }) {
+export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopesSince = null }) {
   if (!provider || typeof base !== "string" || !base.startsWith("/") || base.endsWith("/")) throw new Error("동의 경로 설정이 없다");
   if (!consentStore || typeof consentStore.get !== "function") throw new Error("동의 저장소가 없다");
   if (typeof accountStatusOf !== "function") throw new Error("계정 상태 읽기 주입이 없다");
@@ -110,7 +110,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, tx?.parentCid ?? transactionId);
     // 재개 트랜잭션은 재인증된 계정·클라이언트·resource·scope에 묶인다. 다른 계정 세션이나 다른 요청 값으로는 열리지 않는다.
     const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && sameScope(tx.scope, scope));
-    const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true, documentScopes });
+    const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true, documentScopesSince });
     // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
     const accessDenied = async () => {
       const r = await invokeNode((req, res) => provider.interactionFinished(
