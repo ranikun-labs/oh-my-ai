@@ -134,8 +134,7 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
   const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
   if (!fetched.ok) return NONE;
-  const merged = git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
-  if (!merged.ok) return NONE;
+  if (!moveTo(repo, "@{u}", ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs)) return NONE;
   const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   if (!before.ok || !after.ok || before.stdout === after.stdout) return NONE;
 
@@ -387,7 +386,44 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
 
 // git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
 function switchTo(repo, sha, env) {
-  return git(repo, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS).ok;
+  return moveTo(repo, sha, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS);
+}
+
+// 등록된 모든 훅이 실행하는 파일. git 은 파일을 지우고 다시 쓰므로, 옮기는 동안 훅이 이 파일을 온전히 읽지 못할 수 있다.
+const HOOK_ENTRY = "scripts/oh-my-ai.mjs";
+
+// 진입 파일을 먼저 한 번에(rename) 바꿔 두고 옮긴다. git 은 이미 새 버전인 파일을 다시 쓰지 않는다.
+// 거부되면 진입 파일도 되돌린다. 깨끗한 작업 트리에서만 부른다.
+function moveTo(repo, rev, argv, env, timeoutMs) {
+  const entryTo = (commit) => {
+    try {
+      return placeEntry(repo, commit, env, timeoutMs);
+    } catch {
+      return false;
+    }
+  };
+  if (entryTo(rev) && git(repo, argv, env, timeoutMs).ok) return true;
+  entryTo("HEAD");
+  return false;
+}
+
+function placeEntry(repo, rev, env, timeoutMs) {
+  const run = (args) => git(repo, args, env, timeoutMs);
+  const [, mode, blob] = /^(100\d{3}) blob ([0-9a-f]+)\t/.exec(run(["ls-tree", "--full-tree", rev, "--", HOOK_ENTRY]).stdout) ?? [];
+  if (!mode) return false;
+  if (run(["ls-files", "--stage", "--", HOOK_ENTRY]).stdout.startsWith(`${mode} ${blob} 0\t`)) return true;
+  // 줄바꿈 변환까지 git 이 꺼낼 때와 같게, git 이 만든 임시 파일을 쓴다.
+  if (!run(["update-index", "--cacheinfo", `${mode},${blob},${HOOK_ENTRY}`]).ok) return false;
+  const temp = run(["checkout-index", "--temp", "--", HOOK_ENTRY]).stdout.split("\t")[0];
+  if (!temp) return false;
+  const file = path.join(repo, temp);
+  try {
+    fs.chmodSync(file, (mode === "100755" ? 0o777 : 0o666) & ~process.umask());
+    fs.renameSync(file, path.join(repo, HOOK_ENTRY));
+    return true;
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 }
 
 // 종료 코드 0 뒤의 판정. 설치 중 트리가 바뀌었으면 어느 트리에서 돌았는지 모르므로 unknown, 필수 Skill 등이 덜 연결됐으면 warn.
