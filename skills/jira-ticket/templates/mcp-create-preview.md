@@ -27,6 +27,7 @@
 - Product and Component options (§8.3 only: field ID, option ID, value):
 - Not on Create Screen (will not be sent):
 - Default unknown (§8.3 only: field ID and handling; Assignee account ID when sent):
+- Reporter (§8.3, default unknown: expected login account ID; "로그인 계정으로 Jira가 채움, 생성 뒤 같은 계정인지 확인"):
 
 All Target values except Technical Labels are minimum Create input,
 except Priority when it is not on the live Create screen (RPL-569). Missing,

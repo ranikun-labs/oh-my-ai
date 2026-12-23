@@ -17,6 +17,7 @@ const ok = { available: true, connection_verified: true };
 const capabilities = { "jira.search": ok, "jira.create": ok, "jira.read": ok };
 const runtime_evidence = { jira_site_origin: "https://jira.example", jira_site_origin_source: "mcp_resource" };
 const ACCOUNT = "000000:fixture-account-0001";
+const REPORTER = "000000:fixture-reporter-01";
 const ASSIGNEE = "customfield_10045", CONCERN = "customfield_10110";
 const PRODUCT = { id: "10001", value: "Dev Harness" }, COMPONENT = { id: "10101", value: "Jira Workflow" };
 const SECURITY = { id: "20001", value: "보안" };
@@ -36,10 +37,11 @@ const liveFields = (extra = {}) => ({
 const live = (type, id, fields) => ({ source: "live_jira_create_metadata", observed_at: new Date().toISOString(),
   project: "RPL", issue_type: type, issue_type_id: id, can_create: true, fields });
 let seq = 0;
-function task({ fields = {}, account = ACCOUNT, concerns = [] } = {}) {
+function task({ fields = {}, account = ACCOUNT, reporter = REPORTER, concerns = [] } = {}) {
   const task_83 = { ...structuredClone(fixture.base_task_83), request_id: `rpl569-unknown-${process.pid}-${++seq}`,
     create_metadata: live("Task", "10010", liveFields(fields)), selection: { product: PRODUCT, component: COMPONENT, concerns } };
   if (account !== undefined && account !== null) task_83.assignee_account_id = account;
+  if (reporter !== null) task_83.reporter_account_id = reporter;
   return { ...structuredClone(fixture.base_metadata), task_83 };
 }
 const wire = (value) => JSON.parse(JSON.stringify(value));
@@ -56,7 +58,7 @@ const approve = (shown, state = shown.state) => step("approval", state, { approv
 const create = (approved) => step("create_result", approved.state, { result: { tool_call_count: 1, ...fixture.create_ok, summary: contract.Summary } });
 const saved = (fields = {}) => ({ tool_call_count: 1, key: fixture.create_ok.key, issue_type_id: "10010", fields: {
   customfield_10108: PRODUCT, customfield_10109: COMPONENT, [CONCERN]: null,
-  [ASSIGNEE]: [{ accountId: ACCOUNT }], reporter: { accountId: "000000:fixture-reporter-01" }, ...fields } });
+  [ASSIGNEE]: [{ accountId: ACCOUNT }], reporter: { accountId: REPORTER }, ...fields } });
 function blocked(metadata, pattern) {
   const begun = start(metadata);
   assert.equal(begun.required_action, null, "검색 전에 막아야 한다");
@@ -77,12 +79,14 @@ check("실제 응답 형태: 미리보기에 모름을 드러내고 생성·재�
   assert.deepEqual(Object.fromEntries(card.default_unknown_fields.map((f) => [f.field, f.handling])), {
     [ASSIGNEE]: "sent_explicitly", customfield_10108: "sent_explicitly", customfield_10109: "sent_explicitly",
     [CONCERN]: "not_sent_read_back_must_be_empty", issuetype: "sent_explicitly", project: "sent_explicitly",
-    reporter: "expected_jira_fill_not_verified", summary: "sent_explicitly",
+    reporter: "jira_fills_login_account_read_back_must_match", summary: "sent_explicitly",
   });
   assert.equal(Object.hasOwn(card, "jira_filled_fields"), false, "모름을 '기본값 있음'으로 적지 않는다");
   assert.equal(Object.hasOwn(card.task_83.create_metadata.fields.reporter, "hasDefaultValue"), false, "없는 값을 만들지 않는다");
   assert.equal(card.task_83.assignee_account_id, ACCOUNT);
-  assert.ok(shown.report.preview_evidence.some((line) => line.includes("reporter=expected_jira_fill_not_verified")));
+  assert.ok(shown.report.preview_evidence.some((line) => line.includes("reporter=jira_fills_login_account_read_back_must_match")));
+  assert.equal(card.default_unknown_fields.find((f) => f.field === "reporter").note, "보고자: 로그인 계정으로 Jira가 채움, 생성 뒤 같은 계정인지 확인");
+  assert.equal(card.task_83.reporter_account_id, REPORTER);
   const approved = approve(shown);
   assert.equal(approved.required_action?.type, "jira.create_required", approved.report.allowed_next_step);
   const request = approved.required_action.request;
@@ -107,6 +111,7 @@ for (const [name, fields] of [
   ["담당자가 더 있음", { [ASSIGNEE]: [{ accountId: ACCOUNT }, { accountId: "000000:fixture-account-0002" }] }],
   ["담당자 없음", { [ASSIGNEE]: null }],
   ["보고자 없음", { reporter: null }],
+  ["다른 보고자", { reporter: { accountId: "000000:fixture-reporter-02" } }],
   ["Product 불일치", { customfield_10108: { id: "99999" } }],
 ]) check(`재조회 격리, 재시도 없음: ${name}`, () => {
   const done = step("read_result", create(approve(preview(task()))).state, { result: saved(fields) });
@@ -116,10 +121,10 @@ for (const [name, fields] of [
   assert.equal(done.report.automatic_retry, false);
 });
 
-check("승인 뒤 계정 id가 바뀌면 Create하지 않는다", () => {
+for (const key of ["assignee_account_id", "reporter_account_id"]) check(`승인 뒤 ${key}가 바뀌면 Create하지 않는다`, () => {
   const shown = preview(task());
   const changed = wire(shown.state);
-  changed.metadata.task_83.assignee_account_id = "000000:fixture-account-0002";
+  changed.metadata.task_83[key] = "000000:fixture-account-0002";
   const result = approve(shown, changed);
   assert.equal(result.required_action, null);
   assert.equal(result.report.approval_status, "stale_or_missing");
@@ -137,6 +142,14 @@ check("reporter를 Jira가 400으로 거부하면 1회에서 멈춘다", () => {
 check("계정 id가 없으면 무엇을 넣을지 알리고 막는다", () => blocked(task({ account: null }), /customfield_10045.*task_83\.assignee_account_id/));
 for (const bad of ["홍길동", "Park", "", 7, [ACCOUNT]])
   check(`계정 id 형식이 아니면 막는다: ${JSON.stringify(bad)}`, () => blocked(task({ account: bad }), /계정 id/));
+check("보고자 계정 id가 없으면 무엇을 넣을지 알리고 막는다", () => blocked(task({ reporter: null }), /reporter.*task_83\.reporter_account_id/));
+for (const bad of ["홍길동", "Park", "", 7, [REPORTER]])
+  check(`보고자 계정 id 형식이 아니면 막는다: ${JSON.stringify(bad)}`, () => blocked(task({ reporter: bad }), /reporter_account_id/));
+check("기본값이 있다고 명시된 reporter는 계정 id 없이 기존대로 진행한다", () => {
+  const shown = preview(task({ reporter: null, fields: { reporter: { required: true, hasDefaultValue: true, schema: { type: "user" } } } }));
+  assert.deepEqual(shown.required_action.preview.jira_filled_fields, ["reporter"]);
+  assert.equal(create(approve(shown)).required_action.request.fields.includes("reporter"), false);
+});
 check("담당자 필드 타입이 다르면 막는다", () => blocked(task({ fields: { [ASSIGNEE]: { required: true, schema: { type: "user" } } } }), /customfield_10045/));
 
 for (const [name, fields, pattern] of [

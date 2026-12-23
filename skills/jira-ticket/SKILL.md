@@ -361,7 +361,7 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
   | Summary, Project, Issue Type, Product, Component | Proceed: the approved value is sent and checked after Create |
   | Concern | Proceed: chosen options are sent; with none chosen, a value found on read-back is quarantined |
   | Assignee field `customfield_10045` | Needs `task_83.assignee_account_id`, a looked-up Jira account ID, never derived from a name. It is sent as `[{id}]` and compared on read-back. Without it: blocked before Search |
-  | `reporter` | Proceed, shown as `expected_jira_fill_not_verified`: Jira is expected to fill it. Read-back must show a reporter. A 400 stops after that one call |
+  | `reporter` | Needs `task_83.reporter_account_id`, the looked-up login account ID (Claude adapter: `atlassianUserInfo`), never guessed. It is not sent; the Preview says Jira fills it from the login account, and read-back must return the same account. Without it: blocked before Search |
   | Legacy `customfield_10042`–`10044`, any other required field | Blocked before Search |
 
   A malformed or contradictory default (`"true"`, `null`, `false` with a value) is not "unknown" and blocks.
