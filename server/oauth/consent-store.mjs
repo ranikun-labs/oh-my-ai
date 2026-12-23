@@ -672,6 +672,9 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
       const epochAtStart = await readClientEpochAt(client, commands, tableName, clientId);
       if (!isNumber(startedAt)) throw new Error("인가 시작 시각은 숫자여야 한다");
       if (!isNumber(expiresIn) || expiresIn <= 0) throw new Error("인가 시작 기록에는 양의 만료 시간이 필요하다");
+      // 쓰기 직전 시계 판독. 정상이 아니면 기록하지 않고 저장 실패와 같은 방식으로 시작을 거부한다.
+      const clk = readClock();
+      if (!clk.ok) throw new StorageUnavailableError(new Error(clk.reason));
       try {
         await client.send(new commands.UpdateCommand({
           TableName: tableName,

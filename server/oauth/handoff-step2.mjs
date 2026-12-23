@@ -15,6 +15,14 @@ import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVers
 import { cancellationOf, conflictDelay, logGrantHistory, pkFor, readGrantHistory, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const STATE_CHANGED = Symbol("state-changed");
+// 변경 표식의 자리. 앞선 읽기가 늦어져도 표식이 쓰기보다 앞서지 않도록, 전송 직전에 읽은 시각(ms)으로 바꾼다.
+const SEND_TIME_MS = Symbol("send-time-ms");
+function stampSendTime(ops, atMs) {
+  for (const { Update } of ops) {
+    const values = Update?.ExpressionAttributeValues;
+    for (const k of Object.keys(values ?? {})) if (values[k] === SEND_TIME_MS) values[k] = atMs;
+  }
+}
 
 export class Step2RejectedError extends Error {
   constructor() {
@@ -122,7 +130,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       // 동의 쓰기 조건(계약 §10.2 (f)·(f1)·(f2)·(f3), 동의 유효성 (k)). 행이 있거나 없거나 모두 같은 조건을 쓴다.
       // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 이 판정과 쓰기 직전 JS 재검사(TransactWrite 직전)로 본다. 조건식으로는 쓰지 않는다(값끼리 비교).
       const lower = now - CONSENT_FRESHNESS_SECONDS;
-      const changedAt = nowMs();
+      const changedAt = SEND_TIME_MS;
       if (!pinned && !(consentedAt > lower)) throw new Step2RejectedError();
 
       // 세대 결정(§10.2 G1 (b)·계정 확정 경로).
@@ -251,6 +259,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       }
       // 전송 직전 시계 판독. synced가 아니면 아무것도 쓰지 않는다.
       if (!api.clockReady()) throw new Step2RejectedError();
+      stampSendTime(ops, nowMs());
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
       } catch (err) {

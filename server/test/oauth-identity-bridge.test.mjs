@@ -354,3 +354,12 @@ describe("RPL-631 · 소비 뒤 판정은 핸드오프의 consentedAt을 기준�
     assert.equal((await consume({})).ok, true);
   });
 });
+
+describe("RPL-557 · 연결값의 만료 경계", () => {
+  test("만료 시각과 같은 초면 거부하고 소비하지 않으며, 1초 전이면 허용한다", async () => {
+    const at = setup({ expiresAt: NOW });
+    assert.deepEqual(await at.consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+    assert.equal(at.ddb.rawGet(HANDOFF, { nonceHash: sha256Hex(NONCE) }).consumedAt, undefined);
+    assert.equal((await setup({ expiresAt: NOW + 1 }).consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID })).ok, true);
+  });
+});

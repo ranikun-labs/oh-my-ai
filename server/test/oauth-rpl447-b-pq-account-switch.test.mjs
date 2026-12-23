@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
-import { authTxKey, consentKey, clientEpochKey } from "../oauth/consent-store.mjs";
+import { authTxKey, consentKey, clientEpochKey, continuationTxId } from "../oauth/consent-store.mjs";
 import { pkFor, StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { createLoginInteractionHandler, clearBrowserSessionCookies, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
@@ -203,6 +203,25 @@ describe("RPL-557 · 동의 변경 판정은 인가 시작 시각에서 10초(O-
       const rec = await store.get({ accountId: "acct-a", clientId: CLIENT });
       const { pinned } = await store.pinAuthorizationBinding({ transactionId: TX_A, accountId: "acct-a", clientId: CLIENT, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart: 0 });
       assert.equal(pinned, usable);
+    });
+  }
+
+  for (const [name, uid, tx, account, aConsentedAt] of [["새 동의", UID_B, TX_B, "acct-b", undefined], ["재동의", UID_A, TX_A, "acct-a", NOW - 9 * HOUR]]) {
+    test(`앞선 읽기가 늦어져도 표식은 쓰기 직전 시각이다: ${name}`, async () => {
+      const { ddb } = setup(aConsentedAt === undefined ? {} : { aConsentedAt });
+      let ms = START;
+      let sentAt;
+      ddb.client.hook = async (command) => {
+        if (command === "GetCommand") ms += 7_000; // 저장소 읽기 한 번마다 7초가 걸린다
+        if (command === "TransactWriteCommand") sentAt = ms;
+      };
+      const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, nowMs: () => ms });
+      const r = await step2.commit(argsFor(uid, tx, account));
+      assert.ok(sentAt >= START + 21_000, "전제: 읽기가 쓰기보다 먼저 늦어졌다");
+      const row = ddb.rawGet(CONS, { pk: consentKey(account, CLIENT) });
+      assert.equal(row.consentVersion, r.consentVersion);
+      assert.equal(row.changedAt, sentAt);
+      assert.equal(ddb.rawGet(CONS, { pk: authTxKey(continuationTxId(tx)) }).startedAtMs, sentAt, "재개 트랜잭션도 같은 시각에 시작한다");
     });
   }
 

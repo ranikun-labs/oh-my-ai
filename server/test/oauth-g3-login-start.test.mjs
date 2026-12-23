@@ -324,6 +324,16 @@ describe("RPL-557 · 운영 진입점에서 로그인 콜백은 시계 판독을
     assert.equal(clock.state(), "synced");
   });
 
+  test("같은 인스턴스가 몇 시간 쉰 뒤 첫 요청이 /authorize여도 시작된다", async () => {
+    let behind = 6 * 3_600_000;
+    const clock = createClockMonitor({ now: () => Date.now() - behind });
+    const s = await started(clock);
+    behind = 0;
+    const r = await s.c.call("GET", "/authorize", { query: authQuery("clk-idle") });
+    assert.equal(r.status, 303);
+    assert.equal(clock.state(), "synced");
+  });
+
   test("시계를 믿을 수 없는 인스턴스는 503이고 핸드오프가 남아, 다른 인스턴스에서 같은 요청이 통과한다", async () => {
     const s = await started();
     let shift = 0;
@@ -372,12 +382,18 @@ describe("RPL-557 · URL로 전달하는 1회용 연결값(Owner 조건부 승�
     const before = env.ddb.dump();
     p.c.restore(cookies);
     let attempts = 0;
-    env.ddb.client.hook = async (name, input) => { if (name === "UpdateCommand" && input.TableName === HANDOFF) attempts += 1; };
+    let writes = 0;
+    env.ddb.client.hook = async (name, input) => {
+      if (name === "UpdateCommand" && input.TableName === HANDOFF) attempts += 1;
+      if (name === "TransactWriteCommand") writes += 1;
+    };
     const again = await p.callback();
     env.ddb.client.hook = null;
     assert.equal(again.status, 403);
     assert.equal(again.body.error, "login_denied");
-    assert.equal(attempts, 1, "쿠키와 결합 확인은 통과했고 1회 소비 조건에서 거부됐다");
+    assert.equal(attempts, 1, "쿠키 확인을 통과해 소비를 시도했다");
+    assert.equal(writes, 0, "1회 소비 조건에서 거부돼 동의 기록 단계로 가지 않는다");
+    assert.equal(again.body.error_description, undefined, "소비 뒤 거부(새 /authorize 안내)가 아니다");
     assert.deepEqual(env.ddb.dump(), before, "아무 기록도 바뀌지 않는다");
   });
 
@@ -498,5 +514,50 @@ describe("RPL-557 · URL로 전달하는 1회용 연결값(Owner 조건부 승�
       for (const s of secrets) assert.ok(!decodeURIComponent(l).includes(s), "이동 주소에 토큰 값이 없다");
       assert.ok(!/(access_token|refresh_token|id_token)=/.test(l), "이동 주소에 토큰 매개변수가 없다");
     }
+  });
+});
+
+describe("RPL-557 · 인가 시작 기록도 시계 판독을 따른다", () => {
+  const authTxRows = (ddb) => ddb.dump().filter((r) => r.table === CONSENT && String(r.item.pk).startsWith("AuthTx#")).length;
+
+  /** 등록된 클라이언트 주소로 오류와 state만 돌아가고 code는 없다. 오류 내용을 돌려준다. */
+  const refusal = (r, state) => {
+    assert.equal(r.status, 303);
+    assert.ok(r.location.startsWith(CLAUDE_CALLBACK_URI));
+    const q = new URL(r.location).searchParams;
+    assert.equal(q.get("state"), state);
+    assert.equal(q.get("code"), null);
+    assert.ok(q.get("error"));
+    return { error: q.get("error"), description: q.get("error_description") };
+  };
+
+  test("정상 최초 연결: 시작 기록을 남기고 상호작용 주소로 보낸다", async () => {
+    const { ddb, handler } = await setup();
+    const r = await client(handler).call("GET", "/authorize", { query: authQuery("start-ok") });
+    assert.equal(r.status, 303);
+    assert.ok(r.location.startsWith(`${BASE}/`));
+    assert.equal(authTxRows(ddb), 1);
+  });
+
+  test("판독 이상이나 판독기 예외면 기록하지 않고, 저장 실패와 같은 오류로 클라이언트에 돌려보낸다", async () => {
+    const broken = await setup();
+    broken.ddb.client.hook = async (name, input) => { if (name === "UpdateCommand" && String(input.Key?.pk).startsWith("AuthTx#")) throw new Error("down"); };
+    const failed = await client(broken.handler).call("GET", "/authorize", { query: authQuery("start-down") });
+    const expected = refusal(failed, "start-down");
+    assert.equal(expected.error, "server_error");
+    for (const syncState of [() => "unknown", () => { throw new Error("clock read failed"); }]) {
+      const { ddb, handler } = await setup({ syncState });
+      const r = await client(handler).call("GET", "/authorize", { query: authQuery("start-bad") });
+      assert.deepEqual(refusal(r, "start-bad"), expected);
+      assert.equal(authTxRows(ddb), 0);
+    }
+  });
+
+  test("시작 에폭을 읽는 사이에 판독이 나빠져도 기록하지 않는다", async () => {
+    let state = "synced";
+    const { ddb, handler } = await setup({ syncState: () => state });
+    ddb.client.hook = async (name, input) => { if (name === "GetCommand" && String(input.Key?.pk).startsWith("ClientEpoch#")) state = "unknown"; };
+    refusal(await client(handler).call("GET", "/authorize", { query: authQuery("start-mid") }), "start-mid");
+    assert.equal(authTxRows(ddb), 0);
   });
 });
