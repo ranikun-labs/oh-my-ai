@@ -90,7 +90,8 @@ const verdict = (over = {}) => ({
   gates: Object.keys(GATES).map(id => ({ id, status: over[id] ?? "PASS", reason: "이미지로 확인", evidence: ["m375.png"] })),
   issues: over.issues ?? [], notices: over.notices ?? [], exceptions: over.exceptions ?? [],
 });
-/** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. */
+const NO_CLAIMS = JSON.stringify({ additions: [], quotes: [] });
+/** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. claims.json은 기본으로 빈 목록을 쓰고 oldFormat이면 쓰지 않는다. */
 function fakeAi(...answers) {
   const calls = [];
   return {
@@ -100,7 +101,10 @@ function fakeAi(...answers) {
       const answer = answers[calls.length - 1];
       assert.ok(answer, `예상하지 못한 ${calls.length}번째 호출: ${request.step}`);
       const spec = typeof answer === "function" ? answer(request) ?? {} : answer;
-      if (spec.html !== undefined) fs.writeFileSync(path.join(request.workDir, "index.html"), spec.html);
+      if (spec.html !== undefined) {
+        fs.writeFileSync(path.join(request.workDir, "index.html"), spec.html);
+        if (!spec.oldFormat && !fs.existsSync(path.join(request.workDir, "claims.json"))) fs.writeFileSync(path.join(request.workDir, "claims.json"), NO_CLAIMS);
+      }
       for (const [name, body] of Object.entries(spec.files ?? {})) fs.writeFileSync(path.join(request.workDir, name), body);
       return { status: "OK", output: spec.output ?? "끝", servedModels: ["fake-model"], costUsd: 0.1, ms: 1, denials: 0, readFiles: calls.at(-1).seen, ...spec.result };
     },
@@ -127,7 +131,7 @@ test("정상 전 경로: 순서대로 실행하고 증거와 함께 완료된다
   assert.deepEqual(r.step("render").views, ["m375", "d1440", "m375-text2", "d1440-text2", "m375-mode-dark", "m375-state-empty", "m375-state-error"]);
   assert.equal(ai.calls[1].seen.length, 7, "평가 폴더에는 이미지 사본만 있다");
   assert.ok(ai.calls[1].seen.every(name => name.endsWith(".png")));
-  assert.equal(r.run.not_verifiable.length, 3);
+  assert.equal(r.run.not_verifiable.length, 4);
   assert.ok(r.run.not_verifiable.every(item => item.status === "NOT_RUN"));
   assert.equal(r.run.ai_calls[0].requested_model, "m");
   assert.deepEqual(r.run.ai_calls[0].served_models, ["fake-model"]);
@@ -506,6 +510,101 @@ test("verify가 빠진 항목 판정을 다시 계산하고, 읽은 이미지는
   assert.deepEqual((await go(ai)).step("evaluate").images_read, names);
 });
 
+// ---- 제작 AI가 적은 근거 ----
+const claimed = (claims, body = "") => ({ html: html(body), files: { "claims.json": typeof claims === "string" ? claims : JSON.stringify({ additions: [], quotes: [], ...claims }) } });
+const answers = (...rows) => ({ output: verdict({ notices: rows.map(([view, answer = "ok"]) => ({ check: "claim", view, verdict: answer, reason: "화면에서 봄" })) }) });
+const policyOf = w => `${path.basename(w.product)}:policy.md`;
+
+test("근거: 넣어 준 자료·요청에 있는 인용과 제안 표시는 통과하고 AI의 말은 증거와 따로 남는다", async () => {
+  const w = requiredWorld();
+  const claims = { quotes: [{ source: policyOf(w), text: "정책  본문\n비공개-5519" }, { source: "요청", text: "빈 상태를 더 알기 쉽게" }, { source: "제품 사실", text: "--brand=#1155cc" }], additions: [{ name: "묶어 보기", basis: "proposal" }] };
+  const ai = fakeAi({ ...claimed(claims, `${full}<button>묶어 보기 (제안)</button>`), output: "모든 화면을 직접 검증함" }, says());
+  const r = await go(ai, { w });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.deepEqual(r.step("checks").claims.quotes.map(item => item.verified), [true, true, true]);
+  assert.equal(r.step("checks").claims.additions[0].shown_as_proposal, true);
+  assert.deepEqual(r.step("checks").claims.notices, []);
+  assert.equal(r.step("produce").producer_statement.status, "UNVERIFIED");
+  assert.ok(!ai.calls[1].prompt.includes("직접 검증함"), "제작 AI의 말은 평가에 주지 않는다");
+  const raw = fs.readFileSync(path.join(r.runDir, "run.json"), "utf8");
+  assert.ok(!raw.includes("비공개-5519") && !raw.includes("더 알기") && !raw.includes("직접 검증함"));
+  assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /실행기가 확인한 것: 화면 7개 측정, 평가자가 연 이미지 7장, 인용 3개 중 원문 확인 3개[\s\S]*묶어 보기, 신규 제안\n[\s\S]*제작 AI의 말\(확인된 증거 아님\)/);
+});
+
+test("근거: 넣어 준 어디에도 없는 인용은 필수 결함이고 스스로 예외 처리할 수 없다", async () => {
+  const w = world(), fake = { quotes: [{ source: policyOf(w), text: "모든 고객에게 무료로 제공한다" }] };
+  const excuse = { "exceptions.json": JSON.stringify([{ check: "claim", view: "", selector: "", reason: "괜찮음" }]) };
+  const bad = claimed(fake); Object.assign(bad.files, excuse);
+  const stay = await go(fakeAi(bad, pass, bad), { w });
+  assert.equal(stay.run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual([stay.step("checks").status, stay.step("checks").reason, stay.run.open_defects.map(item => item.id)], ["FAIL", "claim_defects_found", ["claim"]]);
+  assert.match(spawnSync(process.execPath, [cli, "status", stay.runDir], { encoding: "utf8" }).stdout, /남은 결함: claim 근거 인용 원문 미확인/);
+  assert.equal(verifyRun(stay.runDir).status, "DELIVERED_WITH_LIMITS");
+  // 인용만 바로잡아도 수정으로 인정하지만, 지운 인용에 기댄 내용이 남았는지는 평가가 답해야 한다.
+  const ai = fakeAi(bad, pass, claimed({ quotes: [{ source: "policy.md", text: "정책 본문" }] }), answers(["C1"]));
+  const fixed = await go(ai, { w });
+  assert.deepEqual([fixed.run.result, fixed.run.final_version], ["DELIVERED", 2]);
+  assert.match(ai.calls[2].prompt, /\[근거 확인\] 근거 인용: 원문 미확인/);
+  assert.ok(ai.calls[2].seen.includes("claims.json"));
+  assert.deepEqual(fixed.step("checks", 2).claims.notices, [{ id: "C1", code: "quote_dropped" }]);
+  assert.match(ai.calls[3].prompt, /모든 고객에게 무료로 제공한다/);
+  // 넣지 않은 구역의 문장은 파일에 있어도 읽을 수 없었으므로 원문으로 보지 않는다.
+  const cut = world({ mutate: (config, { product }) => { config.products.sample.screens.list.sources = [{ repo: product, path: "screen.tsx", sections: [{ start: "start A", end: "end" }] }]; } });
+  assert.equal((await go(fakeAi(claimed({ quotes: [{ source: "screen.tsx", text: "중간 제외" }] }), pass, claimed({ quotes: [{ source: "screen.tsx", text: "중간 제외" }] })), { w: cut })).run.open_defects[0].id, "claim");
+});
+
+test("근거: 표시 없는 제안·넣은 적 없는 출처·요청 근거는 평가가 반드시 답하고, 답하지 않으면 완료되지 않는다", async () => {
+  const additions = [{ name: "묶어 보기", basis: "proposal" }, { name: "공유", basis: "source", source: "other:secret.md" }, { name: "규칙", basis: "source", source: "docs/rules/writing.md" }, { name: "정렬", basis: "request" }];
+  const page = claimed({ additions }, `${full}<button>묶어 보기</button>`);
+  const reply = (...rows) => ({ output: { ...answers(...rows).output, missing: [] } });
+  const ai = fakeAi(page, reply(["C1", "issue"], ["C2"], ["C3", "unknown"], ["C4"]));
+  const r = await need(ai);
+  assert.deepEqual(r.step("checks").claims.notices.map(item => item.code), ["proposal_not_shown", "source_not_given", "source_not_given", "request_basis"]);
+  assert.equal(r.step("checks").status, "PASS", "코드가 확정하지 않는 것은 필수 결함이 아니다");
+  assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(r.run.open_defects.map(item => item.area), ["claim C1", "claim C3"]);
+  assert.equal(ai.calls.length, 2, "알림만으로 수정을 시작하지 않는다");
+  const silent = await need(fakeAi(page, reply(["C1"]), reply(["C1"], ["C2"], ["C3"], ["C4"], ["C4"])));
+  assert.equal(silent.run.result, "INCOMPLETE");
+  assert.match(silent.run.halt.reason, /claim_notice_unanswered:C4/);
+  const moved = await go(fakeAi(claimed({ quotes: [{ source: "nav.ts", text: "정책 본문" }] }), answers(["C1"])));
+  assert.deepEqual([moved.run.result, moved.step("checks").claims.notices[0].code], ["DELIVERED", "quote_source_differs"]);
+});
+
+test("근거: 옛 형식 답과 읽을 수 없는 목록은 실행을 막지 않고 평가가 직접 확인한다", async () => {
+  for (const [page, status] of [[{ ...good, oldFormat: true }, "not_provided"], [claimed("{"), "unreadable"], [claimed({ additions: [{ name: "x", basis: "approved" }] }), "unreadable"]]) {
+    const r = await go(fakeAi(page, answers(["C1"])));
+    assert.deepEqual([r.run.result, r.step("checks").claims.status, r.step("checks").claims.notices[0].code], ["DELIVERED", status, "claims_missing"]);
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+  }
+});
+
+test("근거: 끝난 기록에서 판정을 바꾸면 INVALIDATED이고, 이 확인이 없던 이전 기록은 그대로다", async () => {
+  const w = world(), bad = claimed({ quotes: [{ source: "policy.md", text: "없는 문장" }] });
+  const edited = async edit => {
+    const { runDir } = await go(fakeAi(bad, pass, bad), { w });
+    const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8"));
+    edit(run);
+    fs.writeFileSync(file, JSON.stringify(run));
+    fs.writeFileSync(path.join(runDir, "..", "..", "seals", `${path.basename(runDir)}.json`), JSON.stringify({ run_sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
+    return verifyRun(runDir);
+  };
+  const checks = run => run.steps.find(step => step.id === "checks");
+  assert.match((await edited(run => { checks(run).claims.quotes = []; })).reasons.join(), /claims_v1:judgement_changed/);
+  assert.match((await edited(run => { run.open_defects = []; })).reasons.join(), /claims_v1:judgement_changed/);
+  assert.deepEqual((await edited(run => { delete checks(run).claims; })).reasons, []);
+});
+
+test("Skill 구역 표식: 짝이 순서대로 한 번씩 있고 옛 설정의 네 줄도 그대로 찾는다", () => {
+  const lines = fs.readFileSync(path.join(here, "../skills/design/SKILL.md"), "utf8").split("\n");
+  const at = test => { const found = lines.flatMap((line, index) => (test(line) ? [index] : [])); assert.equal(found.length, 1); return found[0]; };
+  const order = [
+    line => line === "<!-- design-agent:produce:start -->", line => line === "## 3. 제작 모드", line => line.startsWith("- **3.1 제품 계약 대조**: "),
+    line => line.startsWith("- **3.2 승인된 시각 자산 보존**: "), line => line === "<!-- design-agent:produce:end -->", line => line.startsWith("- **DS 버전 기록(internal 블록 적용 시에만)**: "),
+  ].map(at);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+});
+
 test("남은 예산이 단계 상한보다 적으면 부르지 않고 INCOMPLETE", async () => {
   const ai = fakeAi({ ...good, result: { costUsd: 1.2 } });
   const r = await go(ai, { w: world({ mutate: config => { config.limits.totalUsd = 1.5; } }) });
@@ -763,7 +862,7 @@ test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNK
 test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   const w = world(), request = path.join(fresh("request"), "r.txt"), stateRoot = fresh("state");
   fs.writeFileSync(request, REQUEST);
-  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});reply({})}`);
+  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({})}`);
   const env = { ...process.env, OH_MY_AI_CLAUDE_BIN: file, OH_MY_AI_DESIGN_MODEL: "" };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath];

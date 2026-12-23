@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
 import { sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
+import { claimsRecordValid } from "./claims.mjs";
 import { judgeMissing } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
@@ -70,6 +71,16 @@ function checkRequired(dir, run, version, required) {
   } catch { return [`required_v${version}:judgement_unreadable`]; }
 }
 
+/** 근거 확인을 한 실행이면 적힌 인용과 기록된 판정이 서로 맞는지 본다. 이 확인이 없던 이전 기록은 그대로 둔다. */
+function checkClaims(dir, run, step, known) {
+  if (!step.claims) return [];
+  try {
+    const name = `versions/v${step.version}/claims.json`;
+    const valid = claimsRecordValid({ bytes: known.has(name) ? readRegular(path.join(dir, name)) : null, recorded: step.claims, stepStatus: step.status, openDefects: step.version === run.final_version ? run.open_defects : null });
+    return valid ? [] : [`claims_v${step.version}:judgement_changed`];
+  } catch { return [`claims_v${step.version}:judgement_unreadable`]; }
+}
+
 /** 기록된 파일이 모두 그대로인지, 측정 결과와 이미지가 그 HTML에서 나온 것인지 다시 계산한다. */
 export function checkFiles(dir, run) {
   const reasons = [];
@@ -94,7 +105,7 @@ export function checkFiles(dir, run) {
     if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
     const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
     if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
-    reasons.push(...checkRequired(dir, run, step.version, judged.required));
+    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known));
   }
   return reasons;
 }

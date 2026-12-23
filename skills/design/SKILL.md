@@ -97,7 +97,7 @@ metadata:
   - 주제별 규칙: `docs/rules/ux-writing.md`, `docs/rules/decoration.md`, `docs/rules/motion.md`, `docs/rules/date-display.md`, `docs/rules/responsive-layout.md`, `docs/rules/wide-layout.md`, `docs/rules/save-outcome-and-next-action.md`.
 - DS 정본 연결(internal): 경로 지도는 `references/ds-canon-map.md`(Foundation·Theme·React UI·Content System·UX Writing·QA). 프로필 정의는 `references/profiles.md`, 외부 입출력 계약은 `references/external-interface.md`(내부 검증용·외부 공개·활성화 보류)이다.
 - 정본을 읽을 수 없으면 검수 판정은 모두 `UNKNOWN`으로 두고 멈추며, 제작 모드에는 이 멈춤을 적용하지 않고 규칙 준수 주장만 `UNKNOWN`으로 두고 탐색·대안을 계속한다. 기억이나 추측으로 판정하지 않는다.
-- 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다. 이 Skill에 다시 쓰지 않는다.
+- 우선순위 상세는 design-system의 `docs/rules/README.md` "읽는 순서와 우선순위"를 따른다.
 
 ### 1-C. 실행 자산 연결 (internal 전용)
 
@@ -123,6 +123,7 @@ metadata:
 | 완성된 화면·문구·에셋이 규칙을 지키는지 봐 달라 | 검수 |
 | 만든 뒤 맞는지 확인까지 | 제작 후 검수 |
 
+<!-- design-agent:produce:start -->
 ## 3. 제작 모드
 
 ### 3.0 실행기 입구 (기존 제품의 완성 HTML 시안, internal 전용)
@@ -168,6 +169,7 @@ metadata:
   - 변형(평가용 실행): 사용자가 평가·검증용이라고 명시 요청한 경우에만 적용한다. 산출물 머리에는 위 시안 표시 대신 "평가용, 제품 적용 근거 아님"을 적고, 제품 저장소·정본 경로에 쓰지 않는다. 방향 승인 전에도 고품질 시안을 만들 수 있지만, 평가용 결과를 방향 승인이나 제품 적용 승인으로 쓰지 않는다.
 - **작업 크기**: 작은 변경(기존 화면의 문구·상태·재사용)과 새 화면을 구분한다. 작은 변경은 대안 기록, 버전 표기, 해시 기록을 최소한으로 줄인다. 필수 기록은 정본 경로, HEAD SHA, 판정 근거 세 가지다. 새 화면은 §3 전체 기록을 쓴다. 확인 깊이는 신규 화면·큰 UX 변경이면 실제 렌더와 자기 검토, 부분 수정이면 바뀐 영역과 영향 범위, 작은 문구 수정이면 해당 글자와 배치만이며, 자기 검토는 독립 검수가 아니다. 어느 크기든 글자 배치·줄바꿈·정렬은 바뀐 부분을 영향받는 폭(좁은 폭 포함)에서 렌더해 판정하고, 렌더하지 못하면 `NOT_RUN`으로 적는다.
 - **상태 화면 데이터 정직성**: 상태 화면은 네 가지를 구분해 쓴다. (1) 실제 0건, (2) 조회 미연결·미실행, (3) 조회 중(로딩), (4) 오류. 조회가 없으면 빈 상태를 데이터 확인 결과처럼 그리지 않는다. 미연결이면 문구에 그 사실을 적거나 `UNKNOWN`으로 두고 데이터 원천을 요청자(internal은 Owner)에게 묻는다. 이 규칙은 internal과 external 모두 그대로 적용한다. 정적 시안의 가상 데이터는 "가상 데이터" 표기를 붙이고, "0건" 화면은 실제 0건을 확인한 근거가 있을 때만 쓴다.
+<!-- design-agent:produce:end -->
 - **DS 버전 기록(internal 블록 적용 시에만)**: design-system 버전은 두 가지를 구분해 적는다.
   - `원격 최신`: `git ls-remote`로 확인한 원격 main HEAD 전체 SHA
   - `승인 버전`: 제품 docs 결정 기록에 남은 태그 + 전체 SHA
@@ -223,7 +225,7 @@ metadata:
 
 - 토스 apps-in-toss-harness `91231e8` (BSD-3): 작업 판단 방법만 참고했다. 토스 브랜드와 TDS는 이 Skill과 산출물에 쓰지 않는다. 원본과의 비교는 하지 않았다(`UNKNOWN`).
 
-## 7. references (필요할 때만 읽는다)
+## 7. references
 
 미리 읽지 않는다. 해당 작업을 시작할 때 그 파일만 읽는다.
 

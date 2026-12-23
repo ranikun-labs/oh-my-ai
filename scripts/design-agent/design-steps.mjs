@@ -7,15 +7,18 @@ import { FormatError, callWithFormatRetry, createBudget } from "./ai-step.mjs";
 import {
   BlockedError, collectContext, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
+import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
 import { REPO_ROOT, checkFiles, createRunRecord } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
 } from "./measure.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, evaluatePrompt, evaluationSchema, producePrompt, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, evaluatePrompt, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
 const MAX_HTML = 3 * 1024 * 1024;
 const MAX_EXCEPTIONS = 64 * 1024;
+const MAX_CLAIMS = 256 * 1024;
+const MAX_STATEMENT = 2000;
 const MAX_REQUEST = 20000;
 
 const activeScratch = new Set();
@@ -41,14 +44,14 @@ export function takeFile(dir, name, maxBytes) {
   } finally { fs.closeSync(descriptor); }
 }
 
-function acceptMockup(dir) {
+function acceptMockup(dir, output) {
   if (!fs.lstatSync(dir).isDirectory()) throw new Error("unsafe_work_dir");
   const html = takeFile(dir, "index.html", MAX_HTML);
   if (html === null) throw new FormatError("index_html_missing");
   const source = html.toString("utf8");
   if (!/<html[\s>]/i.test(source) || !/<\/html>\s*$/i.test(source)) throw new FormatError("index_html_unfinished");
   const proposal = takeFile(dir, "exceptions.json", MAX_EXCEPTIONS);
-  return { html, proposal };
+  return { html, proposal, claims: takeFile(dir, "claims.json", MAX_CLAIMS), statement: typeof output === "string" ? output.trim().slice(0, MAX_STATEMENT) : "" };
 }
 
 const HALT_BY_AI = { DENIED: "BLOCKED", BUDGET: "INCOMPLETE", UNKNOWN: "INCOMPLETE" };
@@ -126,13 +129,16 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       adapter, budget, onRecord, prepare: () => workDir(files), accept,
       request: { step: `${step}-v${version}`, prompt, allowedTools, schema, maxUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
     });
-    const storeMockup = (version, { html, proposal }) => {
+    const storeMockup = (version, { html, proposal, claims, statement }) => {
       let proposals = [], proposalNote = proposal ? null : "none";
       try { if (proposal) proposals = JSON.parse(proposal.toString("utf8")); } catch { proposalNote = "exceptions_unreadable"; }
       const saved = record.write(`versions/v${version}/index.html`, html);
       if (proposal) record.write(`versions/v${version}/exceptions.json`, proposal);
-      versions[version] = { html: saved, proposals };
-      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received" } };
+      const claimsFile = claims ? record.write(`versions/v${version}/claims.json`, claims) : null;
+      // 제작 AI의 말은 검사 결과와 섞지 않는다. "확인했다"고 적혀 있어도 증거로 세지 않는다.
+      const said = statement ? record.write(`versions/v${version}/statement.txt`, statement) : null;
+      versions[version] = { html: saved, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null };
+      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null } };
     };
 
     const ops = {
@@ -175,7 +181,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async produce({ version }) {
         const call = await callAi({
-          step: "produce", version, prompt: producePrompt({ context, request }), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (_, dir) => acceptMockup(dir),
+          step: "produce", version, prompt: producePrompt({ context, request }), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (result, dir) => acceptMockup(dir, result.output),
         });
         return call.status === "OK" ? storeMockup(version, call.value) : aiFailure(call, { hasMockup: false });
       },
@@ -186,12 +192,13 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const images = previous.images.filter(image => wanted.includes(image.file)).slice(0, 4);
         const call = await callAi({
           step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file) }),
-          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...images.map(image => [image.file, readRegular(image.path)])],
-          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (_, dir) => acceptMockup(dir),
+          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)])],
+          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (result, dir) => acceptMockup(dir, result.output),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);
-        return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 };
+        versions[version].previousClaims = previous.claims;
+        return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
         const base = `render/v${version}`;
@@ -220,30 +227,38 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const { defects, notices, notRun, required } = judgeMeasurement({ ...measured, exitCode });
         if (notRun.length > 0) return { status: "NOT_RUN", reason: `required_check_not_run:${notRun.slice(0, 5).join(",")}`, detail: { not_run: notRun } };
         const exceptions = matchExceptions(proposals, defects);
-        Object.assign(versions[version], { defects, notices, exceptions, required });
+        const { defects: claimDefects, ...claims } = judgeClaims({
+          claims: versions[version].claims, previous: versions[version].previousClaims,
+          sources: claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }), screens: Object.values(required.screens).map(screen => screen.text),
+        });
+        const all = [...defects, ...claimDefects];
+        Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
         return {
-          status: defects.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : null, defects,
+          status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : all.length > 0 ? "claim_defects_found" : null, defects: all,
           detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
+            // 알림의 질문에는 제작 AI가 옮긴 자료 문장이 들어갈 수 있어 종류만 남긴다.
+            claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
             ...(required.expected > 0 ? { required_not_found: required.missing.map(({ id, kind, states, views }) => ({ id, kind, states, views })) } : {}) },
         };
       },
       async evaluate({ version }) {
-        const { images, defects, notices, exceptions, required } = versions[version];
+        const { images, defects, notices, exceptions, required, claimNotices } = versions[version];
         const withRequired = context.required.length > 0;
         const names = images.map(image => image.file);
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing }),
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired), maxUsd: limits.evaluateUsd,
-          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1 }),
+          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices }),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
-        const { adopted, defects: found, output, readFiles, judged } = call.value;
+        const { adopted, defects: found, output, readFiles, judged, claimAnswers } = call.value;
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, defects: found,
           detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles,
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
+            claim_answers: claimAnswers,
             notice_issues: output.notices.filter(notice => notice.verdict === "issue"), gates: Object.fromEntries(output.gates.map(gate => [gate.id, gate.status])), should_count: output.issues.filter(issue => issue.severity === "should").length, exceptions_adopted: adopted },
         };
       },
