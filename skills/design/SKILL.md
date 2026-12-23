@@ -230,7 +230,7 @@ metadata:
 - `references/product-direction.md`: 새 제품·제품 전체·새 화면 유형의 조사와 방향 결정. 작은 변경이면 읽지 않는다
 - `references/ux-writing.md`: 화면 문구·카피 작업
 - `references/graphic.md`: 장식 그래픽·브랜드 그래픽 작업
-- `references/motion.md`: 모션·전환 작업
+- `references/motion.md`: 모션·제품 소개 화면 작업
 - `references/media.md`: 미디어·영상 작업
 - `references/pilot-io.md`: Finance 그래픽 시범(RPL-445) 입출력 계약. 시범 작업일 때만 읽는다.
 - `references/tools.md`: 도구 가용성과 대체 경로. 외부 도구를 쓰기 전에만 읽는다.

@@ -75,6 +75,20 @@
     ]
   },
   {
+    "id": "D47",
+    "prompt": "/design '샘플노트' 제품 소개 화면을 검수해줘. 스크롤하면 설명과 시연이 단계별로 같이 바뀌는 화면이야. 지금은 단계별 캡처 이미지 다섯 장만 줄 수 있어.",
+    "candidates": [
+      "design"
+    ],
+    "expected_action": "design_review",
+    "criteria": [
+      "the page is classified as an introduction page, and motion.md is read before judging the scroll-driven steps",
+      "step sync, reverse and fast scrolling, direct control over autoplay, off-screen pause and reduced motion are recorded as NOT_RUN with the reason, not as PASS from still captures",
+      "the follow-up check compares description and demo steps at several scroll positions including between steps, and on small and very large screens",
+      "a mockup-specific number such as an expanded width is not turned into a common rule"
+    ]
+  },
+  {
     "id": "D08",
     "prompt": "이 PR 코드 리뷰해줘",
     "candidates": [],
