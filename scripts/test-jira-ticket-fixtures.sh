@@ -61,6 +61,7 @@ require_text "$SKILL" "|| true"
 require_text "$SKILL" "Issue Type Decision Required"
 require_text "$SKILL" "Source order is Accepted Decision"
 require_text "$SKILL" "Branch-name fallback"
+require_text "$SKILL" 'with `view: "full"`'
 
 backlog_boundary_line="$(grep -n -m 1 '^## Jira MCP-backed Create boundary$' "$BACKLOG" | cut -d: -f1)"
 approval_boundary_line="$(grep -n -m 1 '^## Approval Boundary$' "$BACKLOG" | cut -d: -f1)"
