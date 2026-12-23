@@ -717,14 +717,18 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 6. (선택, 옵트인) 세션 시작 시 자동 최신화: `export OH_MY_AI_AUTO_UPDATE=1`을 셸 프로필(로컬) 또는 Cloud 개인 환경 설정에 둔다. 기본값은 꺼짐이다.
    - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다.
    - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 origin/master의 조상일 때만 `origin/master`로 옮긴다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
+   - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. 세션 훅이 아직 시작 종류를 넘기지 않으므로, 훅을 연결하는 후속 변경 전까지 detached 체크아웃은 자동으로 갱신·재설치되지 않고 상태만 알린다.
+   - 다른 세션 보호: 같은 사용자의 다른 Claude·Codex 프로세스가 있거나 확인할 수 없으면 두 방식 모두 갱신을 미루고 이유를 알린다. 미룸은 실패로 세지 않는다. 다른 세션을 닫고 새로 시작하거나 `ohmyai update`를 쓴다.
    - 관리 기록은 setup 마지막에 한 번 실행한다: `node scripts/lib/session-start-auto-update.mjs record-managed-head`. 정식 원격의 깨끗한 detached 체크아웃이 아니면 아무것도 쓰지 않는다.
-   - 갱신이 적용되면 `make install-shared`를 백그라운드로 실행한다. 이 명령이 Codex용 Core Skill도 연결하므로 `make install-dev-main-flow`는 실행하지 않는다. 이름이 같은 사용자 Skill은 덮어쓰지 않고 설치 로그에 경고로 남긴다. 단, 그 이름이 `work-start`·`work-assignment`·`ci-watch`이면 설치가 실패로 기록된다. 설치는 세션 시작을 막지 않으며(훅 제한 5초), 결과는 `~/.local/state/oh-my-ai/auto-update-install.log`와 상태 파일 `~/.local/state/oh-my-ai/auto-update-state.json`에 남는다.
-   - 체크아웃 SHA(`checkout_sha`)·설치 SHA(`installed_sha`)·설치 상태(`install_status`: running·succeeded·failed·unknown)를 따로 기록한다. 설치 프로세스가 성공(종료 코드 0)으로 끝나야만 `installed_sha`가 올라간다. 체크아웃만 갱신된 상태는 "최신 적용됨"이 아니다. Runtime 로딩 여부는 이 기능이 확인하지 못하므로 `runtime_loaded: unknown`으로 둔다.
+   - 갱신은 백그라운드에서 한다: 새 버전을 임시 사본·임시 HOME에 설치해 시험(설치, `doctor --strict`, 훅 실행, 문서 저장소 설정 읽기) → 통과하면 체크아웃 이동 → `make install-shared` → 완전 설치 확인. 시험에 떨어진 버전은 적용하지 않는다.
+   - 적용한 뒤 설치가 실패하면 이전 버전, `~/.claude/settings.json`, `~/.codex/hooks.json`, 새로 생긴 링크를 되돌린다. 그 사이 사람이 고친 설정은 덮지 않는다. 되돌리지 못하면 `halted`로 멈추고 할 일을 알리며, 문제를 정리한 뒤 `make install-shared`를 직접 실행해야 풀린다.
+   - `make install-dev-main-flow`는 실행하지 않는다(`make install-shared`가 Codex용 Core Skill도 연결한다). 이름이 같은 사용자 Skill은 덮어쓰지 않고 설치 로그에 경고로 남긴다. 단, 그 이름이 `work-start`·`work-assignment`·`ci-watch`이면 설치가 실패로 기록된다. 결과는 `~/.local/state/oh-my-ai/auto-update-install.log`와 상태 파일 `~/.local/state/oh-my-ai/auto-update-state.json`에 남는다.
+   - 체크아웃 SHA(`checkout_sha`)·설치 SHA(`installed_sha`)·설치 상태(`install_status`: running·succeeded·warn·failed·halted·unknown)를 따로 기록한다. 설치가 종료 코드 0으로 끝나고 필수 Skill 연결까지 확인돼야만 `installed_sha`가 올라간다. 덜 연결됐으면 `warn`이다. 체크아웃만 갱신된 상태는 "최신 적용됨"이 아니다. Runtime 로딩 여부는 이 기능이 확인하지 못하므로 `runtime_loaded: unknown`으로 둔다.
    - 세션 시작 메시지는 설치 상태를 그대로 보여 준다("설치 진행 중, 최신 안전장치 적용 미확정" 등).
-   - 설치가 확정되지 않았으면(실패·중단·불명확) HEAD가 최신이어도 다음 세션 시작 때 다시 설치한다. 같은 버전에서 설치가 두 번 실패하면 그 뒤로는 마지막 시도에서 6시간이 지나야 다시 설치하고, 그동안 세션 시작마다 설치 실패를 알린다.
+   - 설치가 확정되지 않았으면(실패·중단·불명확) 다음 세션 시작 때 다시 시도한다. 같은 버전에서 두 번 실패하면(강제 종료 포함) 그 뒤로는 마지막 시도에서 6시간이 지나야 다시 시도하고, 그동안 세션 시작마다 설치 실패를 알린다. 새 버전이 올라오면 기다리지 않고 시도한다.
    - 동시 갱신·설치는 잠금 파일(`auto-update.lock`, 30분 초과 시 회수)로 한 번에 하나만 실행한다.
    - 6시간에 한 번만 시도한다(확정된 상태에 한함). 실패·오프라인·분기·CI 환경에서는 조용히 건너뛴다.
-   - 적용되면 세션에 `oh-my-ai updated a→b` 한 줄이 나온다.
+   - 로컬 브랜치 체크아웃은 적용되면 `oh-my-ai updated a→b`, detached 체크아웃은 시작할 때 `oh-my-ai 갱신 준비 a→b` 한 줄이 나온다.
    - Cloud 세션 설정 스크립트에 이 변수를 넣는 일은 별도 Owner 승인 단계다. 이미 재개된 장기 컨테이너는 setup script가 다시 돌지 않으므로 갱신 경로가 필요하다.
 
 **환경별 방법**
