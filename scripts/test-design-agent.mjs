@@ -228,7 +228,9 @@ test("평가 답: 없는 이미지·빠진 항목은 형식 오류다", async ()
   const ghost = verdict(); ghost.gates[0].evidence = ["ghost.png"];
   const short = verdict(); short.gates.pop();
   const twice = verdict(); twice.gates[1] = twice.gates[0];
-  for (const output of [ghost, short, twice]) assert.equal((await go(fakeAi(good, { output }, { output }))).run.result, "INCOMPLETE");
+  const extra = { ...verdict(), approved: true };
+  const word = verdict(); word.gates[0].status = "GOOD";
+  for (const output of [ghost, short, twice, extra, word, null]) assert.equal((await go(fakeAi(good, { output }, { output }))).run.result, "INCOMPLETE");
 });
 
 test("남은 예산이 단계 상한보다 적으면 부르지 않고 INCOMPLETE", async () => {

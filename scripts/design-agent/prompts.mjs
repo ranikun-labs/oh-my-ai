@@ -1,5 +1,4 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
-import { schemaErrors } from "../../server/src/tools/json-schema-lite.mjs";
 import { FormatError } from "./ai-step.mjs";
 import { PRODUCT_KINDS, colorTable } from "./context.mjs";
 
@@ -117,9 +116,22 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
   ].join("\n\n");
 }
 
+// server/의 스키마 검사기는 서버 경계 규칙(check-server-boundary) 때문에 가져올 수 없어, 위 형식이 쓰는 만큼만 여기서 확인한다.
+function schemaErrors(value, schema, where) {
+  const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+  if (type !== schema.type) return [`${where}:type`];
+  if (schema.enum && !schema.enum.includes(value)) return [`${where}:enum`];
+  if (type === "array") return value.flatMap((item, index) => schemaErrors(item, schema.items, `${where}[${index}]`));
+  if (type !== "object") return [];
+  return [
+    ...schema.required.filter(key => !Object.hasOwn(value, key)).map(key => `${where}.${key}:required`),
+    ...Object.keys(value).flatMap(key => (Object.hasOwn(schema.properties, key) ? schemaErrors(value[key], schema.properties[key], `${where}.${key}`) : [`${where}:additional`])),
+  ];
+}
+
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
 export function acceptEvaluation(output, { images, exceptions }) {
-  const errors = schemaErrors(output, EVALUATION_SCHEMA, EVALUATION_SCHEMA, "evaluation");
+  const errors = schemaErrors(output, EVALUATION_SCHEMA, "evaluation");
   if (errors.length > 0) throw new FormatError(`evaluation_schema:${errors.slice(0, 5).join(",")}`);
   if (output.gates.map(gate => gate.id).sort().join() !== Object.keys(GATES).sort().join()) throw new FormatError("evaluation_gates_incomplete");
   for (const gate of output.gates) {
