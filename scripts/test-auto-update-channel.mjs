@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { applyUpdate, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
+import { applyUpdate, autoUpdateResultLine, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
 import { CHANNEL_MARKER } from "./lib/update-channel.mjs";
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-update-channel."));
@@ -80,13 +80,20 @@ function session(f, { now = NOW, finish = {} } = {}) {
 }
 
 // 막힌 세션: HEAD·설치·상태·설정이 그대로이고 이유를 알린다.
-function assertBlocked(f, reason, options) {
-  const before = [f.head(), fs.readFileSync(f.stateFile, "utf8"), fs.readFileSync(f.config, "utf8")];
+// 상태 파일에서 바뀌어도 되는 것은 표시용 last_update_result 하나뿐이고, 그 값은 막힘을 나타내야 한다(RPL-481).
+function assertBlocked(f, reason, { result = "channel_blocked", ...options } = {}) {
+  const look = () => {
+    const { last_update_result: _shown, ...rest } = f.state();
+    return [f.head(), JSON.stringify(rest), fs.readFileSync(f.config, "utf8")];
+  };
+  const before = look();
   const out = session(f, options);
   assert.match(out.message, reason);
   assert.equal(out.message.includes("\n"), false);
   assert.deepEqual([out.status, out.installs], [null, 0]);
-  assert.deepEqual([f.head(), fs.readFileSync(f.stateFile, "utf8"), fs.readFileSync(f.config, "utf8")], before);
+  assert.deepEqual(look(), before);
+  assert.equal(f.state().last_update_result?.result, result);
+  assert.match(f.state().last_update_result.reason, reason);
 }
 
 let failed = 0;
@@ -175,7 +182,7 @@ test("기준 브랜치가 원격에 없으면 확인 못 함으로 두고 옮기
   f.channel("prod");
   git(f.remote, "update-ref", "-d", "refs/heads/main");
   git(f.clone, "update-ref", "-d", "refs/remotes/origin/main");
-  assertBlocked(f, /채널 기준을 확인하지 못함/);
+  assertBlocked(f, /채널 기준을 확인하지 못함/, { result: "remote_unknown" });
 });
 
 test("깨진 설정: 채널을 추측하지 않고 멈추며 파일을 고치지 않는다", () => {
@@ -252,7 +259,7 @@ test("끊긴 설치: 받지 못해도 로컬 기준에 맞으면 지금 버전�
   const target = interruptInstall(f);
   fs.renameSync(f.remote, `${f.remote}.off`);
   f.channel("prod");
-  assertBlocked(f, /PROD는 아직 준비되지 않음/, { now: NOW + HOUR });
+  assertBlocked(f, /PROD는 아직 준비되지 않음/, { now: NOW + HOUR, result: "remote_unknown" });
   f.channel("dev");
   const out = session(f, { now: NOW + HOUR });
   assert.deepEqual([out.status, out.installs, f.head()], ["succeeded", 1, target]);
@@ -351,6 +358,173 @@ test("브랜치 설치본: 미설정이면 기존 동작과 안내 문구 그대
     message: `oh-my-ai updated ${before.slice(0, 7)}→${f.next.slice(0, 7)}; re-run make install-dev-main-flow if new skills were added`,
   });
   assert.equal(f.head(), f.next);
+});
+
+// ---- 마지막 갱신 결과(last_update_result)와 doctor 한 줄 ----
+const last = (f) => f.state().last_update_result;
+const shown = (f, now = NOW) => autoUpdateResultLine({ env: f.env, headSha: f.head(), now });
+
+test("결과 구분: 재설치 → 갱신 → 이미 최신 → 원격 확인 불가 → 채널 막힘 → 실패 순서로 바뀐다", () => {
+  const f = fixture("result");
+  f.channel("dev");
+  const start = f.head();
+  // 첫 세션은 버전을 옮기지 않고 설치만 한다. install_status 는 전과 같고, 갱신으로 표시하지 않는다.
+  assert.equal(session(f).status, "succeeded");
+  assert.equal(f.state().install_status, "succeeded");
+  assert.deepEqual([last(f)?.result, last(f)?.reinstalled, last(f)?.from_sha, last(f)?.to_sha, last(f)?.channel], ["already_latest", true, start, start, "dev"]);
+  assert.match(shown(f), /자동 갱신 결과 이미 최신\(같은 버전을 다시 설치함\)/);
+
+  const next = f.commit("dev", { VERSION: "next\n" });
+  assert.equal(session(f, { now: NOW + 7 * HOUR }).status, "succeeded");
+  assert.deepEqual([last(f).result, last(f).reinstalled, last(f).from_sha, last(f).to_sha], ["updated", false, start, next]);
+  assert.match(shown(f), new RegExp(`결과 새 버전으로 갱신됨 ${start.slice(0, 12)}→${next.slice(0, 12)} .*설치 SHA ${next.slice(0, 12)}`));
+
+  assert.equal(session(f, { now: NOW + 14 * HOUR }).status, null);
+  assert.deepEqual([last(f).result, last(f).reinstalled, last(f).at], ["already_latest", false, new Date(NOW + 14 * HOUR).toISOString()]);
+  assert.doesNotMatch(shown(f), /WARN/);
+
+  fs.renameSync(f.remote, `${f.remote}.off`);
+  assert.equal(session(f, { now: NOW + 21 * HOUR }).message, "", "안내 문구는 전과 같다");
+  assert.equal(last(f).result, "remote_unknown");
+  assert.match(shown(f), /WARN 원격을 확인하지 못함 .*설치 SHA .*원인: /);
+  fs.renameSync(`${f.remote}.off`, f.remote);
+
+  f.channel("prod");
+  session(f, { now: NOW + 28 * HOUR });
+  assert.equal(last(f).result, "channel_blocked");
+  assert.match(shown(f), /WARN 채널이 맞지 않아 갱신 안 함 .*원인: PROD는 아직/);
+
+  f.channel("dev");
+  const bad = f.commit("dev", { VERSION: "bad\n" });
+  assert.equal(session(f, { now: NOW + 35 * HOUR, finish: { install: () => 1 } }).status, "failed");
+  assert.deepEqual([last(f).result, last(f).from_sha, last(f).to_sha], ["failed", next, bad]);
+  assert.match(shown(f), new RegExp(`WARN 갱신·설치 실패 .*설치 SHA ${next.slice(0, 12)} .*원인: 설치 명령이 실패함`));
+});
+
+test("결과 구분: 채널 미설정·원격 실패에서 재설치만 성공해도 이미 최신이나 갱신으로 적지 않는다", () => {
+  const f = fixture("result-unset");
+  assert.equal(session(f).status, "succeeded");
+  assert.deepEqual([f.state().install_status, last(f)?.result, last(f)?.reinstalled], ["succeeded", "channel_blocked", true]);
+  assert.match(shown(f), /WARN .*다시 설치함.*update\.channel/);
+  const off = fixture("result-offline");
+  off.channel("dev");
+  fs.renameSync(off.remote, `${off.remote}.off`);
+  assert.equal(session(off).status, "succeeded");
+  assert.deepEqual([last(off).result, last(off).reinstalled], ["remote_unknown", true]);
+});
+
+test("결과 구분: 시험 실패·덜 된 설치는 실패, 진행 중·미판정은 비움, 미룸은 앞 결과를 둔다", () => {
+  const f = fixture("result-open");
+  f.channel("dev");
+  session(f);
+  const before = last(f);
+  assert.equal(before?.result, "already_latest");
+  f.commit("dev", { VERSION: "next\n" });
+  const later = (n) => ({ now: NOW + n * 7 * HOUR });
+  const stage = () => {
+    assert.equal(last(f), undefined, "진행 중");
+    assert.match(shown(f, NOW + 7 * HOUR), /진행 중, 결과 아직 없음/);
+    assert.match(shown(f, NOW + 9 * HOUR), /WARN 설치가 중간에 끊김/);
+    return "";
+  };
+  assert.equal(session(f, { ...later(1), finish: { stage, listProcesses: () => null } }).status, "deferred");
+  assert.deepEqual(last(f), before);
+  assert.equal(session(f, { ...later(2), finish: { stage: () => "훅 실행 실패" } }).status, "failed");
+  assert.match(last(f).reason, /사전 시험 실패\(훅 실행 실패\)/);
+  assert.equal(session(f, { ...later(3), finish: { complete: () => false } }).status, "warn");
+  assert.equal(last(f).result, "failed");
+  // 완전한 설치가 확인되지 않은 채 원격만 최신이면 정상으로 보이지 않는다.
+  session(f, later(4));
+  assert.equal(last(f).result, "already_latest");
+  assert.match(shown(f), /WARN 이미 최신 .*설치가 확정되지 않음\(상태 warn\)/);
+  f.commit("dev", { VERSION: "dirty\n" });
+  const install = () => {
+    fs.writeFileSync(path.join(f.clone, "junk"), "");
+    return 0;
+  };
+  assert.equal(session(f, { ...later(5), finish: { install } }).status, "unknown");
+  assert.equal(last(f), undefined);
+  assert.match(shown(f), /WARN 판정 기록 없음\(설치 상태 unknown\)/);
+});
+
+test("결과 구분: 끊긴 갱신을 이어 끝내면 처음 버전에서 갱신된 것으로 적는다", () => {
+  const f = fixture("result-resume");
+  f.channel("dev");
+  const from = f.head();
+  const target = interruptInstall(f);
+  session(f, { now: NOW + HOUR });
+  assert.deepEqual([last(f)?.result, last(f)?.from_sha, last(f)?.to_sha], ["updated", from, target]);
+});
+
+test("결과 구분: 옛 상태 파일·없는 파일·깨진 파일을 읽고, 표시 값이 엉뚱해도 갱신 판단은 같다", () => {
+  const f = fixture("result-old");
+  f.channel("dev");
+  session(f);
+  const { last_update_result: _dropped, ...old } = f.state();
+  fs.writeFileSync(f.stateFile, JSON.stringify(old));
+  assert.match(shown(f), /결과 판정 기록 없음\(설치 상태 succeeded\)/);
+  const next = f.commit("dev", { VERSION: "next\n" });
+  fs.writeFileSync(f.stateFile, JSON.stringify({ ...old, last_update_result: { result: "toString" } }));
+  assert.match(shown(f), /판정 기록 없음/);
+  assert.equal(session(f, { now: NOW + 7 * HOUR }).status, "succeeded");
+  assert.deepEqual([f.head(), last(f)?.result], [next, "updated"]);
+  fs.writeFileSync(f.stateFile, "{broken");
+  assert.match(shown(f), /WARN 상태 파일을 읽지 못함/);
+  fs.rmSync(f.stateFile);
+  assert.match(shown(f), /기록 없음\(아직/);
+});
+
+test("결과 구분: 기록하지 못하거나 다른 실행이 잠금을 쥐었으면 상태·잠금을 그대로 두고 안내만 한다", () => {
+  const f = fixture("result-write");
+  f.write("{broken");
+  const before = fs.readFileSync(f.stateFile, "utf8");
+  const start = () => runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source: "startup", listProcesses: processes });
+  const lock = path.join(path.dirname(f.stateFile), "auto-update.lock");
+  fs.writeFileSync(lock, "other\n");
+  fs.utimesSync(lock, 1, 1); // 오래된 잠금도 표시 때문에 뺏지 않는다.
+  assert.match(start().message, /설정 파일을 읽지 못해/);
+  assert.deepEqual([fs.readFileSync(f.stateFile, "utf8"), fs.readFileSync(lock, "utf8")], [before, "other\n"]);
+  fs.rmSync(lock);
+  // 상태 파일의 임시 파일 자리를 폴더로 막아 쓰기만 실패하게 한다(root 에서도 실패한다).
+  const blocker = `${f.stateFile}.${process.pid}.tmp`;
+  fs.mkdirSync(blocker);
+  assert.match(start().message, /설정 파일을 읽지 못해/);
+  assert.equal(fs.readFileSync(f.stateFile, "utf8"), before);
+  assert.equal(fs.existsSync(lock), false);
+  fs.rmdirSync(blocker);
+  start();
+  assert.equal(last(f)?.result, "channel_blocked", "막은 것을 풀면 기록된다");
+});
+
+test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 관리 대상 기록은 만들지 않는다", () => {
+  const f = branchFixture("result-branch");
+  f.channel("prod");
+  f.run();
+  assert.deepEqual([Object.keys(f.state()), last(f).result], [["last_update_result"], "channel_blocked"]);
+  f.channel("dev");
+  fs.renameSync(f.remote, `${f.remote}.off`);
+  f.run(NOW + 7 * HOUR);
+  assert.equal(last(f).result, "remote_unknown");
+  fs.renameSync(`${f.remote}.off`, f.remote);
+  fs.writeFileSync(path.join(f.clone, ".git", "info", "exclude"), "ignored\n");
+  fs.writeFileSync(path.join(f.clone, "ignored"), "mine\n");
+  f.commit("dev", { ignored: "theirs\n" });
+  assert.equal(f.run(NOW + 14 * HOUR).applied, false);
+  assert.equal(last(f).result, "failed");
+  fs.rmSync(path.join(f.clone, "ignored"));
+  assert.equal(f.run(NOW + 21 * HOUR).applied, true);
+  assert.equal(last(f).result, "updated");
+  assert.doesNotMatch(shown(f), /WARN/);
+  f.run(NOW + 28 * HOUR);
+  assert.equal(last(f).result, "already_latest");
+  assert.deepEqual(Object.keys(f.state()), ["last_update_result"]);
+  // 고정 체크아웃으로 바뀌어도 이 파일만으로는 옮기지 않는다.
+  git(f.clone, "checkout", "-q", "--detach");
+  const pinned = f.head();
+  f.commit("dev", { VERSION: "later\n" });
+  assert.deepEqual([session(f, { now: NOW + 35 * HOUR }).status, f.head()], [null, pinned]);
+  git(f.clone, "commit", "-q", "--allow-empty", "-m", "moved");
+  assert.match(shown(f), /WARN 이미 최신 .*그 뒤 설치본이 바뀜/);
 });
 
 fs.rmSync(tempRoot, { recursive: true, force: true });

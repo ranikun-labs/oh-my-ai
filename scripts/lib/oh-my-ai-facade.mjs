@@ -21,7 +21,7 @@ import {
 import { runKnowledge } from "./knowledge.mjs";
 import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
-import { moveTo } from "./session-start-auto-update.mjs";
+import { autoUpdateResultLine, moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { nativeGuardState } from "../git-identity-guard.mjs";
 import { loadEffectiveMapping, resolveRule } from "./git-identity-policy.mjs";
@@ -1094,7 +1094,9 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   for (const line of configKeyLines({ config: cfg.error ? { error: cfg.error } : cfg.values, config_sources: cfg.sources ?? {} })) out(line);
   out("");
   out("=== 업데이트 채널 (로컬에 받아 둔 ref 기준, 최신 여부는 확인 안 함) ===");
-  for (const line of updateChannelLines(resolveUpdateChannel({ repoRoot, env }))) out(line);
+  const channel = resolveUpdateChannel({ repoRoot, env });
+  for (const line of updateChannelLines(channel)) out(line);
+  out(autoUpdateResultLine({ env, headSha: channel.headSha }));
   const guarantee = safeHookGuarantee(repoRoot, env);
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");

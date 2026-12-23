@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 설치 채널(update.channel) 저장·판정·doctor 표시 시험(RPL-481).
 // 임시 HOME/XDG 와 로컬 bare 원격만 쓴다. 채널 판정은 setup.sh 를 읽지 않으므로 점검 스크립트는 빈 것으로 바꿔 빠르게 돈다.
-import { assert, fs, path, test, cli, envFor, git, makeFixture, finish } from "./lib/oh-my-ai-cli-test-kit.mjs";
+import { assert, fs, path, test, cli, envFor, git, makeFixture, finish, root } from "./lib/oh-my-ai-cli-test-kit.mjs";
 import { CHANNEL_MARKER, resolveUpdateChannel } from "./lib/update-channel.mjs";
 
 const sb = makeFixture("channel");
@@ -104,6 +104,23 @@ test("prod: origin/main 에 채널 기능이 없으면 준비되지 않음, 들�
   const ready = resolve();
   assert.deepEqual([ready.state, ready.branch, ready.ref, ready.refSha, ready.installed], ["ready", "main", "origin/main", head, "same"]);
   assert.doesNotMatch(split(doctor().stdout).section, /WARN/);
+});
+
+test("doctor 는 마지막 자동 갱신 결과를 한 줄로 보여 주고, 실패여도 종료 코드는 그대로다", () => {
+  assert.match(split(unset.stdout).section, /자동 갱신 결과 기록 없음/);
+  const env = envFor(sb);
+  const file = path.join(env.XDG_STATE_HOME || path.join(env.HOME, ".local", "state"), "oh-my-ai", "auto-update-state.json");
+  assert.ok(file.startsWith(root), "임시 폴더 안이어야 한다");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const at = "2026-12-01T00:00:00.000Z";
+  fs.writeFileSync(file, JSON.stringify({
+    checkout_sha: head, installed_sha: head, install_status: "succeeded",
+    last_update_result: { result: "remote_unknown", at, from_sha: head, to_sha: head, channel: "dev", reinstalled: true, reason: "원격\n실패" },
+  }));
+  const r = doctor("--strict");
+  assert.equal(r.status, unset.status);
+  assert.ok(split(r.stdout).section.includes(`자동 갱신 결과 WARN 원격을 확인하지 못함(같은 버전을 다시 설치함) · ${at} · 설치 SHA ${head.slice(0, 12)} · 원인: 원격 실패`));
+  fs.rmSync(file);
 });
 
 test("깨진 설정: 미설정과 같게 보고 WARN. 파일과 종료 코드는 그대로다", () => {
