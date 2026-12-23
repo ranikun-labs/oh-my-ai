@@ -332,6 +332,11 @@ export function task83MetadataError(metadata, now = Date.now()) {
   // Legacy 분류 필드(Product/Component/custom Labels)는 필수가 아니고 기본값도 없어야 한다.
   if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || defaultState(fields[id]) !== "no")))
     return "Legacy 분류 필드가 필수이거나 기본값이 있거나 기본값 여부를 알 수 없음 — §8.3과 충돌";
+  // 직접 보내는 필드라도 기본값 정보가 어긋나면 조회 결과 자체를 믿을 수 없으므로 막는다. "모름"은 여기 걸리지 않는다.
+  for (const [id, field] of Object.entries(fields)) {
+    if (field?.required === true && defaultState(field) === "conflict")
+      return `필수 필드(${id})의 기본값 정보가 잘못됐거나 서로 어긋난다(hasDefaultValue·defaultValue) — 다시 조회, 추측하지 않고 차단`;
+  }
   const product = fields[TASK83_FIELD_IDS.product], component = fields[TASK83_FIELD_IDS.component];
   const concern = fields[TASK83_FIELD_IDS.concern];
   const optionField = f => Boolean(f) && ["no", "unknown"].includes(defaultState(f)) && f.schema?.type === "option";
@@ -658,7 +663,12 @@ function previewPayload(state, search) {
 
 function jiraFilledFieldIds(state) {
   if (state.target_mode) return [];
-  if (state.task83_mode) return jiraFilledRequiredFields(state.metadata.task_83?.create_metadata?.fields, TASK83_COVERED_REQUIRED);
+  if (state.task83_mode) {
+    const t = state.metadata.task_83;
+    // 계정 id를 직접 보내는 담당자 필드는 Jira가 채우는 필드가 아니다.
+    return jiraFilledRequiredFields(t?.create_metadata?.fields, t?.assignee_account_id === undefined
+      ? TASK83_COVERED_REQUIRED : new Set([...TASK83_COVERED_REQUIRED, TASK83_ASSIGNEE_FIELD]));
+  }
   return jiraFilledRequiredFields(state.metadata.create_metadata?.fields, LEGACY_COVERED_REQUIRED);
 }
 
