@@ -46,8 +46,11 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   fs.writeFileSync(path.join(out, v.id + ".png"), png);
   const checks = ids.map(id => ({ id, level: "fail", status: "PASS", findings: [] }));
   if (v.id === "m375") for (const [key, at] of [["over", 0], ["clip", 1]]) if (n(key)) Object.assign(checks[at], { status: "FAIL", findings: Array.from({ length: n(key) }, (_, i) => ({ selector: "#" + key + i, text: "글자", detail: "d" })) });
+  const words = html.replace(/<[^>]*>/g, "").replace(/\\s+/g, ""), old = html.match(/fake-old=(\\w+)/)?.[1];
+  const lost = (v.expectTexts ?? []).filter(t => !words.includes(t.text.replace(/\\s+/g, "")) || html.includes("fake-hide=" + v.id + ":" + t.id));
+  if (old !== "missing") checks.push({ id: "expected-text", level: "notice", status: old ?? (v.expectTexts ? lost.length ? "FAIL" : "PASS" : "SKIPPED"), findings: lost });
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
-  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks }; });
+  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks, ...(v.expectTexts && !html.includes("fake-novisible") ? { visibleText: words } : {}) }; });
 const fail = views.flatMap(v => v.checks).filter(c => c.level === "fail" && c.status === "FAIL").length;
 fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), blockedRequests: n("ext") ? [{ view: "m375", url: "https://example.invalid/a.css" }] : [], views, summary: { fail, notice: 1, notRun: 0 } }));
 process.exitCode = fail ? 1 : 0;`;
@@ -282,6 +285,139 @@ test("측정 시간도 남은 전체 시간을 넘지 않는다", async () => {
   const measure = options => { given.push(options.timeoutMs); return runMeasure(options); };
   assert.equal((await go(fakeAi(good, pass), { w, measure })).run.result, "DELIVERED");
   assert.ok(given.length === 2 && given.every(ms => ms > 0 && ms <= 20000) && given[1] < given[0], String(given));
+});
+
+// ---- 필수 문구·조작 ----
+const HINT = "기록을 추가하면 여기에 모입니다", SORT = "최신순 정렬";
+const requiredWorld = change => world({
+  files: { "copy.ts": `hint: '${HINT}'\nsort: '${SORT}'\n` },
+  mutate: (config, { product }) => {
+    const source = { repo: product, path: "copy.ts" };
+    const required = [{ id: "empty.hint", state: "empty", kind: "text", text: HINT, source }, { id: "sort", state: "default", kind: "action", text: SORT, source }];
+    config.products.sample.screens.list.required = change?.(required) ?? required;
+  },
+});
+const full = `<p>${HINT}</p><button>${SORT}</button>`;
+const says = (...missing) => ({ output: { ...verdict(), missing } });
+const say = (id, answer, quote = "") => ({ id, verdict: answer, quote, reason: "이유" });
+const need = (ai, options) => go(ai, { w: requiredWorld(), ...options });
+
+test("필수 문구가 모두 있으면 기존처럼 완료되고, 빠지면 원문과 화면을 묶어 평가에 준다", async () => {
+  const ai = fakeAi({ html: html(full) }, says());
+  const r = await need(ai);
+  assert.equal(r.run.result, "DELIVERED");
+  assert.deepEqual(r.step("evaluate").required_judgement, []);
+  const config = JSON.parse(fs.readFileSync(path.join(r.runDir, "render/v1.config.json"), "utf8"));
+  assert.deepEqual(config.views.find(view => view.id === "m375-state-empty").expectTexts, [{ id: "empty.hint", kind: "text", text: HINT }]);
+  assert.deepEqual(config.views.filter(view => view.expectTexts?.[0].id === "sort").map(view => view.id), ["m375", "d1440", "m375-text2", "d1440-text2", "m375-mode-dark"]);
+  assert.equal("expectTexts" in config.views.find(view => view.id === "m375-state-error"), false);
+  const lost = fakeAi({ html: html(`<p>${HINT}</p>`) }, says(say("sort", "rephrased", "기록을 추가하면")));
+  const grouped = await need(lost);
+  assert.deepEqual(grouped.step("checks").required_not_found, [{ id: "sort", kind: "action", states: ["default"], views: ["m375", "d1440", "m375-text2", "d1440-text2", "m375-mode-dark"] }]);
+  assert.equal(lost.calls[1].prompt.split(`"id":"sort"`).length, 2, "여러 화면에서 빠져도 한 항목이다");
+  assert.ok(lost.calls[1].prompt.includes(SORT) && !lost.calls[1].prompt.includes("[알림 expected-text]"));
+});
+
+test("요청에 따른 변경과 뜻이 남은 재작성은 결함이 아니며 기록과 요약에 남는다", async () => {
+  const ai = fakeAi({ html: html("<p>기록을 더하면 이곳에 쌓여요</p>") }, says(say("sort", "requested", "빈 상태를  더 알기"), say("empty.hint", "rephrased", "이곳에 쌓여요")));
+  const r = await need(ai);
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(ai.calls.length, 2, "문구가 바뀐 것만으로 수정하지 않는다");
+  assert.deepEqual(r.step("evaluate").required_judgement.map(item => [item.id, item.verdict]), [["sort", "requested"], ["empty.hint", "rephrased"]]);
+  assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("더 알기"), "요청문 인용은 해시로만 남는다");
+  assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+  assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /sort \[default\]: 요청에 따라 바뀜[\s\S]*empty\.hint \[empty\]: 다르게 표현함 → "이곳에 쌓여요"/);
+});
+
+test("실제 누락은 G1이 PASS여도 필수 결함이고, 수정하면 해결된다", async () => {
+  const lost = { html: html(`<button>${SORT}</button>`) }, answer = says(say("empty.hint", "missing"));
+  const ai = fakeAi(lost, answer, { html: html(full) }, says());
+  const fixed = await need(ai);
+  assert.equal(fixed.run.result, "DELIVERED");
+  assert.equal(fixed.run.final_version, 2);
+  assert.match(ai.calls[2].prompt, /<빠진 필수 항목>[\s\S]*"상태":\["empty"\][\s\S]*기록을 추가하면 여기에 모입니다[\s\S]*<\/빠진 필수 항목>/);
+  assert.ok(ai.calls[2].seen.includes("m375-state-empty.png"));
+  const left = await need(fakeAi(lost, answer, { html: html(`<button>${SORT}</button>2`) }, answer));
+  assert.equal(left.run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(left.run.open_defects.map(defect => [defect.id, defect.key]), [["G1", "required|empty.hint"]]);
+  assert.equal(left.step("evaluate", 1).gates.G1, "PASS", "디자인 판정과 누락 판정은 따로 남는다");
+  assert.equal(verifyRun(left.runDir).status, "DELIVERED_WITH_LIMITS");
+});
+
+test("빠진 항목의 답이 없거나 겹치거나 인용이 실제로 없으면 형식 오류다", async () => {
+  const page = { html: html(`<p>${HINT}</p><p>다른 글자</p>`) };
+  for (const answers of [
+    [], [say("other", "missing")], [say("sort", "missing"), say("sort", "missing")], [say("sort", "missing"), say("empty.hint", "missing")],
+    [say("sort", "requested", "정렬을 빼 주세요")], [say("sort", "requested")], [say("sort", "requested", "주")], [say("sort", "rephrased", "순서 바꾸기")], [say("sort", "rephrased")],
+    [say("sort", "rephrased", "주문 목록의 빈")], [{ ...say("sort", "missing"), reason: " " }], [say("sort", "ok")],
+  ]) {
+    const ai = fakeAi(page, says(...answers), says(...answers));
+    const r = await need(ai);
+    assert.equal(r.run.result, "INCOMPLETE", JSON.stringify(answers));
+    assert.equal(ai.calls.length, 3);
+  }
+  assert.equal((await need(fakeAi(page, pass, pass))).run.result, "INCOMPLETE", "missing 칸이 없는 답");
+  assert.equal((await need(fakeAi(page, says(), says(say("sort", "rephrased", "다른  글자"))))).run.result, "DELIVERED", "한 번 다시 물어 바르게 답하면 된다");
+});
+
+test("한 화면에서만 빠져도 찾고, 필수 문구를 재지 못했으면 NOT_RUN이다", async () => {
+  const one = await need(fakeAi({ html: html(`${full}<!--fake-hide=d1440:sort-->`) }, says(say("sort", "rephrased", "최신순"))));
+  assert.deepEqual(one.step("checks").required_not_found[0].views, ["d1440"]);
+  for (const mark of ["old=missing", "old=SKIPPED", "old=PASS", "novisible"]) {
+    const ai = fakeAi({ html: html(`<!--fake-${mark}-->`) });
+    const r = await need(ai);
+    assert.equal(r.run.result, "INCOMPLETE", mark);
+    assert.match(r.run.halt.reason, /expected-text/);
+    assert.equal(ai.calls.length, 1);
+  }
+});
+
+test("필수 문구 목록이 원본과 다르거나 잘못됐으면 AI를 부르기 전에 멈춘다", async () => {
+  const edit = over => () => requiredWorld(items => [{ ...items[0], ...over }]);
+  for (const [make, code] of [
+    [edit({ text: "예전 문구" }), "required_text_stale"], [edit({ state: "none" }), "config_invalid"], [edit({ kind: "image" }), "config_invalid"], [edit({ id: "" }), "config_invalid"], [edit({ text: "{{name}}" }), "config_invalid"],
+    [edit({ source: undefined }), "source_invalid"], [() => requiredWorld(items => [items[0], items[0]]), "config_invalid"], [() => requiredWorld(items => [items[0], { ...items[1], id: items[0].id }]), "config_invalid"],
+  ]) {
+    const ai = fakeAi();
+    const r = await go(ai, { w: make() });
+    assert.deepEqual([r.run.result, r.run.blocked.code, ai.calls.length], ["BLOCKED", code, 0]);
+  }
+});
+
+test("필수 항목 설정이 없으면 요청문·답 형식·측정 설정이 예전과 같다", async () => {
+  for (const change of [undefined, config => { config.products.sample.screens.list.required = []; }]) {
+    const ai = fakeAi(good, pass);
+    const r = await go(ai, { w: world({ mutate: change }) });
+    assert.equal(r.run.result, "DELIVERED");
+    assert.ok(!ai.calls[1].prompt.includes("빠진 항목") && !("missing" in ai.calls[1].schema.properties));
+    assert.ok(!fs.readFileSync(path.join(r.runDir, "render/v1.config.json"), "utf8").includes("expectTexts"));
+    assert.doesNotMatch(fs.readFileSync(path.join(r.runDir, "run.json"), "utf8"), /required_not_found|required_judgement/);
+    assert.equal(r.run.required, undefined);
+  }
+});
+
+test("verify가 빠진 항목 판정을 다시 계산하고, 읽은 이미지는 실제 목록으로 남는다", async () => {
+  const reseal = (dir, file, edit) => {
+    const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex"), target = path.join(dir, file), runFile = path.join(dir, "run.json");
+    const value = JSON.parse(fs.readFileSync(target, "utf8"));
+    edit(value);
+    fs.writeFileSync(target, JSON.stringify(value));
+    if (file !== "run.json") { const run = JSON.parse(fs.readFileSync(runFile, "utf8")); run.files.find(item => item.path === file).sha256 = hash(fs.readFileSync(target)); fs.writeFileSync(runFile, JSON.stringify(run)); }
+    fs.writeFileSync(path.join(dir, "..", "..", "seals", `${path.basename(dir)}.json`), JSON.stringify({ run_sha256: hash(fs.readFileSync(runFile)) }));
+  };
+  const page = { html: html(`<p>${HINT}</p>`) };
+  const make = () => need(fakeAi(page, says(say("sort", "rephrased", "기록을 추가"))));
+  for (const [file, edit] of [
+    ["evaluation/v1.json", output => { output.missing[0].verdict = "missing"; }], ["evaluation/v1.json", output => { output.missing[0].quote = "없는 말"; }], ["evaluation/v1.json", output => { output.missing = []; }],
+    ["run.json", run => { run.steps.find(step => step.id === "evaluate").required_judgement = []; }],
+  ]) {
+    const { runDir } = await make();
+    reseal(runDir, file, edit);
+    assert.match(verifyRun(runDir).reasons.join(), /^required_v1:judgement/);
+  }
+  const names = [];
+  const ai = fakeAi(good, request => { names.push(...fs.readdirSync(request.workDir), "extra/unlisted.png"); return { ...pass, result: { readFiles: names } }; });
+  assert.deepEqual((await go(ai)).step("evaluate").images_read, names);
 });
 
 test("남은 예산이 단계 상한보다 적으면 부르지 않고 INCOMPLETE", async () => {

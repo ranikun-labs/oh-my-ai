@@ -10,12 +10,14 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const REQUIRED_CHECKS = ["page-overflow", "text-clipped", "js-error", "state-rendered", "product-name", "mockup-label", "sample-data-label"];
 const EXCEPTION_CHECK = "text-clipped";
 
-export function buildViews({ product, screen, colors }) {
+export function buildViews({ product, screen, colors, required = [] }) {
   const [mainMode, ...otherModes] = product.modes;
   const [mainState, ...otherStates] = screen.states;
+  const expected = state => required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
   const view = (id, width, textScale, state, mode) => ({
     id, width, height: width < 768 ? 812 : 900, textScale, hash: `state=${state}&mode=${mode}`,
     expectAttrs: { "data-state": state, "data-mode": mode }, allowedColors: [...new Set(Object.values(colors[mode]))],
+    ...(expected(state).length > 0 ? { expectTexts: expected(state) } : {}),
   });
   return [
     view("m375", 375, 1, mainState, mainMode), view("d1440", 1440, 1, mainState, mainMode),
@@ -108,11 +110,44 @@ const externalRequests = result => result.blockedRequests.map(item => ({
   check: "external-request", view: clip(item?.view, 80), selector: clip(item?.url ?? item, 300), text: "", detail: "index.html 밖의 파일이나 주소를 요청함",
 }));
 
+/**
+ * 필수 문구·조작 중 화면에서 찾지 못한 것을 id별로 묶는다. 왜 없는지는 여기서 판단하지 않는다.
+ * 설정이 요구했는데 도구가 이 검사를 하지 않았으면(옛 버전 등) 통과가 아니라 notRun이다.
+ */
+export function judgeRequired({ result, config }) {
+  const missing = new Map(), visible = {}, notRun = [];
+  let expected = 0;
+  for (const wanted of config.views.filter(view => view.expectTexts?.length > 0)) {
+    expected += wanted.expectTexts.length;
+    const view = result.views.find(item => item.id === wanted.id);
+    const check = view?.checks?.find(item => item.id === "expected-text");
+    const findings = Array.isArray(check?.findings) ? check.findings : [];
+    const known = findings.every(item => wanted.expectTexts.some(text => text.id === item?.id));
+    if (!["PASS", "FAIL"].includes(check?.status)) notRun.push(`${wanted.id}:expected-text:${check?.status ?? "missing"}`);
+    else if (!known || check.truncated || (check.status === "FAIL") !== (findings.length > 0)) notRun.push(`${wanted.id}:expected-text:contradiction`);
+    else if (typeof view.visibleText !== "string") notRun.push(`${wanted.id}:expected-text:visible_text_missing`);
+    else {
+      visible[wanted.id] = view.visibleText;
+      for (const id of new Set(findings.map(item => item.id))) {
+        const { kind, text } = wanted.expectTexts.find(item => item.id === id);
+        const item = missing.get(id) ?? { id, kind, text, states: [], views: [] };
+        const state = wanted.expectAttrs["data-state"];
+        if (!item.states.includes(state)) item.states.push(state);
+        item.views.push(wanted.id);
+        missing.set(id, item);
+      }
+    }
+  }
+  return { expected, missing: [...missing.values()], visible, notRun };
+}
+
 /** 검사별 결과를 결함·알림으로 바꾼다. 필수 검사가 없거나 실행되지 않았으면 notRun에 남는다. */
 export function judgeMeasurement({ result, config, exitCode }) {
   const defects = [], notices = [], notRun = [];
   let anyNotRun = false;
   for (const view of result.views) {
+    // 필수 문구를 요구한 화면의 expected-text는 judgeRequired가 따로 다룬다.
+    const separate = config.views.some(item => item.id === view.id && item.expectTexts?.length > 0);
     const checks = Array.isArray(view.checks) ? view.checks : [];
     for (const id of REQUIRED_CHECKS) if (!checks.some(check => check.id === id)) notRun.push(`${view.id}:${id}:missing`);
     for (const check of checks) {
@@ -121,6 +156,7 @@ export function judgeMeasurement({ result, config, exitCode }) {
       const at = `${view.id}:${check.id}`;
       if (!["PASS", "FAIL", "NOT_RUN", "SKIPPED"].includes(check.status)) { notRun.push(`${at}:status_unknown`); continue; }
       if (check.status === "NOT_RUN") anyNotRun = true;
+      if (separate && check.id === "expected-text") continue;
       if (required && ["NOT_RUN", "SKIPPED"].includes(check.status)) { notRun.push(`${at}:${check.status}`); continue; }
       if (required && check.status === "PASS" && findings.length > 0) { notRun.push(`${at}:contradiction`); continue; }
       const rows = findings.map(item => ({ check: check.id, view: view.id, selector: clip(item?.selector, 300), text: clip(item?.text, 40), detail: clip(item?.detail, 200) }));
@@ -140,7 +176,9 @@ export function judgeMeasurement({ result, config, exitCode }) {
   if ((result.summary?.fail > 0) !== (defects.length > 0)) notRun.push("summary_mismatch");
   defects.push(...identicalStates(result, config), ...externalRequests(result));
   for (const defect of defects) defect.key = `${defect.check}|${defect.selector}`;
-  return { defects, notices, notRun };
+  const required = judgeRequired({ result, config });
+  notRun.push(...required.notRun);
+  return { defects, notices, notRun, required };
 }
 
 /** 제작 AI의 예외 제안 중 실제 잘림 결함과 정확히 맞는 것만 평가 대상이 된다. 결함에 exceptionId를 붙인다. */

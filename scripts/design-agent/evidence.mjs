@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
 import { sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
+import { judgeMissing } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -54,6 +55,19 @@ function listFiles(dir, base = "") {
   });
 }
 
+/** 필수 항목을 요구한 실행이면 빠진 항목의 판정을 다시 계산해 기록·결함과 같은지 본다. 요구하지 않은 이전 형식의 기록은 그대로 둔다. */
+function checkRequired(dir, run, version, required) {
+  const step = run.steps.find(item => item.id === "evaluate" && item.version === version && ["PASS", "FAIL"].includes(item.status));
+  if (required.expected === 0 || !step) return [];
+  try {
+    const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`)));
+    const { judged, defects } = judgeMissing(output.missing, { ...required, request: null });
+    const same = JSON.stringify(judged.map(item => [item.id, item.verdict])) === JSON.stringify(step.required_judgement?.map(item => [item.id, item.verdict]));
+    const open = version !== run.final_version || defects.every(defect => run.open_defects.some(item => item.key === defect.key));
+    return same && open && !(defects.length > 0 && step.status === "PASS") ? [] : [`required_v${version}:judgement_changed`];
+  } catch { return [`required_v${version}:judgement_unreadable`]; }
+}
+
 /** 기록된 파일이 모두 그대로인지, 측정 결과와 이미지가 그 HTML에서 나온 것인지 다시 계산한다. */
 export function checkFiles(dir, run) {
   const reasons = [];
@@ -78,6 +92,7 @@ export function checkFiles(dir, run) {
     if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
     const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
     if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
+    reasons.push(...checkRequired(dir, run, step.version, judged.required));
   }
   return reasons;
 }

@@ -57,12 +57,16 @@ const describeDefect = defect => (defect.check
   ? `- [기계 검사 ${defect.check}] 화면 ${defect.view}, 요소 ${defect.selector || "(페이지)"} ${defect.text ? `"${defect.text}"` : ""} ${defect.detail}${defect.exceptionId ? ` (예외 제안 ${defect.exceptionId})` : ""}`
   : `- [평가 ${defect.id}] ${defect.area ? `${defect.area}: ` : ""}${defect.reason}`);
 
+const missingLine = item => `- ${JSON.stringify({ id: item.id, 종류: item.kind === "action" ? "조작(버튼·링크 등)" : "문구", 상태: item.states, 화면: item.views, 원문: item.text })}`;
+
 export function revisePrompt({ context, request, defects, images }) {
+  const required = defects.filter(defect => defect.required).map(defect => defect.required);
   return [
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
     images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
-    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN").slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
+    `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
+    required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
     ROLE_LIMITS, HTML_RULES, `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, renderDocuments(context.bundle.documents()), "고친 index.html을 저장하면 끝난다.",
   ].filter(Boolean).join("\n\n");
@@ -87,14 +91,26 @@ const text = { type: "string" };
 const choice = (...values) => ({ type: "string", enum: values });
 const object = properties => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const list = items => ({ type: "array", items });
-export const EVALUATION_SCHEMA = object({
+const EVALUATION = {
   gates: list(object({ id: choice(...Object.keys(GATES)), status: choice("PASS", "FAIL", "UNKNOWN"), reason: text, evidence: list(text) })),
   issues: list(object({ severity: choice("must", "should"), area: text, fix: text, evidence: list(text) })),
   notices: list(object({ check: text, view: text, verdict: choice("ok", "issue", "unknown"), reason: text })),
   exceptions: list(object({ id: text, adopt: { type: "boolean" }, reason: text })),
-});
+};
+const MISSING = list(object({ id: text, verdict: choice("requested", "rephrased", "missing"), quote: text, reason: text }));
+/** 필수 항목을 정한 화면에서만 빠진 항목의 답을 요구한다. */
+export const evaluationSchema = withRequired => object(withRequired ? { ...EVALUATION, missing: MISSING } : EVALUATION);
 
-export function evaluatePrompt({ context, request, images, defects, notices, exceptions }) {
+const MISSING_RULES = `빠진 항목 판정
+- <빠진 항목>은 코드가 적힌 화면의 보이는 글자에서 원문을 찾지 못한 것이다. missing에 항목마다 정확히 한 번 답하고, 없는 이유를 고른다.
+- requested: 요청문이 그 항목을 빼거나 바꾸라고 했다. quote에 요청문의 해당 구절을 그대로 옮긴다.
+- rephrased: 표현은 달라졌지만 같은 뜻과 같은 행동이 화면에 남아 있다. quote에 화면에 보이는 글자를 그대로 옮긴다. 적힌 화면 모두에서 보여야 한다.
+- missing: 나머지 전부다. 다른 내용과 뜻이 겹쳐서, 간결하게 하려고, 덜 중요해 보여서 뺀 것도 missing이다. 뜻의 일부만 남았거나 확신이 없어도 missing이다. quote는 빈 문자열로 둔다.
+- 인용은 두 글자 이상이고 코드가 실제로 있는지 확인한다. 없는 말을 적으면 평가 전체가 무효다.
+- 이 판정은 디자인 품질과 별개다. 문구가 바뀌었다는 이유만으로 issues에 적지 않고, 모두 있다는 이유로 품질을 좋게 보지 않는다.`;
+
+export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [] }) {
+  const withRequired = context.required.length > 0;
   const measured = [
     ...defects.map(describeDefect),
     ...notices.map(item => `- [알림 ${item.check}] 화면 ${item.view}, ${item.status === "NOT_RUN" ? `재지 못함(${item.reason})` : `${item.count}건`} ${item.findings.map(row => `${row.selector} ${row.detail}`).join(" / ").slice(0, 600)}`),
@@ -114,6 +130,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     `<측정 결과>\n${measured || "불합격·알림 없음"}\n</측정 결과>`,
     `<예외 제안>\n${exceptions.length ? JSON.stringify(exceptions, null, 1) : "없음"}\n</예외 제안>`,
+    ...(withRequired ? [MISSING_RULES, `<빠진 항목>\n${missing.map(missingLine).join("\n") || "없음. missing은 빈 목록이다."}\n</빠진 항목>`] : []),
     DATA_NOTICE, renderDocuments(context.bundle.documents(PRODUCT_KINDS)),
   ].join("\n\n");
 }
@@ -131,13 +148,38 @@ function schemaErrors(value, schema, where) {
   ];
 }
 
+const squash = value => value.normalize("NFC").replace(/\s+/g, "");
+const quoted = (quote, source) => squash(quote).length >= 2 && squash(source).includes(squash(quote));
+
+/**
+ * 빠진 항목마다 답이 정확히 하나 있고 인용이 실제로 있는지 확인한다. 진짜 누락만 필수 결함이 된다.
+ * request가 null이면(끝난 기록을 다시 확인할 때) 요청문 인용은 대조할 원문이 없어 건너뛴다.
+ */
+export function judgeMissing(answers, { missing, visible, request }) {
+  if (answers.length !== missing.length || !missing.every(item => answers.filter(answer => answer.id === item.id).length === 1)) {
+    throw new FormatError("missing_answers_incomplete");
+  }
+  const judged = missing.map(item => {
+    const { verdict, quote, reason } = answers.find(answer => answer.id === item.id);
+    if (reason.trim() === "") throw new FormatError(`missing_reason_empty:${item.id}`);
+    if (verdict === "requested" && request !== null && !quoted(quote, request)) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
+    if (verdict === "rephrased" && !item.views.every(view => quoted(quote, visible[view]))) throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
+    return { ...item, verdict, quote, reason };
+  });
+  const defects = judged.filter(item => item.verdict === "missing").map(({ id, kind, text: original, states, views, reason }) => ({
+    id: "G1", status: "FAIL", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, reason: `상태 ${states.join(", ")}에서 "${original}" 빠짐. ${reason}`,
+    evidence: views.map(view => `${view}.png`), key: `required|${id}`, required: { id, kind, text: original, states, views },
+  }));
+  return { judged, defects };
+}
+
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(output, { images, exceptions, readFiles }) {
+export function acceptEvaluation(output, { images, exceptions, readFiles, required = null, request = "" }) {
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
   if (unread.length > 0) throw new FormatError(`evaluation_images_not_read:${unread.join(",")}`);
-  const errors = schemaErrors(output, EVALUATION_SCHEMA, "evaluation");
+  const errors = schemaErrors(output, evaluationSchema(required !== null), "evaluation");
   if (errors.length > 0) throw new FormatError(`evaluation_schema:${errors.slice(0, 5).join(",")}`);
   if (output.gates.map(gate => gate.id).sort().join() !== Object.keys(GATES).sort().join()) throw new FormatError("evaluation_gates_incomplete");
   for (const gate of output.gates) {
@@ -146,14 +188,16 @@ export function acceptEvaluation(output, { images, exceptions, readFiles }) {
   for (const item of [...output.gates, ...output.issues]) {
     if (!item.evidence.every(file => images.includes(file))) throw new FormatError("evaluation_evidence_unknown_file");
   }
+  const lost = required ? judgeMissing(output.missing, { ...required, request }) : { judged: [], defects: [] };
   // 제안된 예외만 받는다. 같은 예외에 채택과 거절이 함께 있으면 채택하지 않는다.
   const votes = id => output.exceptions.filter(item => item.id === id);
   const adopted = exceptions.map(item => item.id).filter(id => votes(id).length > 0 && votes(id).every(item => item.adopt));
   const defects = [
+    ...lost.defects,
     ...output.gates.filter(gate => gate.status !== "PASS").map(gate => ({ id: gate.id, status: gate.status, area: "", reason: gate.reason, evidence: gate.evidence, key: gate.id, fixable: gate.status === "FAIL" })),
     ...output.issues.filter(issue => issue.severity === "must").map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),
     // 평가자가 문제라고 한 측정 알림은 다른 항목이 PASS여도 남은 결함으로 전달한다. 이것만으로 수정을 시작하지는 않는다.
     ...output.notices.filter(notice => notice.verdict === "issue").map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
   ];
-  return { adopted, defects, output };
+  return { adopted, defects, output, readFiles, judged: lost.judged };
 }
