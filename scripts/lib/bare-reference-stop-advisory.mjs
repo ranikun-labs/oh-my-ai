@@ -117,11 +117,14 @@ export function evaluateBareReferenceAdvisory(input, env = process.env) {
   }
 }
 
+// GitHub 참조의 최대 길이: 소유자 39자 + "/" + 저장소 100자 + "#" + 번호 9자. 이보다 길면 정상 참조가 아니므로 자른다.
+const MAX_REFERENCE_LENGTH = 150;
+
 // 줄에서 참조 번호만 뽑는다. 주소는 번호(owner/repo#1, ABC-1)로 줄이고, 뒤에 붙은 글이나 쿼리는 버린다.
 function referenceIds(line) {
   const ids = [];
   const take = (id) => {
-    ids.push(id);
+    ids.push(clip(id, MAX_REFERENCE_LENGTH));
     return " ";
   };
   let s = line.replace(CODE_SPAN, " ");

@@ -229,4 +229,14 @@ check(() => inTempDir((dir) => {
   assert.equal(bareReferenceNextTurnNotice(null, {}), "");
 }));
 
+// 비정상으로 긴 이름은 잘라서 싣고, GitHub 최대 길이(소유자 39자, 저장소 100자)의 정상 참조는 그대로 싣는다.
+check(() => inTempDir((dir) => {
+  const notice = (text) => bareReferenceNextTurnNotice({ transcript_path: writeTranscript(dir, assistantLine(text)) }, {});
+  const longest = `${"o".repeat(39)}/${"r".repeat(100)}#123456`;
+  assert.ok(notice(`- ${longest}`).includes(`: ${longest}. `), "valid reference must stay intact");
+  const long = notice(`- x/${"a".repeat(900)}#1`);
+  assert.ok(long.startsWith(PREFIX) && long.includes("x/aaa"), long);
+  assert.ok(!long.includes("a".repeat(150)), `long name must be clipped: ${long.length} chars`);
+}));
+
 console.log(`bare reference advisory PASS: ${cases} cases`);
