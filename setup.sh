@@ -170,8 +170,25 @@ entrypoint_status() {
 
 # Skill Source 디렉터리는 discovery CLI(--resolve)로만 찾는다. skills/<id> 경로를 직접 조립하지 않는다.
 # 실패(없음·중복·발견 오류·node 없음)면 빈 출력과 비정상 종료를 돌려준다.
+# Skill 마다 node 를 새로 띄우면 한 번 실행에 100번이 넘는다. 시작할 때 전체를 한 번 읽어 두고, 거기 없는 ID 만 따로 찾는다.
+SKILL_SOURCES=""
+TAB="$(printf '\t')"
+NEWLINE="
+"
+load_skill_sources() {
+  command -v node >/dev/null 2>&1 || return 0
+  # 실패하면 비워 둔다. 그러면 모든 ID 를 하나씩 찾으므로 결과는 같다.
+  SKILL_SOURCES="$NEWLINE$(node "$REPO/scripts/lib/skill-discovery.mjs" --resolve-all --root "$REPO" 2>/dev/null)$NEWLINE" || SKILL_SOURCES=""
+}
+
 resolve_skill_source() {
+  local rest
   command -v node >/dev/null 2>&1 || return 1
+  rest="${SKILL_SOURCES#*"$NEWLINE$1$TAB"}"
+  if [ "$rest" != "$SKILL_SOURCES" ]; then
+    printf '%s\n' "${rest%%"$NEWLINE"*}"
+    return 0
+  fi
   node "$REPO/scripts/lib/skill-discovery.mjs" --resolve "$1" --root "$REPO"
 }
 
@@ -1831,6 +1848,11 @@ install_profile() {
   say "To use push-guard.sh as a Claude PreToolUse hook, add it to your local settings.json manually."
   [ "$INSTALL_FAILURE" -eq 0 ]
 }
+
+case "$MODE" in
+  init-profile|install-profile) ;;
+  *) load_skill_sources ;;
+esac
 
 case "$MODE" in
   doctor) doctor ;;
