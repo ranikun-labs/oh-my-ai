@@ -38,7 +38,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 병합 판정은 신뢰 기준 `origin/dev`의 버전을 읽는다(`BASE_REF`, `scripts/lib/merge-boundary.mjs`). PR head의 수정본은 병합 판정에 쓰지 않는다.
 정책 파일 자체가 `owner_confirm_paths` 대상이므로, 정책 값을 바꾸는 PR도 Owner 확인을 거친다.
 
-- `integration_branches`: 저장소별 통합 브랜치 목록. 기본값은 `["dev"]`.
+- `integration_branches`: 저장소별 통합 브랜치 목록. 기본값 `["dev"]`는 이 목록에 따로 적지 않은 우리 소유 저장소(`ranikun-labs`, `aixion1506`)에만 적용된다. 다른 소유자의 저장소는 정책에 등록되지 않았으면 base가 `dev`여도 병합 가드가 거부한다(RPL-629). 근거: `scripts/lib/merge-boundary.mjs` `usesDefaultBases`, `classifyMergeBase`.
 - `guarded_integration_branches.repos.<repo>`: 경로 허용 목록이 필수인 저장소(`platform-infra`)의 실제 통합 브랜치. `integration_branches`의 같은 저장소 값을 대체하며, 없거나 형식이 틀리면 그 저장소를 닫는다.
   - 값이 두 곳인 이유: 정책 파일은 아직 갱신하지 않은 설치본도 읽는다. `integration_branches`의 `develop`은 그 설치본의 판정을 그대로 두기 위한 이전 값이고, 갱신한 설치본은 쓰지 않는다. 소스 병합과 정책 활성화를 나누기 위해서다.
   - 합치는 시점: 모든 설치본이 이 키를 읽는 버전으로 갱신된 것을 확인한 뒤, `integration_branches`를 `dev`로 바꾸고 이 키를 없애는 별도 PR로 한다.
@@ -50,7 +50,7 @@ Ranikun 기본 동작을 유지한다. 정책 파일의 값은 코드 기본값�
 
 규칙:
 
-- 값이 없거나 형식이 틀리면 코드 기본값을 쓴다(출처 `default`).
+- 값이 없거나 형식이 틀리면 코드 기본값을 쓴다(출처 `default`). 통합 브랜치 기본값은 이때도 우리 소유 저장소에만 적용되며, 아래 빈 목록 규칙과 우선순위 3번도 같다.
 - 정책 파일을 아예 읽지 못하면(없음·git 실패·JSON 파싱 실패) 병합을 거부한다(fail-closed). 정책의 브랜치·경로 설정만 손상되었거나 경로 허용 목록이 없으면 fail-safe 기준(oh-my-ai는 `dev`만, RPL-612 이전에는 `master`)으로 줄인다(출처 `failsafe`). 기준 표보다 넓어지지 않는다. 이때 에픽과 `platform-infra`는 모두 닫는다.
 - `epic_branches`가 없거나 모르는 키·값이 하나라도 있으면 에픽 대상 병합과 에픽 → 통합 브랜치 병합을 모두 거부한다(예외 등록이 조용히 빠지지 않게).
 - 빈 목록은 허용이 아니라 기본값으로 돌아간다.
