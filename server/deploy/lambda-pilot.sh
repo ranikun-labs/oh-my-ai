@@ -128,7 +128,9 @@ OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력
   OAUTH_RESOURCE_METADATA_URL=https://...  Protected Resource Metadata 주소
   OAUTH_TOKEN_TABLE=<테이블>               토큰·grant 테이블 이름
   OAUTH_ACCOUNT_STATUS_TABLE=<테이블>      계정 상태 테이블 이름
-  켜진 상태에서 위 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
+  OAUTH_ISSUER=https://<호스트>            (선택) 발급자 주소. 있으면 MCP 주소에서도 Protected Resource Metadata 문서를 낸다.
+  켜진 상태에서 앞의 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
+  OAUTH_ISSUER는 없어도 되지만, 있는데 형식이 틀리면 똑같이 중단한다.
 EOF
 }
 
@@ -401,10 +403,11 @@ resolve_knowledge_env() {
 #   - 실행 역할을 --role-arn으로 지정해야 한다 (생성되는 기본 역할에는 토큰 검증용 DynamoDB 읽기 권한이 없다)
 #   - 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줘야 한다 (기본값 없음)
 #   - OAUTH_MCP_AUTH·OAUTH_RESOURCE_ID·OAUTH_RESOURCE_METADATA_URL·OAUTH_TOKEN_TABLE·OAUTH_ACCOUNT_STATUS_TABLE
+#   - OAUTH_ISSUER는 선택이다(RPL-547). 없으면 MCP 주소의 well-known 경로는 404로 남는다. 있는데 형식이 틀리면 중단한다.
 # 값은 출력하지 않는다. 형식 검사로 안전한 문자만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
 # $1: 함수가 이미 있으면 1.
 resolve_oauth_env() {
-  local exists="$1" flag_in flag rid meta tok acct
+  local exists="$1" flag_in flag rid meta tok acct issuer
   flag_in="${OAUTH_MCP_AUTH:-}"
   if [ -z "$flag_in" ] && [ "$exists" = "1" ]; then flag_in="$(existing_var OAUTH_MCP_AUTH)"; fi
   flag="$(printf '%s' "$flag_in" | tr '[:upper:]' '[:lower:]')"
@@ -423,11 +426,13 @@ resolve_oauth_env() {
 
   rid="${OAUTH_RESOURCE_ID:-}"; meta="${OAUTH_RESOURCE_METADATA_URL:-}"
   tok="${OAUTH_TOKEN_TABLE:-}"; acct="${OAUTH_ACCOUNT_STATUS_TABLE:-}"
+  issuer="${OAUTH_ISSUER:-}"
   if [ "$exists" = "1" ]; then
     [ -n "$rid" ] || rid="$(existing_var OAUTH_RESOURCE_ID)"
     [ -n "$meta" ] || meta="$(existing_var OAUTH_RESOURCE_METADATA_URL)"
     [ -n "$tok" ] || tok="$(existing_var OAUTH_TOKEN_TABLE)"
     [ -n "$acct" ] || acct="$(existing_var OAUTH_ACCOUNT_STATUS_TABLE)"
+    [ -n "$issuer" ] || issuer="$(existing_var OAUTH_ISSUER)"
   fi
   [[ "$rid" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] \
     || die "OAUTH_RESOURCE_ID가 없거나 https 주소 형식이 아닙니다 (query·fragment 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
@@ -439,6 +444,15 @@ resolve_oauth_env() {
     || die "OAUTH_ACCOUNT_STATUS_TABLE이 없거나 테이블 이름 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
 
   OAUTH_EXTRA=",\"OAUTH_MCP_AUTH\":\"on\",\"OAUTH_RESOURCE_ID\":\"$rid\",\"OAUTH_RESOURCE_METADATA_URL\":\"$meta\",\"OAUTH_TOKEN_TABLE\":\"$tok\",\"OAUTH_ACCOUNT_STATUS_TABLE\":\"$acct\""
+  # 발급자 형식은 OAuth 함수 배포 스크립트와 같다(https origin).
+  if [ -n "$issuer" ]; then
+    [[ "$issuer" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] \
+      || die "OAUTH_ISSUER가 https origin 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    OAUTH_EXTRA="$OAUTH_EXTRA,\"OAUTH_ISSUER\":\"$issuer\""
+    log "OAUTH_ISSUER: 설정함 (MCP 주소에서 Protected Resource Metadata 문서를 낸다, 값은 출력하지 않는다)"
+  else
+    log "OAUTH_ISSUER: 없음 (MCP 주소의 Protected Resource Metadata 문서는 404다)"
+  fi
   log "OAuth MCP 설정: 켬 (값 5개 확인, 값은 출력하지 않는다)"
 }
 
@@ -512,6 +526,15 @@ const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
   params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
 const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
   && callOff.body.includes('"isError":true') && callOff.body.includes("알 수 없는 도구: knowledge_resolve");
+// 토큰 검증기: 핸들러가 늦게 읽으므로 위 점검으로는 읽기 실패가 드러나지 않는다. 가짜 설정으로 만들기만 한다(AWS 호출 없음).
+const { createRuntimeVerifier } = await import(new URL("../oauth/runtime-verifier.mjs", process.env.SMOKE_LAMBDA_URL));
+const verifier = await createRuntimeVerifier({
+  OAUTH_TOKEN_TABLE: "smoke-token", OAUTH_ACCOUNT_STATUS_TABLE: "smoke-status", OAUTH_RESOURCE_ID: "https://smoke.example.invalid/mcp",
+});
+if (typeof verifier !== "function") {
+  console.error("smoke failed: token verifier");
+  process.exit(1);
+}
 if (!ok || !offOk) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
     + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));
@@ -521,7 +544,7 @@ SMOKE_JS
   if ! ( cd "$stage" && SMOKE_TOKEN="$smoke_token" SMOKE_LAMBDA_URL="file://$stage/server/src/lambda.mjs" node "$smoke_file" >&2 ); then
     die "패키지 실행 점검 실패. 모듈이나 계약 파일이 빠졌을 수 있어 배포를 중단했습니다."
   fi
-  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy)"
+  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy, 토큰 검증기 읽기)"
 }
 
 # 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.

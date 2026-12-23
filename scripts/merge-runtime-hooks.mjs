@@ -61,6 +61,16 @@ function isWrapperOperation(command, expectedRuntime, event) {
   return value === `if [ -x <oh-my-ai> ]; then <oh-my-ai> hook ${expectedRuntime} ${event}; else cat >/dev/null 2>&1 || :; fi`;
 }
 
+// RPL-629: Bash 가드 훅은 실행 파일이 없을 때 병합으로 볼 수 있는 호출을 막는다. 원본 명령(claude/settings.json)의 정규화된 전체 형태다.
+// 이 명령을 다시 바꿀 때는 지금 형태를 지우지 말고 새 형태를 더한다. 지우면 이미 설치된 환경이 사용자 수정본(충돌)으로 판정된다.
+const BLOCKING_GUARD_COMMANDS = [
+  String.raw`if [ -x <oh-my-ai> ]; then <oh-my-ai> hook claude PreToolUse; else I=$(LC_ALL=C sed -E 's/"(cwd|transcript_path)" *: *"[^"]*"//g' 2>/dev/null) || I=; case "$I" in ''|*[Mm][Ee][Rr][Gg][Ee]*) echo "병합 가드 실행 파일(<oh-my-ai>)이 없어 병합으로 볼 수 있는 호출을 막았습니다. oh-my-ai 저장소에서 make install-shared 로 다시 설치한 뒤 실행하세요." >&2; exit 2;; esac; fi`,
+];
+
+function isBlockingGuardOperation(command) {
+  return BLOCKING_GUARD_COMMANDS.includes(normaliseCommand(command));
+}
+
 function isLegacyRoutingOperation(command, expectedRuntime) {
   const value = normaliseCommand(command);
   const format = expectedRuntime === "claude" ? "claude-json" : "text";
@@ -204,7 +214,11 @@ const operationSpecs = [
     matcher: "literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite|addOrEditJiraIssueComment)|mcp__.+__createJiraIssue)$",
     // RPL-483: matchers of earlier installs. Their wrapper hook is replaced by the current group, so it is not run twice.
     legacyMatchers: ["literal:^(Bash|mcp__claude-code-remote__create_session|mcp__.*[Aa]tlassian.*__(createJiraIssue|executeWrite)|mcp__.+__createJiraIssue)$"],
-    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
+    // 앞의 형태는 RPL-629 이전 설치본이며 원본 명령으로 교체된다.
+    matches: (hook) => hook?.type === "command" && (
+      isWrapperOperation(hook.command, "claude", "PreToolUse")
+      || isBlockingGuardOperation(hook.command)
+    ),
   },
   {
     id: "claude.korean-report-guard",

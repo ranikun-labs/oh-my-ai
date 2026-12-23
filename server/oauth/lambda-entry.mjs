@@ -17,7 +17,6 @@ import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
 import { disconnectPageResponse } from "./disconnect-page.mjs";
 import { reconnectHtmlResponse, wantsHtml } from "./user-guide.mjs";
-import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { buildProtectedResourceMetadata } from "./protected-resource.mjs";
 
 export const PRM_PATH = "/.well-known/oauth-protected-resource";
@@ -118,6 +117,39 @@ function decodeBody(event) {
   return event.isBase64Encoded === true ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
 }
 
+/** 이벤트에서 메서드·경로·소문자 헤더를 읽는다. */
+function readRequest(event) {
+  const http = event.requestContext?.http ?? {};
+  return {
+    http,
+    method: String(http.method ?? "GET").toUpperCase(),
+    path: typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/",
+    headers: Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
+  };
+}
+
+/** Origin 거부 응답. 브라우저가 직접 연 요청에는 재연결 안내 화면을, 그 밖에는 기존 JSON을 준다(RPL-447 2차). */
+function originDenied(headers) {
+  if (wantsHtml(headers)) return reconnectHtmlResponse(403);
+  return jsonResult(403, { error: "origin_not_allowed", error_description: "허용되지 않은 Origin이어서 거부합니다." });
+}
+
+function prmResult(method, prm) {
+  if (method !== "GET") return jsonResult(405, { error: "method_not_allowed" });
+  return jsonResult(200, prm);
+}
+
+/**
+ * PRM 요청만 서비스 조립 없이 답한다 (RPL-547). PRM 경로가 아니면 null이다.
+ * Origin·메서드 검사와 응답은 아래 전체 핸들러와 같은 함수를 쓴다.
+ */
+export function answerProtectedResource(event, { issuer, resourceId }) {
+  const { method, path, headers } = readRequest(event ?? {});
+  if (path !== PRM_PATH) return null;
+  if (!isOriginAllowed(headers.origin, [])) return originDenied(headers);
+  return prmResult(method, buildProtectedResourceMetadata({ resourceId, issuer }));
+}
+
 /**
  * OAuth 진입점 핸들러를 만든다.
  * @param {object} options
@@ -142,11 +174,8 @@ export function createOAuthLambdaHandler(options) {
   const prm = buildProtectedResourceMetadata({ resourceId, issuer });
 
   return async function oauthLambdaHandler(event = {}) {
-    const http = event.requestContext?.http ?? {};
-    const method = String(http.method ?? "GET").toUpperCase();
-    const path = typeof event.rawPath === "string" && event.rawPath !== "" ? event.rawPath : "/";
+    const { http, method, path, headers } = readRequest(event);
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
-    const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
     // Origin 판정. 기본은 MCP 요청 검사와 같다(request-guard.isOriginAllowed, 허용 목록 없음: Origin이 있으면 거부).
     // 예외: POST /disconnect/consume은 Origin이 OAUTH_ORIGIN(disconnectOrigin)과 정확히 같을 때만 허용한다. 없거나 다르면 403이다.
     // CORS 헤더는 내보내지 않는다.
@@ -154,21 +183,14 @@ export function createOAuthLambdaHandler(options) {
     const originOk = isDisconnectPost
       ? typeof disconnectOrigin === "string" && disconnectOrigin !== "" && headers.origin === disconnectOrigin
       : isOriginAllowed(headers.origin, []);
-    if (!originOk) {
-      // 판정은 그대로다. 브라우저가 직접 연 요청에는 재연결 안내 화면을, 그 밖에는 기존 JSON을 준다(RPL-447 2차).
-      if (wantsHtml(headers)) return reconnectHtmlResponse(403);
-      return jsonResult(403, { error: "origin_not_allowed", error_description: "허용되지 않은 Origin이어서 거부합니다." });
-    }
+    if (!originOk) return originDenied(headers);
     // 로그인 쿠키: 함수 URL은 쿠키를 event.cookies 배열로 따로 준다. provider는 cookie 헤더만 읽으므로 한 줄로 합친다.
     if (Array.isArray(event.cookies) && event.cookies.length > 0) {
       headers.cookie = [headers.cookie, ...event.cookies].filter((v) => typeof v === "string" && v !== "").join("; ");
     }
     const sourceIp = http.sourceIp;
 
-    if (path === PRM_PATH) {
-      if (method !== "GET") return jsonResult(405, { error: "method_not_allowed" });
-      return jsonResult(200, prm);
-    }
+    if (path === PRM_PATH) return prmResult(method, prm);
 
     const bodyBuffer = decodeBody(event);
     if (bodyBuffer.length > MAX_OAUTH_BODY_BYTES) return jsonResult(413, { error: "payload_too_large" });

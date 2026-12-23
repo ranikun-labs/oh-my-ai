@@ -700,9 +700,9 @@ test("연결 해제 스위치가 false인 함수는 false를 넣지 않아도 �
   assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
 });
 
-// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
+// 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
 test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트의 목록과 환경 파일 쓰기에 있다", () => {
-  const assembleSrc = fs.readFileSync(path.join(ROOT, "server", "oauth", "assemble.mjs"), "utf8");
+  const assembleSrc = ["assemble.mjs", "env-core.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
   const serverNames = [...new Set([...assembleSrc.matchAll(/"(OAUTH_[A-Z_]+)"/g)].map((m) => m[1]))].sort();
   const sh = fs.readFileSync(SCRIPT, "utf8");
   const m = /SERVER_ENV_NAMES=\(([^)]*)\)/.exec(sh);

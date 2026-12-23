@@ -14,6 +14,7 @@ DRY_RUN=0
 STRICT=0
 DOCTOR_FAIL_COUNT=0
 INSTALL_FAILURE=0
+GIT_HOOK_INCOMPLETE=0
 DEV_MAIN_WITH_HANDOFF=0
 DEV_MAIN_WITH_RECORD_SYNC=0
 DEV_MAIN_WITH_SPEC=0
@@ -428,17 +429,18 @@ install_repo_skill_link() {
 path_state() {
   path="$1"
   target="${2:-}"
+  target_check="${3:-$target}" # 상대 링크는 원본 존재를 절대 경로로 확인한다
   if [ -L "$path" ]; then
     link="$(readlink "$path")"
     if [ ! -e "$path" ]; then
       # install-shared can only relink when the managed source still exists.
       # If the source is gone it skips, so recommending it would leave the user
       # stuck in strict failure with no way out. Branch on source existence.
-      if [ -n "$target" ] && [ -e "$target" ]; then
+      if [ -n "$target" ] && [ -e "$target_check" ]; then
         say "dangling: $path -> $link (missing) — link preserved; resolve the conflict yourself before running make install-shared"
       elif [ -n "$target" ]; then
-        say "dangling: $path -> $link (missing) — source $target is also missing; install-shared will skip this path"
-        say "      to clear it: rm '$path'   (then restore $target and run make install-shared to re-create the link)"
+        say "dangling: $path -> $link (missing) — source $target_check is also missing; install-shared will skip this path"
+        say "      to clear it: rm '$path'   (then restore $target_check and run make install-shared to re-create the link)"
       else
         say "dangling: $path -> $link (missing) — unmanaged link with no known source"
         say "      to clear it: rm '$path'"
@@ -532,8 +534,9 @@ safe_link() {
   src="$1"
   dest="$2"
   label="${3:-$dest}"
-  if [ ! -e "$src" ]; then
-    say "skip: $label source missing ($src)"
+  src_check="${4:-$src}" # 상대 링크는 원본 존재를 절대 경로로 확인한다
+  if [ ! -e "$src_check" ]; then
+    say "skip: $label source missing ($src_check)"
     return 0
   fi
   if same_link "$dest" "$src"; then
@@ -551,8 +554,8 @@ safe_link() {
     say "      manual options: keep as-is, back it up yourself, or merge/link intentionally"
     return 0
   fi
-  run mkdir -p "$(dirname "$dest")"
-  run ln -s "$src" "$dest"
+  run mkdir -p "$(dirname "$dest")" || return 1
+  run ln -s "$src" "$dest" || return 1
   say "linked: $label -> $src"
 }
 
@@ -574,27 +577,94 @@ git_hook_relative_target() {
   fi
 }
 
+# 이 체크아웃이 훅을 걸어도 되는 위치인지. 출력: own | none | worktree | external
+#  none: git 저장소 루트가 아니다(압축본, 다른 저장소의 하위 폴더 포함).
+#  worktree: 훅 폴더를 원 저장소와 함께 쓴다. 여기서 걸면 worktree를 지운 뒤 깨진 링크가 남는다.
+#  external: core.hooksPath 등으로 .git/hooks 밖을 쓴다. 다른 저장소에도 영향을 줄 수 있어 걸지 않는다.
+git_hook_scope() {
+  prefix="$(git -C "$REPO" rev-parse --show-prefix 2>/dev/null)" || { printf 'none\n'; return 0; }
+  git_dir="$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" || { printf 'none\n'; return 0; }
+  hook_path="$(git_hook_path)" || { printf 'none\n'; return 0; }
+  hook_dir="$(dirname "$hook_path")"
+  if [ -n "$prefix" ]; then
+    printf 'none\n'
+  elif [ -f "$git_dir/commondir" ]; then
+    printf 'worktree\n'
+  elif [ -L "$hook_dir" ] || [ "$(abs_path_norm "$hook_dir" || true)" != "$(abs_path_norm "$git_dir/hooks" || true)" ]; then
+    printf 'external\n'
+  else
+    printf 'own\n'
+  fi
+}
+
+# 훅을 걸지 않는 위치의 안내(설치·점검 공용). 실패로 세지 않는다.
+git_hook_scope_note() {
+  case "$1" in
+    none) say "skip: not inside a git repository; cannot install git pre-commit hook" ;;
+    worktree)
+      say "skip: git pre-commit hook is not linked from a linked worktree (it shares $(git_hook_path) with the main checkout)"
+      say "      run make install-shared in the main checkout instead"
+      ;;
+    external)
+      say "skip: git pre-commit hook is not linked because git uses a hooks folder other than this repository's .git/hooks ($(git_hook_path))"
+      say "      link $REPO/hooks/pre-commit there yourself if you want it"
+      ;;
+  esac
+}
+
 install_git_hook() {
   hook_src="$REPO/hooks/pre-commit"
+  hook_scope="$(git_hook_scope)"
+  if [ "$hook_scope" != "own" ]; then
+    git_hook_scope_note "$hook_scope"
+    return 0
+  fi
+  hook_path="$(git_hook_path)"
+  if [ -e "$hook_path" ] && same_link_target "$hook_path" "$hook_src"; then
+    say "ok: git pre-commit hook already managed"
+    return 0
+  fi
+  if [ -e "$hook_path" ]; then
+    say "warn: $hook_path exists and is not managed by this checkout; leaving your manual pre-commit hook in place"
+    return 0
+  fi
   if [ ! -f "$hook_src" ]; then
-    say "skip: git pre-commit hook source missing ($hook_src)"
+    say "warn: git pre-commit hook source missing ($hook_src)"
+    GIT_HOOK_INCOMPLETE=1
     return 0
   fi
+  hook_target="$(git_hook_relative_target "$(dirname "$hook_path")")"
+  if ! safe_link "$hook_target" "$hook_path" "git pre-commit hook" "$hook_src"; then
+    say "warn: could not create the git pre-commit hook link ($hook_path)"
+    GIT_HOOK_INCOMPLETE=1
+  fi
+}
 
-  hook_path="$(git_hook_path)" || {
-    say "skip: not inside a git repository; cannot install git pre-commit hook"
-    return 0
-  }
-  hook_dir="$(dirname "$hook_path")"
-  run mkdir -p "$hook_dir"
-
-  if [ -e "$hook_path" ] && [ ! -L "$hook_path" ]; then
-    say "warn: $hook_path exists and is not a symlink; leaving your manual pre-commit hook in place"
+# 훅 점검(읽기 전용). 이 체크아웃이 걸어야 하는데 걸리지 않은 경우만 실패로 센다.
+# 사용자 훅 줄에는 exists-local 같은 충돌 표시를 쓰지 않는다. ./install 이 그 표시를 보면 설치를 중단한다.
+doctor_git_hook() {
+  hook_src="$REPO/hooks/pre-commit"
+  hook_scope="$(git_hook_scope)"
+  if [ "$hook_scope" != "own" ]; then
+    git_hook_scope_note "$hook_scope"
     return 0
   fi
-
-  hook_target="$(git_hook_relative_target "$hook_dir")"
-  safe_link "$hook_target" "$hook_path" "git pre-commit hook"
+  hook_path="$(git_hook_path)"
+  if [ -e "$hook_path" ] && same_link_target "$hook_path" "$hook_src"; then
+    say "managed: $hook_path -> $(readlink "$hook_path")"
+  elif [ -e "$hook_path" ]; then
+    say "info: $hook_path is your own pre-commit hook; oh-my-ai leaves it in place"
+  elif [ -L "$hook_path" ]; then
+    path_state "$hook_path" "$(git_hook_relative_target "$(dirname "$hook_path")")" "$hook_src"
+  else
+    say "missing: $hook_path"
+    if [ -f "$hook_src" ]; then
+      say "      fix: make install-shared"
+    else
+      say "      source $hook_src is also missing; restore it (or update this checkout), then run make install-shared"
+    fi
+    DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+  fi
 }
 
 # 디렉터리 전체 링크(<root> -> $REPO/skills)인지. 그런 링크는 core/, library/ 그룹 디렉터리를 가짜 Skill로 노출한다.
@@ -823,11 +893,7 @@ doctor() {
   report_runtime_readiness claude
   report_runtime_readiness codex
   report_codex_instructions
-  hook_path="$(git_hook_path 2>/dev/null || true)"
-  if [ -n "$hook_path" ]; then
-    hook_dir="$(dirname "$hook_path")"
-    path_state "$hook_path" "$(git_hook_relative_target "$hook_dir")"
-  fi
+  doctor_git_hook
   say ""
   say "Core hooks are merged additively; work-start is installed as an individual skill path. Codex trust remains a manual /hooks check."
   say ""
@@ -939,6 +1005,9 @@ install_shared() {
     say "=== incomplete: existing user files were preserved; no manual merge was applied automatically ==="
     return 1
   fi
+  if [ "$GIT_HOOK_INCOMPLETE" -ne 0 ]; then
+    say "Git pre-commit hook: incomplete — not linked (see the warn: lines above; check: setup.sh --doctor --strict)"
+  fi
   if [ "$SHARED_CORE_INCOMPLETE" -ne 0 ]; then
     say "Core skills: incomplete — some required skills were not linked (see the warn: lines above; check: setup.sh --doctor)"
     if [ -n "$CORE_SOURCE_MISSING" ]; then
@@ -948,7 +1017,11 @@ install_shared() {
     say "=== done with warnings: Runtime hook definitions are configured, but not every Core skill is linked; existing user files were preserved ==="
   else
     say "Core skills: linked for Claude and Codex (runtime discovery is not checked here)"
-    say "=== done: Runtime hook definitions are configured and Core skills were linked without replacing existing directories ==="
+    if [ "$GIT_HOOK_INCOMPLETE" -ne 0 ]; then
+      say "=== done with warnings: Runtime hook definitions are configured and Core skills were linked, but the git pre-commit hook is not linked; existing user files were preserved ==="
+    else
+      say "=== done: Runtime hook definitions are configured and Core skills were linked without replacing existing directories ==="
+    fi
   fi
   say "Codex trust: unverified — review the installed hook in Codex /hooks before relying on execution."
 }

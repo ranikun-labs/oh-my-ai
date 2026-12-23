@@ -132,14 +132,19 @@ ohmyai status
 | `install --apply`, `update --apply` | 필수 Skill 모두 연결 (정책상 일부러 뺀 Codex Skill은 `skip:`) | `OK (...)` | 0 |
 | `install --apply`, `update --apply` | 단계는 끝났지만 필수 Skill 원본이 체크아웃에 없음 (또는 확인 불가) | `WARN (...)` 에 빠진 이름과 다음 행동 | 0 |
 | `install --apply`, `update --apply` | 단계 실패. 같은 이름의 사용자 파일이 있어 연결하지 못한 경우와 `work-start`·`work-assignment`·`ci-watch` 원본 누락 포함 | stderr 에 `PARTIAL` 과 실패 사유 목록 | 1 |
+| `install --apply`, `update --apply` | 단계는 끝났지만 커밋 전 훅(`.git/hooks/pre-commit`)을 연결하지 못함 (원본 없음, 훅 폴더에 쓸 수 없음) | `WARN (...)` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | 위와 같이 커밋 전 훅을 연결하지 못함 | `Git pre-commit hook: incomplete`, `done with warnings` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | 커밋 전 훅 원본은 있는데 훅 자리에 깨진 링크가 있음 (보존하고 `FAIL:` 로 보고) | `=== incomplete: ...` | 1 |
 | `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (아래 줄의 세 Skill 을 뺀 나머지의 원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
 | `setup.sh --install-shared` (`make install-shared`) | `work-start`·`work-assignment`·`ci-watch` 중 하나라도 원본 누락·이름 충돌 | `=== incomplete: ...` | 1 |
+| `install`, `doctor --strict` | 커밋 전 훅을 일부러 걸지 않음: 사용자 훅 보존, 연결된 worktree, git 저장소 아님, `core.hooksPath` 등 체크아웃 밖의 훅 폴더 | 안내 줄 | 훅 때문에 실패하지 않음 |
 | `doctor` | 누락·충돌이 있어도 보고만 함 | `doctor exit: ...` 와 위쪽의 상태별 안내 | 0. 단 Codex 쪽 `dev-main-flow`·`adaptive-goal-closure`·`engineering-communication-ko` 가 연결되지 않았으면 1 |
-| `doctor --strict` | 누락·충돌·CLI 미준비 | `doctor exit: ... (strict)` | 1 |
+| `doctor --strict` | 누락·충돌·CLI 미준비·커밋 전 훅 미연결 | `doctor exit: ... (strict)` | 1 |
 
 - `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
-- Cloud 세션 자동 갱신은 `make install-shared` 의 종료 코드만 본다. 0 이면 `succeeded`, 0 이 아니면 `failed`, 설치 중 체크아웃이 바뀌었으면 `unknown` 으로 기록한다.
-  그래서 `work-start`·`work-assignment`·`ci-watch` 가 빠지면 종료 1이라 `failed` 로 기록하고, 그 밖의 필수 Skill 이 빠지면 `succeeded` 로 남는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인한다.
+- 고정(detached) 설치본의 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
+  종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
+  `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.
 
 ## update 동작
 
