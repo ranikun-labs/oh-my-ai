@@ -15,6 +15,7 @@ const USAGE = `사용법
   node scripts/design-agent/cli.mjs status <실행 폴더> [--json]
 모델은 --model 또는 OH_MY_AI_DESIGN_MODEL, 강도는 --effort 또는 OH_MY_AI_DESIGN_EFFORT로 정한다.
 종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수, 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
+저장소 위치가 설정과 다르면 OH_MY_AI_DESIGN_REPOS_ROOT에 저장소들이 있는 폴더의 절대 경로를 적는다(폴더 이름은 설정과 같아야 한다).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {

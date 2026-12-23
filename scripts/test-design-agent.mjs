@@ -384,6 +384,36 @@ test("필수 문구 목록이 원본과 다르거나 잘못됐으면 AI를 부�
   }
 });
 
+test("OH_MY_AI_DESIGN_REPOS_ROOT: 다른 위치의 저장소를 쓰고, 잘못된 루트는 AI 호출 전에 멈춘다", async () => {
+  const w = requiredWorld(), names = [w.design, w.product].map(dir => path.basename(dir)), moved = fresh("moved");
+  const plain = await go(fakeAi({ html: html(full) }, says()), { w });
+  assert.equal(plain.run.repos_root, null);
+  assert.ok(plain.run.context.every(item => path.dirname(item.repo) === root));
+  for (const dir of [w.design, w.product]) fs.renameSync(dir, path.join(moved, path.basename(dir)));
+  const withRoot = async (value, options, ai = fakeAi({ html: html(full) }, says())) => {
+    process.env.OH_MY_AI_DESIGN_REPOS_ROOT = value;
+    try { return { ...await go(ai, { w, ...options }), calls: ai.calls.length }; } finally { delete process.env.OH_MY_AI_DESIGN_REPOS_ROOT; }
+  };
+  const r = await withRoot(moved);
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.repos_root, moved);
+  assert.deepEqual([...new Set(r.run.context.map(item => item.repo))].sort(), names.map(name => path.join(moved, name)).sort());
+  assert.ok(r.run.context.some(item => item.kind === "required") && r.run.context.every(item => /^[0-9a-f]{40}$/.test(item.sha)));
+  assert.equal(r.step("context").measure_tool.repo, path.join(moved, names[0]));
+  assert.deepEqual(r.run.product_repos.map(item => item.repo), [path.join(moved, names[1])]);
+  assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+  const changed = await withRoot(moved, {}, fakeAi(() => { fs.writeFileSync(path.join(moved, names[1], "new.txt"), "x"); return { html: html(full) }; }, says()));
+  assert.match(changed.run.halt.reason, /^product_repo_changed/);
+  for (const [value, code] of [["repos", "repos_root_invalid"], ["../repos", "repos_root_invalid"], [fresh("empty"), "source_unreadable"]]) {
+    const bad = await withRoot(value);
+    assert.deepEqual([bad.run.result, bad.run.blocked.code, bad.calls], ["BLOCKED", code, 0]);
+  }
+  await assert.rejects(withRoot(moved, { stateRoot: path.join(moved, names[1], "state") }), error => error.code === "state_path_unsafe");
+  const twin = world({ mutate: config => { config.products.sample.nav[0].repo = `/elsewhere/${path.basename(config.designSystem.repo)}`; } });
+  assert.equal((await withRoot(moved, { w: twin })).run.blocked.code, "repos_root_invalid");
+  assert.equal((await go(fakeAi(), { w })).run.blocked.code, "source_unreadable", "변수가 없으면 설정의 경로를 그대로 쓴다");
+});
+
 test("필수 항목 설정이 없으면 요청문·답 형식·측정 설정이 예전과 같다", async () => {
   for (const change of [undefined, config => { config.products.sample.screens.list.required = []; }]) {
     const ai = fakeAi(good, pass);
