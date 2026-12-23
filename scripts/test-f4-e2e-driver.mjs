@@ -203,6 +203,65 @@ test("(h) dry-run 기본 HEAD 판정은 실제 git worktree HEAD와 승인 revis
   assert.equal(stale.firstTaskGate, "STALE");
 });
 
+// RPL-168: 승인 범위의 업무에 dependsOn이 있어도 첫 Checkpoint가 저장되고, 막힌 업무와 독립된 업무만 이어진다.
+function withDependsOn(f, deps) {
+  f.objective.items = f.objective.items.map(item => (item.id in deps ? { ...item, dependsOn: deps[item.id] } : item));
+  return f;
+}
+function blockedB({ deps, statuses }) {
+  const f = fixture({
+    statuses,
+    approvals: [
+      { taskId: "A", worktreePath: "unused", revision: HEAD0, scope: ["scripts/"] },
+      { taskId: "B", worktreePath: "unused", revision: WRONG, scope: ["scripts/"] },
+      { taskId: "C", worktreePath: "unused", revision: POST_A, scope: ["scripts/"] },
+      { taskId: "D", worktreePath: "unused", revision: POST_A, scope: ["scripts/"] },
+    ],
+  });
+  if (statuses.D) f.objective.items.push({ id: "D", primaryJira: "D", owner: "D" });
+  return withDependsOn(f, deps);
+}
+
+for (const [label, deps] of [["빈 배열", { A: [], B: [], C: [] }], ["선행 업무 지정", { A: [], B: ["A"], C: ["A"] }]]) {
+  test(`(dep1) dependsOn이 ${label}이어도 첫 Checkpoint가 저장되고 A 다음 B가 이어진다`, async () => {
+    const f = withDependsOn(fixture(), deps);
+    const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+    assert.notEqual(r.code, "CHECKPOINT_SEED_REJECTED");
+    assert.deepEqual(f.runs, ["A", "B"]);
+    assert.equal(f.store.value.inventory.some(row => "dependsOn" in row), false, "Checkpoint 스키마는 그대로다");
+    assert.deepEqual(f.objective.items.map(item => item.dependsOn), [deps.A, deps.B, deps.C], "입력 승인 범위를 바꾸지 않는다");
+  });
+}
+
+test("(dep2) B가 막히면 B에 의존하는 D는 건너뛰고 독립된 C만 실행한다", async () => {
+  const f = blockedB({ statuses: { A: "READY", B: "READY", D: "READY", C: "READY" },
+    deps: { A: [], B: ["A"], C: ["A"], D: ["B"] } });
+  // D를 C보다 앞에 둬서 "순서상 다음"이 아니라 의존 정보로 C를 고르는지 본다.
+  f.objective.items = ["A", "B", "D", "C"].map(id => f.objective.items.find(item => item.id === id));
+  await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.deepEqual(f.runs, ["A", "C"]);
+  const states = Object.fromEntries(readEvidence(f).attempts.map(a => [a.taskId, a.state]));
+  assert.deepEqual(states, { A: "COMPLETED", B: "BLOCKED", D: null, C: "COMPLETED" });
+});
+
+test("(dep3) 의존 정보가 없는 업무는 막힌 업무와 독립으로 보지 않아 실행하지 않는다", async () => {
+  const f = blockedB({ statuses: { A: "READY", B: "READY", C: "READY" }, deps: { A: [], B: ["A"] } });
+  const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+  assert.equal(r.status, "STOPPED");
+  assert.deepEqual(f.runs, ["A"]);
+});
+
+for (const bad of ["A", null, {}, [""], [1]]) {
+  test(`(dep4) dependsOn 형식이 틀리면(${JSON.stringify(bad)}) 저장과 실행 전에 멈춘다`, async () => {
+    const f = withDependsOn(fixture(), { A: [], B: bad, C: [] });
+    const r = await runF4E2e(runInput(f, { execute: true, deps: f.deps }));
+    assert.equal(r.status, "STOPPED");
+    assert.equal(r.code, "CHECKPOINT_SEED_REJECTED");
+    assert.deepEqual(f.runs, []);
+    assert.equal(f.store.saveCalls, 0);
+  });
+}
+
 // RPL-534 (b): 장부 연결. 주입된 장부는 app-server 완료의 FAILED만 기록하고, 다음 시도 전에 check(SAME_CODE_TREE 등)로 막는다.
 function ledgerFake({ checkStatus = ({ count }) => (count >= 2
   ? { status: "STOP", code: "SECOND_OCCURRENCE" } : { status: "ALLOW", code: "FIRST_OCCURRENCE" }) } = {}) {
