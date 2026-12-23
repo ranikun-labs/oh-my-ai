@@ -1175,6 +1175,8 @@ function finishApply(repoRoot, { out, err }, name, detail, steps) {
     out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill 원본이 모두 있는지 확인하지 못함. 다음: ${BIN} doctor)`);
   } else if (missing.length > 0) {
     out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill ${missing.length}개는 이 체크아웃에 원본이 없어 연결되지 않음: ${missing.join(", ")}. 다음: skills/ 폴더를 되돌리거나 체크아웃을 최신화한 뒤 ${BIN} install --apply)`);
+  } else if (steps.some(s => /^Git pre-commit hook: incomplete/m.test(s.stdout ?? ""))) {
+    out(`${name}: WARN (설치 단계는 끝났지만 커밋 전 훅이 연결되지 않음. 이유는 위의 warn: 줄. 다음: ${BIN} doctor --strict)`);
   } else {
     out(`${name}: OK (${detail})`);
   }
