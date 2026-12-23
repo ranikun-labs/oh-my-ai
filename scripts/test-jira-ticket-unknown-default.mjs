@@ -150,6 +150,28 @@ check("기본값이 있다고 명시된 reporter는 계정 id 없이 기존대�
   assert.deepEqual(shown.required_action.preview.jira_filled_fields, ["reporter"]);
   assert.equal(create(approve(shown)).required_action.request.fields.includes("reporter"), false);
 });
+// 직접 보내는 필드도 기본값 정보가 어긋나면 막고, 정상 응답은 그대로 통과한다.
+for (const id of ["summary", "project", "issuetype"]) {
+  const field = liveFields()[id];
+  for (const bad of [{ hasDefaultValue: "true" }, { hasDefaultValue: null }, { hasDefaultValue: true, defaultValue: null },
+    { hasDefaultValue: false, defaultValue: "x" }, { defaultValue: "x" }])
+    check(`검색 전 차단: ${id} ${JSON.stringify(bad)}`, () => blocked(task({ fields: { [id]: { ...field, ...bad } } }), new RegExp(`${id}.*기본값 정보`)));
+  for (const good of [{ hasDefaultValue: false }, { hasDefaultValue: false, defaultValue: null }, { hasDefaultValue: true }, { hasDefaultValue: true, defaultValue: "x" }])
+    check(`정상 진행: ${id} ${JSON.stringify(good)}`, () => { preview(task({ fields: { [id]: { ...field, ...good } } })); });
+}
+check("계정 id를 직접 보내는 담당자 필드는 Jira 채움으로 적지 않는다", () => {
+  const fields = { [ASSIGNEE]: { ...liveFields()[ASSIGNEE], hasDefaultValue: true } };
+  const sent = preview(task({ fields }));
+  assert.equal(Object.hasOwn(sent.required_action.preview, "jira_filled_fields"), false);
+  assert.deepEqual(approve(sent).required_action.request.fields[ASSIGNEE], [{ id: ACCOUNT }]);
+  assert.deepEqual(preview(task({ fields, account: null })).required_action.preview.jira_filled_fields, [ASSIGNEE], "id가 없으면 기존대로");
+});
+check("Concern 항목이 재조회에 없으면 성공으로 바꾸지 않는다", () => {
+  const result = saved();
+  delete result.fields[CONCERN];
+  const done = step("read_result", create(approve(preview(task()))).state, { result });
+  assert.equal(done.report.task_83_status, "quarantined");
+});
 check("담당자 필드 타입이 다르면 막는다", () => blocked(task({ fields: { [ASSIGNEE]: { required: true, schema: { type: "user" } } } }), /customfield_10045/));
 
 for (const [name, fields, pattern] of [

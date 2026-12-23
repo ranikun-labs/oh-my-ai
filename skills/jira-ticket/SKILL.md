@@ -364,11 +364,23 @@ Applies only to RPL Task (`issuetype` 10010) after §8.3 is effective. The runti
   | `reporter` | Needs `task_83.reporter_account_id`, the looked-up login account ID (Claude adapter: `atlassianUserInfo`), never guessed. It is not sent; the Preview says Jira fills it from the login account, and read-back must return the same account. Without it: blocked before Search |
   | Legacy `customfield_10042`–`10044`, any other required field | Blocked before Search |
 
-  A malformed or contradictory default (`"true"`, `null`, `false` with a value) is not "unknown" and blocks.
+  A malformed or contradictory default (`"true"`, `null`, `false` with a value) is not "unknown". On any required field, including the ones sent directly, it blocks before Search.
 - **Authority and freshness:** the approval must be a registered request or an approved standing scope. Metadata older than 60 minutes, or with `can_create` not `true`, blocks.
 - **Flow:** duplicate Search and reuse as in E. One explicit `preview_id` approval; the Preview hash includes `task_83`. Standing scope (see above) may skip this approval. The `request_id` is reserved in a durable ledger before Create. A reused `request_id` blocks without calling Create.
 - **Create:** exactly once. Product, Component, and Concern go only in `fields`, never in Description. No pass-through of arbitrary custom fields. The 14-field Ticket Contract is kept in Description.
 - **Read back:** GET the returned key and confirm Issue Type 10010, the saved option IDs, and the assignee account and reporter when the read request lists them. On any mismatch, absence, or unclear result: `possibly_applied`, quarantine, no automatic retry, no regeneration, no Legacy fallback.
+  - **Read request:** ask `getJiraIssue` for `issuetype`, `customfield_10108`, `customfield_10109`, `customfield_10110`, `customfield_10045`, and `reporter` explicitly in `fields`.
+  - **Mapping to `read_result`:** `issuetype.id` becomes `issue_type_id`. Find each `fields.customFields` entry by `id`, never by name, and copy its `value` to `fields.<id>`. Copy `reporter.accountId` as is.
+  - **Empty Concern:** an entry without `value` (`{"id":"customfield_10110"}`, observed in RPL-608) means none chosen: pass `null`. If the entry itself is absent, leave the key out. That is not verifiable and is quarantined; never turn it into `null` or success.
+
+  ```text
+  getJiraIssue: key RPL-901, issuetype {"id":"10010"}, reporter {"accountId":"000000:example-reporter-1"},
+    customFields [{"id":"customfield_10108","value":{"id":"10001"}}, {"id":"customfield_10109","value":{"id":"10101"}},
+      {"id":"customfield_10045","value":[{"accountId":"000000:example-assignee-1"}]}, {"id":"customfield_10110"}]
+  read_result: {"tool_call_count":1,"key":"RPL-901","issue_type_id":"10010","fields":{
+    "customfield_10108":{"id":"10001"},"customfield_10109":{"id":"10101"},"customfield_10110":null,
+    "customfield_10045":[{"accountId":"000000:example-assignee-1"}],"reporter":{"accountId":"000000:example-reporter-1"}}}
+  ```
 - **Request ID:** derive `request_id` deterministically from the registration request. A retry reuses the same ID and must never generate a new one. A new ID on retry would bypass the duplicate reservation.
 - **Ledger limit (RPL-213, V0.1 same-host scope):** supported only when the Preview approval and the Create run on the same host.
   - The request-ID reservation ledger is local to one host (`OH_MY_AI_JIRA_TASK83_LEDGER_DIR`, default under the user state directory).
