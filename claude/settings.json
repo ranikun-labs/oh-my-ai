@@ -53,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -x \"$HOME/.local/bin/oh-my-ai\" ]; then \"$HOME/.local/bin/oh-my-ai\" hook claude PreToolUse; else cat >/dev/null 2>&1 || :; fi",
+            "command": "if [ -x \"$HOME/.local/bin/oh-my-ai\" ]; then \"$HOME/.local/bin/oh-my-ai\" hook claude PreToolUse; else I=$(LC_ALL=C sed -E 's/\"(cwd|transcript_path)\" *: *\"[^\"]*\"//g' 2>/dev/null) || I=; case \"$I\" in ''|*[Mm][Ee][Rr][Gg][Ee]*) echo \"병합 가드 실행 파일($HOME/.local/bin/oh-my-ai)이 없어 병합으로 볼 수 있는 호출을 막았습니다. oh-my-ai 저장소에서 make install-shared 로 다시 설치한 뒤 실행하세요.\" >&2; exit 2;; esac; fi",
             "timeout": 15,
             "onFailure": "block"
           }
