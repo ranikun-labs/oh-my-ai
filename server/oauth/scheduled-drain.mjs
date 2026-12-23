@@ -14,7 +14,7 @@
 // AWS를 직접 부르지 않는다. client·commands·시계·sleep·log는 모두 주입한다.
 // 배포 연결(Lambda 핸들러에서 withRevokeRetryScheduler 를 감싸는 일)은 CICD 세션 몫이다. NOT_RUN.
 import {
-  drainRevokeRetries, RunBudgetExceeded, StorageUnavailableError, THROTTLE_NAMES,
+  drainRevokeRetries, RunBudgetExceeded, StorageUnavailableError, THROTTLE_NAMES, throttleNameOf,
   REVOKE_RETRY_INDEX, REVOKE_RETRY_PENDING, REVOKE_RETRY_STUCK_ATTEMPTS,
 } from "./dynamo-adapter.mjs";
 
@@ -174,7 +174,7 @@ export async function runRevokeRetryScheduled({
           summary.deferred += pks.length - i;
           break;
         }
-        if (err instanceof StorageUnavailableError || THROTTLE_NAMES.has(err?.name)) {
+        if (THROTTLE_NAMES.has(throttleNameOf(err))) {
           summary.throttled += 1;
           summary.stoppedBy = "throttle";
           summary.deferred += pks.length - i;

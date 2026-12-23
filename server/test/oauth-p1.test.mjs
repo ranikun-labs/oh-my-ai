@@ -144,24 +144,36 @@ describe("P1-4 MINOR-2: 읽기 명령의 비스로틀 오류는 503으로 감싼
 });
 
 describe("P1-5 C-IP: IP 실패 카운터는 상한이 있고 sourceIp가 없으면 거부한다", () => {
-  test("항목 상한에 도달하면 새 IP는 fail-closed(한도 초과 취급)", () => {
-    const limiter = createAuthFailureLimiter({ perIpPerMinute: 5, maxEntries: 2, now: () => 1_000_000 });
+  test("항목 상한에 도달하면 처음 보는 IP는 기록만 생략하고 통과시킨다(PR 439 R1 MINOR-2: 검증은 그대로 거친다)", () => {
+    const logs = [];
+    const limiter = createAuthFailureLimiter({ perIpPerMinute: 5, maxEntries: 2, now: () => 1_000_000, log: (m) => logs.push(m) });
     limiter.recordFailure("10.0.0.1");
     limiter.recordFailure("10.0.0.2");
-    assert.equal(limiter.isLimited("10.0.0.3"), true);
-    assert.equal(limiter.isLimited("10.0.0.1"), false);
+    assert.equal(limiter.isLimited("10.0.0.3"), false, "새 IP는 사전 한도로 막지 않는다");
+    limiter.recordFailure("10.0.0.3");
+    limiter.recordFailure("10.0.0.4");
+    assert.equal(limiter.isLimited("10.0.0.1"), false, "이미 기록된 IP의 한도 판정은 그대로다(아직 한도 미만)");
+    assert.equal(logs.length, 1, "상한 도달은 창마다 한 번만 로그를 남긴다");
+    assert.ok(!logs[0].includes("10.0.0"), "로그에 IP 원문을 넣지 않는다");
+  });
+  test("상한에 도달한 뒤에도 기록된 IP는 한도에서 막힌다", () => {
+    const limiter = createAuthFailureLimiter({ perIpPerMinute: 1, maxEntries: 1, now: () => 1_000_000, log: () => {} });
+    limiter.recordFailure("10.0.0.1");
+    assert.equal(limiter.isLimited("10.0.0.1"), true);
   });
   test("sourceIp가 없으면 한도 판정에서 거부한다", () => {
     const limiter = createAuthFailureLimiter({ perIpPerMinute: 5, now: () => 1_000_000 });
     assert.equal(limiter.isLimited(undefined), true);
   });
-  test("창이 바뀌면 만료된 항목이 정리되어 다시 허용된다", () => {
+  test("창이 바뀌면 만료된 항목이 정리되어 다시 기록된다", () => {
     let t = 1_000_000;
-    const limiter = createAuthFailureLimiter({ perIpPerMinute: 1, maxEntries: 1, now: () => t });
+    const limiter = createAuthFailureLimiter({ perIpPerMinute: 1, maxEntries: 1, now: () => t, log: () => {} });
     limiter.recordFailure("10.0.0.1");
-    assert.equal(limiter.isLimited("10.0.0.9"), true);
+    assert.equal(limiter.isLimited("10.0.0.1"), true);
     t += 60_000;
-    assert.equal(limiter.isLimited("10.0.0.9"), false);
+    assert.equal(limiter.isLimited("10.0.0.1"), false);
+    limiter.recordFailure("10.0.0.9");
+    assert.equal(limiter.isLimited("10.0.0.9"), true, "perIpPerMinute=1이므로 한 번 기록되면 막힌다");
   });
 });
 
