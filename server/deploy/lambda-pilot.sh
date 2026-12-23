@@ -75,6 +75,7 @@ KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_AL
 # OAuth MCP 인증 설정 (RPL-545). 기본은 꺼짐이며, 꺼진 배포는 환경변수 줄을 기존과 같게 쓴다.
 OAUTH_ON=0              # 1이면 이번 배포가 OAuth 모드를 켠다 (OAUTH_MCP_AUTH가 on·true·1)
 OAUTH_EXTRA=""          # 환경변수 JSON 조각(앞쪽 쉼표 포함). 꺼짐이면 빈 문자열
+DOCUMENT_EXTRA=""       # 문서 허브 환경변수 JSON 조각(앞쪽 쉼표 포함). 설정이 없으면 빈 문자열 (RPL-633)
 NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줬다 (OAuth 모드는 기본값을 허용하지 않는다)
 [ -n "${LAMBDA_PILOT_NAME:-}" ] && NAME_EXPLICIT=1
 EXTERNAL_ROLE_ARN=""    # --role-arn: 이미 있는 실행 역할 ARN. 지정하면 역할을 만들거나 정책을 쓰지 않는다 (U-10 역할 등)
@@ -131,6 +132,12 @@ OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력
   OAUTH_ISSUER=https://<호스트>            (선택) 발급자 주소. 있으면 MCP 주소에서도 Protected Resource Metadata 문서를 낸다.
   켜진 상태에서 앞의 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
   OAUTH_ISSUER는 없어도 되지만, 있는데 형식이 틀리면 똑같이 중단한다.
+
+문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐). 환경변수로 준다. 없으면 함수에 있던 값을 유지한다. 값은 출력하지 않는다.
+  OAUTH_DOCUMENT_SCOPES=on|off             MCP 함수가 토큰의 문서 권한을 인정할지
+  OHMYAI_DOCUMENT_HUB_TOOLS=on|off         문서 도구 6개를 보일지. on이면 위 권한과 아래 이름이 모두 있어야 한다.
+  OHMYAI_DOCUMENT_HUB_FUNCTION=<이름>      허브 함수 이름 (ARN과 별칭 없이)
+  OAuth가 꺼진 채 on이 남거나, 값이 빠지거나 틀리거나, 이 스크립트가 모르는 문서 허브 설정이 있으면 AWS 쓰기 전에 중단한다.
 EOF
 }
 
@@ -341,8 +348,8 @@ write_env_file() {
   if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
   (
     umask 077
-    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s%s}}' \
-      "$TOKEN" "$hosts" "$extra" "$OAUTH_EXTRA" > "$ENV_FILE"
+    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s%s%s}}' \
+      "$TOKEN" "$hosts" "$extra" "$OAUTH_EXTRA" "$DOCUMENT_EXTRA" > "$ENV_FILE"
   )
 }
 
@@ -454,6 +461,58 @@ resolve_oauth_env() {
     log "OAUTH_ISSUER: 없음 (MCP 주소의 Protected Resource Metadata 문서는 404다)"
   fi
   log "OAuth MCP 설정: 켬 (값 5개 확인, 값은 출력하지 않는다)"
+}
+
+# 문서 허브 설정 (RPL-633, 발효 전). 기본은 꺼짐이다. 우선순위: 실행 환경 값 > 함수에 이미 있는 값 > 없음.
+# 배포는 함수 환경을 통째로 새로 쓴다. 그래서 여기서 옮기지 못하는 설정이 있으면 지우지 않고 중단한다.
+# 새 설정이 생기면 DOCUMENT_ENV_NAMES와 아래 검사에 함께 넣는다. 그 전까지 그 설정이 있는 함수는 배포가 멈춘다.
+# 값은 출력하지 않는다. on·off와 함수 이름 형식만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
+# resolve_oauth_env 뒤에 부른다(OAUTH_ON을 본다). $1: 함수가 이미 있으면 1.
+DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
+resolve_document_env() {
+  local exists="$1" names n scopes tools fn
+  names="$(compgen -e)"
+  if [ "$exists" = "1" ]; then
+    # 이름만 읽는다. 값은 받지 않는다.
+    n="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+      --query 'keys(Environment.Variables || `{}`)' --output text)" || die "함수 환경변수 이름을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+    names="$names $n"
+  fi
+  for n in $names; do
+    case "$n" in
+      OAUTH_DOCUMENT_*|OHMYAI_DOCUMENT_*)
+        case " $DOCUMENT_ENV_NAMES " in
+          *" $n "*) ;;
+          *) die "이 스크립트가 모르는 문서 허브 설정이 있습니다 ($n). 배포하면 지워지므로 중단합니다. 아무것도 바꾸지 않았습니다." ;;
+        esac ;;
+    esac
+  done
+
+  scopes="${OAUTH_DOCUMENT_SCOPES:-}"; tools="${OHMYAI_DOCUMENT_HUB_TOOLS:-}"; fn="${OHMYAI_DOCUMENT_HUB_FUNCTION:-}"
+  if [ "$exists" = "1" ]; then
+    [ -n "$scopes" ] || scopes="$(existing_var OAUTH_DOCUMENT_SCOPES)"
+    [ -n "$tools" ] || tools="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
+    [ -n "$fn" ] || fn="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
+  fi
+  case "$scopes" in ""|on|off) ;; *) die "OAUTH_DOCUMENT_SCOPES 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
+  case "$tools" in ""|on|off) ;; *) die "OHMYAI_DOCUMENT_HUB_TOOLS 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
+  if [ -n "$fn" ]; then
+    [[ "$fn" =~ ^[A-Za-z0-9_-]{1,64}$ ]] \
+      || die "OHMYAI_DOCUMENT_HUB_FUNCTION이 함수 이름 형식이 아닙니다 (ARN과 별칭 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ "$OAUTH_ON" -ne 1 ] && { [ "$scopes" = "on" ] || [ "$tools" = "on" ]; }; then
+    die "OAuth 모드가 꺼져 있는데 문서 허브 설정이 켜져 있습니다. 함께 끄려면 OAUTH_DOCUMENT_SCOPES=off와 OHMYAI_DOCUMENT_HUB_TOOLS=off를 직접 주세요. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ "$tools" = "on" ]; then
+    [ "$scopes" = "on" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OAUTH_DOCUMENT_SCOPES도 on이어야 합니다 (없으면 모든 문서 도구가 다시 연결하라고 답한다). 아무것도 바꾸지 않았습니다."
+    [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
+  fi
+
+  DOCUMENT_EXTRA=""
+  if [ "$scopes" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\""; fi
+  if [ "$tools" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_TOOLS\":\"on\""; fi
+  if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; fi
+  log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름은 출력하지 않는다)"
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
@@ -862,6 +921,7 @@ cmd_deploy() {
   local oauth_exists=0
   if function_exists; then oauth_exists=1; fi
   resolve_oauth_env "$oauth_exists"
+  resolve_document_env "$oauth_exists"
   preflight_deploy_ownership
   preflight_url_mode
   if function_exists; then guard_not_stopped; fi
@@ -936,6 +996,7 @@ cmd_check_config() {
   local exists=0
   if function_exists; then exists=1; fi
   resolve_oauth_env "$exists"
+  resolve_document_env "$exists"
   preflight_deploy_ownership
   preflight_url_mode
   if [ "$OAUTH_ON" -eq 1 ]; then

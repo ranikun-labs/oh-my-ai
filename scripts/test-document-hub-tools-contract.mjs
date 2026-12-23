@@ -124,8 +124,8 @@ test("기본은 꺼짐이다: 문서 허브 코드는 스위치 뒤에서만 읽
     .map(f => String(f).split(path.sep).join("/"))
     .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f));
   assert.ok(files.includes("src/app.mjs") && files.includes("oauth/provider-config.mjs"));
-  // 연결하는 파일은 이것뿐이다. 배포 스크립트의 묶음 목록은 아래 시험이 본다.
-  const wired = ["src/app.mjs", "src/document-hub-switch.mjs", "src/lambda.mjs"];
+  // 연결하는 파일은 이것뿐이다. 배포 스크립트는 설정을 옮길 뿐 켜지 않는다(test-lambda-pilot-oauth.mjs). 묶음 목록은 아래 시험이 본다.
+  const wired = ["deploy/lambda-pilot.sh", "src/app.mjs", "src/document-hub-switch.mjs", "src/lambda.mjs"];
   const mentions = files.filter(f => /document[-_]?hub|documents:(read|create)/i.test(read(`server/${f}`).replace(/^PACKAGE_PATHS=\([\s\S]*?\)/m, "")));
   assert.deepEqual(mentions.sort(), wired);
   // 정적으로 읽으면 꺼져 있어도 함께 실린다. lambda.mjs가 필요할 때만 읽는다.

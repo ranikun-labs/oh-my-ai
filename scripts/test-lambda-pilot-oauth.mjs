@@ -69,6 +69,7 @@ case "$SVC:$SUB" in
   lambda:get-function-configuration)
     if ! fn_exists; then fail; fi
     case "$*" in
+      *"keys(Environment.Variables"*) printenv | sed -n 's/^FAKE_VAR_\([A-Z_]*\)=.*/\1/p' ;;
       *Environment.Variables.*)
         key="$(printf '%s' "$*" | sed -n 's/.*Environment\.Variables\.\([A-Z_]*\).*/\1/p')"
         v="$(printenv "FAKE_VAR_$key" || true)"
@@ -264,6 +265,76 @@ test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값�
     assert.doesNotMatch(r.calls, WRITE, bad);
     assert.equal(r.written, null, bad);
     assert.equal(r.out.includes(bad), false);
+  }
+});
+
+// 문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐)
+const HUB_FN = "example-document-hub";
+const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN };
+const onFunction = vars => Object.fromEntries(Object.entries(vars).map(([k, v]) => [`FAKE_VAR_${k}`, v]));
+const hubKeys = written => Object.fromEntries(Object.entries(written).filter(([k]) => /DOCUMENT/.test(k)));
+const EXISTING = { fnExists: 1, url: 1 };
+
+test("문서 허브: 설정이 없으면 새 배포와 재배포 모두 키를 넣지 않는다", () => {
+  for (const [opts, extraEnv] of [[{}, ONE], [EXISTING, onFunction(ONE)], [EXISTING, {}]]) {
+    const r = run(setup(), DEPLOY, { ...opts, extraEnv });
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(hubKeys(r.written), {});
+  }
+});
+
+test("문서 허브: 준 값이 들어가고, 재배포는 입력이 없어도 유지하며, 값을 출력하지 않는다", () => {
+  const given = run(setup(), DEPLOY, { extraEnv: { ...ONE, ...HUB } });
+  assert.equal(given.status, 0, given.out);
+  assert.deepEqual(hubKeys(given.written), HUB);
+  assert.equal(given.out.includes(HUB_FN), false);
+
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.status, 0, kept.out);
+  assert.deepEqual(hubKeys(kept.written), HUB);
+  assert.equal(kept.out.includes(HUB_FN), false);
+
+  const scopesOnly = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_DOCUMENT_SCOPES: "on" } });
+  assert.deepEqual(hubKeys(scopesOnly.written), { OAUTH_DOCUMENT_SCOPES: "on" });
+});
+
+test("문서 허브: off를 직접 주면 끄고 함수 이름은 남긴다. OAuth를 끌 때도 둘 다 직접 꺼야 한다", () => {
+  const off = { OAUTH_DOCUMENT_SCOPES: "off", OHMYAI_DOCUMENT_HUB_TOOLS: "off" };
+  for (const oauth of [{}, { OAUTH_MCP_AUTH: "off" }]) {
+    const r = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), ...off, ...oauth } });
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(hubKeys(r.written), { OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN });
+  }
+});
+
+test("문서 허브: 빠지거나 틀린 설정은 쓰기 전에 중단하고 값을 출력하지 않는다", () => {
+  const { OAUTH_DOCUMENT_SCOPES: _s, ...noScopes } = HUB;
+  const { OHMYAI_DOCUMENT_HUB_FUNCTION: _f, ...noFunction } = HUB;
+  const live = onFunction({ ...ONE, ...HUB });
+  const cases = [
+    ["함수 이름 없음", { ...ONE, ...noFunction }],
+    ["권한 스위치 없음", { ...ONE, ...noScopes }],
+    ["권한 스위치만 끔", { ...live, OAUTH_DOCUMENT_SCOPES: "off" }, EXISTING],
+    ["OAuth 꺼짐", HUB],
+    ["켜 둔 채 OAuth만 끔", { ...live, OAUTH_MCP_AUTH: "off" }, EXISTING],
+    ["모르는 설정이 함수에 있음", { ...live, FAKE_VAR_OAUTH_DOCUMENT_EXAMPLE: "secret-value" }, EXISTING],
+    ["모르는 설정을 입력함", { ...ONE, OHMYAI_DOCUMENT_HUB_EXAMPLE: "secret-value" }],
+    ...["ON", "true", "1", " on", "on\"secret-value"].flatMap(v => [
+      [`도구 ${v}`, { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_TOOLS: v }],
+      [`권한 ${v}`, { ...ONE, ...HUB, OAUTH_DOCUMENT_SCOPES: v }],
+    ]),
+    ...["secret-value:web", "secret-value:$LATEST", "arn:aws:lambda:x:111122223333:function:secret-value", "a".repeat(65), 'x","secret-value":"y']
+      .map(v => [`이름 ${v}`, { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_FUNCTION: v }]),
+  ];
+  for (const command of ["deploy", "check-config"]) {
+    for (const [label, extraEnv, opts = {}] of cases) {
+      const r = run(setup(), [command, ...DEPLOY.slice(1)], { ...opts, extraEnv });
+      assert.notEqual(r.status, 0, `${command} ${label}`);
+      assert.match(r.out, /중단: .*DOCUMENT/, `${command} ${label}`);
+      assert.doesNotMatch(r.calls, WRITE, label);
+      assert.equal(r.written, null, label);
+      assert.equal(r.out.includes("secret-value") || r.out.includes(HUB_FN), false, label);
+    }
   }
 });
 
