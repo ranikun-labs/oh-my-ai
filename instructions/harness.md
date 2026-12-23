@@ -81,7 +81,7 @@
 - Owner 결정은 확정 즉시 그 제품 docs 레포의 결정 기록에 한 줄(날짜·결정·근거 링크·Jira 키)을 추가한다. Jira·`docs/context/`에는 링크만 둔다. 비공개 결정(가격·사업 판단·내부 계획 등 문서 산출물 추적 정책 대상)은 공개 레포에 적지 않고 승인된 비공개 위치에만 기록한다.
 - GitHub 저장소 설정·environment 보호·OIDC·IAM 설정(신뢰·권한 정책 포함)은 운영 세션 한 곳만 바꾼다. 다른 세션은 직접 바꾸지 않고 운영 세션에 티켓으로 요청한다(정본: platform-infra Terraform, DEC-085, RPL-400).
 - AI는 새 세션을 직접 만들지 않는다. 프롬프트·붙일 저장소 목록·모델을 Owner에게 준다. 예외: Owner가 명시 요청했고 대상이 저장소 1개일 때.
-- 브랜치·커밋·PR 제목에 Jira 키를 넣는다.
+- 커밋·PR 제목에 Jira 키를 넣는다. 새 브랜치: `<type>/RPL-<번호>-<영문 소문자·숫자·하이픈>`(예: `fix/RPL-381-copy`). type: `feat|fix|refactor|docs|test|ci|chore|ops|perf|build|revert|style`. dev·main·master·develop 제외, 새 `claude/*`는 push 거부.
 - PR 본문에 `Spec: <링크>` 또는 `영향 없음` 사유 + Jira 키를 적는다.
 - 정본: shared-ai-architecture `docs/adr/ADR-0008-docs-repo-orchestration.md`. 규칙 세부는 거기서 보고 여기서는 복사하지 않는다.
 
