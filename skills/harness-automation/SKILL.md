@@ -27,7 +27,7 @@ metadata:
 | 셸 스크립트·alias | 판단 불필요한 결정적 명령 시퀀스 |
 
 ## 구조화
-컨펌된 형태로 만든다. 스킬을 만들/고칠 땐 `writing-skills` 절차를 따른다. oh-my-ai 레포에 작성 후 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
+컨펌된 형태로 만든다. 스킬을 만들/고칠 땐 `writing-skills` 절차를 따른다. 에이전트를 만들/고칠 땐 `references/agent-development.md`를 따른다(목적 확인 → 정의 검사 → 실행 기록 확인 → 기본 AI와 비교). oh-my-ai 레포에 작성 후 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다.
 
 **스킬 변경 Eval 프로토콜 (러너 없음, RPL-385 후속):** 스킬 SKILL.md를 바꾸면 그 스킬의 `evals/evals.json` 케이스를 변경 전 base와 변경 후 HEAD에 같은 조건으로 각각 돌려 품질(함정 회피), 정확도(정답 일치), 비용(호출 수·관측 가능한 토큰)을 비교한다. 두 결과를 PR 검증 칸에 적는다. 본문 시험과 호출 시험의 구분, 보류 조건, NOT_RUN 표기는 `references/skill-change-criteria.md`를 따른다.
 
