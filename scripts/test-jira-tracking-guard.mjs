@@ -1672,6 +1672,23 @@ rpl392Check("unresolved push target from an external cwd is refused in cloud (R1
   const d = cloudPushIn(dir, "git -C ~/rpl392-none push origin feat/no-ticket");
   assert.equal(denied(d), true, JSON.stringify(d));
 });
+// RPL-392: a push run by a program the guard does not know, a git subtree push and a push fed by a pipe are judged by the same rules.
+for (const command of ["setsid git push origin feat/no-ticket", "some-runner --opt v git push origin feat/no-ticket", "watch 'git push origin feat/no-ticket'", "trap 'git push origin feat/no-ticket' EXIT",
+  "git subtree push --prefix=a origin feat/no-ticket", "echo feat/no-ticket | xargs git push origin", "git push origin HEAD:heads/feat/no-ticket"]) {
+  rpl392Check(`carried push without a key is refused: ${command}`, () => {
+    const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+    const d = cloudPushIn(dir, command);
+    assert.equal(denied(d), true, JSON.stringify(d));
+  });
+}
+for (const command of ["setsid git push -u origin feat/RPL-392-work", "git switch -c feat/RPL-392-new && git push -u origin HEAD:feat/RPL-392-new", "git subtree push --prefix=a origin feat/RPL-392-work", "git push origin @", "git push origin heads/feat/RPL-392-work",
+  "grep -rn 'git push origin feat/no-ticket' docs", "echo git push origin feat/no-ticket", "some-runner --title 'git push origin 정리'", "git commit -m \"$(cat <<'E'\nfix the git push guard\nE\n)\""]) {
+  rpl392Check(`keyed push or plain text is allowed: ${command}`, () => {
+    const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+    const d = cloudPushIn(dir, command);
+    assert.equal(denied(d), false, JSON.stringify(d));
+  });
+}
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
