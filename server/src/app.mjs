@@ -40,6 +40,7 @@ export const BETA_MODE_ENV = "OH_MY_AI_BETA_MODE";
 const BETA_OFF_VALUES = new Set(["", "0", "false"]);
 // 베타 모드에서 허용하는 도구 목록. 여기 없는 도구는 tools/list에도, tools/call에도 나오지 않는다 (RPL-277 베타 노출).
 // 새 도구를 넣으려면 이 목록과 시험을 같이 바꾼다. 기존 비허용 도구(model_policy, tech_hive_check_draft)는 계속 막는다.
+// 문서 허브 도구는 별도 스위치로 정한다(OHMYAI_DOCUMENT_HUB_TOOLS, RPL-633). 켜면 베타 모드에서도 보인다.
 // knowledge_resolve는 공개 베타에 넣지 않는다(Owner 결정, RPL-357). 노출은 아래 KNOWLEDGE_TOOL_ENV 게이트로만 켠다.
 export const BETA_TOOL_NAMES = new Set([
   HARNESS_ROUTE_TOOL_NAME, HARNESS_PROCEDURE_TOOL_NAME, HARNESS_CHECK_TOOL_NAME,

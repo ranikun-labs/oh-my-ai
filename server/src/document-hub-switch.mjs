@@ -14,3 +14,15 @@ export function readDocumentHubConfig(env, { oauthMode }) {
   const functionName = env[DOCUMENT_HUB_FUNCTION_ENV];
   return typeof functionName === "string" && FUNCTION_NAME.test(functionName) ? { functionName } : null;
 }
+
+function writeLog(record) {
+  try {
+    console.log(JSON.stringify({ level: "error", ...record }));
+  } catch { /* 기록 실패가 응답을 바꾸지 않는다 */ }
+}
+
+/** 허브 호출 실패 기록. 동작 이름, 고정 코드, 걸린 시간뿐이다. 이용자 글, 계정, 요청과 응답은 받지 않는다. */
+export const logHubFailure = ({ operation, code, durationMs }) => writeLog({ event: "document_hub_call_failed", operation, code, durationMs });
+
+/** 켜졌는데 도구를 준비하지 못했다는 기록. 도구가 조용히 빠진 이유를 찾게 한다. 오류 원문은 받지 않는다. */
+export const logHubPrepareFailure = () => writeLog({ event: "document_hub_prepare_failed", code: "HUB_PREPARE_FAILED" });
