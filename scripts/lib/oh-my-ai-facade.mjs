@@ -24,7 +24,7 @@ import { redactGitError } from "./remote-redaction.mjs";
 import { moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { nativeGuardState } from "../git-identity-guard.mjs";
-import { loadEffectiveMapping } from "./git-identity-policy.mjs";
+import { loadEffectiveMapping, resolveRule } from "./git-identity-policy.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
@@ -557,8 +557,8 @@ function bootstrapHint(localBin) {
 // guard doctor 와 같은 판정(nativeGuardState + 매핑 로드)을 현재 폴더의 저장소에 적용한다. 읽기 전용.
 // 매핑은 상태 코드만 싣는다. 경로·계정·이메일·규칙 값은 출력하지 않는다.
 function gitIdentityGuardState(repoRoot, env) {
-  const unknown = reason =>
-    `확인 못 함 (${reason}) → 확인할 저장소 안에서: node "${path.join(repoRoot, "scripts", "git-identity-guard.mjs")}" doctor`;
+  const doctorHint = `→ 확인할 저장소 안에서: node "${path.join(repoRoot, "scripts", "git-identity-guard.mjs")}" doctor`;
+  const unknown = reason => `확인 못 함 (${reason}) ${doctorHint}`;
   try {
     const native = nativeGuardState(process.cwd());
     if (!native.repo) return unknown("현재 폴더에서 git 저장소를 읽지 못함");
@@ -570,11 +570,26 @@ function gitIdentityGuardState(repoRoot, env) {
     if (Object.values(states).every(state => state === "MISSING")) return "not installed";
     const mapping = loadEffectiveMapping(env);
     if (mapping.code === "CONFIG_UNREADABLE") return unknown("매핑 파일을 읽지 못함");
-    const active = native.active && mapping.ok;
-    return `${active ? "active" : "inactive"} (pre-commit ${native.preCommit}, pre-push ${native.prePush}, mapping ${mapping.ok ? "OK" : mapping.code})`;
+    const hooks = `pre-commit ${native.preCommit}, pre-push ${native.prePush}`;
+    if (!mapping.ok) return `inactive (${hooks}, mapping ${mapping.code})`;
+    const rule = originRuleState(native.repo, mapping.config);
+    const detail = `(${hooks}, mapping OK, origin ${rule})`;
+    if (!native.active) return `inactive ${detail}`;
+    // 맞는 규칙이 없으면 guard 는 커밋을 경고만 하고 통과시키므로 active 로 표시하지 않는다.
+    if (rule === "규칙 없음") return `${rule} ${detail} → 커밋 계정은 검사하지 않음(경고만), push 는 차단`;
+    return rule === "규칙 있음" ? `active ${detail}` : `${rule} ${detail} ${doctorHint}`;
   } catch {
     return unknown("상태를 읽는 중 오류");
   }
+}
+
+// guard 의 resolveRule 로 origin 에 맞는 규칙 유무만 읽는다. 원격 주소와 규칙 값은 돌려주지 않는다.
+function originRuleState(repo, config) {
+  const url = git(repo, ["remote", "get-url", "origin"]);
+  if (!url.ok) return "규칙 확인 못 함";
+  const { rule, reason } = resolveRule(url.out, config);
+  if (rule) return "규칙 있음";
+  return reason === "NO_RULE" ? "규칙 없음" : "규칙 확인 못 함";
 }
 
 function hookAbsent(repo, name) {
