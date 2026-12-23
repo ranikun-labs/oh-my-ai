@@ -107,6 +107,17 @@ const parseError = (reason) => ({
 // 순서가 중요하다: (a) 제어·보이지 않는 문자 제거 → (b) 비밀값 형태 가림(자르기 전) → (c) 멘션·링크·HTML·마크다운 무력화 → (d) 길이 자르기.
 const CONTROL_TO_SPACE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
 const INVISIBLE_REMOVE = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+// RPL-541 R3: 키워드 + 구분자(KEY). 값의 꼬리는 다음 KEY 앞에서 멈춰, 붙어 있는 다음 필드의 키와 구분자를 삼키지 않는다.
+// 키 뒤·값 앞의 역슬래시(\\{0,4})는 JSON 이스케이프 형태를 덮기 위해 허용한다.
+// 따옴표 안의 본문은 \\[\s\S] 를 한 덩어리로 읽어, \" 나 \' 가 닫는 따옴표로 잘못 끊기지 않게 한다.
+const SECRET_KEY = String.raw`(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]{0,30}\\{0,4}["']?\s*[:=]`;
+// 멈춤 기준은 "키 + 구분자 + 값"이다. 값 없이 키 모양만 있는 단어(끝의 "authorizationX =")에서는 멈추지 않아 표식이 빠지지 않는다.
+const SECRET_KEY_WITH_VALUE = String.raw`${SECRET_KEY}\s*\S`;
+// 값이 바로 다음 KEY 로 시작하면 값은 비고(앞 키의 키 이름 부분만 가림), 따옴표 본문도 다음 KEY 앞에서 멈춘다.
+const SECRET_VALUE_RE = new RegExp(
+  String.raw`${SECRET_KEY}\s*(?:\\{0,4}"(?:(?!${SECRET_KEY_WITH_VALUE})(?:\\[\s\S]|[^"\\]))*"?|\\{0,4}'(?:(?!${SECRET_KEY_WITH_VALUE})(?:\\[\s\S]|[^'\\]))*'?|(?!${SECRET_KEY_WITH_VALUE})[^\s"']|(?=${SECRET_KEY_WITH_VALUE}))(?:(?!${SECRET_KEY_WITH_VALUE})\S)*`,
+  "gi",
+);
 const SECRET_PATTERNS = Object.freeze([
   /-----BEGIN[^-]*-----[\s\S]*/g,
   /sk-[A-Za-z0-9_-]{16,}/g,
@@ -118,9 +129,7 @@ const SECRET_PATTERNS = Object.freeze([
   /Bearer\s+\S+/gi,
   // 키워드 뒤에 단어(AWS_SECRET_ACCESS_KEY 의 _ACCESS_KEY)나 따옴표("password": "값")가 끼는 형태도 가린다.
   // 앞뒤 단어 길이는 30자로 묶어 긴 입력에서 되돌아가기(백트래킹)가 커지지 않게 한다.
-  // 값은 따옴표로 시작하면 닫는 따옴표(없으면 끝)까지, 아니면 공백 전까지 가리고, 이어지는 공백 아닌 글자도 가린다(RPL-541 R2).
-  // 과하게 가리는 것은 허용하고 뒷부분을 남기는 것만 막는다. JSON 이스케이프(\") 형태도 값 앞의 역슬래시를 허용해 같이 가린다.
-  /(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]{0,30}\\?["']?\s*[:=]\s*(?:\\?"[^"]*"?|'[^']*'?|[^\s"'])\S*/gi,
+  SECRET_VALUE_RE,
 ]);
 
 // 한 줄짜리 안전한 문자열로 만든다. 입력이 문자열이 아니면 빈 문자열이다.
