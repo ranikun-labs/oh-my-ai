@@ -142,7 +142,8 @@ ohmyai status
 | `doctor --strict` | 누락·충돌·CLI 미준비·커밋 전 훅 미연결 | `doctor exit: ... (strict)` | 1 |
 
 - `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
-- 고정(detached) 설치본의 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
+- 고정(detached) 설치본의 자동 갱신은 켜 두었을 때(`OH_MY_AI_AUTO_UPDATE=1`) 새로 시작한 세션(훅 입력의 `source` 가 `startup`)에서만 한다. 재개·정리·압축·분기와 알 수 없는 시작 종류에서는 바꾸지 않는다.
+- 이 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
   종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
   `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.
 
