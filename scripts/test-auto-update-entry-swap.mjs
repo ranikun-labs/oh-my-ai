@@ -52,7 +52,7 @@ function fixture(label, { detached = true } = {}) {
   fs.mkdirSync(bin);
   // 버전을 옮기는 명령의 앞뒤에서 진입 파일의 inode·권한·내용을 남긴다.
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
-case "$1" in checkout|merge) ;; *) exec '${realGit}' "$@";; esac
+case " $* " in *' checkout --detach '*|*' merge --ff-only '*) ;; *) exec '${realGit}' "$@";; esac
 look() { echo "$1 $(ls -i '${f.entry}' | cut -d' ' -f1) $(test -x '${f.entry}' && echo x) $(cat '${f.entry}')" >> '${f.log}'; }
 look before
 '${realGit}' "$@"
@@ -138,6 +138,17 @@ test("브랜치 설치본: fast-forward 할 때도 한 번에 바꾼다", () => 
   const f = fixture("branch", { detached: false });
   const target = f.commit({ [ENTRY]: "new entry\n", "other.txt": "new\n" });
   assert.equal(session(f).applied, true);
+  assert.equal(f.head(), target);
+  assertSwapped(f, ["new entry"]);
+});
+
+test("수동 갱신(update --apply): fast-forward 할 때도 한 번에 바꾼다", () => {
+  const f = fixture("manual", { detached: false });
+  const target = f.commit({ [ENTRY]: "new entry\n", "other.txt": "new\n" });
+  const facade = new URL("./lib/oh-my-ai-facade.mjs", import.meta.url).href;
+  const code = `import { runFacade } from ${JSON.stringify(facade)}; runFacade("update", ["--apply"], { repoRoot: ${JSON.stringify(f.clone)}, env: process.env });`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: f.clone, env: f.env, encoding: "utf8" });
+  assert.match(r.stdout, /fast-forwarded to origin\/master/, r.stdout + r.stderr);
   assert.equal(f.head(), target);
   assertSwapped(f, ["new entry"]);
 });

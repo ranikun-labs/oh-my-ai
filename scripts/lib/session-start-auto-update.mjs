@@ -134,7 +134,8 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
   const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
   if (!fetched.ok) return NONE;
-  if (!moveTo(repo, "@{u}", ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs)) return NONE;
+  const move = () => git(repo, ["merge", "--ff-only", "--quiet", "@{u}"], env, timeoutMs);
+  if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) return NONE;
   const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   if (!before.ok || !after.ok || before.stdout === after.stdout) return NONE;
 
@@ -386,15 +387,17 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
 
 // git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
 function switchTo(repo, sha, env) {
-  return moveTo(repo, sha, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS);
+  const move = () => git(repo, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS);
+  return moveTo(repo, sha, move, env, APPLY_GIT_TIMEOUT_MS).ok;
 }
 
 // 등록된 모든 훅이 실행하는 파일. git 은 파일을 지우고 다시 쓰므로, 옮기는 동안 훅이 이 파일을 온전히 읽지 못할 수 있다.
 const HOOK_ENTRY = "scripts/oh-my-ai.mjs";
 
 // 진입 파일을 먼저 한 번에(rename) 바꿔 두고 옮긴다. git 은 이미 새 버전인 파일을 다시 쓰지 않는다.
-// 거부되면 진입 파일도 되돌린다. 깨끗한 작업 트리에서만 부른다.
-function moveTo(repo, rev, argv, env, timeoutMs) {
+// 거부되면 진입 파일도 되돌린다. 깨끗한 작업 트리에서만 부른다. 수동 갱신(ohmyai update --apply)도 쓴다.
+// move 는 rev 로 옮기는 git 명령을 실행하고 { ok } 를 돌려준다. 그 결과를 그대로 돌려준다.
+export function moveTo(repo, rev, move, env, timeoutMs) {
   const entryTo = (commit) => {
     try {
       return placeEntry(repo, commit, env, timeoutMs);
@@ -402,9 +405,9 @@ function moveTo(repo, rev, argv, env, timeoutMs) {
       return false;
     }
   };
-  if (entryTo(rev) && git(repo, argv, env, timeoutMs).ok) return true;
-  entryTo("HEAD");
-  return false;
+  const result = entryTo(rev) ? move() : { ok: false, err: `could not prepare ${HOOK_ENTRY}` };
+  if (!result.ok) entryTo("HEAD");
+  return result;
 }
 
 function placeEntry(repo, rev, env, timeoutMs) {
