@@ -324,6 +324,25 @@ test("필수 문구가 모두 있으면 기존처럼 완료되고, 빠지면 원
   assert.ok(lost.calls[1].prompt.includes(SORT) && lost.calls[1].prompt.includes(`"코드가 본 이유":{"m375":"이유-m375","d1440":"이유-d1440"`) && !lost.calls[1].prompt.includes("[알림 expected-text]"));
 });
 
+test("등록한 상태는 그 상태의 화면에서 확인한다: 문구가 파일에만 있거나 상태가 그려지지 않으면 완료가 아니다", async () => {
+  const offline = () => {
+    const w = requiredWorld(items => [...items, { ...items[0], id: "offline.hint", state: "offline" }]);
+    const config = JSON.parse(fs.readFileSync(w.configPath, "utf8"));
+    config.products.sample.screens.list.states.push("offline");
+    fs.writeFileSync(w.configPath, JSON.stringify(config));
+    return w;
+  };
+  const shown = await need(fakeAi({ html: html(full) }, says()), { w: offline() });
+  assert.equal(shown.run.result, "DELIVERED");
+  const hidden = { html: html(`${full}<!--fake-hide=m375-state-offline:offline.hint-->`) }, lost = says(say("offline.hint", "missing"));
+  const onlyText = await need(fakeAi(hidden, lost, hidden, lost), { w: offline() });
+  assert.deepEqual([onlyText.run.result, onlyText.step("checks").required_not_found], ["DELIVERED_WITH_LIMITS", [{ id: "offline.hint", kind: "text", states: ["offline"], views: ["m375-state-offline"] }]]);
+  const same = { html: html(`${full}<!--fake-same=1-->`) };
+  const notDrawn = await need(fakeAi(same, says(), same, says()), { w: offline() });
+  assert.equal(notDrawn.run.result, "DELIVERED_WITH_LIMITS");
+  assert.ok(notDrawn.run.open_defects.some(item => item.key.includes("states-identical") && item.key.includes("offline")), "문구가 있어도 상태가 그려지지 않으면 남은 결함이다");
+});
+
 test("요청에 따른 변경과 뜻이 남은 재작성은 결함이 아니며 기록과 요약에 남는다", async () => {
   const ai = fakeAi({ html: html("<p>기록을 더하면 이곳에 쌓여요</p>") }, says(say("sort", "requested", "빈 상태를  더 알기"), say("empty.hint", "rephrased", "이곳에 쌓여요")));
   const r = await need(ai);
@@ -612,6 +631,23 @@ test("빠진 자료: 평가 답이나 남은 결함을 기록에서 바꾸면 IN
   assert.deepEqual((await edited(unsure, (run, step) => { done(run); Object.assign(step.context_answers[0], { verdict: "none", verified: true }); })).reasons, ["context_gap_changed"]);
   assert.deepEqual((await edited(none, (run, step) => { delete step.context_answers; })).reasons, ["context_gap_changed"]);
   assert.equal((await edited(unsure, run => { done(run); delete run.context_gaps; })).status, "DELIVERED");
+});
+
+test("빠진 자료: 평가 AI가 묻지 않은 자료까지 답해도 정상 기록이고, 물은 자료의 답이 다르면 INVALIDATED다", async () => {
+  const extra = ["shell", "affected", SCOPE];
+  for (const rows of [[["strategy", "none", SCOPE], extra], [extra, ["strategy", "none", SCOPE]]]) {
+    const r = await go(fakeAi(good, about(...rows)), { w: setKind("strategy", []) });
+    assert.deepEqual([r.run.result, r.step("evaluate").context_answers.map(item => item.id), verifyRun(r.runDir).reasons], ["DELIVERED", ["strategy"], []]);
+    // 물은 자료의 저장된 답만 바꾸고 파일 해시·봉인까지 맞춘 경우
+    const file = path.join(r.runDir, "evaluation/v1.json"), record = path.join(r.runDir, "run.json"), hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+    const saved = JSON.parse(fs.readFileSync(file, "utf8")), run = JSON.parse(fs.readFileSync(record, "utf8"));
+    saved.context.find(item => item.id === "strategy").verdict = "affected";
+    fs.writeFileSync(file, JSON.stringify(saved));
+    run.files.find(item => item.path === "evaluation/v1.json").sha256 = hash(fs.readFileSync(file));
+    fs.writeFileSync(record, JSON.stringify(run));
+    fs.writeFileSync(path.join(r.runDir, "..", "..", "seals", `${path.basename(r.runDir)}.json`), JSON.stringify({ run_sha256: hash(fs.readFileSync(record)) }));
+    assert.deepEqual(verifyRun(r.runDir).reasons, ["context_gap_changed"]);
+  }
 });
 
 // ---- 제작 AI가 적은 근거 ----

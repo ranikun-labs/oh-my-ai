@@ -125,7 +125,9 @@ function contextGapsValid(dir, run) {
   const gaps = run.context_gaps ?? [];
   if (!step || gaps.length === 0) return true;
   try {
-    const written = gaps.some(gap => gap.registered === false) ? JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).context : [];
+    // 평가 AI가 묻지 않은 자료까지 답할 수 있다. 실행 때처럼 물은 자료의 답만 본다.
+    const asked = gaps.filter(gap => gap.registered === false).map(gap => gap.kind);
+    const written = asked.length > 0 ? JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).context.filter(item => asked.includes(item.id)) : [];
     const same = JSON.stringify(written.map(item => [item.id, item.verdict, sha256(item.quote)]).sort()) === JSON.stringify((step.context_answers ?? []).map(item => [item.id, item.verdict, item.quote_sha256]).sort());
     return same && gaps.every(gap => contextCleared(gap, step.context_answers) || run.open_defects.some(defect => defect.key === `context|${gap.kind}`));
   } catch { return false; }
