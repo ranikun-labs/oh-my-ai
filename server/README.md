@@ -182,11 +182,11 @@ url = "http://127.0.0.1:8787/mcp"
   - `OHMYAI_DOCUMENT_HUB_TOOLS`: 정확히 `on`
   - `OHMYAI_DOCUMENT_HUB_FUNCTION`: 허브 함수 이름. ARN과 `이름:별칭`은 받지 않는다. 별칭은 코드에 `mcp`로 고정돼 있다.
 - 베타 모드의 허용 목록(`BETA_TOOL_NAMES`)과 따로 정한다. 이 스위치를 켜면 베타 모드에서도 보인다.
-- 배포 스크립트는 이 두 값을 넣지 않는다. 배포하면 함수 환경을 새로 쓰므로 직접 넣은 값도 사라져 다시 꺼진다.
+- 배포: `lambda-pilot.sh`가 이 두 값과 `OAUTH_DOCUMENT_SCOPES`를 받는다. 주지 않으면 함수에 있던 값을 유지한다. 빠지거나 틀린 값, 모르는 문서 허브 설정이 있으면 쓰기 전에 멈춘다. 자세한 것은 `deploy/README.md`에 있다.
 - 필요한 AWS 권한(적용하지 않음): MCP 함수 역할에 `lambda:InvokeFunction`, 대상은 `arn:aws:lambda:<리전>:111122223333:function:<허브 함수>:mcp` 하나.
 - 권한: 토큰의 `documents:read`, `documents:create`만 본다. 없으면 `RECONNECT_REQUIRED`이고 허브를 부르지 않는다. 기존 도구에는 영향이 없다.
 - 실패: 자동으로 다시 보내지 않는다. 응답을 잃은 생성은 `RESULT_UNKNOWN`이며 같은 `request_id`로 다시 보내면 된다. 허브는 최대 5초, 함수의 남은 시간이 더 짧으면 1초를 남기고 그만 기다린다.
-- 로그를 남기지 않는다. 그래서 허브 호출이 실패해도 이 서버의 로그만으로는 원인을 알 수 없다.
+- 로그: 허브가 답을 주지 못했을 때만 한 줄을 남긴다(`document_hub_call_failed`). 동작 이름, 고정 코드(`HUB_TIMEOUT`, `HUB_ACCESS_DENIED` 등), 걸린 시간뿐이다. 이용자 글, 계정, `request_id`, 요청과 응답은 남기지 않는다.
 
 ## 현재 한계
 
