@@ -22,6 +22,8 @@ const STATUS = "live-status-table"; // 기본 키 스키마(accountId)
 const CONSENT = "assembly-consent-table";
 const newDynamo = () => createFakeDynamo({ schemas: { [CONSENT]: Object.freeze(["pk"]) } });
 const NOW = () => Math.floor(Date.now() / 1000);
+let elapsedMs = 0; // 새 인가 시작 전에 흐른 시간(동의 변경 표식의 ms 시계)
+const nowMs = () => Date.now() + elapsedMs;
 const JWK_PARAM = "assembly-provider-jwk";
 const COOKIE_PARAM = "assembly-cookie-keys";
 
@@ -64,8 +66,8 @@ async function form(handler, path, fields) {
 // 기록이 있으면 시작 → 고정 → 발급 예약을 저장소 API로 거쳐 결합값을 돌려준다(백링크 전제, R7 MAJOR-02).
 async function bindAuthTx(consentStore, rec) {
   const transactionId = `tx-asm-${crypto.randomUUID()}`;
-  // RPL-447: 기록 시각(ms)을 인가 시작(ms)보다 확실히 앞으로 둔다(같은 ms면 같은 시각으로 보고 거부한다, fail-closed).
-  await new Promise((r) => setTimeout(r, 2));
+  // RPL-447: 기록 시각(ms)을 인가 시작(ms)보다 확실히 앞으로 둔다. 판정은 시작 시각에서 10초(O-2)를 뺀 값과 비교한다.
+  elapsedMs += 11_000;
   await consentStore.markAuthorizationStart({ transactionId, clientId: CLIENT_ID, startedAt: NOW(), expiresIn: 600 });
   const { epochAtStart } = await consentStore.getAuthorizationTransaction(transactionId);
   const pinned = await consentStore.pinAuthorizationBinding({ transactionId, accountId: ACCOUNT, clientId: CLIENT_ID, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart });
@@ -179,7 +181,7 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     await seed(ddb);
     const syncState = () => "synced";
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState, now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState, now: NOW, nowMs,
     });
     assert.ok(service, "정상 설정이면 서비스가 조립된다");
     // 명시 동의 기록(로그인·동의 화면 없이 저장소에 직접 넣는다). 기록이 성공해야 refresh가 발급된다.
@@ -220,7 +222,7 @@ describe("정상 설정: 발급 → 갱신 → 폐기 통합 흐름 (모의 저�
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs,
     });
     // 변경: grant 발급은 동의 기록의 grantIds 백링크가 먼저 성공해야 한다. 동의 기록이 없으면 grant가 만들어지지 않아 코드도 토큰도 나오지 않는다(fail-closed).
     await assert.rejects(mintCode(service), /동의 기록 또는 인가 트랜잭션이 유효하지 않아 grant를 연결할 수 없다/); // R7 M02: 기록 없음도 조건 실패로 거부한다
@@ -233,7 +235,7 @@ describe("Origin 헤더가 있으면 403이다 (MCP 요청 검사와 같은 판�
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs,
     });
     // 발급 백링크에 동의 기록이 필요하다(fail-closed). 기록은 코드 발급 준비용이다.
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-origin-1" });
@@ -262,7 +264,7 @@ describe("#462 의존 항목 (master 기준 PR에는 아직 없다. #462 머지 
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs,
     });
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-skip-1" });
     const { code, verifier } = await mintCode(service, consentStore);
@@ -278,7 +280,7 @@ describe("O472-R11-M02 · 정리가 끝나지 않은 뒤 같은 /revoke 재요�
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs,
     });
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r11-m02" });
     const { code, verifier } = await mintCode(service, consentStore);
@@ -606,7 +608,7 @@ describe("라운드 11 · Grant 부재 확인 뒤 토큰은 쓰거나 쓸 수 �
   test("해제 완료(Grant 부재 확인) 뒤 refresh와 access 검증이 모두 거부된다", async () => {
     const ddb = newDynamo();
     await seed(ddb);
-    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs });
     assert.ok(service);
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-absent-1" });
     const { code, verifier } = await mintCode(service, consentStore);
@@ -655,7 +657,7 @@ describe("RPL-447 · 연결 해제는 허용 계정만 처리한다", () => {
     const env = { ...enabledEnv, [ALLOW]: allow };
     const handoffCalls = [];
     const disconnectHandoff = { consume: async (a) => { handoffCalls.push(a); return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, disconnectKey: "k1" }; } };
-    const asm = await assembleOAuthLambda(env, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, disconnectHandoff });
+    const asm = await assembleOAuthLambda(env, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs, disconnectHandoff });
     const connect = async (ref) => {
       await asm.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: ref });
       const { code, verifier } = await mintCode(asm.service, asm.consentStore);
@@ -894,7 +896,7 @@ describe("라운드 12 · oidc-provider 재사용 실행 확인: 같은 grantId 
   test("provider.Grant.find로 불러와 save하면 같은 grantId로 저장되고, 같은 동의면 재저장이 허용된다", async () => {
     const ddb = newDynamo();
     await seed(ddb);
-    const { service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    const { service, consentStore } = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs });
     const at = NOW();
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: at, consentRef: "reuse-1" });
     const bound = await bindAuthTx(consentStore, await consentStore.get({ accountId: ACCOUNT, clientId: CLIENT_ID }));
@@ -914,7 +916,7 @@ describe("O472-R14-M03 · 의도 쓰기 실패 → 경합 회전 → /revoke 재
     const ddb = newDynamo();
     await seed(ddb);
     const { handler, service, consentStore } = await assembleOAuthLambda(fullEnv, {
-      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW,
+      getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs,
     });
     await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r14-m03" });
     const { code, verifier } = await mintCode(service, consentStore);
@@ -967,7 +969,7 @@ describe("O472-R15-REVOKE · 폐기 사슬 필수 검증 (HTTP, 가짜 저장소
   async function setupAssembly() {
     const ddb = newDynamo();
     await seed(ddb);
-    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs });
     await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r15-rev" });
     return { ddb, ...env };
   }
@@ -1079,7 +1081,7 @@ describe("O472-R17 · 폐기 도중 실패와 재시도 사이 갱신 차단 (HT
   test("R17-F1 폐기가 사슬 끝 삭제에서 실패하면: 재시도 전 끝 RT 갱신은 거부되고, 재시도는 끝까지 완료하며, 반복은 멱등이다", async () => {
     const ddb = newDynamo();
     await seed(ddb);
-    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs });
     await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r17" });
     const { handler, service, consentStore } = env;
     const rt0 = await issueFamilyR17(service, handler, consentStore);
@@ -1117,7 +1119,7 @@ describe("O472-R18 · legacy RT 행(chain 표식 없음)의 회전은 거부되�
   test("R18-L1 legacy 행을 회전하면 invalid_grant로 거부되고, 모든 grant와 다른 사슬의 RT는 그대로 남는다", async () => {
     const ddb = newDynamo();
     await seed(ddb);
-    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW });
+    const env = await assembleOAuthLambda(fullEnv, { getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: NOW, nowMs });
     await env.consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: NOW(), consentRef: "ref-r18" });
     const { handler, service, consentStore } = env;
     const issue = async () => {

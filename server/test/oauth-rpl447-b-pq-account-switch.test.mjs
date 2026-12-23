@@ -124,7 +124,7 @@ describe("계정 전환 · 로그인 완료 콜백은 이전 브라우저 세션
 });
 
 // 사용자별 변경 표식(ms): 흐름 자신이 남긴 쓰기는 제외하고, 다른 흐름의 쓰기는 판정한다(RPL-447 2차, 가 방식).
-import { createConsentStore } from "../oauth/consent-store.mjs";
+import { changedAfterStart, createConsentStore } from "../oauth/consent-store.mjs";
 describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고, 다른 흐름의 변경은 판정한다", () => {
   const TBL = "b-pq-marker-consent";
   const BASE_MS = 1_900_000_000_000;
@@ -172,6 +172,47 @@ describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고,
     await store.markAuthorizationStart({ transactionId: "tx-m-same-ms0001", clientId: CLIENT, startedAt: SEC, expiresIn: 300 });
     const rec = await store.get({ accountId: "acct-m", clientId: CLIENT });
     assert.equal((await pinOf(store, "tx-m-same-ms0001", rec)).pinned, false, "같은 ms는 거부한다");
+  });
+});
+
+describe("RPL-557 · 동의 변경 판정은 인가 시작 시각에서 10초(O-2)를 뺀 값을 경계로 한다", () => {
+  const START = NOW * 1000;
+  const TBL = "o2-consent";
+  for (const [offset, usable] of [[-10_001, true], [-10_000, false], [-9_999, false], [0, false], [1, false]]) {
+    test(`표식이 시작 ${offset}ms면 ${usable ? "허용" : "거부"}: 판정, 2단계, 고정이 같은 결과다`, async () => {
+      assert.equal(changedAfterStart({ changedAt: START + offset, changedBy: "" }, START, TX_A), !usable);
+
+      const { ddb, step2 } = setup();
+      const key = { pk: consentKey("acct-a", CLIENT) };
+      ddb.rawPut(CONS, { ...ddb.rawGet(CONS, key), changedAt: START + offset, changedBy: "" });
+      ddb.rawPut(CONS, { ...ddb.rawGet(CONS, { pk: authTxKey(TX_A) }), startedAtMs: START });
+      const before = ddb.rawGet(CONS, key);
+      if (usable) assert.equal((await step2.commit(argsFor(UID_A, TX_A, "acct-a"))).ok, true);
+      else {
+        await assert.rejects(step2.commit(argsFor(UID_A, TX_A, "acct-a")), { name: "Step2RejectedError" });
+        assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX_A) }).closedAt, undefined);
+      }
+      assert.deepEqual(ddb.rawGet(CONS, key), before, "동의 기록과 표식은 바뀌지 않는다");
+
+      const db = createFakeDynamo({ schemas: { [TBL]: Object.freeze(["pk"]) } });
+      let ms = START + offset;
+      const store = createConsentStore({ client: db.client, commands, tableName: TBL, now: () => NOW, nowMs: () => ms, syncState: () => "synced" });
+      await store.record({ accountId: "acct-a", clientId: CLIENT, resource: RES, scope: "mcp:read", consentedAt: NOW - 20, consentRef: "ref-o2" });
+      ms = START;
+      await store.markAuthorizationStart({ transactionId: TX_A, clientId: CLIENT, startedAt: NOW, expiresIn: 300 });
+      const rec = await store.get({ accountId: "acct-a", clientId: CLIENT });
+      const { pinned } = await store.pinAuthorizationBinding({ transactionId: TX_A, accountId: "acct-a", clientId: CLIENT, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart: 0 });
+      assert.equal(pinned, usable);
+    });
+  }
+
+  test("처음 연결과 자기 핸드오프로 기록한 동의는 막히지 않는다", async () => {
+    const { ddb, step2 } = setup();
+    ddb.rawPut(CONS, { ...ddb.rawGet(CONS, { pk: authTxKey(TX_B) }), startedAtMs: START });
+    assert.equal((await step2.commit(argsFor(UID_B, TX_B, "acct-b"))).ok, true);
+    const row = ddb.rawGet(CONS, { pk: consentKey("acct-b", CLIENT) });
+    assert.equal(row.changedBy, TX_B);
+    assert.equal(changedAfterStart(row, START, TX_B), false);
   });
 });
 

@@ -275,8 +275,8 @@ describe("O472-DM01 · ExpressionAttributeNames·Values의 모든 키는 식에�
     const violations = [];
     const client = checkedClient(ddb, violations);
     const D = 100000;
-    // RPL-447: 사용자별 변경 표식은 ms 시계다. 기록은 시작(D초)보다 앞선 ms에 쓴다(시계를 직접 쥔다).
-    let msNow = (D - 1) * 1000;
+    // RPL-447: 사용자별 변경 표식은 ms 시계다. 기록은 시작(D초)보다 10초(O-2) 넘게 앞선 ms에 쓴다(시계를 직접 쥔다).
+    let msNow = (D - 11) * 1000;
     const store = createConsentStore({ client, commands, tableName: TB, now: () => D, nowMs: () => msNow, syncState: () => "synced" });
     // 기록 후 h1: 기존 ttl이 하한 이상
     await store.record({ accountId: "a1", clientId: "c1", resource: "r", consentedAt: D - 60, consentRef: "ref-1" });

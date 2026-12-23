@@ -39,7 +39,10 @@ const HOUR = 3600;
 const now = () => Math.floor(Date.now() / 1000);
 // RPL-447 시계 주입: 사용자별 변경 표식(ms)의 시계. 픽스처 기록은 인가 시작보다 앞(MS_SHIFT<0)으로 둬서 결정적으로 통과시킨다.
 let MS_SHIFT = 0;
-const nowMs = () => Date.now() + MS_SHIFT;
+const nowMs = () => Date.now() + MS_SHIFT + ELAPSED_MS;
+// 새 인가 시작 전에 흐른 시간. 동의 변경 판정은 시작 시각에서 10초(O-2)를 뺀 값과 비교하므로, 도우미는 그보다 긴 11초를 흘려보낸 뒤 시작한다.
+let ELAPSED_MS = 0;
+const elapse = () => { ELAPSED_MS += 11_000; };
 // 같은 ms에 쓴 기록과 인가 시작은 같은 시각으로 보고 거부한다(fail-closed). 시험에서 앞뒤를 가르려면 2ms 기다린다.
 const tick = () => new Promise((r) => setTimeout(r, 2));
 
@@ -89,7 +92,7 @@ async function setup({ extraEnv = {}, status = { accountId: ACCOUNT, accountStat
   const { handler, consentStore, service } = await assembleOAuthLambda({ ...fullEnv, ...extraEnv }, {
     getParameter: parameterStore(), dynamoClient: ddb.client, commands, syncState: () => "synced", now: clock ?? now, nowMs,
     loginBridge, loginCallbackPath: LOGIN_CB, loginNonceParam: "bridge",
-    loginLoadInteraction, loginStep2: createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, interactionKey: (uid) => `LoginInteraction#${uid}`,
+    loginLoadInteraction, loginStep2: createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: INTERACTION, consentTable: CONSENT, nowMs, interactionKey: (uid) => `LoginInteraction#${uid}`,
       // 운영 loginDepsFromEnv와 같은 S6 확인기(열거 증명 + revoked 확인). 주입이 없으면 해제 마커가 있는 재동의는 거부된다(fail-closed).
       familyComplete: createFamilyCompletion({
         enumerate: createBacklinkEnumerator({ client: ddb.client, commands, grantTable: TABLE, consentTable: CONSENT }),
@@ -172,6 +175,7 @@ function simulateLoginStart(ddb, c, uid, nonce = NONCE, consentedAt = undefined)
  * 로그인 단계 uid를 받은 뒤 로그인 콜백과 재개를 거쳐 동의 단계 uid를 돌려준다. 재개 주소를 따라간다.
  */
 async function startConsentStep(c, state = "s-1", resource = RESOURCE, { consentedAt, nonce } = {}) {
+  elapse();
   const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
   assert.equal(started.status, 303, "/authorize는 로그인 단계로 보낸다");
   return loginThenResume(c, uidOf(started.location), { consentedAt, nonce });
@@ -182,6 +186,7 @@ async function startConsentStep(c, state = "s-1", resource = RESOURCE, { consent
  * 재로그인 핸드오프는 명시 동의 시각(consentedAt)을 담는다. 재개 응답(동의 화면 또는 code)을 그대로 돌려준다.
  */
 async function restartLogin(c, query, opts = {}) {
+  elapse();
   const started = await c.call("GET", "/authorize", query);
   assert.equal(started.status, 303, "/authorize는 로그인 단계로 보낸다");
   const uid = uidOf(started.location);
@@ -215,6 +220,7 @@ async function loginThenResume(c, uid, { consentedAt, nonce } = {}) {
 
 /** /authorize → 로그인 콜백 → 재개까지 해서 동의 프롬프트에 도달한다. */
 async function reachConsent(c, state = "s-1", resource = RESOURCE, nonce = undefined) {
+  elapse();
   const started = await c.call("GET", "/authorize", { query: authQuery(state, resource) });
   assert.equal(started.status, 303);
   // 로그인 → 콜백 → 재개로 동의 단계에 도달한다(재개 뒤 새 /authorize 재사용은 없다, R5-m1 (a)).
@@ -241,9 +247,9 @@ async function finishConsent(c, uid) {
 
 /** Identity가 명시 동의를 받아 기록한 상태를 흉내 낸다. consentedAt은 기본적으로 지금이다. */
 async function recordIdentityConsent(consentStore, overrides = {}) {
-  // 기본: 인가 시작 이전에 쓰인 동의(표식을 10초 앞으로). beforeStart:false면 실제 시각(시작 뒤 변경을 흉내 낸다).
+  // 기본: 인가 시작 이전에 쓰인 동의(표식을 11초 앞으로). beforeStart:false면 실제 시각(시작 뒤 변경을 흉내 낸다).
   const { beforeStart = true, ...rest } = overrides;
-  MS_SHIFT = beforeStart ? -10_000 : 0;
+  MS_SHIFT = beforeStart ? -11_000 : 0;
   let r;
   try {
     r = await consentStore.record({
@@ -333,6 +339,7 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     const disconnectedAt = ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT_ID) }).disconnectedAt;
     await sleepSec();
     // Identity가 재연결을 명시 동의로 확정한다. 확정 시각은 해제 마커보다 뒤다(f2).
+    elapse();
     const started = await c.call("GET", "/authorize", { query: authQuery("s-disc-3") });
     const loginUid = uidOf(started.location);
     const NONCE2 = "test-only-login-nonce-2-0123456789abcdef";
@@ -698,6 +705,7 @@ describe("설계 검수 · 테스트 3 다른 계정 변형 (실제 provider)", 
   const ACC2 = "acct-consent-2";
   // 로그인 핸드오프를 계정 지정으로 흉내 낸다(simulateLoginStart는 ACCOUNT 고정이라 쓰지 않는다).
   async function loginAs(ddb, c, accountId, state, nonce) {
+    elapse();
     const started = await c.call("GET", "/authorize", { query: authQuery(state) });
     assert.equal(started.status, 303);
     const uid = uidOf(started.location);
@@ -846,7 +854,7 @@ describe("R6 · 에폭 앵커 고정과 버전 토큰 발급 (실제 provider)",
     // 기록을 v2로 바꾼 뒤 새 트랜잭션을 고정하고, 고정 뒤 v3로 또 바꾼다.
     const v2 = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now(), consentRef: "ref-r6-v2" });
     assert.equal(v2.written, true, "v2 기록");
-    await tick();
+    elapse();
     const t = await startStoreTx(consentStore, "r6-version-chg");
     assert.equal((await consentStore.pinAuthorizationBinding(pinArgs("r6-version-chg", t))).pinned, true);
     const v3 = await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 1, consentRef: "ref-r6-v3" });
@@ -1436,5 +1444,50 @@ describe("RPL-631 · Grant 저장이 계정 조건으로 거부되면 장애가 
     });
     assert.equal(step.status, 503);
     assert.equal(step.body.error, "ConsentUnavailable");
+  });
+});
+
+describe("RPL-557 · 동의 변경 여유(10초) 안의 재시도도 끝이 있다", () => {
+  /** 시간을 흘려보내지 않고 새 인가와 로그인 콜백까지 간다. */
+  async function retryNow(c, ddb, state) {
+    const started = await c.call("GET", "/authorize", { query: authQuery(state) });
+    const uid = uidOf(started.location);
+    const n = crypto.randomBytes(32).toString("base64url");
+    simulateLoginStart(ddb, c, uid, n);
+    return c.call("GET", LOGIN_CB, { query: `?bridge=${n}&uid=${uid}` });
+  }
+
+  test("연결 직후 다시 연결하면 재시작 안내로 끝나고, 거부가 기다릴 시간을 늘리지 않으며, 11초 뒤에는 연결된다", async () => {
+    const { ddb, handler } = await setup();
+    const c = client(handler);
+    assert.ok((await finishConsent(c, await reachConsent(c, "s-o2-1"))).code, "처음 연결은 code를 받는다");
+    const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
+    const before = ddb.rawGet(CONSENT, key);
+    for (let i = 0; i < 3; i += 1) {
+      const r = await retryNow(c, ddb, `s-o2-again-${i}`);
+      assert.equal(r.status, 403);
+      assert.equal(r.body.error, "login_denied");
+      assert.match(r.body.error_description, /새 \/authorize/);
+      assert.equal(r.location, "", "다른 화면으로 보내지 않는다");
+    }
+    assert.deepEqual(ddb.rawGet(CONSENT, key), before, "거부는 동의 기록과 표식을 바꾸지 않는다");
+    assert.ok((await finishConsent(c, await reachConsent(c, "s-o2-2"))).code, "11초 뒤 한 번에 연결된다");
+  });
+
+  test("동의 단계에서 여유 안의 변경이 보이면 재동의 안내는 한 번이고, 다시 열면 access_denied로 끝난다", async () => {
+    const { handler, consentStore } = await setup({ extraEnv: { [OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl]: RECONSENT } });
+    const c = client(handler);
+    const uid = await reachConsent(c, "s-o2-3");
+    MS_SHIFT = -5_000; // 다른 흐름이 이 인가의 시작 5초 전으로 기록했다
+    try {
+      assert.equal((await consentStore.record({ accountId: ACCOUNT, clientId: CLIENT_ID, resource: RESOURCE, scope: "mcp:read", consentedAt: now() + 2, consentRef: "ref-o2-other" })).written, true);
+    } finally { MS_SHIFT = 0; }
+    const first = await c.call("GET", `${BASE}/${uid}`);
+    assert.equal(first.location, RECONSENT);
+    const second = await c.call("GET", `${BASE}/${uid}`);
+    assert.notEqual(second.location, RECONSENT);
+    const end = new URL(await endOfFlow(c, second.location));
+    assert.equal(end.searchParams.get("error"), "access_denied");
+    assert.equal(end.searchParams.get("code"), null);
   });
 });
