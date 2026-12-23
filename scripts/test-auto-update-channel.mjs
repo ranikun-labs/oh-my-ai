@@ -244,6 +244,78 @@ test("미설정인 dev 설치본: 옮기지 않고, 채널을 추측하지 않�
   assert.notEqual(f.head(), f.dev);
 });
 
+// ---- 브랜치를 체크아웃한 설치본. 세션 훅이 fast-forward 까지 바로 한다. ----
+function branchFixture(label, branch = "dev") {
+  const f = fixture(label);
+  fs.rmSync(f.stateFile); // 고정 설치본의 기록이다. 브랜치 설치본에는 없다.
+  git(f.clone, "remote", "set-head", "origin", branch);
+  git(f.clone, "checkout", "-q", "-B", branch, "--track", `origin/${branch}`);
+  f.next = f.commit(branch, { VERSION: `${branch}-next\n` });
+  f.run = (now = NOW) => runSessionStartAutoUpdate({ env: f.env, now, canonicalOrigin: f.origin, source: "startup", listProcesses: processes, startApply: () => assert.fail("브랜치 설치본은 백그라운드를 쓰지 않는다") });
+  // 막힌 세션: 버전·브랜치·설정이 그대로이고 이유 한 줄을 알린다. 같은 안내를 세션마다 되풀이하지 않는다.
+  f.blocked = (reason) => {
+    const look = () => [f.head(), git(f.clone, "symbolic-ref", "HEAD"), fs.readFileSync(f.config, "utf8")];
+    const before = look();
+    const out = f.run();
+    assert.deepEqual(look(), before);
+    assert.equal(out.applied, false);
+    assert.match(out.message, reason);
+    assert.equal(out.message.includes("\n"), false);
+    assert.equal(f.run().message, "");
+  };
+  return f;
+}
+
+test("브랜치 설치본: dev 채널 + dev 브랜치는 갱신한다", () => {
+  const f = branchFixture("branch-dev");
+  f.channel("dev");
+  assert.equal(f.run().applied, true);
+  assert.equal(f.head(), f.next);
+});
+
+test("브랜치 설치본: 채널과 브랜치가 다르면 갱신하지 않고 브랜치도 바꾸지 않는다", () => {
+  const f = branchFixture("branch-mismatch");
+  f.channel("prod");
+  f.blocked(/자동 갱신 안 함: prod 채널\(origin\/main\)과 설치본의 브랜치\(origin\/dev\)가 다름/);
+  const main = branchFixture("branch-mismatch-main", "main");
+  main.channel("dev");
+  main.blocked(/dev 채널\(origin\/dev\)과 설치본의 브랜치\(origin\/main\)가 다름/);
+});
+
+test("브랜치 설치본: prod 채널 + main 브랜치는 준비된 뒤에만 갱신한다", () => {
+  const f = branchFixture("branch-prod", "main");
+  f.channel("prod");
+  f.blocked(/PROD는 아직 준비되지 않음/);
+  git(f.seed, "merge", "-q", "--no-ff", "-m", "promote", "-X", "theirs", "dev");
+  f.push("main");
+  // 지금 설치본이 채널 설정을 모르는 버전이면 준비된 뒤에도 옮기지 않는다.
+  assert.match(f.run(NOW + 7 * HOUR).message, /아는 버전인지 확인되지 않음/);
+  git(f.clone, "merge", "-q", "--ff-only", "origin/main");
+  const tip = f.commit("main", { VERSION: "main-2\n" });
+  assert.equal(f.run(NOW + 14 * HOUR).applied, true);
+  assert.equal(f.head(), tip);
+});
+
+test("브랜치 설치본: 설정이 깨졌거나 이력이 갈라졌으면 갱신하지 않는다", () => {
+  const f = branchFixture("branch-broken");
+  f.write("{broken");
+  f.blocked(/설정 파일을 읽지 못해/);
+  const diverged = branchFixture("branch-diverged");
+  diverged.channel("dev");
+  git(diverged.clone, "-c", "user.name=x", "commit", "-q", "--allow-empty", "-m", "local");
+  diverged.blocked(/dev 채널의 이력에 없음/);
+});
+
+test("브랜치 설치본: 미설정이면 기존 동작과 안내 문구 그대로다", () => {
+  const f = branchFixture("branch-unset");
+  const before = f.head();
+  assert.deepEqual(f.run(), {
+    applied: true,
+    message: `oh-my-ai updated ${before.slice(0, 7)}→${f.next.slice(0, 7)}; re-run make install-dev-main-flow if new skills were added`,
+  });
+  assert.equal(f.head(), f.next);
+});
+
 fs.rmSync(tempRoot, { recursive: true, force: true });
 console.log(failed ? `auto-update channel: ${failed} failed` : "PASS auto-update channel");
 process.exitCode = failed ? 1 : 0;

@@ -135,11 +135,20 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
   if (!writeStamp(stampPath, now)) return NONE;
 
+  // 채널을 정했으면 설치본의 브랜치가 그 채널의 브랜치일 때만 갱신한다. 브랜치는 자동으로 바꾸지 않는다.
+  channel = channelOf(repo, env);
+  if (channel.configError) return blocked(channelProblem({ repo, env, channel }), null, now);
+  if (channel.channel && channel.branch !== branch) {
+    return blocked(`${channel.channel} 채널(${channel.ref})과 설치본의 브랜치(origin/${branch})가 다름. 브랜치는 자동으로 바꾸지 않는다`, null, now);
+  }
+
   // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
   // 받는 범위는 갱신 대상 브랜치 하나뿐이다. 와일드카드(+refs/heads/*)로 받으면 single-branch 설정을 무시하고
   // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
   const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
   if (!fetched.ok) return NONE;
+  const problem = channelProblemNow({ repo, env, chosen: channel.channel });
+  if (problem) return blocked(problem, null, now);
   // 앞서 있거나 갈라졌으면 옮길 것이 없다. 뒤처졌을 때만 파일에 손댄다.
   const upstream = git(repo, ["rev-parse", "--verify", "--quiet", "@{u}^{commit}"], env, timeoutMs);
   if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) return NONE;
@@ -183,6 +192,13 @@ function channelProblem({ repo, env, channel: c }) {
   return "";
 }
 
+// 받은 뒤의 ref 와 지금 설정으로 다시 판정한다. chosen 은 받기 전에 읽은 채널이다.
+function channelProblemNow({ repo, env, chosen }) {
+  const channel = channelOf(repo, env);
+  if (!channel.configError && channel.channel !== chosen) return "확인하는 동안 채널 설정이 바뀜. 다음 세션에 다시 본다";
+  return channelProblem({ repo, env, channel });
+}
+
 function blocked(problem, state, now) {
   const { message } = statusNote(state, now);
   return note(`oh-my-ai 자동 갱신 안 함: ${problem}${message && `. ${message}`}`);
@@ -221,9 +237,8 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       if (follows) next = remote.stdout;
       else if (remote.ok && !chosen) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
     }
-    // 받은 뒤의 ref 와 지금 설정으로 다시 판정한다. 막히면 지금 버전의 재설치도 하지 않는다.
-    const channel = channelOf(repo, env);
-    const problem = channel.channel === chosen || channel.configError ? channelProblem({ repo, env, channel }) : "확인하는 동안 채널 설정이 바뀜. 다음 세션에 다시 본다";
+    // 막히면 지금 버전의 재설치도 하지 않는다.
+    const problem = channelProblemNow({ repo, env, chosen });
     if (problem) return blocked(problem, state, now);
     // 옮길 버전이 없어도 지금 버전의 설치가 확정되지 않았으면 그 설치만 다시 한다(네트워크 실패 포함).
     if (!next && targetOf(state) === head) next = head;
