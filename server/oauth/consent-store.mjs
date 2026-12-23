@@ -48,7 +48,7 @@ async function readClientEpochAt(client, commands, tableName, clientId) {
 }
 // RPL-447 B-PQ: 사용자별 변경 표식. record()·disconnect()는 Consent# 행에 changedAt(서버 시계, 초)을 남긴다.
 // 클라이언트 에폭은 올리지 않는다(사용자 범위 사건이 같은 클라이언트의 다른 사용자 AuthTx를 거부하지 않게 한다).
-// 판정: 표식이 AuthTx 시작 시각보다 같거나 늦으면 "시작 뒤에 바뀜"이다(fail-closed, 같은 초도 포함). 표식이 없는 옛 행은 바뀌지 않은 것으로 본다.
+// 판정: 표식이 AuthTx 시작 시각 − O-2(10초) 이상이면 "시작 뒤에 바뀜"이다(fail-closed). 표식이 없는 옛 행은 바뀌지 않은 것으로 본다.
 export const CHANGED_AT_ATTR = "changedAt";
 // 시작 시각(ms). AuthTx에 startedAtMs가 없는 옛 행은 startedAt(초)×1000으로 본다.
 export function startedAtMsOf(item) {
@@ -56,13 +56,15 @@ export function startedAtMsOf(item) {
   if (isNumber(item?.startedAt)) return item.startedAt * 1000;
   return undefined;
 }
-// 사용자별 변경 표식 판정(ms). 표식이 시작 시각 이상이면 시작 뒤에 바뀐 것이다(같으면 거부, fail-closed).
+// 변경 판정의 경계(ms): 시작 시각 − O-2. 표식이 이 값보다 앞설 때만 시작 전의 변경으로 본다. 메모리 판정과 고정 쓰기 조건이 같은 값을 쓴다.
+export const changeCutoffMs = (startedAtMs) => startedAtMs - DEFAULT_CLOCK_SKEW_SECONDS * 1000;
+// 사용자별 변경 표식 판정(ms). 표식이 경계 이상이면 시작 뒤에 바뀐 것이다(같으면 거부, fail-closed).
 // 그 흐름 자신이 남긴 쓰기(changedBy === transactionId)는 제외한다. 표식이 없는 옛 행은 바뀌지 않은 것으로 본다.
 export function changedAfterStart(record, startedAtMs, transactionId) {
   if (!isNumber(startedAtMs)) return true;
   if (typeof transactionId === "string" && transactionId !== "" && record?.changedBy === transactionId) return false;
   if (!isNumber(record?.changedAt)) return false;
-  return record.changedAt >= startedAtMs;
+  return record.changedAt >= changeCutoffMs(startedAtMs);
 }
 function resolveChangeStamp(values) {
   if (values === undefined || typeof values[":chg"] !== "function") return values;
@@ -747,7 +749,7 @@ export function createConsentStore({ client, commands, tableName, now = defaultN
         await client.send(new commands.TransactWriteCommand({
           TransactItems: [
             { ConditionCheck: { TableName: tableName, Key: { pk: clientEpochKey(clientId) }, ConditionExpression: epochCond, ExpressionAttributeNames: { "#ep": "epoch" }, ExpressionAttributeValues: { ":ea": epochAtStart } } },
-            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: `${CONSENT_IDENTITY_CONDITION} AND (attribute_not_exists(#chg) OR #chg < :st OR #cby = :tx)`, ExpressionAttributeNames: { ...CONSENT_IDENTITY_NAMES, "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" }, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version, ":st": startedAt, ":tx": selfTxId } } },
+            { ConditionCheck: { TableName: tableName, Key: { pk: consentKey(accountId, clientId) }, ConditionExpression: `${CONSENT_IDENTITY_CONDITION} AND (attribute_not_exists(#chg) OR #chg < :st OR #cby = :tx)`, ExpressionAttributeNames: { ...CONSENT_IDENTITY_NAMES, "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" }, ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":vt": version, ":st": changeCutoffMs(startedAt), ":tx": selfTxId } } },
             { Update: {
               TableName: tableName,
               Key: { pk: authTxKey(transactionId) },
