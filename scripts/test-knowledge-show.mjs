@@ -384,6 +384,66 @@ test("resolve 안내: 유효 판정 문서를 먼저 고르고, 없으면 판정
   assert.equal(showHint(of("effective"), {}, "/r\nx", true), null);
 });
 
+// --- 기본 조회에서 빠진 유형(history)의 문서 안내(RPL-635) ---
+const lesson = (id, title, status = "accepted") => [`history/${id}.md`, doc({ id, type: "history", status }, title, `${id} 교훈 본문`)];
+const typeHints = err => err.split("\n").filter(l => l.includes("기본 조회 유형이 아니라"));
+const lessonRoot = path.join(base, "root'lesson");
+makeRepo(lessonRoot, "docs-l", {
+  "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "accepted" }, "공통어 결정"),
+  ...Object.fromEntries([
+    lesson("HIST-1", "공통어 하나"), lesson("HIST-2", "공통어 둘 단독어"), lesson("HIST-3", "공통어 셋"),
+    lesson("HIST-OLD", "공통어 폐기어", "deprecated"),
+  ]),
+});
+
+test("빠진 유형 안내: 정확히 한 줄이고, 명령을 그대로 실행하면 교훈 본문이 열린다", () => {
+  for (const format of ["json", "text"]) {
+    const r = resolve(lessonRoot, ["--topic", "단독어", "--format", format, "--root", lessonRoot]);
+    assert.equal(r.code, 0, r.err);
+    // 기본 유형 결과가 0건이라 stderr 전체가 이 한 줄이다.
+    assert.equal(r.err.trimEnd().split("\n").length, 1, r.err);
+    assert.equal(typeHints(r.err).length, 1, r.err);
+    assert.match(r.err, /1건.*참고 기록이며 확정 규칙이 아니다.*: HIST-2\. /);
+    assert.doesNotMatch(r.err, /교훈 본문/);
+    const opened = runHint(lessonRoot, /ohmyai knowledge show .*$/m.exec(r.err)?.[0]);
+    assert.equal(opened.code, 0, opened.out + opened.err);
+    assert.match(opened.out, /HIST-2 교훈 본문/);
+  }
+});
+
+test("빠진 유형 안내: 3건 이상이면 id 2개와 나머지 건수만 내고, 많이 맞은 문서가 먼저이며 폐기 문서는 세지 않는다", () => {
+  const [line] = typeHints(resolve(lessonRoot, ["--topic", "공통어 단독어", "--root", lessonRoot]).err);
+  assert.match(line ?? "", /3건.*: HIST-2, HIST-1 외 1건\. .*knowledge show HIST-2 --repos docs-l /);
+});
+
+test("빠진 유형 안내: 맞는 문서 0건·폐기 문서뿐·topic 없음·--types 지정·판정 실패 저장소면 내지 않는다", () => {
+  for (const args of [["--topic", "없는주제어"], ["--topic", "폐기어"], [], ["--topic", "공통어", "--types", "spec,adr,decision"], ["--topic", "공통어", "--types", "history"]]) {
+    const r = resolve(lessonRoot, [...args, "--root", lessonRoot]);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(typeHints(r.err), [], args.join(" "));
+  }
+  const drift = path.join(base, "root-lesson-drift");
+  const { work, clone } = makeRepo(drift, "docs-d", Object.fromEntries([lesson("HIST-1", "공통어")]));
+  fs.appendFileSync(path.join(work, "knowledge-manifest.json"), "\n");
+  git(work, ["commit", "-qam", "drift"]);
+  git(work, ["push", "-q", "origin", "main"]);
+  git(clone, ["fetch", "-q", "origin"]);
+  const r = resolve(drift, ["--topic", "공통어", "--root", drift]);
+  assert.equal(JSON.parse(r.out).coverage["docs-d"].state, "drift");
+  assert.deepEqual(typeHints(r.err), []);
+});
+
+test("빠진 유형 안내: stdout 과 종료 코드는 안내가 나지 않는 같은 조회와 바이트 단위로 같다", () => {
+  for (const format of ["json", "text"]) {
+    const args = ["--topic", "공통어 폐기어", "--format", format, "--root", lessonRoot];
+    const on = resolve(lessonRoot, args);
+    const off = resolve(lessonRoot, [...args, "--types", "spec,adr,decision"]);
+    assert.deepEqual([typeHints(on.err).length, typeHints(off.err).length], [1, 0]);
+    assert.deepEqual([on.code, on.out], [off.code, off.out]);
+    assert.doesNotMatch(on.out, /HIST-/);
+  }
+});
+
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {
   assert.equal(readBlob(path.join(base, "no-such-repo"), "0123456789012345678901234567890123456789", "x.md"), null);
   assert.equal(readBlob(path.join(root, "docs-a"), "0123456789012345678901234567890123456789", "x.md"), null);

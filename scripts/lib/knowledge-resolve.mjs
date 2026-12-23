@@ -151,14 +151,29 @@ const HINT_ORDER = [["effective", null], ["partial", "일부 범위만 유효"],
 // rootGiven: --root 나 OHMYAI_DOCS_ROOT 로 위치를 정했는지. 기본 위치와 같아도 붙여야 환경 변수에 따라 다른 클론이 열리지 않는다.
 export function showHint(results, opts, root, rootGiven) {
   const [top, note] = HINT_ORDER.map(([g, n]) => [results.find(r => r.eligibility === g), n]).find(([r]) => r) ?? [];
+  const command = top && showCommand(top, opts, root, rootGiven);
+  if (!command) return null;
+  return `본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). ${note ? `유효 판정 문서가 없어 첫 후보(${note})` : "유효 판정 첫 문서"}의 본문 읽기:\n  ${command}`;
+}
+
+// 검색어에는 맞지만 기본 유형(DEFAULT_TYPES)이 아니어서 결과에서 빠진 문서를 한 줄로 알린다(RPL-635). 없으면 null.
+function hiddenTypeHint(hidden, opts, root, rootGiven) {
+  const docs = sortByRelevance(hidden).filter(d => showCommand(d, opts, root, rootGiven));
+  if (!docs.length) return null;
+  const rest = docs.length > 2 ? ` 외 ${docs.length - 2}건` : "";
+  return `검색어에 맞는 ${[...new Set(docs.map(d => d.type))].join("·")} 문서 ${docs.length}건은 기본 조회 유형이 아니라 결과에서 뺐다(참고 기록이며 확정 규칙이 아니다): ${docs.slice(0, 2).map(d => d.id).join(", ")}${rest}. 본문 읽기: ${showCommand(docs[0], opts, root, rootGiven)}`;
+}
+
+// 문서 하나를 여는 show 명령. 셸에 그대로 붙여 넣을 수 없는 id·위치면 null.
+function showCommand(doc, opts, root, rootGiven) {
   // 제어 문자가 든 위치는 한 줄 명령으로 안전하게 보여 줄 수 없다.
-  if (!top || !SHOW_ID_RE.test(top.id) || /\.md$/i.test(top.id) || /\p{Cc}/u.test(root)) return null;
-  const parts = ["ohmyai knowledge show", top.id, "--repos", top.repo];
+  if (!SHOW_ID_RE.test(doc.id) || /\.md$/i.test(doc.id) || /\p{Cc}/u.test(root)) return null;
+  const parts = ["ohmyai knowledge show", doc.id, "--repos", doc.repo];
   if (opts.includeDraft) parts.push("--include-draft");
   if (opts.offline) parts.push("--offline");
   if (rootGiven) parts.push("--root", shellQuote(root));
   parts.push("--format text");
-  return `본문을 읽어야 근거로 쓸 수 있다(이 목록은 본문이 아니다). ${note ? `유효 판정 문서가 없어 첫 후보(${note})` : "유효 판정 첫 문서"}의 본문 읽기:\n  ${parts.join(" ")}`;
+  return parts.join(" ");
 }
 
 // doctor 용 읽기 전용 점검: 등록된 docs 레포가 찾는 위치에 받아져 있는지 파일 존재만 본다.
@@ -328,14 +343,23 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const results = [];
   const excluded = [];
   const missing = [];
+  // --types 없이 주제로 찾을 때만 모든 유형을 한 번에 판정하고, 기본 유형이 아닌 문서는 결과에서 떼어 안내에만 쓴다.
+  // 같은 판정을 나눠 쓰므로 fetch·트리 풀기가 늘지 않는다. parseArgs 는 --types 가 없으면 DEFAULT_TYPES 를 그대로 넘긴다.
+  const splitTypes = opts.types === DEFAULT_TYPES && keys.length > 0;
+  const hidden = [];
   for (const repo of selected) {
     let r;
     try {
-      r = processRepo(repo, root, opts, keys);
+      r = processRepo(repo, root, splitTypes ? { ...opts, types: TYPES } : opts, keys);
     } catch (e) {
       if (!(e instanceof TmpDirError)) throw e;
       err(`error: ${e.message}`);
       return EXIT_TMP_UNWRITABLE;
+    }
+    if (splitTypes && r.judged) {
+      const shown = d => opts.types.includes(d.type);
+      hidden.push(...r.judged.results.filter(d => !shown(d)));
+      r.judged = { results: r.judged.results.filter(shown), excluded: r.judged.excluded.filter(shown) };
     }
     coverage[repo.id] = r.coverage;
     if (r.missingClone) missing.push(repo);
@@ -373,8 +397,8 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   // JSON stdout 은 기존과 같게 두고 안내는 stderr 로만 낸다(경고 문자열을 비교하는 소비자를 깨지 않는다).
   const guide = missingCloneGuide(missing, selected.length, root);
   // 본문 읽기 안내는 모든 형식에서 stderr 로만 낸다. 출력을 앞부분만 잘라 읽어도 보이도록 결과보다 먼저 낸다.
-  const hint = showHint(results, opts, root, opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined);
-  if (hint) err(hint);
+  const rootGiven = opts.root !== null || env.OHMYAI_DOCS_ROOT !== undefined;
+  for (const hint of [showHint(results, opts, root, rootGiven), hiddenTypeHint(hidden, opts, root, rootGiven)]) if (hint) err(hint);
   out(opts.format === "json" ? JSON.stringify(doc, null, 2) : [renderText(doc, guide), ...(inReview ? inReview.resolveLines(doc.in_review) : [])].join("\n"));
   if (guide && opts.format === "json") err(guide);
   return 0;
