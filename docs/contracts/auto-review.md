@@ -192,7 +192,7 @@ Owner 조건(지켜야 하는 경계):
 ## 11. DELTA 검수 범위 (RPL-541, 완료 조건 2 후속)
 
 - 목적: 이미 AI 검수(`- 상태: COMPLETED`)를 받은 PR에 커밋이 더해지면, PR 전체가 아니라 이전 검수 HEAD 이후 바뀐 부분만 보내 검수 비용을 줄인다. 불확실하면 지금처럼 전체를 보낸다.
-- 이전 검수 HEAD 찾기: 워크플로의 `이전 검수 HEAD 찾기` step이 같은 PR의 `github-actions[bot]` 코멘트 중 첫 줄 마커가 있고 `- 상태: COMPLETED`인 것 가운데 가장 최근 것의 HEAD를 고른다. STARTED·ERROR·BLOCKED·NOT_RUN은 쓰지 않는다. 조회 실패·없음·40자 소문자 16진수가 아니면 빈 값이고, 이 step은 실패로 끝나지 않는다(유료 호출 아님). 호출 step에는 env `PREV_HEAD`로만 넘기고, `--prev`는 값이 있을 때만 붙인다.
+- 이전 검수 HEAD 찾기: 워크플로의 `이전 검수 HEAD 찾기` step이 같은 PR의 `github-actions[bot]` 코멘트 중 첫 줄 마커(CRLF 허용)가 있고, 본문에서 처음 나오는 `- 상태: ` 줄이 `- 상태: COMPLETED`이거나 `- 상태: COMPLETED (`로 시작하는 것 가운데 가장 최근 것의 HEAD를 고른다. 실제 완료 본문은 `- 상태: COMPLETED (판정 JSON 검증 통과)`처럼 사유를 붙이므로 줄 전체 일치로 보지 않는다. 뒤쪽 줄의 같은 문자열은 인정하지 않는다. STARTED·ERROR·BLOCKED·NOT_RUN은 쓰지 않는다. 조회 실패·없음·40자 소문자 16진수가 아니면 빈 값이고, 이 step은 실패로 끝나지 않는다(유료 호출 아님). 호출 step에는 env `PREV_HEAD`로만 넘기고, `--prev`는 값이 있을 때만 붙인다.
 - 범위 판정(`decideScope`, `scripts/auto-review-ci.mjs`): DELTA는 아래를 모두 만족할 때만이다. (a) 이전 SHA가 40자 소문자 16진수이고 새 HEAD와 다름 (b) 로컬 git에 있음 (c) 이전 HEAD가 새 HEAD의 조상 (d) base와의 merge-base가 이전 HEAD와 새 HEAD에서 같음 (e) 이전 HEAD 이후 merge 커밋 없음 (f) 이전 HEAD 이후 변경 파일이 있음. 하나라도 어긋나거나 git 오류면 FULL(`base...head` 전체)이고, 사유를 `scope.reason`에 적는다. DELTA의 git 오류는 BLOCKED가 아니라 FULL로 돌아간다.
 - 보호 경로: DELTA여도 보호 경로 검사는 항상 PR 전체 파일(`base...head`)로 한다. 보호 파일이 이전 커밋에만 있어도 BLOCKED다.
 - diff: DELTA와 FULL 모두 `--no-ext-diff --no-textconv --no-renames`를 쓴다. 모델 응답의 `reviewed_files`는 보낸 파일 목록과 같아야 한다.
