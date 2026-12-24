@@ -69,7 +69,7 @@ function gapLines(run) {
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
 
-const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.reason}`.replace(/\s+/g, " ")) : []);
+const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
 
 function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
@@ -104,6 +104,11 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
+    // 권고는 결함이 아니다. 필수 위반을 권고로 낮춰 적은 경우를 사람이 볼 수 있게 함께 보여 준다.
+    let advice = [];
+    try { advice = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).issues.filter(item => item.severity === "should"); } catch { /* 파일이 없거나 바뀐 것은 verify가 알린다 */ }
+    for (const item of advice.slice(0, 5)) lines.push(`  권고(결함 아님): ${item.area} ${item.fix}`.replace(/\s+/g, " ").slice(0, 300));
+    if (advice.length > 5) lines.push(`  권고 전체: ${advice.length}건`);
     lines.push(...gapLines(run));
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
