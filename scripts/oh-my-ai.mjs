@@ -328,7 +328,7 @@ function runHook(args) {
       }
       // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
       const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
-      // RPL-650: 확인 창을 거쳐 실행된 병합이면 감사 기록(executed)을 남기고 보고 안내를 덧붙인다. 실패해도 도구 결과를 막지 않는다.
+      // RPL-650: 확인 창을 거쳐 실행된 병합이면 감사 기록(merged 또는 ended)을 남기고 보고 안내를 덧붙인다. 실패해도 도구 결과를 막지 않는다.
       let ownerConfirmNote = null;
       try {
         ownerConfirmNote = ownerConfirmPostToolUse(parseHookEvent(input), { mergeTargetsOf: (command, cwd) => mergeTargets(command, cwd) });
