@@ -472,7 +472,7 @@ resolve_oauth_env() {
 # 값은 출력하지 않는다. on·off와 함수 이름 형식만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
 # resolve_oauth_env 뒤에 부른다(OAUTH_ON을 본다). $1: 함수가 이미 있으면 1.
 DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
-# 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (oauth-lambda-deploy.sh의 since_ok와 같은 규칙).
+# 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (로그인 서버 배포 스크립트와 같은 규칙).
 document_since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
 
 # 함수에 있는 문서 허브 설정을 읽는다: 이름 전체(모르는 이름 포함)와 아는 값 네 개.
