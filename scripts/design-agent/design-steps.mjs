@@ -12,7 +12,7 @@ import { REPO_ROOT, checkFiles, createRunRecord } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
 } from "./measure.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, evaluatePrompt, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, evaluatePrompt, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
 const MAX_HTML = 3 * 1024 * 1024;
@@ -137,7 +137,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const claimsFile = claims ? record.write(`versions/v${version}/claims.json`, claims) : null;
       // 제작 AI의 말은 검사 결과와 섞지 않는다. "확인했다"고 적혀 있어도 증거로 세지 않는다.
       const said = statement ? record.write(`versions/v${version}/statement.txt`, statement) : null;
-      versions[version] = { html: saved, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null };
+      versions[version] = { html: saved, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
       return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null } };
     };
 
@@ -201,6 +201,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);
         versions[version].previousClaims = previous.claims;
+        versions[version].choices.unshift(...previous.choices); // 처음 고른 이유가 수정 뒤 평가에서 빠지지 않게 한다.
         return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
@@ -249,7 +250,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered);
         const names = images.map(image => image.file);
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked }),
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired, asked.length > 0), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked }),
         });
