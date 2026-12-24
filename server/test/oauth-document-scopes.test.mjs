@@ -373,12 +373,45 @@ describe("기준 시각: 그 뒤의 동의만 문서 권한으로 인정한다 (
     const { consentedAt } = w.consent();
     const issuedAt = w.ddb.rawGet(TOKEN, { pk: pkFor("AccessToken", sha256Hex(t.access_token)) })?.issuedAt ?? w.now();
     assert.equal((await w.verify("on", t.access_token, String(issuedAt))).scope, MCP);
-    assert.deepEqual(words((await w.verify("on", t.access_token, String(issuedAt - 1))).scope), words(WIDE));
     const later = await w.assemble("on", String(consentedAt - 1));
     const r = await w.refresh(later, t.refresh_token);
     assert.deepEqual(words(r.body.scope), words(WIDE));
     const same = await w.assemble("on", String(consentedAt));
     assert.equal((await w.refresh(same, r.body.refresh_token)).body.scope, MCP);
+  });
+});
+
+describe("MCP 검증기: 토큰뿐 아니라 연결의 동의 시각도 기준 시각 뒤여야 한다", () => {
+  test("MCP 서버만 새 기준 시각으로 켜져도, 갱신으로 새로 나온 토큰이 옛 동의를 되살리지 않는다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    w.shift += 60;
+    const since = String(w.now());
+    w.shift += 60;
+    const r = await w.refresh(w.on, t.refresh_token); // OAuth 서버는 아직 옛 기준 시각이다
+    assert.deepEqual(words(r.body.scope), words(WIDE));
+    const v = await w.verify("on", r.body.access_token, since);
+    assert.deepEqual([v.ok, v.scope], [true, MCP]);
+  });
+
+  for (const [name, value] of [["없음", undefined], ["문자열", String(START + 9)], ["null", null]]) {
+    test(`연결의 동의 시각이 틀리면(${name}) 문서 권한만 닫힌다`, async () => {
+      const w = await world();
+      const t = await w.connect(w.on, WIDE);
+      const { item } = w.ddb.dump().find((r) => r.table === TOKEN && r.item.model === "Grant");
+      const { consentedAt, ...rest } = item;
+      w.ddb.rawPut(TOKEN, value === undefined ? rest : { ...rest, consentedAt: value });
+      const v = await w.verify("on", t.access_token);
+      assert.deepEqual([v.ok, v.scope], [true, MCP]);
+    });
+  }
+
+  test("경계: 동의가 기준과 같은 초면 닫히고 1초 앞이 기준이면 열린다", async () => {
+    const w = await world();
+    const t = await w.connect(w.on, WIDE);
+    const { consentedAt } = w.consent();
+    assert.equal((await w.verify("on", t.access_token, String(consentedAt))).scope, MCP);
+    assert.deepEqual(words((await w.verify("on", t.access_token, String(consentedAt - 1))).scope), words(WIDE));
   });
 });
 

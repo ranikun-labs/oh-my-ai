@@ -20,7 +20,7 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {{getAccessRecord: Function, getGrant: Function, getAccountStatus: Function}} options.store 읽기 전용 저장소
  * @param {string} options.resourceId 이 리소스 서버의 식별자(aud)
  * @param {string} options.requiredScope 요구 scope (예: mcp:read)
- * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐). 꺼져 있거나 토큰이 그 뒤에 발급되지 않았으면 결과에서 뺀다.
+ * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐). 꺼져 있거나, 토큰 발급이나 이 연결의 동의(grant)가 그 뒤가 아니면 결과에서 뺀다.
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
@@ -81,7 +81,9 @@ export function createAccessVerifier({ store, resourceId, requiredScope, documen
     // 검증된 accountId가 비어 있으면 사용자 격리를 할 수 없으므로 허용하지 않는다.
     if (typeof rec.accountId !== "string" || rec.accountId.trim() === "") return deny("no_account_id");
 
-    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: afterSince(rec.issuedAt, documentScopesSince) ? rec.scope : withoutDocumentScopes(rec.scope) };
+    // 토큰은 갱신으로 새로 나올 수 있으므로 발급 시각만으로는 옛 동의를 가려내지 못한다. grant의 동의 시각이 없거나 틀려도 문서 권한만 닫는다.
+    const documentsOk = afterSince(rec.issuedAt, documentScopesSince) && afterSince(grant.consentedAt, documentScopesSince);
+    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: documentsOk ? rec.scope : withoutDocumentScopes(rec.scope) };
   };
 }
 

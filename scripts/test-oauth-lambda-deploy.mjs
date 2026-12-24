@@ -719,13 +719,15 @@ test("예약 폐기 재처리 스위치: 기본 꺼짐, 켜짐은 다음 배포�
 test("문서 권한 스위치와 기준 시각: 입력이 없으면 유지하고, 켤 때는 기준 시각을 새로 받고, off로만 끈다 (RPL-633)", () => {
   const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
   const at = (offset) => String(Math.floor(Date.now() / 1000) + offset);
-  const [old, recent] = [at(-9000), at(-60)];
+  const [old, mid, near, recent] = [at(-9000), at(-3000), at(-300), at(-60)]; // 꺼짐→켜짐은 최근 10분 안의 시각만 받는다
   for (const [current, input, expected] of [
     [null, {}, []], [{}, {}, []], [{ [S]: "ON", [T]: old }, {}, []], [{ [T]: old }, {}, []],
     [{}, { [S]: "on", [T]: recent }, ["on", recent]],
     [{ [S]: "on", [T]: old }, {}, ["on", old]],
     [{ [S]: "on", [T]: old }, { [S]: "on" }, ["on", old]],
     [{ [S]: "on", [T]: old }, { [T]: recent }, ["on", recent]],
+    [{ [S]: "on", [T]: old }, { [S]: "on", [T]: mid }, ["on", mid]],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near }, ["on", near]],
     [{ [S]: "on", [T]: old }, { [S]: "off" }, []],
     [{ [S]: "on", [T]: "broken" }, { [S]: "off" }, []],
   ]) {
@@ -736,6 +738,7 @@ test("문서 권한 스위치와 기준 시각: 입력이 없으면 유지하고
   }
   for (const [current, input] of [
     [{}, { [S]: "true" }], [{}, { [S]: "on" }], [{ [T]: old }, { [S]: "on" }], [{}, { [T]: recent }], [{}, { [S]: "off", [T]: recent }],
+    [{}, { [S]: "on", [T]: old }], [null, { [S]: "on", [T]: at(-660) }], [{ [S]: "off", [T]: old }, { [S]: "on", [T]: old }],
     ...["today", `${recent}000`, `0${recent}`, at(3600)].map((bad) => [{}, { [S]: "on", [T]: bad }]),
     [{ [S]: "on", [T]: recent }, { [T]: old }], [{ [S]: "on", [T]: "broken" }, {}], [{ [S]: "on" }, {}],
   ]) assertRefused(runWithFunction(current, input), /OAUTH_DOCUMENT_SCOPES/, JSON.stringify([current, input]));
