@@ -166,7 +166,7 @@ Knowledge: <후보 n건 | 없음>
 - `scripts/lib/merge-boundary-reads.mjs`: 조건부 규칙 조회와 이전 시도 조회
 - `config/review-policy.json`: 빈 목록 추가. 실제 등록은 다른 PR로 나눈다
 - 시험: `scripts/test-owner-ask-merge.mjs`, `scripts/test-merge-boundary.mjs`, `scripts/test-prefetch-merge-facts.mjs`, `scripts/test-prefetch-read-order.mjs`
-- 감사 기록(RPL-650): 확인 창을 낸 병합은 상태 디렉터리의 `owner-confirm-audit.log`에 `requested` 한 줄을 남기고, 같은 `tool_use_id`의 Bash가 끝나면 `merged`(응답 `merged:true`·종료 코드 0) 또는 `ended`(그 밖, 병합 여부 확인 필요) 한 줄을 남긴다. 명령 원문·비밀값은 남기지 않는다. 1MB를 넘으면 `.1`로 한 번 옮긴다. 허용한 사람은 이 기록으로 증명되지 않는다. 모듈은 `scripts/lib/merge-boundary-owner-confirm-audit.mjs`(보호 경로). 시험: `scripts/test-owner-confirm-audit.mjs`(판정 표, 기록, 실패 응답, 기록 실패 시 판정 불변, 회전, 전이 보호 목록).
+- 감사 기록(RPL-650): 확인 창을 낸 병합은 상태 디렉터리의 `owner-confirm-audit.log`에 `requested` 한 줄을 남기고, 같은 `tool_use_id`의 Bash가 끝나면 `merged`(응답 `merged:true`·종료 코드 0) 또는 `ended`(그 밖, 병합 여부 확인 필요) 한 줄을 남긴다. 명령 원문·비밀값은 남기지 않는다. 1MB를 넘으면 `.1`로 한 번 옮긴다. 허용한 사람은 이 기록으로 증명되지 않는다. auto 모드에서도 PreToolUse의 ask는 공식 문서상 사람 확인 창으로 가지만 이것은 보장 문구가 아니다. 결과 줄(`merged`·`ended`)이 없으면 결과를 모르는 것이다(병합됐다고 쓰지 않는다). 모듈은 `scripts/lib/merge-boundary-owner-confirm-audit.mjs`(보호 경로). 시험: `scripts/test-owner-confirm-audit.mjs`(판정 표, 기록, 실패 응답, 기록 실패 시 판정 불변, 회전, 전이 보호 목록).
 - 문서: 이 문서, `docs/contracts/workflow-preset-settings.md`, `instructions/harness.md`의 확인 창 조건 문장과 생성물
 
 완료 조건(시험):
