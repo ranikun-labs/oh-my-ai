@@ -146,6 +146,11 @@ export function judgeRequired({ result, config }) {
   return { expected, missing: [...missing.values()], screens, notRun };
 }
 
+/** 평가 AI가 화면마다 반드시 답하는 측정 알림. 로고·비활성 글자 같은 오탐이 있어 코드가 바로 불합격으로 올리지는 않는다. */
+export const ANSWER_REQUIRED = ["contrast", "off-theme-color"];
+/** 도구가 다 재지 못한 필수 알림. 평가 AI가 괜찮다고 해도 잰 것으로 바뀌지 않는다. */
+export const unmeasured = notices => notices.filter(item => ANSWER_REQUIRED.includes(item.check) && item.reason).map(({ check, view, reason }) => ({ check, view, reason }));
+
 /** 검사별 결과를 결함·알림으로 바꾼다. 필수 검사가 없거나 실행되지 않았으면 notRun에 남는다. */
 export function judgeMeasurement({ result, config, exitCode }) {
   const defects = [], notices = [], notRun = [];
@@ -170,7 +175,8 @@ export function judgeMeasurement({ result, config, exitCode }) {
         if (check.status !== "FAIL") continue;
         defects.push(...(rows.length > 0 ? rows : [{ check: check.id, view: view.id, selector: "", text: "", detail: clip(check.reason, 200) }]));
         if (check.truncated) defects.push({ check: check.id, view: view.id, selector: "(목록 밖)", text: "", detail: `도구가 목록에서 줄인 결함이 더 있음, 전체 ${total}건` });
-      } else if (rows.length > 0 || check.status === "NOT_RUN") {
+      } else if (rows.length > 0 || check.status === "NOT_RUN" || (ANSWER_REQUIRED.includes(check.id) && check.status === "PASS" && check.reason)) {
+        // 도구는 그라데이션·이미지 위 글자를 재지 못해도 PASS로 적고 이유만 남긴다. 통과로 읽히지 않게 알림으로 넘긴다.
         notices.push({ check: check.id, view: view.id, status: check.status, reason: clip(check.reason, 200), count: total, findings: rows.slice(0, 5) });
       }
     }

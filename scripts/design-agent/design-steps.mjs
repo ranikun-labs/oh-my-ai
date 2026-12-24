@@ -11,6 +11,7 @@ import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
 import { REPO_ROOT, checkFiles, createRunRecord } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
+  unmeasured,
 } from "./measure.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, evaluatePrompt, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
@@ -239,7 +240,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
         return {
           status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : all.length > 0 ? "claim_defects_found" : null, defects: all,
-          detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
+          detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, unmeasured: unmeasured(notices), exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
             // 알림의 질문에는 제작 AI가 옮긴 자료 문장이 들어갈 수 있어 종류만 남긴다.
             claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
             ...(required.expected > 0 ? { required_not_found: required.missing.map(({ id, kind, states, views }) => ({ id, kind, states, views })) } : {}) },
@@ -252,10 +253,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const call = await callAi({
           step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired, asked.length > 0), maxUsd: limits.evaluateUsd,
-          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked }),
+          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked, notices }),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
-        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers } = call.value;
+        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers } = call.value;
         const doubts = contextDoubts(context.gaps, contextAnswers);
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
@@ -265,7 +266,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles,
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
-            claim_answers: claimAnswers,
+            claim_answers: claimAnswers, notice_answers: noticeAnswers.map(({ check, view, verdict }) => ({ check, view, verdict })),
             ...(asked.length > 0 ? { context_answers: contextAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })) } : {}),
             notice_issues: output.notices.filter(notice => notice.verdict === "issue"), gates: Object.fromEntries(output.gates.map(gate => [gate.id, gate.status])), should_count: output.issues.filter(issue => issue.severity === "should").length, exceptions_adopted: adopted },
         };
