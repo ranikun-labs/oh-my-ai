@@ -132,6 +132,7 @@ aws_probe() { "$@"; }
 aws_cli() {
   printf '%s\n' "$*" >> "$CAPTURE/args.txt"
   case "$*" in
+    *RevisionId*) printf 'fake-revision' ;;
     *Environment.Variables.OHMYAI_GITHUB_TOKEN*) printf '%s' "$FAKE_EXISTING_GH" ;;
     *Environment.Variables.REMOTE_HARNESS_PILOT_TOKEN*) printf 'fakepilot' ;;
     *Environment.Variables.REMOTE_HARNESS_ALLOWED_HOSTS*) printf 'old.example.test' ;;

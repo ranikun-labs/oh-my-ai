@@ -427,6 +427,17 @@ describe("글과 안내", () => {
     }
   });
 
+  test("로그를 쓰는 코드는 고정 항목만 받는 document-hub-switch.mjs 한 곳뿐이다", () => {
+    const read = file => fs.readFileSync(new URL(file, import.meta.url), "utf8");
+    for (const file of ["../document-hub/lambda-hub.mjs", "../document-hub/tools.mjs", "../src/lambda.mjs", "../src/app.mjs"]) {
+      assert.doesNotMatch(read(file), /console\b|process\.std/, file);
+    }
+    const source = read("../src/document-hub-switch.mjs");
+    assert.equal(source.match(/console\b/g).length, 1);
+    assert.doesNotMatch(source, /process\.std/);
+    assert.deepEqual(fs.readdirSync(new URL("../document-hub/", import.meta.url)).sort(), ["lambda-hub.mjs", "tools.mjs"]);
+  });
+
   test("기록이 실패해도 이용자에게 주는 답은 같다", async (t) => {
     t.mock.method(console, "log", () => { throw new Error("log"); });
     hub.intercept = res => { res.destroy(); return true; };

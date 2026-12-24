@@ -202,6 +202,7 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
 - 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`, `OHMYAI_DOCUMENT_HUB_TOOLS`(둘 다 `on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
   - 쓰기 전 거부: 도구만 켜고 권한이나 함수 이름이 없을 때, OAuth가 꺼졌는데 둘 중 하나가 켜져 있을 때, 형식이 틀릴 때, `OAUTH_DOCUMENT_*`·`OHMYAI_DOCUMENT_*` 중 스크립트가 모르는 설정이 있을 때 중단한다.
   - 기준 시각: 꺼짐에서 켤 때 필수이고 OAuth 함수와 같은 값을 준다. 켜진 동안 앞으로 되돌릴 수 없다. 권한을 끄면 함께 지운다.
+  - 배포 중 변경: 코드나 설정을 쓰기 직전에 다시 읽어, 시작할 때와 다르면 덮지 않고 멈춘다. 확인과 쓰기 사이에 바뀌면 AWS가 RevisionId 조건으로 거부한다. 코드만 올라간 뒤 멈출 수 있으니 `status`로 확인하고 다시 배포한다.
   - OAuth를 끌 때 문서 허브가 켜져 있으면 두 스위치를 `off`로 함께 준다.
   - 끄는 순서는 MCP 함수가 먼저, 켜는 순서는 OAuth 함수가 먼저다.
   - 두 함수의 값이 같은지 확인: 배포 스크립트는 다른 함수를 읽지 않으므로 켠 뒤 아래를 직접 실행한다. 읽기만 하고 값은 출력하지 않는다. 둘 다 `같음`일 때만 켜진 것으로 본다.
