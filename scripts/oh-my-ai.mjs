@@ -30,7 +30,7 @@ import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { evaluateMergeBoundaryGuard, mergeTargets } from "./lib/merge-boundary-guard.mjs";
-import { ownerConfirmPostToolUse } from "./lib/owner-confirm-audit.mjs";
+import { ownerConfirmPostToolUse } from "./lib/merge-boundary-owner-confirm-audit.mjs";
 import { budgetTimeout, enableHookBudget } from "./lib/merge-boundary.mjs";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
