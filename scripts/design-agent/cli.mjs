@@ -66,11 +66,18 @@ function gapLines(run) {
   return run.context_gaps.map(gap => `빠진 제품 자료: ${gap.reason}${contextCleared(gap, answers) ? " (평가 AI가 이번 요청에는 영향이 없다고 답함, 요청문 인용 확인)" : ""}`);
 }
 
+/** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
+const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
+
+const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.reason}`.replace(/\s+/g, " ")) : []);
+
 function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
-    for (const defect of (run.open_defects ?? []).slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}`}`.replace(/\s+/g, " "));
+    // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
+    const open = run.open_defects ?? [];
+    for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
@@ -107,6 +114,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
       lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);
       for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초`);
     }
+    lines.push(...expressionLines(run.expression_rules));
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}`).join(", ") || `쓰지 않음(${run.experience.reason})`}`);
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }
@@ -129,6 +137,7 @@ function printContext(info) {
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
+    ...expressionLines(info.expression_rules),
     `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${item.matched.join("; ")})`).join(", ")}`.trimEnd(),
     "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
   ].join("\n");
@@ -140,7 +149,7 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run)].join("\n"));
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run)].join("\n"));
     else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }

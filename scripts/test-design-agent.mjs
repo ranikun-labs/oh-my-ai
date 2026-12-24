@@ -983,6 +983,121 @@ test("색 추출: 조건 블록·순환 별칭·알파·채널 값", () => {
   assert.deepEqual(colors.unresolved.filter(item => item.mode === "light").map(item => [item.name, item.reason]), [["--b", "alias_unresolved"], ["--c", "alias_unresolved"], ["--d", "channel_values_only"]]);
 });
 
+const LEVEL = "## 1. 허용 화면\n### 1.2 면\n앞 절\n### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n## 2. 다음\n뒤 절-4402\n";
+const EMPHASIS = "## 10. 강도\n### 10.3 Visual Rhythm\n간격\n#### 평면적으로 보일 때: 강약 고르기 (권장)\n강약 본문-5503\n### 10.4 다음\n";
+/** design-system에 파일을 더한 가상 제품 */
+const withRules = (files, mutate = () => {}) => world({ mutate: (config, repos) => {
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repos.design, file)), { recursive: true });
+    fs.writeFileSync(path.join(repos.design, file), text);
+  }
+  git(repos.design, "add", "-A");
+  git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "rules", "--no-verify");
+  mutate(config);
+} });
+
+test("강약·표현 강도: 두 절이 제작·평가 입력에 들어가고, 없거나 상한을 넘으면 멈추지 않고 드러난다", async () => {
+  const both = { "docs/rules/decoration.md": LEVEL, "docs/02-foundation.md": EMPHASIS };
+  const cases = [
+    [withRules(both), ["PASS", "PASS"], []],
+    [withRules({ ...both, "docs/rules/decoration.md": LEVEL.replace("### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n", "") }), ["NOT_RUN", "PASS"], [/표현 강도\(docs\/rules\/decoration\.md §1\.3\), 정본에 이 절이 없음/]],
+    [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace(/#### .*\n.*\n/, "") }), ["PASS", "NOT_RUN"], [/강약 고르기\(docs\/02-foundation\.md §10\.3\), 정본에 이 절이 없음/]],
+    [world(), ["NOT_RUN", "NOT_RUN"], [/정본에서 읽지 못함/]],
+    [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace("5503", "5503" + "가".repeat(20000)) }), ["PASS", "NOT_RUN"], [/글자 수 상한을 넘어 넣지 못함/]],
+  ];
+  for (const [w, statuses, absent] of cases) {
+    const ai = fakeAi(good, pass), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, r.run.expression_rules.map(item => item.status)], ["DELIVERED", statuses]);
+    for (const { prompt } of ai.calls) {
+      assert.deepEqual([prompt.includes("강도 본문-3301"), prompt.includes("강약 본문-5503")], statuses.map(status => status === "PASS"));
+      assert.ok(!prompt.includes("뒤 절-4402") && !prompt.includes("앞 절"));
+      for (const pattern of absent) assert.match(prompt, pattern);
+      assert.equal(prompt.includes("받지 못한 기준"), absent.length > 0);
+    }
+    assert.match(ai.calls[0].prompt, /마지막 설명은 한 줄로 "화면 목적, 표현 강도, 부딪친 규칙/);
+    const shown = spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout;
+    const preview = spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", w.configPath], { encoding: "utf8" }).stdout;
+    for (const out of [shown, preview]) assert.deepEqual([...out.matchAll(/^판단 기준: .*\)? (넣음|없음\(.*\))$/gm)].map(match => (match[1] === "넣음" ? "PASS" : "NOT_RUN")), statuses);
+  }
+});
+
+test("규칙 충돌: 요청이 시킨 표현이 정본과 부딪치면 자동으로 고치지 않고 남은 결함으로 전한다", async () => {
+  const issue = area => ({ severity: "must", area, fix: "decoration §1.3과 부딪침", evidence: ["m375.png"] });
+  const only = fakeAi(good, { output: verdict({ issues: [issue("규칙 충돌")] }) }), kept = await go(only);
+  assert.deepEqual([kept.run.result, only.calls.length, kept.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0]);
+  assert.equal(verifyRun(kept.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.match(spawnSync(process.execPath, [cli, "status", kept.runDir], { encoding: "utf8" }).stdout, /남은 결함: must 규칙 충돌 decoration §1\.3과 부딪침/);
+  const both = { output: verdict({ issues: [issue("규칙 충돌"), { ...issue("정렬"), fix: "왼쪽을 맞춘다" }] }) };
+  const ai = fakeAi(good, both, { html: html("<p>고침</p>") }, { output: verdict({ issues: [issue("규칙 충돌")] }) }), fixed = await go(ai);
+  assert.deepEqual([fixed.run.result, fixed.run.final_version, fixed.run.open_defects.map(item => item.area)], ["DELIVERED_WITH_LIMITS", 2, ["규칙 충돌"]]);
+  assert.ok(ai.calls[2].prompt.includes("왼쪽을 맞춘다") && !ai.calls[2].prompt.includes("decoration §1.3과 부딪침"), "수정 AI에게는 다른 결함만 준다");
+});
+
+test("규칙 충돌: 다음 판 평가가 말하지 않아도 남고, 기록에서 지우면 INVALIDATED다", async () => {
+  const issue = (area, fix = "decoration §1.3과 부딪침", severity = "must") => ({ severity, area, fix, evidence: ["m375.png"] });
+  const say = (...issues) => ({ output: verdict({ issues }) }), align = issue("정렬", "왼쪽을 맞춘다"), better = { html: html("<p>고침</p>") };
+  const show = (command, runDir) => spawnSync(process.execPath, [cli, command, runDir], { encoding: "utf8" });
+  // 이름을 조금 다르게 적었거나 이름 없이 시킨 질문만 적은 경우도 같은 길로 사라지지 않는다.
+  for (const first of [issue("규칙 충돌"), issue("장식 규칙충돌"), issue("머리 색 면", "§1.3과 부딪침. 규칙을 넓힐지, 시안을 고칠지 정해야 함")]) {
+    const ai = fakeAi(good, say(first, align), better, pass), r = await go(ai);
+    assert.deepEqual([r.run.result, r.run.final_version, r.run.open_defects.map(item => [item.area, item.from_version])], ["DELIVERED_WITH_LIMITS", 2, [[first.area, 1]]]);
+    assert.ok(!ai.calls[2].prompt.includes(first.fix) && ai.calls[2].prompt.includes("왼쪽을 맞춘다"));
+    for (let again = 0; again < 2; again += 1) assert.deepEqual(verifyRun(r.runDir), { status: "DELIVERED_WITH_LIMITS", reasons: [], run: verifyRun(r.runDir).run });
+    assert.deepEqual([show("status", r.runDir).status, show("verify", r.runDir).status], [3, 3]);
+    assert.ok(show("status", r.runDir).stdout.includes(`남은 결함: must ${first.area} ${first.fix} (1판 평가에서 나옴)`));
+    assert.ok(show("verify", r.runDir).stdout.includes(`규칙 충돌(사람이 정할 일): ${first.fix}`));
+    // 기록에서 충돌을 지우고 완료로 바꾼 뒤 봉인까지 맞춘 경우
+    const file = path.join(r.runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8")), write = value => {
+      fs.writeFileSync(file, JSON.stringify(value));
+      fs.writeFileSync(path.join(r.runDir, "..", "..", "seals", `${path.basename(r.runDir)}.json`), JSON.stringify({ run_sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
+    };
+    write({ ...run, open_defects: [], result: "DELIVERED" });
+    assert.deepEqual(verifyRun(r.runDir).reasons, ["rule_conflict_changed"]);
+    write({ ...run, open_defects: [], result: "DELIVERED", expression_rules: undefined });
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED", "이 기준이 없던 이전 기록은 그대로다");
+  }
+  const again = await go(fakeAi(good, say(issue("규칙 충돌"), issue("규칙  충돌", "decoration §1.3과  부딪침"), align), better, say(issue("규칙 충돌"))));
+  assert.deepEqual([again.run.final_version, again.run.open_defects.length], [2, 1], "같은 충돌은 한 번만 남는다");
+  const cut = await go(fakeAi(good, say(issue("규칙 충돌"), align), better, { status: "DENIED", result: { status: "DENIED", reason: "x" } }));
+  assert.equal(cut.run.result, "BLOCKED");
+  assert.deepEqual([verifyRun(cut.runDir).status, cut.run.open_defects.filter(item => item.carry).length], ["BLOCKED", 1], "수정 판이 중간에 멈춰도 남는다");
+  assert.match(show("status", cut.runDir).stdout, /남은 결함: must 규칙 충돌/);
+  const many = await go(fakeAi({ html: html("<!--fake-over=12-->") }, say(issue("규칙 충돌")), { html: html("<!--fake-over=11-->") }, pass));
+  assert.match(show("status", many.runDir).stdout, /남은 결함: must 규칙 충돌[\s\S]*남은 결함 전체: 12건/, "결함이 많아도 가려지지 않는다");
+});
+
+const TITLE = "### 1.3 화면 목적별 브랜드 표현 강도";
+const look = async (level, { mutate, emphasis = EMPHASIS } = {}) => {
+  const ai = fakeAi(good, pass), r = await go(ai, { w: withRules({ "docs/02-foundation.md": emphasis, "docs/rules/decoration.md": level }, mutate) });
+  assert.equal(r.run.result, "DELIVERED");
+  return { rules: r.run.expression_rules.map(({ status, reason }) => [status, reason]), prompts: ai.calls.map(call => call.prompt) };
+};
+
+test("강약·표현 강도: 코드 블록 안의 #는 제목으로 보지 않는다", async () => {
+  const fenced = await look(`# 규칙\n\`\`\`md\n${TITLE}\n가짜-1101\n\`\`\`\n${TITLE}\n앞-2202\n~~~sh\n# 주석\n~~~\n뒤-3303\n## 2. 다음\n`);
+  assert.deepEqual(fenced.rules[0], ["PASS", null]);
+  for (const prompt of fenced.prompts) assert.ok(!prompt.includes("가짜-1101") && prompt.includes("앞-2202") && prompt.includes("뒤-3303"));
+  assert.deepEqual((await look(`\`\`\`md\n${TITLE}\n가짜\n\`\`\`\n## 2. 다음\n`)).rules[0], ["NOT_RUN", "정본에 이 절이 없음"]);
+});
+
+test("강약·표현 강도: 설정이 이미 넣은 문서는 다시 더하지 않는다", async () => {
+  const mutate = config => { config.designRefs.push({ repo: "design-system", path: "docs/rules/decoration.md" }); config.limits.contextChars = 13000; };
+  const inFull = await look(`${LEVEL}${"가".repeat(5)}\n`.replace("3301", `3301${"나".repeat(6000)}`), { mutate });
+  assert.deepEqual(inFull.rules, [["PASS", "이미 자료에 있음"], ["PASS", null]]);
+  for (const prompt of inFull.prompts) assert.equal(prompt.split("강도 본문-3301").length, 2, "한 번만 들어간다");
+});
+
+test("강약·표현 강도: 본문이 없는 절은 넣지 않는다", async () => {
+  assert.deepEqual((await look(`${TITLE}\n\n<!-- 작성 중 -->\n## 2. 다음\n본문\n`)).rules[0], ["NOT_RUN", "본문 없음"]);
+  assert.deepEqual((await look(LEVEL, { emphasis: EMPHASIS.replace("강약 본문-5503\n", "") })).rules[1], ["NOT_RUN", "본문 없음"]);
+});
+
+test("강약·표현 강도: 문서 마지막에 있는 절도 찾는다", async () => {
+  const last = await look(`# 규칙\n${TITLE}\n끝 절-6606`);
+  assert.deepEqual(last.rules[0], ["PASS", null]);
+  for (const prompt of last.prompts) assert.ok(prompt.includes("끝 절-6606"));
+});
+
 test("과거 사례는 같은 제품 또는 공통에서 최대 2건만 고른다", () => {
   const rows = parseCaseIndex(`| 사례 | 태그 | 제품 |\n|---|---|---|\n${["a", "b", "c"].map(id => `| [${id}](${id}.md) | 빈 상태 | 공통 |`).join("\n")}\n`);
   const picked = pickCases(rows, { productNames: ["샘플"], text: "빈 상태" });

@@ -188,11 +188,11 @@ export function createBundle(reader) {
   const documents = new Map();
   const uses = [];
   return {
-    add(kind, source, { inject = true } = {}) {
+    add(kind, source, { inject = true, ranges = null } = {}) {
       const file = reader.read(source, kind);
       const use = { kind, file, injected: inject, note: typeof source.note === "string" ? source.note.slice(0, 100) : null, ranges: null };
       if (inject) {
-        use.ranges = source.sections === undefined ? null : cutSections(file, source.sections, kind);
+        use.ranges = ranges ?? (source.sections === undefined ? null : cutSections(file, source.sections, kind));
         const doc = documents.get(file.key) ?? { file, kinds: new Set(), notes: new Set(), ranges: [] };
         doc.kinds.add(kind);
         if (use.note) doc.notes.add(use.note);
@@ -405,6 +405,54 @@ export function collectContext({ config, reader, productId, screenId }) {
   return { productId, screenId, product, screen, colors, missing, gaps, bundle, required: readRequired(screen, bundle) };
 }
 
+// 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
+export const EXPRESSION_KIND = "expression-rule";
+const EXPRESSION_RULES = [
+  { id: "expression-level", label: "화면 목적별 브랜드 표현 강도", path: "docs/rules/decoration.md", heading: "### 1.3 ", contains: "표현 강도" },
+  { id: "emphasis", label: "강약 고르기", path: "docs/02-foundation.md", heading: "### 10.3 ", contains: "강약 고르기" },
+];
+
+/** 코드 블록 밖의 제목 줄만 찾는다. */
+function headingsOf(lines) {
+  let fence = null;
+  return lines.flatMap((line, index) => {
+    const mark = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) { if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && mark[2].trim() === "") fence = null; return []; }
+    if (mark) { fence = mark[1]; return []; }
+    const heading = line.match(/^(#{1,6})[ \t]/);
+    return heading ? [{ index, level: heading[1].length, line }] : [];
+  });
+}
+
+/** 두 절을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 넣지 못한 이유를 남긴다. */
+function addExpressionRules({ config, context, request }) {
+  const { bundle } = context;
+  return EXPRESSION_RULES.map(({ id, label, path: file, heading, contains }) => {
+    const where = { id, label: `${label}(${file} §${heading.replace(/[# ]/g, "")})` };
+    const absent = reason => ({ ...where, status: "NOT_RUN", reason });
+    try {
+      const source = { repo: "design-system", path: file };
+      const { text } = bundle.add(EXPRESSION_KIND, source, { inject: false });
+      const lines = linesOf(text), headings = headingsOf(lines);
+      // 다음 같은 단계 이상의 제목 전까지가 그 절이다. 뒤에 제목이 없으면 문서 끝까지다.
+      const endOf = from => headings.find(item => item.index > from.index && item.level <= from.level)?.index ?? lines.length;
+      const top = headings.find(item => item.line.startsWith(heading));
+      const own = top && headings.find(item => item.index >= top.index && item.index < endOf(top) && item.line.includes(contains));
+      if (!own) return absent("정본에 이 절이 없음");
+      if (!hasBody(lines.slice(own.index + 1, endOf(own)).join("\n"), "policy")) return absent("본문 없음");
+      const ranges = [[top.index, endOf(top) - 1]], body = lines.slice(top.index, endOf(top)).join("\n");
+      // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
+      const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${file}` && linesOf(doc.text).join("\n").includes(body));
+      if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
+      bundle.add(EXPRESSION_KIND, source, { ranges });
+      return { ...where, status: "PASS", reason: already ? "이미 자료에 있음" : null };
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      return absent("정본에서 읽지 못함");
+    }
+  });
+}
+
 export function collectKnowledge({ config, context, request }) {
   const { bundle } = context;
   const before = bundle.documents().length;
@@ -435,7 +483,8 @@ export function collectKnowledge({ config, context, request }) {
       experience = { status: "NOT_RUN", reason: error.code, selected: [], rejected: [] };
     }
   }
-  return { experience, added: bundle.documents().length - before };
+  context.expression = addExpressionRules({ config, context, request });
+  return { experience, expression: context.expression, added: bundle.documents().length - before };
 }
 
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
