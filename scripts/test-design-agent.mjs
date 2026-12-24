@@ -15,7 +15,7 @@ import { extractColors, parseCaseIndex, pickCases } from "./design-agent/context
 import { previewContext, runDesign } from "./design-agent/design-steps.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { buildMeasureConfig, buildViews, runMeasure } from "./design-agent/measure.mjs";
-import { GATES } from "./design-agent/prompts.mjs";
+import { GATES, choiceReason } from "./design-agent/prompts.mjs";
 import { STEPS, decideResult, runWorkflow } from "./design-agent/workflow.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -51,6 +51,8 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   const lost = (v.expectTexts ?? []).filter(t => !words.includes(t.text.replace(/\\s+/g, "")) || html.includes("fake-hide=" + v.id + ":" + t.id)).map(t => ({ ...t, detail: "이유-" + v.id }));
   if (old !== "missing") checks.push({ id: "expected-text", level: "notice", status: old ?? (v.expectTexts ? lost.length ? "FAIL" : "PASS" : "SKIPPED"), findings: lost });
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
+  for (const [mark, id] of [["contrast", "contrast"], ["color", "off-theme-color"]]) if (v.id === "m375" && n(mark)) checks.push({ id, level: "notice", status: "FAIL", findings: [{ selector: "p", detail: "대비 3.10:1" }] });
+  if (v.id === "m375" && n("gradient")) checks.push({ id: "contrast", level: "notice", status: "PASS", findings: [], reason: "이미지·그라데이션 위 글자 2개는 재지 못함" });
   return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks, ...(v.expectTexts && !html.includes("fake-novisible") ? (html.includes("fake-cut") ? { visibleText: words.slice(0, 5), visibleTextTruncated: true, visibleActions: [], visibleActionsTruncated: true } : { visibleText: words, ...(html.includes("fake-noactions") ? {} : { visibleActions: [...html.matchAll(/<button(?: aria-label="([^"]*)")?>([^<]*)/g)].map(m => m[1] ?? m[2]) }) }) : {}) }; });
 const fail = views.flatMap(v => v.checks).filter(c => c.level === "fail" && c.status === "FAIL").length;
 fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), blockedRequests: n("ext") ? [{ view: "m375", url: "https://example.invalid/a.css" }] : [], views, summary: { fail, notice: 1, notRun: 0 } }));
@@ -1096,12 +1098,15 @@ test("두 층: 표현 판단은 권고로만 남고, 제작 AI의 이유는 증�
   const r = await go(ai);
   assert.deepEqual([r.run.result, r.run.open_defects, r.run.revisions], ["DELIVERED", [], 1]);
   const [produce, first, revise, second] = ai.calls.map(call => call.prompt);
-  for (const prompt of [produce, first, revise, second]) assert.match(prompt, /- 필수: 글자 대비와 초점[^\n]*\n- 표현 판단: 색 면의 수[^\n]*개수나 px 숫자만 다른 것은 필수 위반이 아니다/);
+  for (const prompt of [produce, first, revise, second]) assert.match(prompt, /- 필수: 글자 대비와 초점[^\n]*\n- 표현 판단: 색 면의 수[^\n]*색 면의 수나 제목 크기만 다른 것은 필수 위반이 아니다/);
+  for (const prompt of [produce, first, revise, second]) assert.match(prompt, /- 필수:[^\n]*집중 화면[^\n]*브랜드 색은 행동·선택·현재 위치에만/);
+  assert.match(first, /대비, 승인되지 않은 색, 조작 크기[^\n]*표현 판단이 아니다/);
   assert.ok(!revise.includes("두 면의 이유가"), "권고는 자동 수정에 넘기지 않는다");
   assert.ok(first.includes('{"판":1,"이유":"색 면 두 개, 두 단계를') && !first.includes("직접 검증함") && !first.includes('"판":2'));
   assert.ok(second.includes('{"판":1,') && second.includes('{"판":2,"이유":"제목을 한 줄로 둠"}'), "처음 고른 이유가 수정 뒤에도 전해진다");
   assert.equal(first.split("</제작 AI의 선택 이유>").length, 2, "제작 AI의 글이 구역을 닫지 못한다");
   assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /^완료[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/);
+  assert.match(spawnSync(process.execPath, [cli, "verify", r.runDir], { encoding: "utf8" }).stdout, /^완료[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/, "사람용 확인에도 권고가 나온다");
   assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("두 단계를 나누려고"));
 });
 
@@ -1121,6 +1126,33 @@ test("두 층: 필수 위반은 '표현 판단'이라고 이름 붙여도 완료
   assert.equal(notice.run.result, "DELIVERED_WITH_LIMITS");
   const absent = await need(fakeAi({ html: html(`<p>${HINT}</p>`), output: excuse }, says(say("sort", "missing")), { html: html(`<p>${HINT}</p><i></i>`) }, says(say("sort", "missing"))));
   assert.equal(absent.run.result, "DELIVERED_WITH_LIMITS");
+});
+
+test("대비·승인되지 않은 색 알림: 평가 AI의 답을 반드시 받고, 괜찮다는 답이 아니면 남은 결함이다", async () => {
+  const cases = [["ok", "DELIVERED"], ["issue", "DELIVERED_WITH_LIMITS"], ["unknown", "DELIVERED_WITH_LIMITS"], [null, "DELIVERED_WITH_LIMITS"]];
+  for (const [mark, check] of [["contrast", "contrast"], ["color", "off-theme-color"], ["gradient", "contrast"]]) {
+    for (const [answer, result] of cases) {
+      const ai = fakeAi({ html: html(`<!--fake-${mark}=1-->`) }, { output: verdict({ notices: answer ? [{ check, view: "m375", verdict: answer, reason: "이미지로 봄" }] : [] }) });
+      const r = await go(ai);
+      assert.deepEqual([r.run.result, r.run.revisions, ai.calls.length], [result, 0, 2], `${mark} ${answer}: 바로 불합격으로 올리거나 다시 부르지 않는다`);
+      assert.deepEqual(r.run.open_defects.map(item => [item.status, item.area]), answer === "ok" ? [] : [["NOTICE", `${check} m375`]]);
+      assert.deepEqual(r.step("evaluate").notice_answers, [{ check, view: "m375", verdict: answer ?? "unanswered" }]);
+      assert.ok(ai.calls[1].prompt.includes(`<답할 측정 알림>\n- {"check":"${check}","view":"m375"}\n</답할 측정 알림>`));
+      assert.equal(verifyRun(r.runDir).status, result);
+      const shown = ["status", "verify"].map(command => spawnSync(process.execPath, [cli, command, r.runDir], { encoding: "utf8" }).stdout);
+      for (const text of shown) assert.equal(/재지 못함\(통과 아님\): contrast m375 이미지·그라데이션 위 글자 2개/.test(text), mark === "gradient");
+      if (mark === "gradient") assert.match(ai.calls[1].prompt, /\[알림 contrast\] 화면 m375, 재지 못함\(이미지/);
+    }
+  }
+  const both = ["ok", "issue"].map(item => ({ check: "contrast", view: "m375", verdict: item, reason: "봄" }));
+  assert.equal((await go(fakeAi({ html: html("<!--fake-contrast=1-->") }, { output: verdict({ notices: both }) }))).run.open_defects.length, 1, "답이 엇갈리면 나쁜 쪽을 쓴다");
+  const blank = [[{ ...both[0], reason: " " }], [both[0], { ...both[1], reason: "" }]];
+  for (const notices of blank) assert.equal((await go(fakeAi({ html: html("<!--fake-contrast=1-->") }, { output: verdict({ notices }) }))).run.result, "DELIVERED_WITH_LIMITS", "이유 없는 괜찮음은 답이 아니고, 이유 없는 문제는 버리지 않는다");
+});
+
+test("선택 이유: 굵게, 목록 기호, 전각 콜론으로 적어도 읽는다", () => {
+  for (const line of ["선택 이유: 까닭", "**선택 이유:** 까닭", "**선택 이유**: 까닭", "- 선택 이유: 까닭", "* **선택 이유：** 까닭", "1. 선택 이유： 까닭", "**선택 이유: 까닭**"]) assert.equal(choiceReason(`안내\n${line}\n끝`), "까닭", line);
+  for (const line of ["선택 이유 없음", "선택 이유:", "**선택 이유:**\n다음 줄", "다른 선택 이유: 까닭"]) assert.equal(choiceReason(line), null, line);
 });
 
 test("강약·표현 강도: 코드 블록 안의 #는 제목으로 보지 않는다", async () => {

@@ -71,6 +71,22 @@ const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판�
 
 const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
 
+/** 도구가 재지 못한 대비·색을 통과로 읽지 않게 보여 준다. 이 항목이 없던 이전 기록에는 나오지 않는다. */
+function unmeasuredLines(run) {
+  const of = id => (Array.isArray(run?.steps) ? run.steps : []).find(step => step.id === id && step.version === run.final_version);
+  const rows = of("checks")?.unmeasured, answers = of("evaluate")?.notice_answers;
+  const said = { ok: "평가 AI가 이미지로 보고 괜찮다고 함", issue: "평가 AI가 문제라고 함", unknown: "평가 AI도 모름", unanswered: "평가 AI가 답하지 않음" };
+  if (!Array.isArray(rows)) return [];
+  return rows.map(row => `  재지 못함(통과 아님): ${row.check} ${row.view} ${row.reason}. ${said[Array.isArray(answers) ? answers.find(item => item.check === row.check && item.view === row.view)?.verdict : ""] ?? "평가 전"}`);
+}
+
+/** 권고는 결함이 아니다. 필수 위반을 권고로 낮춰 적은 경우를 사람이 볼 수 있게 보여 준다. */
+function adviceLines(run, runDir) {
+  let advice = [];
+  try { advice = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).issues.filter(item => item.severity === "should"); } catch { /* 파일이 없거나 바뀐 것은 verify가 알린다 */ }
+  return [...advice.slice(0, 5).map(item => `  권고(결함 아님): ${item.area} ${item.fix}`.replace(/\s+/g, " ").slice(0, 300)), ...(advice.length > 5 ? [`  권고 전체: ${advice.length}건`] : [])];
+}
+
 function summarize({ status, run, runDir, reasons = [] }) {
   const lines = [LABEL[status] ?? status];
   if (run) {
@@ -104,11 +120,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
-    // 권고는 결함이 아니다. 필수 위반을 권고로 낮춰 적은 경우를 사람이 볼 수 있게 함께 보여 준다.
-    let advice = [];
-    try { advice = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).issues.filter(item => item.severity === "should"); } catch { /* 파일이 없거나 바뀐 것은 verify가 알린다 */ }
-    for (const item of advice.slice(0, 5)) lines.push(`  권고(결함 아님): ${item.area} ${item.fix}`.replace(/\s+/g, " ").slice(0, 300));
-    if (advice.length > 5) lines.push(`  권고 전체: ${advice.length}건`);
+    lines.push(...unmeasuredLines(run), ...adviceLines(run, runDir));
     lines.push(...gapLines(run));
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
@@ -154,7 +166,7 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run)].join("\n"));
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
     else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }
