@@ -47,6 +47,18 @@ for a in "$@"; do
       if [ -f "$f" ] && grep -q '"Variables"' "$f"; then cp "$f" "$S/last-env.json"; fi ;;
   esac
 done
+# 다른 사람이 배포 중에 함수 설정을 바꾸는 일을 흉내 낸다. 바뀔 때마다 RevisionId도 바뀐다.
+bump() { echo x >> "$S/rev"; }
+revision() { echo "rev-$(cat "$S/rev" 2>/dev/null | wc -l | tr -d ' ')"; }
+change() {
+  if [ -n "$FAKE_CHANGE_AT" ] && [ ! -f "$S/changed" ] && printf '%s' "$1" | grep -q -- "$FAKE_CHANGE_AT"; then
+    touch "$S/changed"; printf '%s' "$FAKE_CHANGE" | sed 's/^[^=]*=//' > "$S/over-$(printf '%s' "$FAKE_CHANGE" | sed 's/=.*//')"; bump
+  fi
+}
+change "$*"
+want=""; prev=""
+for a in "$@"; do if [ "$prev" = "--revision-id" ]; then want="$a"; fi; prev="$a"; done
+if [ -n "$want" ] && [ "$want" != "$(revision)" ]; then echo "PreconditionFailedException: revision" >&2; exit 254; fi
 REG=""
 while [ "$1" = "--profile" ] || [ "$1" = "--region" ]; do
   if [ "$1" = "--region" ]; then REG="$2"; fi
@@ -64,16 +76,22 @@ store_desc() {
     prev="$a"
   done
 }
+if [ "$SVC" = build-running ]; then exit 0; fi
 if [ "$SVC" = sts ]; then echo "$FAKE_ACCOUNT"; exit 0; fi
 case "$SVC:$SUB" in
   lambda:get-function-configuration)
     if ! fn_exists; then fail; fi
     case "$*" in
-      *"keys(Environment.Variables"*) printenv | sed -n 's/^FAKE_VAR_\([A-Z_]*\)=.*/\1/p' ;;
+      *"keys(Environment.Variables"*)
+        for f in "$S"/over-*; do if [ -s "$f" ]; then printf '%s\n' "$f" | sed 's/.*over-//'; fi; done
+        if [ -f "$S/fn-env.json" ]; then grep -o '"[A-Z_]*":"' "$S/fn-env.json" | tr -d '":'; else printenv | sed -n 's/^FAKE_VAR_\([A-Z_]*\)=.*/\1/p'; fi ;;
       *Environment.Variables.*)
         key="$(printf '%s' "$*" | sed -n 's/.*Environment\.Variables\.\([A-Z_]*\).*/\1/p')"
-        v="$(printenv "FAKE_VAR_$key" || true)"
+        if [ -f "$S/over-$key" ]; then v="$(cat "$S/over-$key")"
+        elif [ -f "$S/fn-env.json" ]; then v="$(sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p" "$S/fn-env.json")"
+        else v="$(printenv "FAKE_VAR_$key" || true)"; fi
         if [ -n "$v" ]; then printf '%s' "$v"; else echo None; fi ;;
+      *RevisionId*) revision ;;
       *FunctionArn*) echo "arn:aws:lambda:$REG:$FAKE_ACCOUNT:function:$FAKE_FN_NAME" ;;
       *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else printf '%s' "$FAKE_DESC"; fi ;;
       *) echo Active ;;
@@ -84,11 +102,11 @@ case "$SVC:$SUB" in
     if ! url_exists; then fail; fi
     echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
   lambda:create-function)
-    touch "$S/fn"; store_desc "$@"; echo '{}' ;;
+    touch "$S/fn"; cp "$S/last-env.json" "$S/fn-env.json"; bump; store_desc "$@"; echo '{}' ;;
   lambda:update-function-code)
-    echo '{}' ;;
+    bump; echo '{}' ;;
   lambda:update-function-configuration)
-    store_desc "$@"; echo '{}' ;;
+    cp "$S/last-env.json" "$S/fn-env.json"; bump; store_desc "$@"; echo '{}' ;;
   lambda:wait)
     : ;;
   lambda:create-function-url-config)
@@ -127,6 +145,7 @@ exit 0
 
 const FAKE_NPM = `#!/usr/bin/env bash
 echo "NPM $*" >> "$FAKE_LOG"
+aws build-running
 mkdir -p node_modules
 `;
 
@@ -347,6 +366,58 @@ test("문서 허브: 빠지거나 틀린 설정은 쓰기 전에 중단하고 �
       assert.equal(r.written, null, label);
       assert.equal(r.out.includes("secret-value") || r.out.includes(HUB_FN) || r.out.includes(SINCE), false, label);
     }
+  }
+});
+
+test("문서 허브: 배포하는 동안 끄거나 바꾼 설정을 옛 값으로 덮지 않고 멈춘다", () => {
+  const live = onFunction({ ...ONE, ...HUB });
+  const changes = {
+    "도구를 끔": "OHMYAI_DOCUMENT_HUB_TOOLS=",
+    "권한을 끔": "OAUTH_DOCUMENT_SCOPES=",
+    "기준 시각을 올림": "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001",
+    "함수 이름을 바꿈": "OHMYAI_DOCUMENT_HUB_FUNCTION=other-hub",
+    "모르는 설정이 생김": "OAUTH_DOCUMENT_EXAMPLE=x",
+  };
+  for (const [label, change] of Object.entries(changes)) {
+    // 패키지를 만드는 동안: 아무것도 쓰지 않는다.
+    const build = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, FAKE_CHANGE_AT: "build-running", FAKE_CHANGE: change } });
+    assert.notEqual(build.status, 0, label);
+    assert.match(build.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/, label);
+    assert.doesNotMatch(build.calls, /update-function-/, label);
+    // 코드를 올린 뒤 설정을 쓰기 전: 설정은 쓰지 않는다.
+    const between = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, FAKE_CHANGE_AT: "wait function-updated", FAKE_CHANGE: change } });
+    assert.notEqual(between.status, 0, label);
+    assert.match(between.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/, label);
+    assert.doesNotMatch(between.calls, /update-function-configuration/, label);
+    for (const r of [build, between]) assert.equal(/1700000001|other-hub/.test(r.out), false, label);
+  }
+  // 직접 준 값으로 배포해도 같다.
+  const input = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, ...HUB, FAKE_CHANGE_AT: "build-running", FAKE_CHANGE: "OHMYAI_DOCUMENT_HUB_TOOLS=" } });
+  assert.doesNotMatch(input.calls, /update-function-/);
+});
+
+test("문서 허브: 마지막 확인과 쓰기 사이에 바뀌면 AWS가 쓰기를 거부하고 배포가 멈춘다", () => {
+  for (const at of ["lambda update-function-code", "lambda update-function-configuration"]) {
+    const ctx = setup();
+    const r = run(ctx, DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), FAKE_CHANGE_AT: at, FAKE_CHANGE: "OHMYAI_DOCUMENT_HUB_TOOLS=" } });
+    assert.notEqual(r.status, 0, at);
+    assert.match(r.out, /중단: .*그 사이 바뀌었/, at);
+    assert.equal(fs.existsSync(path.join(ctx.state, "fn-env.json")), false, `${at}: 설정을 덮었다`);
+  }
+});
+
+test("문서 허브: 허용 호스트를 맞추는 두 번째 쓰기도 바뀐 설정을 덮지 않는다", () => {
+  for (const [opts, extraEnv] of [[{}, { ...ONE, ...HUB }], [EXISTING, onFunction({ ...ONE, ...HUB })]]) {
+    // 바뀌지 않으면 끝까지 간다.
+    const fine = run(setup(), DEPLOY, { ...opts, extraEnv });
+    assert.equal(fine.status, 0, fine.out);
+    assert.deepEqual(hubKeys(fine.written), HUB);
+    const ctx = setup();
+    const r = run(ctx, DEPLOY, { ...opts, extraEnv: { ...extraEnv, FAKE_CHANGE_AT: "lambda add-permission", FAKE_CHANGE: "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001" } });
+    assert.notEqual(r.status, 0);
+    assert.match(r.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/);
+    const writes = r.calls.split("\n").filter(c => /--environment/.test(c));
+    assert.equal(writes.length, 1, "두 번째 설정 쓰기가 없어야 한다");
   }
 });
 

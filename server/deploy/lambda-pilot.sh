@@ -76,6 +76,8 @@ KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_AL
 OAUTH_ON=0              # 1이면 이번 배포가 OAuth 모드를 켠다 (OAUTH_MCP_AUTH가 on·true·1)
 OAUTH_EXTRA=""          # 환경변수 JSON 조각(앞쪽 쉼표 포함). 꺼짐이면 빈 문자열
 DOCUMENT_EXTRA=""       # 문서 허브 환경변수 JSON 조각(앞쪽 쉼표 포함). 설정이 없으면 빈 문자열 (RPL-633)
+DOCUMENT_SEEN="||||"     # 이 배포가 마지막으로 확인한 문서 허브 설정(document_state 형식). 값이라 출력하지 않는다
+FUNCTION_REVISION=""    # 쓰기 직전에 읽은 함수 RevisionId. 그 뒤 함수가 바뀌었으면 AWS가 쓰기를 거부한다
 NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줬다 (OAuth 모드는 기본값을 허용하지 않는다)
 [ -n "${LAMBDA_PILOT_NAME:-}" ] && NAME_EXPLICIT=1
 EXTERNAL_ROLE_ARN=""    # --role-arn: 이미 있는 실행 역할 ARN. 지정하면 역할을 만들거나 정책을 쓰지 않는다 (U-10 역할 등)
@@ -472,14 +474,44 @@ resolve_oauth_env() {
 DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
 # 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (oauth-lambda-deploy.sh의 since_ok와 같은 규칙).
 document_since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
+
+# 함수에 있는 문서 허브 설정을 읽는다: 이름 전체(모르는 이름 포함)와 아는 값 네 개.
+# 부모 셸에서 부른다(결과를 변수에 두고, 조회가 실패하면 배포가 멈춘다).
+read_document_state() {
+  local names
+  names="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query 'keys(Environment.Variables || `{}`)' --output text)" || die_safe "함수 환경변수 이름을 읽지 못했습니다."
+  CUR_DOC_NAMES="$(printf '%s' "$names" | tr '[:space:]' '\n' | sed -n -E '/^(OAUTH|OHMYAI)_DOCUMENT_/p' | sort | tr '\n' ' ')"
+  CUR_DOC_SCOPES="$(existing_var OAUTH_DOCUMENT_SCOPES)"
+  CUR_DOC_SINCE="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+  CUR_DOC_TOOLS="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
+  CUR_DOC_FUNCTION="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
+}
+CUR_DOC_NAMES=""; CUR_DOC_SCOPES=""; CUR_DOC_SINCE=""; CUR_DOC_TOOLS=""; CUR_DOC_FUNCTION=""
+document_state() { printf '%s|%s|%s|%s|%s' "$CUR_DOC_NAMES" "$CUR_DOC_SCOPES" "$CUR_DOC_SINCE" "$CUR_DOC_TOOLS" "$CUR_DOC_FUNCTION"; }
+
+# 함수 코드나 설정을 쓰기 직전에 부른다. 배포하는 동안 누가 스위치를 끄거나 기준 시각을 올렸으면 옛 값으로 덮지 않고 멈춘다.
+# RevisionId를 먼저 읽고 값을 확인한다. 쓰기에 이 RevisionId를 조건으로 붙이므로, 확인한 뒤 바뀐 것은 AWS가 거부한다.
+guard_document_env() {
+  FUNCTION_REVISION="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query RevisionId --output text)" || die_safe "함수 RevisionId를 읽지 못했습니다."
+  case "$FUNCTION_REVISION" in ""|None) die_safe "함수 RevisionId가 비어 있습니다." ;; esac
+  read_document_state
+  [ "$(document_state)" = "$DOCUMENT_SEEN" ] \
+    || die_safe "문서 허브 설정이 배포하는 동안 바뀌었습니다. 바뀐 값을 지키려고 덮어쓰지 않았습니다 (값은 출력하지 않음). 확인하고 다시 배포하세요."
+}
+
+# 이 배포가 설정을 쓴 뒤 부른다. 다음 확인은 방금 쓴 값과 비교한다.
+remember_document_env() { DOCUMENT_SEEN="$DOCUMENT_WRITTEN"; }
+DOCUMENT_WRITTEN="||||"
+
 resolve_document_env() {
-  local exists="$1" names n scopes tools fn since cur_scopes="" cur_since=""
+  local exists="$1" names n scopes tools fn since
   names="$(compgen -e)"
   if [ "$exists" = "1" ]; then
-    # 이름만 읽는다. 값은 받지 않는다.
-    n="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
-      --query 'keys(Environment.Variables || `{}`)' --output text)" || die "함수 환경변수 이름을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
-    names="$names $n"
+    read_document_state
+    DOCUMENT_SEEN="$(document_state)"
+    names="$names $CUR_DOC_NAMES"
   fi
   for n in $names; do
     case "$n" in
@@ -493,13 +525,9 @@ resolve_document_env() {
 
   scopes="${OAUTH_DOCUMENT_SCOPES:-}"; tools="${OHMYAI_DOCUMENT_HUB_TOOLS:-}"; fn="${OHMYAI_DOCUMENT_HUB_FUNCTION:-}"
   since="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"
-  if [ "$exists" = "1" ]; then
-    cur_scopes="$(existing_var OAUTH_DOCUMENT_SCOPES)"
-    cur_since="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
-    [ -n "$scopes" ] || scopes="$cur_scopes"
-    [ -n "$tools" ] || tools="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
-    [ -n "$fn" ] || fn="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
-  fi
+  [ -n "$scopes" ] || scopes="$CUR_DOC_SCOPES"
+  [ -n "$tools" ] || tools="$CUR_DOC_TOOLS"
+  [ -n "$fn" ] || fn="$CUR_DOC_FUNCTION"
   case "$scopes" in ""|on|off) ;; *) die "OAUTH_DOCUMENT_SCOPES 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
   case "$tools" in ""|on|off) ;; *) die "OHMYAI_DOCUMENT_HUB_TOOLS 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
   if [ -n "$fn" ]; then
@@ -511,13 +539,13 @@ resolve_document_env() {
     [ -z "$since" ] || die "OAUTH_DOCUMENT_SCOPES_SINCE는 OAUTH_DOCUMENT_SCOPES=on과 함께 줘야 합니다. 아무것도 바꾸지 않았습니다."
   elif [ -n "$since" ]; then
     document_since_ok "$since" || die "OAUTH_DOCUMENT_SCOPES_SINCE는 지금이거나 지난 시각의 epoch 초(숫자 10자리)여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
-    if [ "$cur_scopes" = "on" ] && document_since_ok "$cur_since" && [ "$since" -lt "$cur_since" ]; then
+    if [ "$CUR_DOC_SCOPES" = "on" ] && document_since_ok "$CUR_DOC_SINCE" && [ "$since" -lt "$CUR_DOC_SINCE" ]; then
       die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
     fi
   else
-    [ "$cur_scopes" = "on" ] || die "OAUTH_DOCUMENT_SCOPES를 켜려면 OAUTH_DOCUMENT_SCOPES_SINCE가 필요합니다. OAuth 함수에 준 값과 같은 값을 주세요. 아무것도 바꾸지 않았습니다."
-    document_since_ok "$cur_since" || die "함수에 있는 OAUTH_DOCUMENT_SCOPES_SINCE가 없거나 형식이 틀립니다. 올바른 값을 주거나 끄세요. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
-    since="$cur_since"
+    [ "$CUR_DOC_SCOPES" = "on" ] || die "OAUTH_DOCUMENT_SCOPES를 켜려면 OAUTH_DOCUMENT_SCOPES_SINCE가 필요합니다. OAuth 함수에 준 값과 같은 값을 주세요. 아무것도 바꾸지 않았습니다."
+    document_since_ok "$CUR_DOC_SINCE" || die "함수에 있는 OAUTH_DOCUMENT_SCOPES_SINCE가 없거나 형식이 틀립니다. 올바른 값을 주거나 끄세요. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    since="$CUR_DOC_SINCE"
   fi
   if [ "$OAUTH_ON" -ne 1 ] && { [ "$scopes" = "on" ] || [ "$tools" = "on" ]; }; then
     die "OAuth 모드가 꺼져 있는데 문서 허브 설정이 켜져 있습니다. 함께 끄려면 OAUTH_DOCUMENT_SCOPES=off와 OHMYAI_DOCUMENT_HUB_TOOLS=off를 직접 주세요. 아무것도 바꾸지 않았습니다."
@@ -527,13 +555,20 @@ resolve_document_env() {
     [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
   fi
 
+  # 넣을 값과, 쓴 뒤 함수에서 읽힐 모습(이름은 정렬 순서)을 함께 만든다.
   DOCUMENT_EXTRA=""
+  names=""
+  [ "$scopes" = "on" ] || scopes=""
+  [ "$tools" = "on" ] || tools=""
   if [ "$scopes" = "on" ]; then
+    names="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE "
     log "문서 허브: 기준 시각은 OAuth 함수의 값과 같아야 한다. 값을 출력하지 않고 비교하는 방법은 server/deploy/README.md에 있다"
     DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\",\"OAUTH_DOCUMENT_SCOPES_SINCE\":\"$since\""
   fi
   if [ "$tools" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_TOOLS\":\"on\""; fi
-  if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; fi
+  if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; names="${names}OHMYAI_DOCUMENT_HUB_FUNCTION "; fi
+  if [ "$tools" = "on" ]; then names="${names}OHMYAI_DOCUMENT_HUB_TOOLS "; fi
+  DOCUMENT_WRITTEN="$names|$scopes|$since|$tools|$fn"
   log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름과 기준 시각은 출력하지 않는다)"
 }
 
@@ -705,12 +740,15 @@ ensure_log_group() {
 
 # 함수 설정(환경변수 포함)을 맞춘다. ENV_FILE을 먼저 써 둬야 한다.
 apply_config() {
+  guard_document_env
   aws_cli lambda update-function-configuration --function-name "$NAME" \
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
     --description "src=$DEPLOY_SHA" \
-    --environment "file://$ENV_FILE" >/dev/null
+    --revision-id "$FUNCTION_REVISION" --environment "file://$ENV_FILE" >/dev/null \
+    || die_safe "함수 설정을 쓰지 못했습니다. 함수가 그 사이 바뀌었으면(PreconditionFailed) 확인하고 다시 배포하세요."
   aws_cli lambda wait function-updated --function-name "$NAME"
+  remember_document_env
 }
 
 create_function() {
@@ -731,10 +769,14 @@ create_function() {
   done
   record "Lambda 함수 $NAME"
   aws_cli lambda wait function-active --function-name "$NAME"
+  remember_document_env
 }
 
 update_function() {
-  aws_cli lambda update-function-code --function-name "$NAME" --zip-file "fileb://$PKG_ZIP" >/dev/null
+  guard_document_env
+  aws_cli lambda update-function-code --function-name "$NAME" --zip-file "fileb://$PKG_ZIP" \
+    --revision-id "$FUNCTION_REVISION" >/dev/null \
+    || die_safe "함수 코드를 올리지 못했습니다. 함수가 그 사이 바뀌었으면(PreconditionFailed) 확인하고 다시 배포하세요."
   aws_cli lambda wait function-updated --function-name "$NAME"
   apply_config
 }
