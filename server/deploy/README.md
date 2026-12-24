@@ -161,6 +161,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 구조화 로그(한 줄 JSON):
   - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `raced`, `invalidScope`, `postponed`(정리가 남아 위치를 저장하고 넘긴 표식), `postponeFailed`, `lastError`(마지막 실패의 오류 이름), `candidates`, `pages`, `stoppedBy`
   - `revoke_retry_failed`: 실행 전체가 실패했다. 호출도 실패로 끝나 Lambda `Errors`에 잡힌다. 오류 이름만 남기고 원문은 남기지 않는다.
+  - `revoke_retry_mark_failed`: 폐기 재시도 기록을 저장하지 못했다(RPL-517). 예약 실행이 아니라 요청을 처리하다가 남긴다. `errorName`(오류 종류)만 남긴다. 알림일 뿐이며 자동으로 복구하지 않는다.
   - `revoke_retry_invalid_scope`: 재시도 이유나 범위가 불완전한 표식이다. 폐기도 삭제도 하지 않고 다음 시각만 1시간 미룬다. `grantIdHash`만 남긴다. 사람이 확인해야 한다.
   - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
 - 경보 지표(제안):

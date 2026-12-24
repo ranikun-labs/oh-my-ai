@@ -977,6 +977,11 @@ class DynamoAdapter {
       // 표식 충돌은 삼키지 않는다. 다른 요청의 표식이 있어 새 요청을 재시도로 남기지 못했다는 뜻이다(O472-02 (c)).
       if (err instanceof RevokeRetryConflictError) throw err;
       // 그 밖의 표식 실패는 재시도 기록만 빠뜨린다. 폐기 실패 자체는 호출자가 오류로 닫는다.
+      // 운영자가 알 수 있게 오류 종류만 남긴다(RPL-517). 식별자와 오류 원문은 넣지 않는다. 이 신호가 기록을 되살리지는 않는다.
+      try {
+        const name = err?.cause?.name ?? err?.name; // 저장소 오류로 감싸여 오면 원래 이름을 쓴다
+        console.log(JSON.stringify({ level: "error", event: "revoke_retry_mark_failed", errorName: /^[A-Za-z]{1,64}$/.test(name ?? "") ? name : "unknown" }));
+      } catch { /* 기록 실패가 응답을 바꾸지 않는다 */ }
     }
   }
 
