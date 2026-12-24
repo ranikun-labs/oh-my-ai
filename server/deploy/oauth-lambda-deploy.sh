@@ -110,7 +110,7 @@ usage() {
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL OAUTH_REVOKE_RETRY_ENABLED(true 또는 false)
-문서 권한(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_DOCUMENT_SCOPES(on 또는 off) OAUTH_DOCUMENT_SCOPES_SINCE(epoch 초). 꺼짐→켜짐이면 지금 시각을 함께 준다. MCP 함수에도 같은 값을 준다.
+문서 권한(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_DOCUMENT_SCOPES(on 또는 off) OAUTH_DOCUMENT_SCOPES_SINCE(epoch 초). 꺼짐→켜짐이면 최근 10분 안의 시각(지금)을 함께 준다. MCP 함수에도 같은 값을 준다.
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
   꺼짐→켜짐과 허용 계정 변경은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
   허용 계정이 all이면 문구가 다르다: OAUTH_DISCONNECT_ACTIVATION_CONFIRM=all-accounts-p1-p4-closed-owner-approved
@@ -531,7 +531,7 @@ resolve_optional_env() {
 since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
 
 # 문서 권한(RPL-633, 발효 전). 서버는 스위치가 정확히 on이고 기준 시각이 올바를 때만 켜짐으로 본다. 꺼짐이면 두 이름을 모두 넣지 않는다.
-# 다시 켤 때 옛 동의가 되살아나지 않도록 꺼짐→켜짐에는 기준 시각을 새로 받고, 켜진 동안 기준 시각을 앞으로 되돌리지 않는다.
+# 다시 켤 때 옛 동의가 되살아나지 않도록 꺼짐→켜짐에는 최근 10분 안의 기준 시각만 받고, 켜진 동안 기준 시각을 앞으로 되돌리지 않는다.
 resolve_document_scopes() {
   local on=0
   if [ "$CUR_DOC" = on ]; then on=1; fi
@@ -546,6 +546,8 @@ resolve_document_scopes() {
     [ "$on" = 1 ] || die "문서 권한을 켜려면 OAUTH_DOCUMENT_SCOPES_SINCE에 지금 시각(epoch 초)을 함께 주세요. 그 앞의 문서 동의는 인정하지 않습니다. 아무것도 바꾸지 않았습니다."
     since_ok "$CUR_DOC_SINCE" || die "함수에 있는 OAUTH_DOCUMENT_SCOPES_SINCE가 없거나 형식이 틀립니다. 올바른 값을 주거나 OAUTH_DOCUMENT_SCOPES=off로 끄세요 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
     OAUTH_DOCUMENT_SCOPES_SINCE="$CUR_DOC_SINCE"
+  elif [ "$on" = 0 ] && [ "$OAUTH_DOCUMENT_SCOPES_SINCE" -lt "$(($(date +%s) - 600))" ]; then
+    die "문서 권한을 켤 때 OAUTH_DOCUMENT_SCOPES_SINCE는 최근 10분 안의 시각이어야 합니다 (값은 출력하지 않음). 오래된 시각이면 옛 문서 동의가 되살아납니다. 지금 시각을 주세요. 아무것도 바꾸지 않았습니다."
   elif [ "$on" = 1 ] && since_ok "$CUR_DOC_SINCE" && [ "$OAUTH_DOCUMENT_SCOPES_SINCE" -lt "$CUR_DOC_SINCE" ]; then
     die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
   fi
