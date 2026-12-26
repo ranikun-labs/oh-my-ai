@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { FormatError, budgetFor, callWithFormatRetry, createBudget } from "./ai-step.mjs";
 import {
-  BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, readReviewLenses, sha256, snapshotRepos,
+  BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
 import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
@@ -80,12 +80,12 @@ const readRequest = request => {
 export function previewContext({ configPath, productId, screenId, request = "" }) {
   const config = loadConfig(configPath);
   const reader = createSourceReader(config);
-  const context = collectContext({ config, reader, productId, screenId });
+  const context = collectContext({ config, reader, productId, screenId, request });
   const knowledge = collectKnowledge({ config, context, request });
   return {
     product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length,
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
-    experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
+    request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
   };
 }
@@ -125,7 +125,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     const limits = config?.limits;
     const budget = limits && createBudget({ totalUsd: limits.totalUsd, totalMs: limits.totalTimeoutSec * 1000 });
     const measureMs = () => Math.min(limits.measureTimeoutSec * 1000, budget.remainingMs());
-    let context, tool, reviewLenses = [], folders = 0;
+    let context, tool, folders = 0;
     const versions = {};
 
     const onRecord = entry => { if (!run.ai_calls.includes(entry)) run.ai_calls.push(entry); record.save(); };
@@ -148,8 +148,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const claimsFile = claims ? record.write(`versions/v${version}/claims.json`, claims) : null;
       // 제작 AI의 말은 검사 결과와 섞지 않는다. "확인했다"고 적혀 있어도 증거로 세지 않는다.
       const said = statement ? record.write(`versions/v${version}/statement.txt`, statement) : null;
-      versions[version] = { html: saved, dropped, absent, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, composition: compositionOf(statement), choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
-      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, composition_stated: versions[version].composition !== null, files_dropped: dropped, files_claimed_absent: absent } };
+      versions[version] = { html: saved, dropped, absent, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, composition: compositionOf(statement) };
+      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, composition_stated: versions[version].composition !== null, choice_reason_stated: choiceReason(statement) !== null, files_dropped: dropped, files_claimed_absent: absent } };
     };
 
     const ops = {
@@ -161,9 +161,12 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           // 평가 몫을 뺄 수 없는 총액이면 검수할 수 없는 시안에 돈을 쓰게 된다.
           if (limits.totalUsd < budgetFor(limits.produceUsd, limits.evaluateUsd)) throw new BlockedError("budget_without_evaluation", "총 상한(totalUsd)에서 제작 상한을 빼면 평가 상한만큼 남지 않습니다(호출이 상한을 조금 넘을 때의 여유 2% 포함). 검수할 수 없는 시안에 돈을 쓰지 않으려고 멈춥니다.");
           const reader = createSourceReader(config);
-          context = collectContext({ config, reader, productId, screenId });
+          context = collectContext({ config, reader, productId, screenId, request });
           const { colors } = context;
           run.context = context.bundle.provenance();
+          run.request_type = context.requestType;
+          run.blind_test = context.blind;
+          run.omitted_sources = context.omitted;
           run.context_missing = context.missing;
           run.context_gaps = context.gaps;
           if (context.required.length > 0) run.required = context.required.map(({ id, state, kind, text }) => ({ id, state, kind, text_sha256: sha256(text) }));
@@ -186,9 +189,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.context = context.bundle.provenance();
           run.experience = experience;
           run.expression_rules = expression;
-          const { rows, ...lenses } = readReviewLenses();
-          reviewLenses = rows;
-          run.review_lenses = { ...lenses, count: rows.length };
+          const { rows, ...lenses } = context.lenses;
+          run.review_lenses = { ...lenses, count: rows.length, given_as_questions: rows.length > 0 };
           run.input = measureInput({ context, request, limit: limits.contextChars });
           return { status: "PASS", detail: { documents_added: added, chars: run.input.chars, experience: experience.status } };
         } catch (error) {
@@ -218,8 +220,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);
         versions[version].previousClaims = previous.claims;
-        versions[version].choices.unshift(...previous.choices); // 처음 고른 이유가 수정 뒤 평가에서 빠지지 않게 한다.
-        versions[version].composition ??= previous.composition;
+        // 다시 볼 것은 평가가 찾아 고치라고 한 지적뿐이다. 측정 결함과 빠진 문구는 코드가 다시 확인하고, 사람이 정할 것은 그대로 이어진다.
+        versions[version].recheck = defects.filter(defect => defect.status === "FAIL" && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ area, reason }) => ({ area, reason }));
         return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
@@ -265,10 +267,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async evaluate({ version }) {
         const { images, defects, notices, exceptions, required, claimNotices } = versions[version];
-        const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered);
+        const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered && gap.needed !== false), recheck = versions[version].recheck ?? [];
         const names = images.map(image => image.file), earlier = [];
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices, lenses: reviewLenses, composition: versions[version].composition, words: run.request_words }),
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, words: run.request_words }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
@@ -283,7 +285,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
-          detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
+          detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, producer_text_withheld: ["선택 이유", "구성", "예외 이유", "그 밖의 설명"], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),

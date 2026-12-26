@@ -323,30 +323,86 @@ export function parseCaseIndex(markdown) {
   const head = rows.findIndex(row => row.includes("사례") && row.includes("제품"));
   if (head === -1) return null;
   const column = name => rows[head].findIndex(cell => cell.includes(name));
-  const [file, product, tags, verified] = [column("사례"), column("제품"), column("태그"), column("검증")];
+  const [file, product, tags, verified, screen] = [column("사례"), column("제품"), column("태그"), column("검증"), column("나온 화면")];
   return rows.slice(head + 1).flatMap(row => {
     const link = row[file]?.match(/\]\(([^)\s]+\.md)\)/)?.[1];
     return link && row.length === rows[head].length
-      ? [{ file: link, product: row[product], tags: tags === -1 ? "" : row[tags], verification: verified === -1 ? "" : row[verified] }] : [];
+      ? [{ file: link, product: row[product], tags: tags === -1 ? "" : row[tags], verification: verified === -1 ? "" : row[verified], screen: screen === -1 ? "" : row[screen] }] : [];
   });
 }
 
-export function pickCases(rows, { productNames, text }) {
-  const names = productNames.map(name => name.toLowerCase());
-  const haystack = text.toLowerCase();
-  const rejected = [], scored = [];
+const nameKey = value => value.toLowerCase().replace(/[\s`]+/g, "");
+
+/**
+ * 같은 제품과 공통 사례를 먼저 고른다. 자리가 남으면 다른 제품 사례를 원리로만 최대 1건 더한다.
+ * 이번 화면에서 나온 사례는 답을 미리 보여 주는 것이라 뺀다. screens는 이번 화면을 부르는 이름들이다.
+ * blind(미노출 시험)이면 어느 화면에서 나왔는지 모르는 같은 제품 사례도 뺀다. 맞는 것이 없으면 0건이다.
+ */
+export function pickCases(rows, { productNames, text, requestText = "", screens = [], blind = false, limit = 2, principles = true }) {
+  const names = productNames.map(nameKey), here = screens.map(nameKey);
+  const haystack = text.toLowerCase(), asked = requestText.toLowerCase();
+  const rejected = [], scored = [], others = [];
+  // 흔한 낱말 하나가 겹친 것은 관련으로 보지 않는다. 태그의 낱말이 모두 나와야 한다.
+  const tagsIn = (row, source) => [...new Set(row.tags.split(",").map(tag => tag.trim()).filter(Boolean))].filter(tag => tag.toLowerCase().split(/[\s()·/]+/).filter(Boolean).every(word => source.includes(word)));
   for (const row of rows) {
-    const owners = [row.product, ...row.product.split(/[,·/]/)].map(value => value.trim().toLowerCase());
-    const common = owners.some(owner => ["공통", "전체", "common"].includes(owner));
-    if (!common && !owners.some(owner => names.includes(owner))) { rejected.push({ file: row.file, reason: "other_product" }); continue; }
-    const matched = row.tags.split(",").map(tag => tag.trim()).filter(Boolean)
-      // 흔한 낱말 하나가 겹친 것은 관련으로 보지 않는다. 태그의 낱말이 모두 나와야 한다.
-      .filter(tag => tag.toLowerCase().split(/[\s()·/]+/).filter(Boolean).every(word => haystack.includes(word)));
+    const owners = [row.product, ...row.product.split(/[,·/]/)].map(nameKey);
+    const common = owners.some(owner => ["공통", "전체", "common"].includes(owner)), own = owners.some(owner => names.includes(owner));
+    const origins = (row.screen ?? "").split(",").map(nameKey).filter(value => value !== "" && value !== "-");
+    // "제품/화면"으로 적었으면 제품도 맞아야 한다. 화면 이름만 있으면 다른 제품의 같은 이름 화면과 섞지 않는다.
+    const fromHere = origins.some(origin => { const cut = origin.indexOf("/"); return cut === -1 ? (own || common) && here.includes(origin) : names.includes(origin.slice(0, cut)) && here.includes(origin.slice(cut + 1)); });
+    if (fromHere) { rejected.push({ file: row.file, reason: "same_screen_source" }); continue; }
+    if (blind && (own || common) && origins.length === 0) { rejected.push({ file: row.file, reason: "source_screen_unknown" }); continue; }
+    if (!common && !own) {
+      const matched = tagsIn(row, asked);
+      if (principles && matched.length >= 2) others.push({ file: row.file, scope: "other_product", matched, verification: row.verification });
+      else rejected.push({ file: row.file, reason: "other_product" });
+      continue;
+    }
+    const matched = tagsIn(row, haystack);
     if (matched.length === 0) { rejected.push({ file: row.file, reason: "no_overlap" }); continue; }
     scored.push({ file: row.file, scope: common ? "common" : "same_product", matched, verification: row.verification });
   }
-  scored.sort((a, b) => b.matched.length - a.matched.length);
-  return { selected: scored.slice(0, 2), rejected: [...rejected, ...scored.slice(2).map(({ file }) => ({ file, reason: "over_limit" }))] };
+  for (const list of [scored, others]) list.sort((a, b) => b.matched.length - a.matched.length);
+  const selected = scored.slice(0, limit), extra = others.slice(0, selected.length < limit ? 1 : 0);
+  return { selected: [...selected, ...extra], rejected: [...rejected, ...[...scored.slice(limit), ...others.slice(extra.length)].map(({ file }) => ({ file, reason: "over_limit" }))] };
+}
+
+const PRINCIPLE_FIELDS = [/^사용자 문제/, /^추천 해결/, /^적용 조건/, /^제외 조건/];
+/** 다른 제품 사례에서 문제, 해결, 적용 조건, 제외 조건이 적힌 줄만 고른다. 하나라도 없으면 쓰지 않는다. */
+export function principleRanges(markdown) {
+  const lines = linesOf(markdown), names = lines.map(line => line.match(/^- (?:\*\*)?([^:：]+)[:：]\s*(?:\*\*)?\s*\S/)?.[1].trim() ?? "");
+  // "적용 조건 / 제외 조건"처럼 한 줄에 묶어 적은 것도 두 칸이 다 있는 것으로 본다.
+  const found = PRINCIPLE_FIELDS.map(field => names.findIndex(name => name.split("/").some(part => field.test(part.trim()))));
+  return found.includes(-1) ? null : [...new Set(found)].map(index => [index, index]);
+}
+
+// ---- 요청 유형: 자료를 고르는 기준 ----
+
+const REQUEST_TYPES = { redesign: ["redesign", "new", "새화면", "재설계", "새화면·재설계", "새화면/재설계"], partial: ["partial", "부분수정"] };
+/** 요청문에 적은 값, 화면 설정, 넓은 쪽(redesign) 순서로 정한다. 내용으로 짐작하지 않는다. 알 수 없거나 서로 다르게 적었으면 넓은 쪽이다. */
+export function requestTypeOf(request, screen = {}) {
+  const typeOf = value => Object.keys(REQUEST_TYPES).find(type => REQUEST_TYPES[type].includes(nameKey(value).replace(/[.*]+$/g, "")));
+  const written = [...request.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:요청|작업) 유형(?:\*\*)?[ \t]*[:：](?:\*\*)?[ \t]*(.+)$/gm)].map(match => typeOf(match[1]));
+  if (written.length > 0) return new Set(written).size === 1 && written[0] ? { value: written[0], source: "request" } : { value: "redesign", source: "request_unclear" };
+  if (screen.requestType !== undefined) {
+    if (!Object.hasOwn(REQUEST_TYPES, screen.requestType)) block("config_invalid", "requestType은 redesign 또는 partial입니다.");
+    return { value: screen.requestType, source: "config" };
+  }
+  return { value: "redesign", source: "default" };
+}
+
+/**
+ * 이번 실행에 넣지 않을 이유. 넣을 것이면 null이다.
+ * - answersFor: 그 화면에서 고른 답(채택 이유 등)이 담긴 자료. 화면에 미노출 시험(blindTest)을 켰을 때만 뺀다.
+ * - useFor: 자료가 쓰이는 요청 유형. 적지 않은 절차(skill)는 화면 전체를 설계하는 절차로 보고 부분 수정에서 뺀다. 규칙은 언제나 넣는다.
+ */
+function leaveOut(kind, source, { type, screenId, blind }) {
+  for (const [key, allowed] of [["answersFor", value => ID.test(value)], ["useFor", value => Object.hasOwn(REQUEST_TYPES, value)]]) {
+    if (isObject(source) && source[key] !== undefined && !(strings(source[key]) && source[key].every(allowed))) block("config_invalid", `${kind}: ${key} 형식이 올바르지 않습니다.`);
+  }
+  if (blind && source?.answersFor?.includes(screenId)) return "blind_test";
+  if (source?.useFor ? !source.useFor.includes(type) : kind === "skill" && type === "partial") return "not_for_request_type";
+  return kind === "strategy" && type === "partial" ? "not_needed_for_partial" : null;
 }
 
 // ---- 단계 함수 ----
@@ -369,20 +425,30 @@ const hasBody = (text, kind) => (PROSE_KINDS.includes(kind) ? NOT_BODY.reduce((r
 const sectionHasBody = (lines, kind) => (PROSE_KINDS.includes(kind) ? hasBody(lines.join("\n"), kind)
   : /[\p{L}\p{N}]/u.test(lines.join("\n").replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, "").replace(/^[ \t]*\/\/.*$/gm, "")) && !(/[{([][ \t]*$/.test(lines[0]) && lines.slice(1, -1).join("").trim() === ""));
 
-const DOUBT = { none: "이번 요청에 영향이 없다고 했으나 인용한 말을 요청문에서 확인하지 못함", affected: "이번 요청에 필요한 자료임", unknown: "이번 요청에 필요한지 알 수 없음", unanswered: "이번 요청에 필요한지 평가 AI가 답하지 않아 확인하지 못함" };
+const DOUBT = { none: "이번 요청에 영향이 없다고 했으나 인용한 말을 요청문에서 확인하지 못함", affected: "이번 요청에 필요한 자료임(정하지 못한 판단이 있음)", unknown: "이번 요청에 필요한지 알 수 없음", unanswered: "이번 요청에 필요한지 평가 AI가 답하지 않아 확인하지 못함" };
 /** 물은 자료마다 답 하나로 모은다. 겹치면 나쁜 쪽을 쓰고, 이유 없는 "영향 없음"과 빠진 답은 답하지 않은 것이다. */
 export const collectGapAnswers = (rows, kinds) => kinds.map(kind => {
   const answers = rows.filter(row => row.id === kind && (row.verdict !== "none" || row.reason.trim() !== ""));
   const worst = ["affected", "unknown", "none"].map(verdict => answers.find(row => row.verdict === verdict)).find(Boolean);
   return { id: kind, verdict: worst?.verdict ?? "unanswered", quote: worst?.quote ?? "" };
 });
-/** 이번 요청에 필요 없다고 확인된 자료. 등록하지 않은 자료이고, 요청문 인용까지 맞아야 한다. */
-export const contextCleared = (gap, answers) => gap.registered === false && Array.isArray(answers) && answers.some(item => item.id === gap.kind && item.verdict === "none" && item.verified === true);
+/** 한계로 남기지 않을 자료. 부분 수정의 전략 자료(needed: false)이거나, 등록하지 않은 자료이고 요청문 인용까지 맞는 "영향 없음"이다. */
+export const contextCleared = (gap, answers) => gap.needed === false || gap.registered === false && Array.isArray(answers) && answers.some(item => item.id === gap.kind && item.verdict === "none" && item.verified === true);
 export const contextDoubts = (gaps, answers) => gaps.filter(gap => !contextCleared(gap, answers))
   .map(({ kind, registered, reason }) => ({ kind, reason: registered ? reason : `${reason}. ${DOUBT[answers.find(item => item.id === kind)?.verdict] ?? DOUBT.unknown}` }));
 
-export function collectContext({ config, reader, productId, screenId }) {
+/** 넣지 않은 자료의 기록. 무엇을 얼마나 뺐는지 남긴다. */
+function omission(reader, kind, source, reason) {
+  const file = reader.read(source, kind), ranges = source.sections === undefined ? null : cutSections(file, source.sections, kind);
+  const text = ranges === null ? file.text : mergeRanges(ranges).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n");
+  // 글은 새는지 확인할 때만 쓰고 실행 기록에는 남기지 않는다.
+  return Object.defineProperty({ kind, label: `${path.basename(file.repo)}:${file.path}`, sha: file.sha, chars: text.length, reason }, "text", { value: text });
+}
+
+export function collectContext({ config, reader, productId, screenId, request = "" }) {
   const { product, screen } = selectProduct(config, productId, screenId);
+  const requestType = requestTypeOf(request, screen), blind = screen.blindTest ?? false, omitted = [];
+  if (typeof blind !== "boolean") block("config_invalid", "blindTest는 true 또는 false입니다.");
   const bundle = createBundle(reader);
   // 이름 파일은 확인만 하고 AI 입력에 넣지 않는다. 색 파일은 본문 대신 뽑은 표만 넣는다.
   if (!bundle.add("name", product.nameSource, { inject: false }).text.includes(product.nameSource.contains)) {
@@ -396,11 +462,16 @@ export function collectContext({ config, reader, productId, screenId }) {
   }
   const missing = [], gaps = [];
   for (const kind of PRODUCT_KINDS) {
-    const sources = kind === "screen" ? screen.sources : product[kind] ?? [];
-    if (!Array.isArray(sources)) block("config_invalid", `${kind}는 목록이어야 합니다.`);
+    const listed = kind === "screen" ? screen.sources : product[kind] ?? [];
+    if (!Array.isArray(listed)) block("config_invalid", `${kind}는 목록이어야 합니다.`);
+    const why = new Map(listed.map(source => [source, leaveOut(kind, source, { type: requestType.value, screenId, blind })]));
+    // 부분 수정에서 뺀 전략 자료도 비어 있는지는 확인해 알린다. 미노출 시험에서 뺀 자료는 없는 것과 같다.
+    const sources = listed.filter(source => why.get(source) !== "blind_test" && why.get(source) !== "not_for_request_type"), needed = !(kind === "strategy" && requestType.value === "partial");
+    for (const source of listed.filter(item => why.get(item))) omitted.push(omission(reader, kind, source, why.get(source)));
+    if (!Object.hasOwn(GAP_KINDS, kind) && sources.length === 0) block(`${kind}_missing`, `제품 자료(${kind})가 이번 실행에서 모두 빠졌습니다. 설정의 answersFor·useFor를 확인하세요.`);
     if (sources.length === 0) missing.push(kind);
     const empty = sources.filter(source => {
-      const file = bundle.add(kind, source);
+      const file = bundle.add(kind, source, { inject: needed });
       if (source.sections === undefined) return !hasBody(file.text, kind);
       return !cutSections(file, source.sections, kind).every(([start, end]) => sectionHasBody(linesOf(file.text).slice(start, end + 1), kind));
     }).map(source => source.path);
@@ -409,10 +480,10 @@ export function collectContext({ config, reader, productId, screenId }) {
     } else if (sources.length === 0 || empty.length > 0) {
       if (sources.length > 0 && empty.length === sources.length) missing.push(kind);
       // 등록했는데 빈 것은 필요하다고 정한 자료다. 등록하지 않은 것은 이번 요청에 필요한지 평가 AI에게 묻는다.
-      gaps.push({ kind, registered: sources.length > 0, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있거나 빈 구역이 있음: ${empty.join(", ")}` : "설정에 없음"}` });
+      gaps.push({ kind, registered: sources.length > 0, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있거나 빈 구역이 있음: ${empty.join(", ")}` : listed.length > 0 ? "이번 실행에서 빠짐(설정의 answersFor·useFor)" : "설정에 없음"}`, ...(needed ? {} : { needed: false }) });
     }
   }
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, required: readRequired(screen, bundle) };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: readRequired(screen, bundle) };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -489,12 +560,22 @@ export function readReviewLenses(file = REVIEW_FILE) {
   } catch { return { ...where, status: "NOT_RUN", reason: "파일을 읽지 못함", rows: [] }; }
 }
 
+/** 제작·수정에는 관점의 이름과 질문만 준다. 결함 신호와 해결 방법은 평가의 기준이라 미리 알려 주지 않는다. */
+export const lensQuestions = context => (context.lenses?.rows ?? []).map(([name, question]) => `- ${name}: ${question}`).join("\n");
+
 export function collectKnowledge({ config, context, request }) {
-  const { bundle } = context;
+  const { bundle, omitted, blind } = context, type = context.requestType.value;
+  context.lenses = readReviewLenses();
+  const add = (kind, source) => {
+    const reason = leaveOut(kind, source, { type, screenId: context.screenId, blind });
+    if (reason) omitted.push(omission(context.reader, kind, source, reason)); else bundle.add(kind, source);
+  };
   const before = bundle.documents().length;
   const screenText = bundle.documents(["screen"]).map(doc => doc.text).join("\n");
-  for (const source of config.designRefs ?? []) bundle.add("design-rule", source);
-  for (const source of config.skillRefs ?? []) bundle.add("skill", source);
+  for (const source of config.designRefs ?? []) add("design-rule", source);
+  for (const source of config.skillRefs ?? []) add("skill", source);
+  // 사례는 참고 자료다. 판단 기준을 먼저 넣고 남은 자리에 넣는다.
+  context.expression = addExpressionRules({ config, context, request });
   let experience = { status: "SKIPPED", reason: "case_index_not_configured", selected: [], rejected: [] };
   if (config.caseIndex) {
     try {
@@ -504,12 +585,20 @@ export function collectKnowledge({ config, context, request }) {
       else {
         const picked = pickCases(rows, {
           productNames: [context.productId, ...context.product.name.expected, ...(context.product.caseNames ?? [])],
-          text: `${request}\n${context.screenId}\n${screenText}`,
+          text: `${request}\n${context.screenId}\n${screenText}`, requestText: request, blind,
+          screens: [context.screenId, ...(context.screen.caseNames ?? [])], ...(type === "partial" ? { limit: 1, principles: false } : {}),
         });
+        const kept = [];
         for (const item of picked.selected) {
-          const file = bundle.add("case", { repo: config.caseIndex.repo, ref: config.caseIndex.ref, path: path.posix.join(path.posix.dirname(config.caseIndex.path), item.file) });
-          Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text) });
+          const source = { repo: config.caseIndex.repo, ref: config.caseIndex.ref, path: path.posix.join(path.posix.dirname(config.caseIndex.path), item.file) };
+          const other = item.scope === "other_product", file = bundle.add("case", source, { inject: false });
+          const ranges = other ? principleRanges(file.text) : null, chars = ranges ? ranges.reduce((sum, [at]) => sum + linesOf(file.text)[at].length, 0) + 30 : file.text.length;
+          const reason = other && ranges === null ? "principle_fields_missing" : measureInput({ context, request, limit: Infinity }).chars + chars > config.limits.contextChars ? "over_char_limit" : null;
+          if (reason) { picked.rejected.push({ file: item.file, reason, chars }); continue; }
+          bundle.add(other ? "case-principle" : "case", source, other ? { ranges } : {});
+          kept.push(Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text), chars }));
         }
+        picked.selected = kept;
         const found = picked.selected.length > 0;
         experience = { status: found ? "PASS" : "SKIPPED", reason: found ? null : "no_matching_case", ...picked };
       }
@@ -519,16 +608,19 @@ export function collectKnowledge({ config, context, request }) {
       experience = { status: "NOT_RUN", reason: error.code, selected: [], rejected: [] };
     }
   }
-  context.expression = addExpressionRules({ config, context, request });
+  // 뺀 답이 다른 항목의 같은 파일로 들어왔으면 미노출 시험이 아니다.
+  const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
+  const leaked = omitted.find(item => item.reason === "blind_test" && flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))));
+  if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);
   return { experience, expression: context.expression, added: bundle.documents().length - before };
 }
 
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
 export function measureInput({ context, request, limit }) {
   const documents = context.bundle.documents();
-  const colorChars = colorTable(context.colors, context.product.modes).length;
-  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + request.length;
-  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
+  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length;
+  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + request.length;
+  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
   if (chars > limit) throw Object.assign(new BlockedError("context_too_large", `넣을 자료가 ${chars}자로 상한 ${limit}자를 넘습니다.`), { detail });
   return detail;
 }
