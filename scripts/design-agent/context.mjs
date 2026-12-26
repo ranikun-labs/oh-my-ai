@@ -330,11 +330,11 @@ export function parseCaseIndex(markdown) {
   const head = rows.findIndex(row => row.includes("사례") && row.includes("제품"));
   if (head === -1) return null;
   const column = name => rows[head].findIndex(cell => cell.includes(name));
-  const [file, product, tags, verified, screen] = [column("사례"), column("제품"), column("태그"), column("검증"), column("나온 화면")];
+  const [file, product, tags, verified, screen, group] = [column("사례"), column("제품"), column("태그"), column("검증"), column("나온 화면"), column("분류")];
   return rows.slice(head + 1).flatMap(row => {
     const link = row[file]?.match(/\]\(([^)\s]+\.md)\)/)?.[1];
     return link && row.length === rows[head].length
-      ? [{ file: link, product: row[product], tags: tags === -1 ? "" : row[tags], verification: verified === -1 ? "" : row[verified], screen: screen === -1 ? "" : row[screen] }] : [];
+      ? [{ file: link, product: row[product], tags: tags === -1 ? "" : row[tags], verification: verified === -1 ? "" : row[verified], screen: screen === -1 ? "" : row[screen], group: group === -1 ? "" : row[group] }] : [];
   });
 }
 
@@ -342,15 +342,23 @@ const nameKey = value => value.toLowerCase().replace(/[\s`]+/g, "");
 
 /**
  * 같은 제품과 공통 사례를 먼저 고른다. 자리가 남으면 다른 제품 사례를 원리로만 최대 1건 더한다.
+ * defaults이면 같은 제품이 다른 화면에서 채택한 사례 하나는 태그가 맞지 않아도 준다. 태그가 둘 이상 맞는 사례가 이미 있으면 더하지 않는다.
+ * 채택했는지는 분류(Use Case, Pattern)로, 다른 화면인지는 "나온 화면"으로만 안다. 둘 중 하나라도 적혀 있지 않으면 기본으로 주지 않는다.
  * 이번 화면에서 나온 사례는 답을 미리 보여 주는 것이라 뺀다. screens는 이번 화면을 부르는 이름들이다.
  * blind(미노출 시험)이면 어느 화면에서 나왔는지 모르는 같은 제품 사례도 뺀다. 맞는 것이 없으면 0건이다.
  */
-export function pickCases(rows, { productNames, text, requestText = "", screens = [], blind = false, limit = 2, principles = true }) {
+export function pickCases(rows, { productNames, text, requestText = "", screens = [], blind = false, limit = 2, principles = true, defaults = false }) {
   const names = productNames.map(nameKey), here = screens.map(nameKey);
   const haystack = text.toLowerCase(), asked = requestText.toLowerCase();
-  const rejected = [], scored = [], others = [];
+  const rejected = [], scored = [], others = [], adopted = [];
   // 흔한 낱말 하나가 겹친 것은 관련으로 보지 않는다. 태그의 낱말이 모두 나와야 한다.
-  const tagsIn = (row, source) => [...new Set(row.tags.split(",").map(tag => tag.trim()).filter(Boolean))].filter(tag => tag.toLowerCase().split(/[\s()·/]+/).filter(Boolean).every(word => source.includes(word)));
+  // 한 글자 낱말이 든 태그("색 면 혼동")는 "화면"의 "면"에도 걸리므로, 괄호 앞까지의 구절이 붙어 나올 때만 맞은 것으로 본다.
+  const tagIn = (tag, source) => {
+    const words = tag.split(/[\s()·/]+/).filter(Boolean), phrase = tag.replace(/\([^)]*\)/g, " ").split(/[\s·/]+/).filter(Boolean);
+    if (phrase.length === 0 || !words.some(word => /^\p{L}$/u.test(word))) return words.every(word => source.includes(word));
+    return new RegExp(`(?<![\\p{L}\\p{N}])${phrase.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*")}${phrase.at(-1).length === 1 ? "(?![\\p{L}\\p{N}])" : ""}`, "u").test(source);
+  };
+  const tagsIn = (row, source) => [...new Set(row.tags.split(",").map(tag => tag.trim()).filter(Boolean))].filter(tag => tagIn(tag.toLowerCase(), source));
   for (const row of rows) {
     const owners = [row.product, ...row.product.split(/[,·/]/)].map(nameKey);
     const common = owners.some(owner => ["공통", "전체", "common"].includes(owner)), own = owners.some(owner => names.includes(owner));
@@ -366,11 +374,19 @@ export function pickCases(rows, { productNames, text, requestText = "", screens 
       continue;
     }
     const matched = tagsIn(row, haystack);
+    if (own && origins.length > 0 && /^(?:use case|pattern)/i.test(row.group ?? "")) adopted.push({ file: row.file, scope: "same_product", matched, verification: row.verification, basis: "same_product_default" });
     if (matched.length === 0) { rejected.push({ file: row.file, reason: "no_overlap" }); continue; }
     scored.push({ file: row.file, scope: common ? "common" : "same_product", matched, verification: row.verification });
   }
-  for (const list of [scored, others]) list.sort((a, b) => b.matched.length - a.matched.length);
-  const selected = scored.slice(0, limit), extra = others.slice(0, selected.length < limit ? 1 : 0);
+  for (const item of [...scored, ...others]) item.basis = "tag_match";
+  // 정렬은 순서를 지키므로 태그 수가 같으면 색인에 적힌 순서다.
+  for (const list of [scored, others, adopted]) list.sort((a, b) => b.matched.length - a.matched.length);
+  const selected = scored.slice(0, limit), usual = adopted[0];
+  if (defaults && usual && selected.length < limit && ![...selected, ...others].some(item => item.matched.length >= 2) && !selected.some(item => item.file === usual.file)) {
+    selected.push(usual);
+    rejected.splice(rejected.findIndex(item => item.file === usual.file), 1);
+  }
+  const extra = others.slice(0, selected.length < limit ? 1 : 0);
   return { selected: [...selected, ...extra], rejected: [...rejected, ...[...scored.slice(limit), ...others.slice(extra.length)].map(({ file }) => ({ file, reason: "over_limit" }))] };
 }
 
@@ -595,7 +611,7 @@ export function collectKnowledge({ config, context, request }) {
         const picked = pickCases(rows, {
           productNames: [context.productId, ...context.product.name.expected, ...(context.product.caseNames ?? [])],
           text: `${request}\n${context.screenId}\n${screenText}`, requestText: request, blind,
-          screens: [context.screenId, ...(context.screen.caseNames ?? [])], ...(type === "partial" ? { limit: 1, principles: false } : {}),
+          screens: [context.screenId, ...(context.screen.caseNames ?? [])], ...(type === "partial" ? { limit: 1, principles: false } : { defaults: true }),
         });
         const kept = [];
         for (const item of picked.selected) {
@@ -604,7 +620,7 @@ export function collectKnowledge({ config, context, request }) {
           const ranges = other ? principleRanges(file.text) : null, chars = ranges ? ranges.reduce((sum, [at]) => sum + linesOf(file.text)[at].length, 0) + 30 : file.text.length;
           const reason = other && ranges === null ? "principle_fields_missing" : measureInput({ context, request, limit: Infinity }).chars + chars > config.limits.contextChars ? "over_char_limit" : null;
           if (reason) { picked.rejected.push({ file: item.file, reason, chars }); continue; }
-          bundle.add(other ? "case-principle" : "case", source, other ? { ranges } : {});
+          bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : {});
           kept.push(Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text), chars }));
         }
         picked.selected = kept;

@@ -1547,6 +1547,37 @@ test("사례: 같은 화면에서 나온 것은 빼고, 다른 제품은 태그 
   assert.deepEqual([long.run.result, long.run.experience.rejected.find(item => item.file === "own.md").reason], ["DELIVERED", "over_char_limit"], "자리가 없으면 자르지 않고 빼고 적는다");
 });
 
+test("사례: 한 글자 낱말이 든 태그는 다른 낱말의 일부나 흩어진 낱말에 걸리지 않고, 구절이 붙어 나올 때만 맞는다", () => {
+  const matched = (tags, text) => pickCases([{ file: "a.md", product: "샘플", tags }], { productNames: ["샘플"], text }).selected[0]?.matched ?? [];
+  const request = "색은 그대로 두고 화면의 단계를 구분하기 쉽게, 안내를 줄여 주세요";
+  assert.deepEqual(matched("색 면 구분, 색 면 혼동, 첫 행동", request), []);
+  assert.deepEqual(matched("단계 안내", request), ["단계 안내"], "두 글자 이상 낱말만 있는 태그는 그대로다");
+  for (const [tag, text] of [["색 면 구분", "두 색 면 구분이 어려워요"], ["빈 상태", "빈  상태를 고쳐요"], ["첫 행동", "'첫 행동'이 안 보여요"], ["장식 면 대비(1.4.11 참고)", "장식 면 대비를 봐 주세요"]]) assert.deepEqual(matched(tag, text), [tag]);
+  for (const text of ["눈빈 상태", "빈 칸의 상태"]) assert.deepEqual(matched("빈 상태", text), [], text);
+});
+
+test("사례: 재설계에는 같은 제품이 다른 화면에서 채택한 사례 하나를 태그가 맞지 않아도 주고, 고른 이유를 남긴다", async () => {
+  const files = Object.fromEntries(["p1", "p2", "here", "far"].map((name, index) => [`${name}.md`, name === "far" ? principle(6704) : `사례 본문-670${index + 1}\n`]));
+  const rows = [["here", "단계 안내", "샘플", "샘플/list"], ["p1", "단계 안내", "샘플", "샘플/guide"], ["p2", "색 면 역할", "샘플", "샘플/guide"]], index = list => list.map(row => caseRow(...row)).join("");
+  const run = async (list, options = {}) => { const ai = fakeAi(good, pass), { request, change } = options, r = await go(ai, { w: withCases(index(list), files, change), ...(request ? { request } : {}) }); return { r, ai, picked: r.run.experience.selected.map(item => [item.file, item.basis]) }; };
+  const usual = await run(rows);
+  assert.deepEqual([usual.picked, usual.r.run.experience.status, usual.r.run.experience.rejected], [[["p1.md", "same_product_default"]], "PASS", [{ file: "here.md", reason: "same_screen_source" }, { file: "p2.md", reason: "no_overlap" }]]);
+  const [produce, evaluate] = usual.ai.calls.map(call => call.prompt), rule = "화면을 베끼지 말고, 적용 조건과 제외 조건이 이 화면에 맞을 때만 원리를 쓴다. 맞지 않으면 쓰지 않는다";
+  assert.ok(produce.includes("-6701") && !/-670[23]/.test(produce) && produce.includes("같은 제품이 이미 채택한 사례") && produce.includes(rule) && !/-670\d|베끼지/.test(evaluate));
+  assert.match(shownBy("status", usual.r.runDir).stdout, /과거 사례: p1\.md@[0-9a-f]{8}\(같은 제품이 채택한 사례로 기본 제공\)/);
+  assert.deepEqual((await run([rows[2], rows[1]])).picked, [["p2.md", "same_product_default"]], "태그 수가 같으면 색인 순서다");
+  // 태그가 맞는 사례가 우선이다. 하나만 맞아도 그 제품의 가장 가까운 사례이므로 다른 것을 더하지 않는다.
+  assert.deepEqual((await run([rows[1], ["p2", "빈 상태", "샘플", "샘플/guide"]])).picked, [["p2.md", "tag_match"]]);
+  for (const row of [["p2", "빈 상태, 주문 목록", "공통", "-"], ["far", "빈 상태, 주문 목록", "다른앱", "-"]]) assert.deepEqual((await run([rows[1], row])).picked, [[`${row[0]}.md`, "tag_match"]], "태그가 둘 이상 맞는 사례가 있으면 더하지 않는다");
+  assert.deepEqual((await run([rows[1], ["p2", "빈 상태", "공통", "-"]])).picked, [["p2.md", "tag_match"], ["p1.md", "same_product_default"]]);
+  const none = await run(rows, { request: "요청 유형: 부분 수정\n주문 목록의 빈 상태" });
+  assert.deepEqual([none.picked, none.ai.calls[0].prompt.includes("베끼지")], [[], false], "부분 수정에는 주지 않는다");
+  // 다른 화면인지, 채택했는지 적혀 있지 않으면 주지 않는다.
+  assert.deepEqual((await run([["p1", "단계 안내", "샘플", "-"], ["far", "단계 안내", "다른앱", "다른앱/guide"]])).picked, []);
+  assert.deepEqual(pickCases(parseCaseIndex(CASE_HEAD + caseRow(...rows[1]).replace("Use Case", "Candidate")), { productNames: ["샘플"], text: "", defaults: true }).selected, []);
+  assert.deepEqual((await run(rows, { change: config => { Object.assign(config.products.sample.screens.list, { blindTest: true, caseNames: ["guide"] }); } })).picked, [], "화면의 다른 이름으로 적혀 있어도 같은 화면이면 뺀다");
+});
+
 test("미노출 시험: 그 화면의 답이 담긴 자료와 출처를 모르는 사례를 빼고, 다른 길로 들어오면 멈춘다", async () => {
   const files = { "own.md": "우리 사례-6401\n", "a.md": "출처 모름-6402\n" }, index = caseRow("own", "빈 상태", "샘플", "detail") + caseRow("a", "빈 상태", "샘플", "");
   const setup = (blind, extra = () => {}) => withCases(index, files, (config, { design, product }) => {

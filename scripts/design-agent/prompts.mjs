@@ -5,7 +5,7 @@ import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
 const KIND_LABEL = {
-  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
+  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
 };
 
 function renderDocuments(documents) {
@@ -94,6 +94,8 @@ export const choiceReason = statement => labelled(statement, "선택 이유", 30
 /** 만들기 전에 정한 구성 한 줄. 화면이 그대로 됐다는 증거가 아니라 평가가 화면과 대조할 말이다. */
 export const compositionOf = statement => labelled(statement, "구성", 500);
 
+/** 사례를 넣었을 때만 붙인다. */
+const caseRule = context => (context.bundle.documents().some(doc => doc.kinds.some(kind => /^case(?:-|$)/.test(kind))) ? ["사례는 화면을 베끼지 말고, 적용 조건과 제외 조건이 이 화면에 맞을 때만 원리를 쓴다. 맞지 않으면 쓰지 않는다."] : []);
 /** 제작·수정이 스스로 답할 질문. 문장은 design Skill의 표에서 읽는다. */
 const lensBlock = (context, lead) => (lensQuestions(context) === "" ? [] : [`<스스로 정할 질문>\n${lead} 답을 적어 내지 않는다. 고지와 안전 안내는 줄이지 않는다.\n${lensQuestions(context)}\n</스스로 정할 질문>`]);
 
@@ -106,7 +108,7 @@ export function producePrompt({ context, request }) {
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
     ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    DATA_NOTICE, renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
+    DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
   ].join("\n\n");
 }
 
@@ -129,7 +131,7 @@ export function revisePrompt({ context, request, defects, images }) {
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
     ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    DATA_NOTICE, renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
+    DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
   ].filter(Boolean).join("\n\n");
 }
 

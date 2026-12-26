@@ -121,6 +121,7 @@ function gapSummary(run, answers, runDir) {
 }
 
 const TYPE = { redesign: "새 화면·재설계", partial: "부분 수정" }, TYPE_SOURCE = { request: "요청문에 적힘", request_unclear: "요청문의 값을 알 수 없어 넓은 쪽으로 봄", config: "설정에 적힘", default: "적지 않아 넓은 쪽으로 봄" };
+const CASE_BASIS = { tag_match: "태그 일치", same_product_default: "같은 제품이 채택한 사례로 기본 제공" };
 const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 요청 유형에 쓰지 않음", not_needed_for_partial: "부분 수정에는 넣지 않음" };
 /** 요청 유형에 따라 무엇을 뺐는지 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
@@ -199,7 +200,7 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     }
     lines.push(...expressionLines(run.expression_rules));
     if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 ${run.review_lenses.given_as_questions ? "제작·수정에는 질문으로, 평가에는 검토 기준으로" : "평가에"} 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
-    if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}`).join(", ") || `0건(${run.experience.reason})`}`);
+    if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}${item.basis ? `(${CASE_BASIS[item.basis]})` : ""}`).join(", ") || `0건(${run.experience.reason})`}`);
     lines.push(...choiceLines(run.request_type, run.omitted_sources, run.blind_test));
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }
@@ -225,7 +226,7 @@ function printContext(info) {
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
     ...expressionLines(info.expression_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test),
-    `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${item.matched.join("; ")})`).join(", ")}`.trimEnd(),
+    `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${CASE_BASIS[item.basis]}${item.matched.length > 0 ? `: ${item.matched.join("; ")}` : ""})`).join(", ")}`.trimEnd(),
     "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
   ].join("\n");
 }
