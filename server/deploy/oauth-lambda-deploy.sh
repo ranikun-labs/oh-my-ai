@@ -534,7 +534,7 @@ resolve_optional_env() {
   fi
   if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
     [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] \
-      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 함수의 값이 깨졌다면 스크립트로는 지울 수 없습니다. 올바른 값을 주거나 함수 설정을 직접 고치세요. 아무것도 바꾸지 않았습니다."
+      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 함수의 값이 깨졌다면 OAUTH_CHATGPT_CLIENT_OFF=true로 빼거나 올바른 값을 주세요. 아무것도 바꾸지 않았습니다."
   fi
   if [ -n "$OAUTH_RECONSENT_URL" ] && ! return_url_shape_ok "$OAUTH_RECONSENT_URL"; then
     if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$RECON_INHERITED" = 1 ]; then

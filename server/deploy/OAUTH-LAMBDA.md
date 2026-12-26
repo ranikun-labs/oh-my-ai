@@ -342,7 +342,8 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 - 값을 비우면(또는 주지 않으면) 함수에 있던 값을 그대로 이어받는다. `true`가 아닌 다른 값(`false`, `TRUE`, `1` 등)은 AWS를 부르기 전에 중단한다.
 - 끈 뒤 Claude 클라이언트(`OAUTH_CLIENT_ID`)와 다른 설정은 그대로 남는다.
 - 확인 방법: 배포 로그의 `ChatGPT 클라이언트: 꺼짐`(끄기 입력)·`이어받음`·`켜짐` 중 하나가 한 줄로 나온다. 이 줄이 미리보기 역할이며, 별도 미리보기 모드는 없다. 값은 출력하지 않는다. 배포 뒤 함수에 키가 남았는지는 값 없이 확인한다: `aws lambda get-function-configuration --function-name dev-platform-oauth --query "contains(keys(Environment.Variables), 'OAUTH_CHATGPT_CLIENT_ID')" --output text` (`False`여야 한다, 계정 프로필·리전은 실행하는 쪽 설정을 쓴다).
-- 끄기는 Grant를 폐기하지 않는다. 이미 연결된 ChatGPT 기록은 해제 흐름으로 정리한다(별도 스위치와 허용 계정이 필요하다).
+- 끄기는 Grant를 폐기하지 않는다. 연결까지 폐기하려면 끄기 전에 해제한다. 끈 뒤에는 `/disconnect/start`가 400으로 거부한다(`server/oauth/disconnect-flow.mjs`: 허용 클라이언트 목록에 없는 `clientId`는 `invalid_request`). 해제 흐름은 별도 스위치와 허용 계정이 필요하다.
+- 운영 주의: 같은 ID로 다시 켜면, 폐기하지 않은 갱신 토큰이 다시 쓰일 수 있다. 다시 켜기 전에 해제 여부와 남은 Grant를 확인한다.
 - 이미 발급된 토큰의 동작 (서버 코드 확인, 서버 코드는 바꾸지 않음):
   - 갱신(refresh): 클라이언트 목록(`server/oauth/assemble.mjs`)에서 ChatGPT 클라이언트가 빠지므로, 그 ID로 오는 갱신 요청은 OIDC 라이브러리의 클라이언트 조회 단계에서 거부된다. 실제 응답은 호출로 확인하지 않았다(NOT_RUN).
   - 접근 토큰: 불투명(opaque) 토큰이고 수명은 30분이다(`server/oauth/provider-config.mjs`). 접근 검증(`server/oauth/verify-access.mjs`)은 클라이언트 목록을 보지 않고 토큰 기록·Grant·계정 상태만 본다. 그래서 끈 뒤에도 만료(최대 30분)까지 동작할 수 있고, Grant가 폐기되면 그 즉시 거부된다.
