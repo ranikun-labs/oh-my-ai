@@ -43,7 +43,7 @@ const sha = v => createHash("sha256").update(v).digest("hex"); const [, , , conf
 const bytes = fs.readFileSync(configPath); const cfg = JSON.parse(bytes); const html = fs.readFileSync(cfg.file, "utf8");
 const n = key => Number(html.match(new RegExp("fake-" + key + "=(\\\\d+)"))?.[1] ?? 0);
 const ids = ["page-overflow","text-clipped","js-error","state-rendered","product-name","mockup-label","sample-data-label"];
-const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.id)]);
+const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.id), Buffer.from(n("png") ? "판" + n("png") : "")]);
   fs.writeFileSync(path.join(out, v.id + ".png"), png);
   const checks = ids.map(id => ({ id, level: "fail", status: "PASS", findings: [] }));
   if (v.id === "m375") for (const [key, at] of [["over", 0], ["clip", 1]]) if (n(key)) Object.assign(checks[at], { status: "FAIL", findings: Array.from({ length: n(key) }, (_, i) => ({ selector: "#" + key + i, text: "글자", detail: "d" })) });
@@ -2005,7 +2005,9 @@ test("콘텐츠: 공통 하단이 있을 수 있는데 설정에 없으면 화�
   }
   // 설정에 적으면 항목마다 확인하고, 이유를 적어 빼면 남지 않는다.
   const listed = ({ product, source }) => { product.commonNotices = [{ id: "privacy", kind: "text", text: PRIVACY_NAME, source }]; };
-  assert.equal((await go(fakeAi({ html: html(written) }, judged({ missing: [] })), { w: shellOf("<SiteFooter />", null, listed) })).run.result, "DELIVERED");
+  const checked = await go(fakeAi({ html: html(written) }, judged({ missing: [] })), { w: shellOf("<SiteFooter />", null, listed) });
+  assert.equal(checked.run.result, "DELIVERED");
+  assert.match(statusOf(checked), /화면 공통 안내: 계약에 적은 1개만 확인\. 적지 않은 안내가 있는지는 모름/);
   assert.equal((await go(fakeAi(page, pass), { w: shellOf("<SiteFooter />", null, ({ screen }) => { screen.commonOmitted = [{ id: "*", reason: "본문만 다룸" }]; }) })).run.result, "DELIVERED");
   // 카드나 대화상자의 아래쪽 부품은 공통 하단이 아니다.
   for (const name of ["CardFooter", "DialogFooter", "ModalFooter", "TableFooter"]) assert.equal((await go(fakeAi(page, pass), { w: shellOf(`<${name}>닫기</${name}>`) })).run.result, "DELIVERED", name);
@@ -2041,4 +2043,92 @@ test("콘텐츠: 계약이 잘못되면 AI를 부르기 전에 멈추고, 계약
   const hidden = await go(fakeAi(good, pass), { w: contentWorld(({ screen, item }) => { screen.required = [item("later", TERMS_NAME, { class: "decision" })]; }) });
   forge(hidden.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; });
   assert.ok(verifyRun(hidden.runDir).reasons.includes("content_decision_changed"));
+});
+
+// ---- 수정과 재평가가 보는 그림 ----
+const SCREENS = ["m375.png", "d1440.png", "m375-text2.png", "d1440-text2.png", "m375-mode-dark.png"];
+const mustAt = (...evidence) => ({ output: verdict({ issues: [{ severity: "must", area: "여백", fix: "간격을 맞춘다", evidence }] }) });
+const drawn = (version, body = "") => ({ html: html(`${body}<!--fake-png=${version}-->`) });
+const imagesOf = call => call.seen.filter(name => name.endsWith(".png"));
+/** 달라진 화면마다 같은 답을 하는 재평가. 묻지 않으면 답하지 않는다. */
+const comparing = (make, base = verdict()) => call => ({ output: { ...base, ...("compared" in call.schema.properties ? { compared: call.schema.properties.compared.items.properties.id.enum.flatMap(make) } : {}) } });
+const manyStates = states => world({ mutate: config => { config.products.sample.screens.list.states = states; } });
+
+test("그림: 결함이 뒤쪽 상태에도 있으면 그 상태의 그림을 수정 AI에게 준다", async () => {
+  const ai = fakeAi(good, mustAt(...SCREENS.slice(0, 4), "m375-state-empty.png", "m375-state-error.png"), drawn(2), pass), r = await go(ai);
+  assert.deepEqual(imagesOf(ai.calls[2]), ["d1440.png", "m375-state-empty.png", "m375-state-error.png", "m375.png"]);
+  assert.deepEqual([r.step("revise").images_given.length, r.step("revise").states_without_image], [4, []]);
+  assert.doesNotMatch(statusOf(r), /그림을 받지 못한/);
+  // 결함이 기본 상태에만 있으면 전처럼 화면 순서대로 채운다.
+  const plain = fakeAi(good, mustAt(...SCREENS), drawn(2), pass);
+  await go(plain);
+  assert.deepEqual(imagesOf(plain.calls[2]), SCREENS.slice(0, 4).sort());
+});
+
+test("그림: 뜻이 바뀐 상태가 여럿이면 그림 이름이 없어도 상태마다 한 장을 준다", async () => {
+  const w = contentWorld(({ screen, item }) => { screen.required = ["default", "empty", "error"].map(state => item("tip", CALM_TITLE, { state, class: "meaning" })); });
+  const lost = judged({ meanings: meaningsOf(["tip", "missing"]) }), ai = fakeAi(good, lost, drawn(2), lost);
+  await go(ai, { w });
+  assert.deepEqual(imagesOf(ai.calls[2]), ["m375-state-empty.png", "m375-state-error.png", "m375.png"]);
+});
+
+test("그림: 결함 상태가 상한보다 많으면 고칠 결함의 상태를 먼저 주고, 못 준 상태를 알린다", async () => {
+  const states = ["default", "a", "b", "c", "d", "e"], shot = state => `m375-state-${state}.png`;
+  const ai = fakeAi(good, mustAt("m375.png", ...states.slice(1).map(shot)), drawn(2), pass), r = await go(ai, { w: manyStates(states) });
+  assert.deepEqual(imagesOf(ai.calls[2]), [shot("a"), shot("b"), shot("c"), "m375.png"]);
+  assert.deepEqual(r.step("revise").states_without_image, ["d", "e"]);
+  assert.match(ai.calls[2].prompt, /상태 d, e에도 결함이 있으나 그림을 주지 못했다/);
+  assert.match(statusOf(r), /수정 AI가 그림을 받지 못한 결함 상태: d, e\(그림은 최대 4장\)/);
+  // 알림만 있는 앞쪽 상태가 고칠 수 있는 뒤쪽 상태를 밀어내지 않는다.
+  const noted = mustAt(shot("e"));
+  noted.output.notices = ["m375", ...states.slice(1, 5).map(state => `m375-state-${state}`)].map(view => ({ check: "align-axis", view, verdict: "issue", reason: "축이 다름" }));
+  const second = fakeAi(good, noted, drawn(2), pass);
+  await go(second, { w: manyStates(states) });
+  assert.ok(imagesOf(second.calls[2]).includes(shot("e")));
+});
+
+test("그림: 재평가는 달라진 화면의 앞선 그림을 짝으로 받고, 나빠졌다는 답은 완료를 막는다", async () => {
+  const said = { html: html("<!--fake-png=2-->"), output: "선택 이유: 제작자설명-9912" }, mustOne = mustAt("m375.png"), none = id => [{ id, verdict: "none", reason: "두 그림이 같은 수준" }];
+  const ai = fakeAi(good, mustOne, said, comparing(none)), r = await go(ai), last = ai.calls[3];
+  assert.equal(r.run.result, "DELIVERED");
+  assert.deepEqual(imagesOf(last).filter(name => name.startsWith("before-")).length, 7);
+  assert.equal(imagesOf(last).length, 14);
+  assert.match(last.prompt, /before-m375-state-error\.png → m375-state-error\.png/);
+  assert.ok(!last.prompt.includes("제작자설명-9912"));
+  assert.ok(!ai.calls[1].prompt.includes("<고치기 전 화면>") && !("compared" in ai.calls[1].schema.properties), "첫 평가에는 묻지 않는다");
+  assert.deepEqual([r.step("evaluate", 2).images_read.length, r.step("evaluate", 2).before_images_read.length], [7, 7]);
+  assert.match(statusOf(r), /수정 전후 그림 비교\(2판, 평가 AI 판단\): 달라진 화면 7개 중 새로 나빠짐 0개, 확인하지 못함 0개/);
+  assert.deepEqual(verifyRun(r.runDir).reasons, []);
+  const worse = await go(fakeAi(good, mustOne, drawn(2), comparing(id => id === "d1440" ? [{ id, verdict: "worse", reason: "버튼이 밀림" }] : none(id))));
+  assert.deepEqual([worse.run.result, worse.run.final_version, worse.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", 2, ["compared|d1440"]]);
+  assert.match(statusOf(worse), /수정 뒤 나빠짐 d1440 버튼이 밀림/);
+  assert.deepEqual(verifyRun(worse.runDir).reasons, []);
+  forge(worse.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; });
+  assert.ok(verifyRun(worse.runDir).reasons.includes("compared_v2:judgement_changed"));
+  // 그림이 그대로면 짝을 주지 않는다.
+  const same = fakeAi(good, mustOne, { html: html("<!--고침-->") }, pass);
+  await go(same);
+  assert.equal(imagesOf(same.calls[3]).length, 7);
+});
+
+test("그림: 나빠지지 않았다는 답은 결함을 없애지 않고, 확인하지 않은 비교를 없음으로 세지 않는다", async () => {
+  const none = id => [{ id, verdict: "none", reason: "나아짐" }], first = mustAt("m375.png");
+  const kept = await go(fakeAi(good, first, drawn(2, "<!--fake-over=1-->"), comparing(none, first.output)));
+  assert.notEqual(kept.run.result, "DELIVERED");
+  assert.ok(kept.run.open_defects.some(item => item.id === "must"));
+  const failed = await go(fakeAi(good, first, drawn(2), comparing(none, verdict({ G3: "FAIL" }))));
+  assert.deepEqual([failed.run.result, failed.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", ["G3"]]);
+  // 앞선 그림을 열지 않은 "없음"과 빠진 답은 확인하지 못한 것으로 센다. 다시 부르지는 않는다.
+  const blind = call => ({ ...comparing(none)(call), result: { readFiles: fs.readdirSync(call.workDir).filter(name => !name.startsWith("before-")) } });
+  for (const answer of [blind, pass]) {
+    const ai = fakeAi(good, first, drawn(2), answer), r = await go(ai);
+    assert.equal(ai.calls.length, 4);
+    assert.match(statusOf(r), /달라진 화면 7개 중 새로 나빠짐 0개, 확인하지 못함 7개/);
+    assert.deepEqual(verifyRun(r.runDir).reasons, []);
+  }
+  // 앞선 그림만 근거로 든 판정은 근거가 없는 것이다.
+  const old = verdict();
+  old.gates[0].evidence = ["before-m375.png"];
+  const wrong = await go(fakeAi(good, first, drawn(2), comparing(none, old), comparing(none, old)));
+  assert.equal(wrong.run.result, "INCOMPLETE");
 });

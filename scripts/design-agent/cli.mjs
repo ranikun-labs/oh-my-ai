@@ -83,8 +83,8 @@ function verdictLines({ status, run, runDir }) {
   ];
 }
 
-const COMMON = { contract: "계약에 있음", omitted: "일부러 뺌", undeclared: "확인 안 됨(등록한 파일에 있는 것으로 보이나 설정에 없음. commonNotices에 적거나 commonOmitted에 뺀 이유를 적음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
-const contractLine = ({ items, common }) => `콘텐츠 계약: ${["exact", "meaning", "flexible", "decision", null].map(name => `${CLASS_LABEL[name]} ${items.filter(item => item.class === name).length}개`).join(", ")}. 화면 공통 안내: ${COMMON[common.status]}${common.omitted.length > 0 ? `, 뺀 이유 ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}: ${item.reason}`).join(" / ")}` : ""}`;
+const COMMON = { omitted: "일부러 뺌", undeclared: "확인 안 됨(등록한 파일에 있는 것으로 보이나 설정에 없음. commonNotices에 적거나 commonOmitted에 뺀 이유를 적음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
+const contractLine = ({ items, common }) => `콘텐츠 계약: ${["exact", "meaning", "flexible", "decision", null].map(name => `${CLASS_LABEL[name]} ${items.filter(item => item.class === name).length}개`).join(", ")}. 화면 공통 안내: ${common.status === "contract" ? `계약에 적은 ${items.filter(item => item.origin === "common").length}개만 확인. 적지 않은 안내가 있는지는 모름` : COMMON[common.status]}${common.omitted.length > 0 ? `, 뺀 이유 ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}: ${item.reason}`).join(" / ")}` : ""}`;
 /** 코드가 잰 것, 평가 AI가 뜻을 본 것, 시각 품질은 서로를 대신하지 않는다. 계약을 기록하지 않던 이전 실행에는 나오지 않는다. */
 function contentLines(run, of, { unusable, evaluated, partial }) {
   if (!run.content_contract) return [];
@@ -95,6 +95,16 @@ function contentLines(run, of, { unusable, evaluated, partial }) {
     `자동 검사: ${measured ? `결함 ${checks.defect_count}건, 필수 문구·조작 ${asked}개 중 원문 그대로 ${asked - (checks.required_not_found ?? []).length}개${partial}. 뜻이 맞는지와 시각 품질은 보지 않음` : "확인하지 못함"}`,
     `의미 판단: ${evaluated ? `${answers.length > 0 ? `유지 ${count("kept")}개, 바뀜 ${count("changed")}개, 빠짐 ${count("missing")}개, 확인하지 못함 ${answers.length - sure}개(평가 AI 판단)` : "뜻을 물은 항목 없음"}${decisions > 0 ? `, 제품 결정 필요 ${decisions}건` : ""}${of("evaluate").regressions?.length > 0 ? `, 수정으로 나빠진 것 ${of("evaluate").regressions.length}건` : ""}${partial}` : "평가하지 못함"}`,
     contractLine(run.content_contract),
+  ];
+}
+
+/** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
+function revisionLines(run) {
+  const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
+  const count = (...verdicts) => compared.compared_views.filter(item => verdicts.includes(item.verdict)).length;
+  return [
+    ...unseen.map(step => `수정 AI가 그림을 받지 못한 결함 상태: ${step.states_without_image.join(", ")}(그림은 최대 ${step.image_limit}장)`),
+    ...(compared ? [`수정 전후 그림 비교(${compared.version}판, 평가 AI 판단): 달라진 화면 ${compared.compared_views.length}개 중 새로 나빠짐 ${count("worse")}개, 확인하지 못함 ${count("unknown", "unanswered")}개`] : []),
   ];
 }
 
@@ -209,6 +219,7 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
     if (run.revision_note === "revision_regressed_previous_kept") lines.push("수정했더니 지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지했습니다.");
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
+    lines.push(...revisionLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
     lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));
