@@ -22,7 +22,7 @@ const USAGE = `사용법
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 자료 useFor(쓰는 요청 유형), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -123,7 +123,7 @@ function gapSummary(run, answers, runDir) {
 const TYPE = { redesign: "새 화면·재설계", partial: "부분 수정" }, TYPE_SOURCE = { request: "요청문에 적힘", request_unclear: "요청문의 값을 알 수 없어 넓은 쪽으로 봄", config: "설정에 적힘", default: "적지 않아 넓은 쪽으로 봄" };
 const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 요청 유형에 쓰지 않음", not_needed_for_partial: "부분 수정에는 넣지 않음" };
 /** 요청 유형에 따라 무엇을 뺐는지 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
-const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
+const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
 
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);

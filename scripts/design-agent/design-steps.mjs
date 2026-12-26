@@ -285,7 +285,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
-          detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, producer_text_withheld: ["선택 이유", "구성", "예외 이유", "그 밖의 설명"], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
+          detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),

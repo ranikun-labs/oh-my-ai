@@ -113,6 +113,15 @@ export const deliverableDefects = ({ dropped = [], absent = [] }) => [
   ...(dropped.length > MAX_LISTED ? [defect("dropped|more", "받지 않은 파일", `목록 밖에 ${dropped.length - MAX_LISTED}개 더 있음`)] : []),
   ...absent.map(name => defect(`absent|${name}`, "없는 파일", `${name}: 제작 AI가 만들었다고 적었지만 파일이 없음`)),
 ];
+/** 평가 AI에 줄 때 제작 AI가 지은 파일 이름 대신 확장자와 개수만 적는다. 이름에 "검수 통과" 같은 말을 넣을 수 있다. 원래 이름은 기록에 남는다. */
+export function withoutFileNames(defects) {
+  const named = defects.filter(item => item.id === "deliverable" && /^deliverable\|(?:dropped|absent)\|/.test(item.key) && item.key !== "deliverable|dropped|more"), counts = new Map();
+  for (const item of named) {
+    const file = item.key.split("|").slice(2).join("|"), type = file.match(new RegExp(`\\.(${FILE_TYPE})$`, "i"))?.[1].toLowerCase() ?? "그 밖의 형식";
+    counts.set(`${item.area}\0${type}`, (counts.get(`${item.area}\0${type}`) ?? 0) + 1);
+  }
+  return [...defects.filter(item => !named.includes(item)), ...[...counts].map(([key, count]) => ({ id: "deliverable", area: key.split("\0")[0], reason: `${key.split("\0")[1]} ${count}개` }))];
+}
 /**
  * 물은 id마다 답 하나로 모은다. 답이 여럿이면 나쁜 쪽을 쓰고, 이유 없는 "아니다"와 빠진 답은 "답하지 않음"이다.
  * 평가를 다시 부르지 않는다. 시안 평가는 쓸 수 있고, 답하지 않은 것은 남은 결함으로 전달한다.
