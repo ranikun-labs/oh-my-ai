@@ -369,7 +369,13 @@ const hasBody = (text, kind) => (PROSE_KINDS.includes(kind) ? NOT_BODY.reduce((r
 const sectionHasBody = (lines, kind) => (PROSE_KINDS.includes(kind) ? hasBody(lines.join("\n"), kind)
   : /[\p{L}\p{N}]/u.test(lines.join("\n").replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, "").replace(/^[ \t]*\/\/.*$/gm, "")) && !(/[{([][ \t]*$/.test(lines[0]) && lines.slice(1, -1).join("").trim() === ""));
 
-const DOUBT = { none: "이번 요청에 영향이 없다고 했으나 인용한 말을 요청문에서 확인하지 못함", affected: "이번 요청에 필요한 자료임", unknown: "이번 요청에 필요한지 알 수 없음" };
+const DOUBT = { none: "이번 요청에 영향이 없다고 했으나 인용한 말을 요청문에서 확인하지 못함", affected: "이번 요청에 필요한 자료임", unknown: "이번 요청에 필요한지 알 수 없음", unanswered: "이번 요청에 필요한지 평가 AI가 답하지 않아 확인하지 못함" };
+/** 물은 자료마다 답 하나로 모은다. 겹치면 나쁜 쪽을 쓰고, 이유 없는 "영향 없음"과 빠진 답은 답하지 않은 것이다. */
+export const collectGapAnswers = (rows, kinds) => kinds.map(kind => {
+  const answers = rows.filter(row => row.id === kind && (row.verdict !== "none" || row.reason.trim() !== ""));
+  const worst = ["affected", "unknown", "none"].map(verdict => answers.find(row => row.verdict === verdict)).find(Boolean);
+  return { id: kind, verdict: worst?.verdict ?? "unanswered", quote: worst?.quote ?? "" };
+});
 /** 이번 요청에 필요 없다고 확인된 자료. 등록하지 않은 자료이고, 요청문 인용까지 맞아야 한다. */
 export const contextCleared = (gap, answers) => gap.registered === false && Array.isArray(answers) && answers.some(item => item.id === gap.kind && item.verdict === "none" && item.verified === true);
 export const contextDoubts = (gaps, answers) => gaps.filter(gap => !contextCleared(gap, answers))
@@ -475,6 +481,8 @@ export function readReviewLenses(file = REVIEW_FILE) {
     const end = lines.findIndex((line, index) => index > head && !/^\|/.test(line));
     // 빈 줄 없이 이어진 줄은 표의 행이 깨진 것일 수 있어, 일부만 읽고 전부라고 하지 않는다.
     if (end !== -1 && lines[end].trim() !== "") return { ...where, status: "NOT_RUN", reason: "관점 표 바로 뒤에 다른 줄이 이어짐", rows: [] };
+    // 빈 줄로 끊긴 행도 이 표의 나머지일 수 있다. 제목이나 글이 먼저 나오면 다른 표다.
+    if (end !== -1 && /^\s*\|/.test(lines.slice(end).find(line => line.trim() !== "") ?? "")) return { ...where, status: "NOT_RUN", reason: "관점 표가 빈 줄로 끊김", rows: [] };
     const rows = lines.slice(head + 2, end === -1 ? lines.length : end).map(cells);
     if (at.includes(-1) || rows.length === 0 || rows.some(row => row.length !== names.length || at.some(index => row[index] === ""))) return { ...where, status: "NOT_RUN", reason: "관점 표의 형식이 다름", rows: [] };
     return { ...where, status: "PASS", reason: null, sha256: sha256(text), rows: rows.map(row => at.map(index => row[index])) };

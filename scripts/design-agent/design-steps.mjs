@@ -272,7 +272,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
-            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, earlier: attempt === 1 ? [] : earlier });
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, earlier: attempt === 1 ? [] : earlier });
           },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });

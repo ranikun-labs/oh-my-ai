@@ -374,19 +374,46 @@ test("실제 누락은 G1이 PASS여도 필수 결함이고, 수정하면 해결
   assert.equal(verifyRun(left.runDir).status, "DELIVERED_WITH_LIMITS");
 });
 
-test("빠진 항목의 답이 없거나 겹치거나 인용이 실제로 없으면 형식 오류다", async () => {
-  const page = { html: html(`<p>${HINT}</p><p>다른 글자</p>`) };
-  for (const answers of [
-    [], [say("other", "missing")], [say("sort", "missing"), say("sort", "missing")], [say("sort", "missing"), say("empty.hint", "missing")],
-    [{ ...say("sort", "missing"), reason: " " }], [say("sort", "ok")],
-  ]) {
-    const ai = fakeAi(page, says(...answers), says(...answers));
-    const r = await need(ai);
-    assert.equal(r.run.result, "INCOMPLETE", JSON.stringify(answers));
-    assert.equal(ai.calls.length, 3);
+test("빠진 항목의 답이 없거나 서로 다르면 다시 부르지 않고 확인하지 못한 결함으로 남는다", async () => {
+  const page = { html: html(`<p>${HINT}</p><p>다른 글자</p>`) }, asks = say("sort", "requested", "알기 쉽게");
+  for (const reply of [says(), pass, says(say("other", "missing")), says({ ...asks, reason: " " }), says(asks, say("sort", "requested", "주문 목록의")), says(asks, say("sort", "rephrased", "다른 글자"))]) {
+    const ai = fakeAi(page, reply), r = await need(ai), label = JSON.stringify(reply.output?.missing);
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], label);
+    assert.deepEqual(r.run.open_defects.map(item => [item.key, item.status, item.fixable]), [["required|sort", "UNKNOWN", false]], label);
+    assert.match(r.run.open_defects[0].reason, /답이 없거나 서로 달라 확인하지 못함/);
+    assert.deepEqual([verifyRun(r.runDir).reasons, forge(r.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status], [[], "INVALIDATED"]);
   }
-  assert.equal((await need(fakeAi(page, pass, pass))).run.result, "INCOMPLETE", "missing 칸이 없는 답");
-  assert.equal((await need(fakeAi(page, says(), says(say("sort", "requested", "알기  쉽게"))))).run.result, "DELIVERED", "한 번 다시 물어 바르게 답하면 된다");
+  // 빠졌다는 답이 하나라도 있으면 빠진 것이고, 같은 답이 겹친 것은 답이 있는 것이다.
+  const lost = await need(fakeAi(page, says(asks, say("sort", "missing")), { html: html(full) }, says()));
+  assert.deepEqual([lost.run.result, lost.run.revisions], ["DELIVERED", 1]);
+  assert.equal((await need(fakeAi(page, says(asks, asks)))).run.result, "DELIVERED");
+  // 여섯 항목과 형식이 틀린 답은 그대로 미검수다.
+  const short = says(asks); short.output.gates.pop();
+  for (const reply of [short, says(say("sort", "ok"))]) { const ai = fakeAi(page, reply, reply); assert.deepEqual([(await need(ai)).run.result, ai.calls.length], ["INCOMPLETE", 3]); }
+});
+
+test("확인하지 못한 답은 1판과 2판 모두 한 번만 평가하고, 고칠 결함이 있으면 함께 수정 AI에 전한다", async () => {
+  const must = [{ severity: "must", area: "정렬", fix: "왼쪽을 맞춘다", evidence: ["m375.png"] }];
+  const cases = [
+    { w: requiredWorld, bad: say("sort", "rephrased", "없는 표현"), field: "missing", key: "required|sort", body: `<p>${HINT}</p>`, fixed: `<p>${HINT}</p><p>고침</p>` },
+    { w: () => setKind("strategy", []), field: "context", key: "context|strategy", body: "", fixed: "<p>고침</p>" },
+    { w: world, field: "notices", key: "notice|claim|C1", claims: { quotes: [{ source: "policy.md" }] }, body: "", fixed: "<p>고침</p>" },
+  ];
+  for (const { w, bad, field, key, claims, body, fixed } of cases) {
+    const page = text => claims ? claimed(claims, text) : { html: html(text) };
+    const reply = issues => ({ output: { ...verdict({ issues }), ...(field === "notices" ? {} : { [field]: bad ? [bad] : [] }) } });
+    const clean = field === "missing" ? { output: { ...verdict(), missing: [] } } : field === "context" ? about(["strategy", "none", SCOPE]) : answers(["C1"]);
+    const only = fakeAi(page(body), reply([])), first = await go(only, { w: w() });
+    assert.deepEqual([only.calls.length, first.run.revisions, first.run.result, first.run.open_defects.map(item => item.key), verifyRun(first.runDir).reasons], [2, 0, "DELIVERED_WITH_LIMITS", [key], []], `${field}: 1판, 이것만 남으면 수정하지 않는다`);
+    const both = fakeAi(page(body), reply(must), page(fixed), reply([])), second = await go(both, { w: w() });
+    assert.deepEqual([both.calls.length, second.run.final_version, second.run.result, second.run.open_defects.map(item => item.key), verifyRun(second.runDir).reasons], [4, 2, "DELIVERED_WITH_LIMITS", [key], []], `${field}: 2판에서도 틀림`);
+    const solved = fakeAi(page(body), reply(must), page(field === "missing" ? full : fixed), clean), third = await go(solved, { w: w() });
+    assert.deepEqual([solved.calls.length, third.run.result, third.run.open_defects], [4, "DELIVERED", []], `${field}: 2판에서 확인되면 완료`);
+    if (field === "missing") assert.match(both.calls[2].prompt, new RegExp(`<확인하지 못한 필수 항목>[\\s\\S]*${SORT}[\\s\\S]*</확인하지 못한 필수 항목>`));
+    else assert.ok(!both.calls[2].prompt.includes("확인하지 못한 필수 항목"));
+    if (field === "notices") assert.ok(both.calls[2].prompt.includes("claim C1"));
+    assert.equal(forge(first.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
+  }
 });
 
 /** 한 항목만 확인되지 않은 채 끝났는지 본다. calls는 AI 호출 수다. */
@@ -422,19 +449,18 @@ test("조작은 누를 수 있는 이름으로 남았을 때만 재작성으로 
   assert.equal(verifyRun(icon.runDir).status, "DELIVERED");
 });
 
-test("인용이 틀리면 한 번 다시 묻고, 그래도 틀리면 그 항목만 확인 불가로 남는다", async () => {
+test("인용이 틀리면 다시 부르지 않고 그 항목만 확인 불가로 남는다", async () => {
   const noHint = `<button>${SORT}</button><p>다른 글자</p>`, noSort = `<p>${HINT}</p>`;
-  for (const quote of ["없는 표현", "주문 목록의 빈", "글", ""]) await unverified(noHint, say("empty.hint", "rephrased", quote), 3);
-  for (const quote of ["정렬을 빼 주세요", "주", ""]) await unverified(noSort, say("sort", "requested", quote), 3);
+  for (const quote of ["없는 표현", "주문 목록의 빈", "글", ""]) await unverified(noHint, say("empty.hint", "rephrased", quote), 2);
+  for (const quote of ["정렬을 빼 주세요", "주", ""]) await unverified(noSort, say("sort", "requested", quote), 2);
   await unverified(`<button>${SORT}</button><p>이곳에 쌓여요</p><!--fake-cut-->`, say("empty.hint", "rephrased", "이곳에 쌓여요"), 2);
-  const again = await need(fakeAi({ html: html(noHint) }, says(say("empty.hint", "rephrased", "없는 표현")), says(say("empty.hint", "rephrased", "다른  글자"))));
-  assert.equal(again.run.result, "DELIVERED");
+  assert.equal((await need(fakeAi({ html: html(noHint) }, says(say("empty.hint", "rephrased", "다른  글자"))))).run.result, "DELIVERED");
 });
 
 test("말줄임표·따옴표·가운뎃점 모양만 다른 인용은 같은 말로 본다", async () => {
   const page = { html: html(`<button>${SORT}</button><p>‘기록·메모’가 여기에 모여요…</p>`) };
   assert.equal((await need(fakeAi(page, says(say("empty.hint", "rephrased", "'기록ㆍ메모'가 여기에 모여요..."))))).run.result, "DELIVERED");
-  await unverified(`<button>${SORT}</button><p>기록-메모 모여요</p>`, say("empty.hint", "rephrased", "기록·메모 모여요"), 3);
+  await unverified(`<button>${SORT}</button><p>기록-메모 모여요</p>`, say("empty.hint", "rephrased", "기록·메모 모여요"), 2);
 });
 
 test("같은 id가 여러 상태에 있어도 요약의 분모는 한 번만 센다", async () => {
@@ -574,7 +600,13 @@ test("빠진 자료: 등록하지 않은 전략·앱 틀은 이번 요청에 영
     assert.deepEqual([verifyRun(r.runDir).status, shownBy("status", r.runDir).status, shownBy("verify", r.runDir).status], ["DELIVERED_WITH_LIMITS", 3, 3]);
   }
   const twice = about(["strategy", "none", SCOPE], ["strategy", "none", SCOPE]), blank = about(["strategy", "none", SCOPE, " "]);
-  for (const bad of [pass, about(), twice, blank]) assert.equal((await go(fakeAi(good, bad, bad), { w: setKind("strategy", []) })).run.result, "INCOMPLETE");
+  for (const bad of [pass, about(), blank]) {
+    const ai = fakeAi(good, bad), r = await go(ai, { w: setKind("strategy", []) });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, verifyRun(r.runDir).reasons], ["DELIVERED_WITH_LIMITS", 2, 0, []]);
+    assert.match(r.run.open_defects[0].reason, /답하지 않아 확인하지 못함/);
+  }
+  assert.equal((await go(fakeAi(good, twice), { w: setKind("strategy", []) })).run.result, "DELIVERED");
+  assert.equal((await go(fakeAi(good, about(["strategy", "none", SCOPE], ["strategy", "affected", SCOPE])), { w: setKind("strategy", []) })).run.result, "DELIVERED_WITH_LIMITS", "겹치면 나쁜 쪽을 쓴다");
   const plain = fakeAi(good, pass);
   await go(plain);
   assert.ok(!plain.calls[1].prompt.includes("빠진 제품 자료") && !("context" in plain.calls[1].schema.properties), "빠진 자료가 없으면 묻지 않는다");
@@ -935,9 +967,8 @@ test("근거: 표시 없는 제안·넣은 적 없는 출처·요청 근거는 �
   assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
   assert.deepEqual(r.run.open_defects.map(item => item.area), ["claim C1", "claim C3"]);
   assert.equal(ai.calls.length, 2, "알림만으로 수정을 시작하지 않는다");
-  const silent = await need(fakeAi(page, reply(["C1"]), reply(["C1"], ["C2"], ["C3"], ["C4"], ["C4"])));
-  assert.equal(silent.run.result, "INCOMPLETE");
-  assert.match(silent.run.halt.reason, /claim_notice_unanswered:C4/);
+  const quiet = fakeAi(page, reply(["C1"], ["C2"], ["C3"], ["C3", "issue"])), silent = await need(quiet);
+  assert.deepEqual([silent.run.result, quiet.calls.length, silent.run.open_defects.map(item => item.area)], ["DELIVERED_WITH_LIMITS", 2, ["claim C3", "claim C4"]], "다시 부르지 않고, 겹치면 나쁜 쪽을 쓴다");
   const moved = await go(fakeAi(claimed({ quotes: [{ source: "nav.ts", text: "정책 본문" }] }), answers(["C1"])));
   assert.deepEqual([moved.run.result, moved.step("checks").claims.notices[0].code], ["DELIVERED", "quote_source_differs"]);
 });
@@ -971,7 +1002,7 @@ test("근거: 읽을 수 없는 항목이 섞여도 나머지 인용은 대조�
     const ai = fakeAi(claimed(claims), answers(["C1"])), r = await go(ai);
     assert.deepEqual([r.run.result, r.step("checks").claims.notices.map(item => item.code)], ["DELIVERED", [code]]);
     if (code === "quotes_unread") assert.match(ai.calls[1].prompt, /근거 인용을 확인하지 못함/);
-    assert.equal((await go(fakeAi(claimed(claims), pass, pass))).run.result, "INCOMPLETE", "답하지 않으면 완료되지 않는다");
+    assert.equal((await go(fakeAi(claimed(claims), pass))).run.result, "DELIVERED_WITH_LIMITS", "답하지 않으면 완료되지 않는다");
   }
 });
 
@@ -1373,7 +1404,8 @@ test("렌더 검토 관점: Skill의 표를 그대로 읽어 평가에만 넣고
   const failed = verdict({ G4: "FAIL", issues: [advice] }), must = verdict({ issues: [advice, { ...advice, severity: "must" }] });
   for (const output of [failed, must]) assert.equal((await go(fakeAi(good, { output }, { html: html("<p>고침</p>") }, { output }))).run.result, "DELIVERED_WITH_LIMITS");
   const bad = path.join(fresh("lens"), "evidence.md"), read = text => { fs.writeFileSync(bad, text); return readReviewLenses(bad); };
-  for (const text of ["표 없음", source.replace("| 정보 위계 |", "| |"), source.replace("흔한 결함 신호", "신호"), source.replace("|---|---|---|---|\n| 정보 위계", "| 정보 위계"), source.replace("\n| 브랜드 표현 |", "\n 브랜드 표현 |"), source.replace(/(\n\| 브랜드 표현 \|[^\n]*\n)\n/, "$1이어진 줄\n")]) assert.deepEqual([read(text).status, read(text).rows], ["NOT_RUN", []]);
+  for (const text of ["표 없음", source.replace("| 정보 위계 |", "| |"), source.replace("흔한 결함 신호", "신호"), source.replace("|---|---|---|---|\n| 정보 위계", "| 정보 위계"), source.replace("\n| 브랜드 표현 |", "\n 브랜드 표현 |"), source.replace(/(\n\| 브랜드 표현 \|[^\n]*\n)\n/, "$1이어진 줄\n"), source.replace("\n| 브랜드 표현 |", "\n\n| 브랜드 표현 |"), source.replace("\n| 브랜드 표현 |", "\n \n\n  | 브랜드 표현 |")]) assert.deepEqual([read(text).status, read(text).rows], ["NOT_RUN", []]);
+  for (const next of ["다음 글", "## 다음 제목"]) assert.equal(read(source.replace(/(\n\| 브랜드 표현 \|[^\n]*\n)\n/, `$1\n${next}\n\n| 다른 | 표 |\n|---|---|\n| 가 | 나 |\n\n`)).rows.length, 8, "제목이나 글 뒤의 다른 표는 상관없다");
   assert.equal(readReviewLenses(`${bad}.none`).reason, "파일을 읽지 못함");
 });
 
