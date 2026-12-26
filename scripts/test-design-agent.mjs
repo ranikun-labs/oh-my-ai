@@ -591,7 +591,7 @@ test("빠진 자료: 등록하지 않은 전략·앱 틀은 이번 요청에 영
     assert.deepEqual([r.run.result, r.run.open_defects, told], ["DELIVERED", [], [0, ...kinds]]);
     assert.deepEqual(verifyRun(r.runDir).reasons, []);
     assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(SCOPE), "요청문 인용은 해시로만 남는다");
-    for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /^완료[\s\S]*빠진 제품 자료: .*설정에 없음 \(평가 AI가 이번 요청에는 영향이 없다고 답함/);
+    for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /^완료[\s\S]*제품 자료: 빠진 자료 \d개\. .*설정에 없음 \(평가 AI가 이번 요청에는 영향이 없다고 답함/);
   }
   for (const [answer, why] of [[["strategy", "affected", SCOPE], /필요한 자료임/], [["strategy", "unknown"], /알 수 없음/], [["strategy", "none", "요청에 없는 말"], /확인하지 못함/], [["strategy", "none"], /확인하지 못함/]]) {
     const ai = fakeAi(good, about(answer)), r = await go(ai, { w: setKind("strategy", []) });
@@ -1170,6 +1170,41 @@ test("수정은 최대 1회이고, 나빠지면 이전 판을 유지한다", asy
   assert.equal(broken.run.result, "INCOMPLETE");
 });
 
+test("연 파일 기록: 제작·평가·수정·재평가 모두에 남고, 알 수 없음은 결과를 바꾸지 않는다", async () => {
+  const row = (name, ok = true) => ({ tool: "Read", path: name, ok }), opened = filesOpened => ({ result: { filesOpened } });
+  const lists = [[row("index.html")], [row("m375.png")], [row("작업 폴더 밖", false)], undefined];
+  const r = await go(fakeAi({ html: html("<!--fake-over=1-->"), ...opened(lists[0]) }, { ...pass, ...opened(lists[1]) }, { ...good, ...opened(lists[2]) }, pass));
+  assert.deepEqual(r.run.ai_calls.map(item => [item.step, item.files_opened]), [["produce-v1", lists[0]], ["evaluate-v1", lists[1]], ["revise-v2", lists[2]], ["evaluate-v2", null]]);
+  assert.deepEqual([r.run.result, r.run.steps.map(step => step.id).slice(2).join(), verifyRun(r.runDir).reasons], ["DELIVERED", "produce,render,checks,evaluate,revise,render,checks,evaluate,deliver", []]);
+  const { stdout } = shownBy("status", r.runDir);
+  for (const line of [/produce-v1 .*연 파일 1곳\(실패 0건\)/, /revise-v2 .*연 파일 0곳\(실패 1건\)/, /evaluate-v2 .*연 파일 알 수 없음/]) assert.match(stdout, line);
+  for (const bad of [[row("/etc/x")], [row("../x")], [{ path: "a" }], "없음"]) assert.equal((await go(fakeAi({ ...good, ...opened(bad) }, pass))).run.ai_calls[0].files_opened, null, "어댑터가 밖의 경로를 보내도 기록하지 않는다");
+});
+
+test("요약: 규칙 준수, 디자인 품질, 제품 자료를 따로 말하고 권고 0건이나 미검수를 품질 통과로 쓰지 않는다", async () => {
+  const lines = (runDir, command) => shownBy(command, runDir).stdout.split("\n").slice(1, 4);
+  const shown = async (replies, options) => { const r = await go(fakeAi(...replies), options), out = lines(r.runDir, "status"); assert.deepEqual(lines(r.runDir, "verify"), out); assert.doesNotMatch(out.join(), /품질 통과|점수/); return { r, out }; };
+  const clean = await shown([good, pass]);
+  assert.match(clean.out[0], /^규칙 준수: 필수 항목 6개 중 6개 확인\(평가 AI 판단\), 화면 7개 자동 측정\. 고칠 결함 0건$/);
+  assert.match(clean.out[1], /^디자인 품질: 합격 여부는 판정하지 않음\. AI 권고 0건\(권고가 없어도/);
+  assert.match(clean.out[2], /^제품 자료: 빠진 자료 없음/);
+  const should = { severity: "should", area: "여백과 리듬", fix: "간격을 맞춘다", evidence: ["m375.png"] };
+  const mixed = await shown([good, { output: { ...verdict({ G4: "UNKNOWN", issues: [should, { ...should, fix: "다른 곳" }] }), context: [say("strategy", "affected", SCOPE)] } }], { w: setKind("strategy", []) });
+  assert.match(mixed.out[0], /6개 중 5개 확인.*고칠 결함 0건, 확인하지 못한 항목 1건$/);
+  assert.match(mixed.out[1], /AI 권고 2건\(AI가 적은 관점·위치: 여백과 리듬\)$/);
+  assert.match(mixed.out[2], /^제품 자료: 빠진 자료 1개\. .*설정에 없음 \(이번 요청에 필요한 자료임\)$/);
+  const wide = html("<!--fake-over=1-->"), left = await shown([{ html: wide }, { output: verdict({ outputs: [] }) }, { html: `${wide} ` }, { output: verdict({ outputs: [] }) }]);
+  assert.match(left.out[0], /고칠 결함 1건, 확인하지 못한 항목 1건$/);
+  assert.match((await shown([good, saysOutputs("separate")], { request: "모바일 앱 아이콘을 만들어 주세요" })).out[0], /고칠 결함 0건, 사람이 정할 것 \d건$/);
+  const none = await shown([good, { result: { status: "UNKNOWN" } }]);
+  assert.equal(none.r.run.result, "INCOMPLETE");
+  assert.match(none.out[0], /^규칙 준수: 평가하지 못함/);
+  assert.match(none.out[1], /^디자인 품질: 합격 여부는 판정하지 않음\. 평가하지 못함$/);
+  // 무효인 기록의 숫자는 옮기지 않는다.
+  forge(clean.r.runDir, run => { run.open_defects = [{ id: "G1" }]; });
+  for (const line of lines(clean.r.runDir, "status")) assert.match(line, /기록이 무효임/);
+});
+
 test("평가의 FAIL·must는 수정으로 이어지고 UNKNOWN은 완료를 막는다", async () => {
   const must = { output: verdict({ issues: [{ severity: "must", area: "제목", fix: "키운다", evidence: ["m375.png"] }] }) };
   const should = { output: verdict({ issues: [{ severity: "should", area: "여백", fix: "줄인다", evidence: [] }] }) };
@@ -1543,6 +1578,22 @@ test("Claude 어댑터: 성공한 이미지 읽기만 readFiles로 돌려준다"
   assert.deepEqual(await read("reply({})"), []);
   const broken = await fakeClaude('use("1",{file_path:"a.png"});got("1");process.stdout.write("{깨진 줄\\n");reply({})').adapter.run(call());
   assert.deepEqual([broken.status, broken.readFiles, broken.costUsd], ["OK", null, 0.2], "기록이 깨지면 읽었다고 하지 않는다");
+});
+
+test("Claude 어댑터: 파일 도구가 연 경로와 성공 여부만 남기고, 기록이 불완전하면 알 수 없음이다", async () => {
+  const outside = fresh("elsewhere"); fs.writeFileSync(path.join(outside, "secret-7731.md"), "내용-7731");
+  const opened = async (body, over) => (await fakeClaude(body).adapter.run(call(over))).filesOpened;
+  const workDir = fresh("cwd"); fs.symlinkSync(outside, path.join(workDir, "link"));
+  const rows = await opened(`use("1",{file_path:"a.png"});got("1");use("2",{file_path:process.cwd()+"/sub/index.html",content:"내용-7731"},"Write");got("2","저장");use("3",{file_path:"none.md"});got("3","없음",{is_error:true});
+    use("4",{file_path:${JSON.stringify(path.join(outside, "secret-7731.md"))}});got("4","내용-7731");use("5",{file_path:"../x.md"},"Edit");got("5","거절",{is_error:true});use("6",{file_path:"link/secret-7731.md"});got("6","x");
+    use("7",{file_path:"a.png"});got("7");use("8",{},"Other");got("8","x");use("9",{});got("9","경로 없음",{is_error:true});reply({})`, { workDir });
+  assert.deepEqual(rows, [{ tool: "Read", path: "a.png", ok: true }, { tool: "Write", path: "sub/index.html", ok: true }, { tool: "Read", path: "none.md", ok: false }, { tool: "Read", path: "작업 폴더 밖", ok: true }, { tool: "Edit", path: "작업 폴더 밖", ok: false }]);
+  assert.ok(!JSON.stringify(rows).includes("7731"));
+  assert.deepEqual(await opened('use("1",{},"Other");got("1","x");reply({})'), [], "파일을 열지 않은 것이 확인됐을 때만 빈 목록이다");
+  for (const body of ['use("1",{file_path:"a"});got("1");process.stdout.write("{깨진 줄\\n");reply({})', 'use("1",{file_path:"a"});reply({})', 'got("1");use("2",{file_path:"a"});got("2");reply({})', 'use("1",{});got("1");reply({})', "reply({})", 'use("1",{file_path:"a"});got("1")']) {
+    assert.equal(await opened(body), null, body);
+  }
+  assert.equal((await fakeClaude('use("1",{file_path:"a"});reply({})').adapter.run(call())).status, "OK", "기록이 불완전해도 실패로 만들지 않는다");
 });
 
 test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNKNOWN", async () => {
