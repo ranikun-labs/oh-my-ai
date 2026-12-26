@@ -3,12 +3,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FormatError, callWithFormatRetry, createBudget } from "./ai-step.mjs";
+import { FormatError, budgetFor, callWithFormatRetry, createBudget } from "./ai-step.mjs";
 import {
   BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
 import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
-import { REPO_ROOT, checkFiles, createRunRecord } from "./evidence.mjs";
+import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, requestDefects, requiredDeliverables } from "./deliverables.mjs";
+import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
@@ -45,14 +46,14 @@ export function takeFile(dir, name, maxBytes) {
   } finally { fs.closeSync(descriptor); }
 }
 
-function acceptMockup(dir, output) {
+function acceptMockup(dir, output, given = []) {
   if (!fs.lstatSync(dir).isDirectory()) throw new Error("unsafe_work_dir");
-  const html = takeFile(dir, "index.html", MAX_HTML);
+  const html = takeFile(dir, MOCKUP, MAX_HTML);
   if (html === null) throw new FormatError("index_html_missing");
-  const source = html.toString("utf8");
-  if (!/<html[\s>]/i.test(source) || !/<\/html>\s*$/i.test(source)) throw new FormatError("index_html_unfinished");
+  if (!htmlFinished(html.toString("utf8"))) throw new FormatError("index_html_unfinished");
   const proposal = takeFile(dir, "exceptions.json", MAX_EXCEPTIONS);
-  return { html, proposal, claims: takeFile(dir, "claims.json", MAX_CLAIMS), statement: typeof output === "string" ? output.trim().slice(0, MAX_STATEMENT) : "" };
+  const statement = typeof output === "string" ? output.trim().slice(0, MAX_STATEMENT) : "", dropped = droppedFiles(dir, given);
+  return { html, proposal, claims: takeFile(dir, "claims.json", MAX_CLAIMS), statement, dropped, absent: claimedButAbsent(statement, dropped) };
 }
 
 const HALT_BY_AI = { DENIED: "BLOCKED", BUDGET: "INCOMPLETE", UNKNOWN: "INCOMPLETE" };
@@ -82,7 +83,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   const context = collectContext({ config, reader, productId, screenId });
   const knowledge = collectKnowledge({ config, context, request });
   return {
-    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, required: context.required.length,
+    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length,
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
     experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
@@ -90,7 +91,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
 }
 
 /** 디자인 작업 1건을 처음부터 끝까지 진행한다. adapter와 measure를 바꿔 끼울 수 있다. */
-export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, measure = runMeasure, onProgress = () => {}, onContext = () => {} }) {
+export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, deliverables: declared, measure = runMeasure, onProgress = () => {}, onContext = () => {} }) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "design-agent-")));
   activeScratch.add(scratch);
   let config = null, early = null, repos = [], before = [];
@@ -112,6 +113,13 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       config_sha256: config?.sha256 ?? null, repos_root: config?.repos_root ?? null, limits: config?.limits ?? null, not_verifiable: NOT_VERIFIABLE,
       approval: { type: "mockup", status: "NOT_REQUIRED", reason: "완성 HTML 시안 실행. 제품 반영 승인이 아님" },
     });
+    // 무엇을 내야 끝난 것인지는 AI를 부르기 전에 정하고 도중에 바꾸지 않는다.
+    try { run.deliverables = requiredDeliverables(declared); } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      run.deliverables = Array.isArray(declared) ? declared.map(String) : [];
+      early ??= error;
+    }
+    run.request_outputs = otherOutputs(typeof request === "string" ? request.slice(0, MAX_REQUEST) : "");
     const limits = config?.limits;
     const budget = limits && createBudget({ totalUsd: limits.totalUsd, totalMs: limits.totalTimeoutSec * 1000 });
     const measureMs = () => Math.min(limits.measureTimeoutSec * 1000, budget.remainingMs());
@@ -126,11 +134,11 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       for (const [name, bytes] of files) fs.writeFileSync(path.join(dir, name), bytes, { mode: 0o600 });
       return dir;
     };
-    const callAi = ({ step, version, prompt, files = [], allowedTools, schema, maxUsd, accept }) => callWithFormatRetry({
+    const callAi = ({ step, version, prompt, files = [], allowedTools, schema, maxUsd, reserveUsd, accept }) => callWithFormatRetry({
       adapter, budget, onRecord, prepare: () => workDir(files), accept,
-      request: { step: `${step}-v${version}`, prompt, allowedTools, schema, maxUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
+      request: { step: `${step}-v${version}`, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
     });
-    const storeMockup = (version, { html, proposal, claims, statement }) => {
+    const storeMockup = (version, { html, proposal, claims, statement, dropped, absent }) => {
       let proposals = [], proposalNote = proposal ? null : "none";
       try { if (proposal) proposals = JSON.parse(proposal.toString("utf8")); } catch { proposalNote = "exceptions_unreadable"; }
       const saved = record.write(`versions/v${version}/index.html`, html);
@@ -138,8 +146,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const claimsFile = claims ? record.write(`versions/v${version}/claims.json`, claims) : null;
       // 제작 AI의 말은 검사 결과와 섞지 않는다. "확인했다"고 적혀 있어도 증거로 세지 않는다.
       const said = statement ? record.write(`versions/v${version}/statement.txt`, statement) : null;
-      versions[version] = { html: saved, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
-      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null } };
+      versions[version] = { html: saved, dropped, absent, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
+      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, files_dropped: dropped, files_claimed_absent: absent } };
     };
 
     const ops = {
@@ -148,6 +156,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           if (early) throw early;
           readRequest(request);
           if (typeof model !== "string" || model === "") throw new BlockedError("model_missing", "모델을 정하지 않았습니다. --model 또는 OH_MY_AI_DESIGN_MODEL로 지정하세요.");
+          // 평가 몫을 뺄 수 없는 총액이면 검수할 수 없는 시안에 돈을 쓰게 된다.
+          if (limits.totalUsd < budgetFor(limits.produceUsd, limits.evaluateUsd)) throw new BlockedError("budget_without_evaluation", "총 상한(totalUsd)에서 제작 상한을 빼면 평가 상한만큼 남지 않습니다(호출이 상한을 조금 넘을 때의 여유 2% 포함). 검수할 수 없는 시안에 돈을 쓰지 않으려고 멈춥니다.");
           const reader = createSourceReader(config);
           context = collectContext({ config, reader, productId, screenId });
           const { colors } = context;
@@ -160,7 +170,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           const dir = path.join(scratch, "tool");
           tool = extractMeasureTool({ repo, sha: reader.pin(repo, ref), dir });
           await probeMeasure({ measure, tool, dir, timeoutMs: Math.max(1, measureMs()) });
-          onContext(context.gaps); // AI를 부르기 전에 알린다.
+          onContext(context.gaps, run.request_outputs); // AI를 부르기 전에 알린다.
           return { status: "PASS", detail: { measure_tool: { repo, sha: tool.sha, sha256: tool.sha256 } } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
@@ -185,10 +195,11 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async produce({ version }) {
         const call = await callAi({
-          step: "produce", version, prompt: producePrompt({ context, request }), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (result, dir) => acceptMockup(dir, result.output),
+          step: "produce", version, prompt: producePrompt({ context, request }), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd, accept: (result, dir) => acceptMockup(dir, result.output),
         });
         return call.status === "OK" ? storeMockup(version, call.value) : aiFailure(call, { hasMockup: false });
       },
+      reviseBlocked: () => (budget.remainingUsd() < budgetFor(limits.reviseUsd, limits.evaluateUsd) ? "revision_budget_short" : null),
       async revise({ version, from, defects }) {
         const previous = versions[from];
         // 결함이 있는 화면을 먼저, 최대 4장만 함께 준다.
@@ -197,7 +208,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const call = await callAi({
           step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file) }),
           files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)])],
-          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, accept: (result, dir) => acceptMockup(dir, result.output),
+          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd, accept: (result, dir) => acceptMockup(dir, result.output, images.map(image => image.file)),
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);
@@ -236,10 +247,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           claims: versions[version].claims, previous: versions[version].previousClaims,
           sources: claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }), screens: Object.values(required.screens).map(screen => screen.text),
         });
-        const all = [...defects, ...claimDefects];
+        const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs)];
         Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
         return {
-          status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : all.length > 0 ? "claim_defects_found" : null, defects: all,
+          status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : claimDefects.length > 0 ? "claim_defects_found" : all.length > 0 ? "deliverable_defects_found" : null, defects: all,
           detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, unmeasured: unmeasured(notices), exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
             // 알림의 질문에는 제작 AI가 옮긴 자료 문장이 들어갈 수 있어 종류만 남긴다.
             claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
@@ -273,9 +284,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       deliver({ version }) {
         // 검사한 뒤 파일이 바뀌었으면 검사 결과를 쓰지 않는다.
-        const reasons = checkFiles(record.dir, run);
+        const { delivered, reasons: missing } = checkDeliverables(record.dir, run, version);
+        const reasons = [...checkFiles(record.dir, run), ...missing];
         if (reasons.length > 0) return { status: "FAIL", reason: `evidence_changed:${reasons.slice(0, 5).join(",")}` };
-        return { status: "PASS", detail: { out: [versions[version].html] } };
+        return { status: "PASS", detail: { out: [versions[version].html], delivered } };
       },
       guard() {
         const after = repos.length > 0 && before.length > 0 ? snapshotRepos(repos) : [];
@@ -294,7 +306,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       record.save();
       onProgress(state.steps.at(-1));
     };
-    await runWorkflow({ ops, save });
+    await runWorkflow({ ops, save, deliverables: run.deliverables });
     record.seal();
     return { runDir: record.dir, run };
   } finally {
