@@ -10,19 +10,8 @@ export const CLASS_LABEL = { exact: "원문 그대로", meaning: "뜻 유지", f
 const OUTCOME = { success: "성공", failure: "실패", progress: "진행 중", empty: "비어 있음", info: "안내" };
 /** 측정 도구는 찾을 문구를 준 화면의 글자만 돌려준다. 뜻만 물을 화면에는 모든 시안에 있는 표시줄 문구를 대신 준다. */
 export const SCREEN_PROBE = { id: "screen:text", kind: "text", text: "제품 반영 승인 아님" };
-// 등록한 파일에 화면 공통 하단이 있다는 표시. 카드나 대화상자의 아래쪽 부품은 공통 하단이 아니다.
+// 등록한 파일에 화면 공통 하단이 있을 수 있다는 표시. 카드나 대화상자의 아래쪽 부품은 공통 하단이 아니다.
 const FOOTER = /<footer\b|role=["']contentinfo["']|<(?=[A-Z])(?!\w*(?:Card|Dialog|Modal|Table|Sheet|Drawer)Footer\b)\w*Footer\b/;
-const ATTRS = "(?:[^>{]|\\{[^{}]*\\})*";
-/** 하단의 글이 자료에 그대로 있는지. 다른 부품이나 변수로만 적힌 부분이 있으면 전부를 알 수 없으므로 있다고 보지 않는다. */
-function footerWritten(source) {
-  const found = [...source.matchAll(new RegExp(`<(footer)\\b${ATTRS}>([\\s\\S]*?)</footer>|<(\\w+)\\b${ATTRS}role=["']contentinfo["']${ATTRS}>([\\s\\S]*?)</\\3>`, "g"))].map(match => match[2] ?? match[4]);
-  return found.some(inner => {
-    const body = inner.replace(/<!--[\s\S]*?-->|\{\s*\/\*[\s\S]*?\*\/\s*\}|\{\s*(["'`])\s*\1\s*\}/g, " ");
-    if (new RegExp(`<[A-Z][\\w.]*\\b${ATTRS}/>`).test(body)) return false;
-    const words = body.replace(new RegExp(`<${ATTRS}>`, "g"), " ");
-    return !/[{}]/.test(words) && /[\p{L}\p{N}]{2,}/u.test(words);
-  });
-}
 
 export function classOf(item) {
   if (item.class === undefined) return null;
@@ -51,17 +40,17 @@ export function commonItems(product, screen) {
   return { items: kept.flatMap(item => screen.states.map(state => ({ class: "exact", ...item, state }))), omitted: left.map(({ id, reason }) => ({ id, reason })), all };
 }
 
-/** given은 AI에게 준 글, registered는 등록한 파일 전체다. 계약에 없는데 자료에 있으면 묻고, 보내지 않은 곳에만 있으면 확인하지 못한 것이다. */
-export function commonStatus({ items, omitted, all }, { given, registered }) {
+/** texts는 등록한 파일 전체다. 공통 하단이 있을 수 있다는 신호만 보고, 내용이 다 있는지는 짐작하지 않는다. 무엇을 지킬지는 사람이 계약에 적는다. */
+export function commonStatus({ items, omitted, all }, texts) {
   if (items.length > 0) return "contract";
   if (all || omitted.length > 0) return "omitted";
-  return given.some(footerWritten) ? "in_material" : registered.some(text => FOOTER.test(text)) ? "not_given" : "unknown";
+  return texts.some(text => FOOTER.test(text)) ? "undeclared" : "unknown";
 }
 
 const byId = items => [...new Set(items.map(item => item.id))].map(id => { const rows = items.filter(item => item.id === id); return { ...rows[0], states: rows.map(item => item.state) }; });
 
 /** 원문 일치로는 알 수 없어 평가 AI가 하나씩 답할 것. 쌍점은 설정의 id에 쓸 수 없어 겹치지 않는다. */
-export function askedMeanings({ items, states, common }, allStates) {
+export function askedMeanings({ items, states }) {
   return [
     ...states.flatMap(({ state, outcome, meaning, next }) => [
       { id: `state:${state}`, kind: "text", states: [state], text: `${OUTCOME[outcome]} 상태. ${meaning}` },
@@ -70,7 +59,6 @@ export function askedMeanings({ items, states, common }, allStates) {
     ...byId(items.filter(item => item.class === "meaning")).map(({ id, kind, states: at, text }) => ({ id, kind, states: at, text })),
     // 문구를 바꿔도 된다는 것이지 빼도 된다는 뜻이 아니다.
     ...byId(items.filter(item => item.class === "flexible")).map(({ id, kind, states: at, text }) => ({ id, kind, states: at, text: `${JSON.stringify(text)}와 같은 역할. 표현은 달라도 된다.` })),
-    ...(common.status === "in_material" ? [{ id: "common:material", kind: "text", states: allStates, text: "자료에 있는 화면 공통 하단의 링크와 고지 전부. 하나라도 없으면 missing이다." }] : []),
   ];
 }
 
@@ -78,7 +66,7 @@ const open = (key, area, reason) => ({ id: "content", status: "NOTICE", area, re
 /** 시안을 고쳐서 풀리지 않는 것. 제품이 정하거나 설정에 적어야 한다. */
 export const contentDefects = ({ items, common }) => [
   ...byId(items.filter(item => item.class === "decision")).map(({ id, text, states }) => open(`decision|${id}`, "제품 결정 필요", `상태 ${states.join(", ")}의 "${text}": 문구를 제품이 아직 정하지 않음`)),
-  ...(common.status === "not_given" ? [open("content|common", "공통 안내 확인 안 됨", "등록한 파일에 화면 공통 하단이 있으나 계약(commonNotices)에 없고 그 내용도 AI에게 준 자료에 다 있지 않아, 시안에서 빠졌는지 확인하지 못함")] : []),
+  ...(common.status === "undeclared" ? [open("content|common", "공통 안내 확인 안 됨", "등록한 파일에 화면 공통 하단이 있는 것으로 보이나 계약에 없어, 시안에서 빠졌는지 확인하지 못함. 지킬 안내를 제품 commonNotices에 적거나, 일부러 뺐으면 화면 commonOmitted에 이유를 적는다")] : []),
 ];
 /** 원문이 그 상태의 뜻과 어긋난다는 답, 또는 원문 그대로 둘 문구를 요청이 바꾸라고 한 것. */
 export const decisionDefect = ({ id, text, states }, why) => open(`decision|${id}`, "제품 결정 필요", `상태 ${states.join(", ")}의 "${text}": ${why}`);
@@ -102,10 +90,10 @@ export function contractBlock({ items = [], states = [], common } = {}) {
 }
 
 /** 실행 기록에 남기는 계약. 원문 대신 해시만 적는다. */
-export const contractRecord = (content, allStates) => ({
+export const contractRecord = content => ({
   items: byId(content.items).map(({ id, class: name, kind, states, text, origin }) => ({ id, class: name, kind, states, origin, text_sha256: sha256(text) })),
   states: content.states.map(({ state, outcome }) => ({ state, outcome })), common: content.common,
-  asked: askedMeanings(content, allStates).map(({ id, kind, states }) => ({ id, kind, states })), open: contentDefects(content).map(item => item.key),
+  asked: askedMeanings(content).map(({ id, kind, states }) => ({ id, kind, states })), open: contentDefects(content).map(item => item.key),
 });
 
 /** 수정 앞뒤로 달라진 보이는 글을 상태마다 줄 단위로 모은다. 길면 줄이고 줄인 수를 적는다. */

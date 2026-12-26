@@ -84,7 +84,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   const context = collectContext({ config, reader, productId, screenId, request });
   const knowledge = collectKnowledge({ config, context, request });
   return {
-    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length, content_contract: contractRecord(context.content, context.screen.states),
+    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length, content_contract: contractRecord(context.content),
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
     request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
@@ -171,7 +171,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.context_missing = context.missing;
           run.context_gaps = context.gaps;
           if (context.required.length > 0) run.required = context.required.map(({ id, state, kind, text }) => ({ id, state, kind, text_sha256: sha256(text) }));
-          run.content_contract = contractRecord(context.content, context.screen.states);
+          run.content_contract = contractRecord(context.content);
           run.colors = { light: Object.keys(colors.light).length, dark: Object.keys(colors.dark).length, alpha: colors.alpha, unresolved: colors.unresolved };
           const { repo, ref = "HEAD" } = config.designSystem;
           const dir = path.join(scratch, "tool");
@@ -271,7 +271,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       async evaluate({ version }) {
         const { images, defects, notices, exceptions, required, claimNotices } = versions[version];
         const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered && gap.needed !== false), recheck = versions[version].recheck ?? [];
-        const meanings = askedMeanings(context.content, context.screen.states), classes = Object.fromEntries(context.required.map(item => [item.id, item.class])), before = versions[version].from;
+        const meanings = askedMeanings(context.content), classes = Object.fromEntries(context.required.map(item => [item.id, item.class])), before = versions[version].from;
         const names = images.map(image => image.file), earlier = [];
         const call = await callAi({
           step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], words: run.request_words }),
