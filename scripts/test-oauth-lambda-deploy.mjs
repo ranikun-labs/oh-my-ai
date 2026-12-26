@@ -993,3 +993,122 @@ test("가드 시험(반대 변이): 가드 본문을 바로 끝내면 같은 변
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, script });
   assert.match(r.calls, / lambda update-function-code /, "가드를 끝내도 쓰기가 나가지 않으면 가드 시험이 의미가 없다");
 });
+
+// RPL-605 끄기: OAUTH_CHATGPT_CLIENT_OFF=true는 함수의 ChatGPT 클라이언트 값만 뺀다. 빈 값은 이어받고, 그 밖의 값은 AWS 호출 전에 거부한다.
+const OFF_KEY = "OAUTH_CHATGPT_CLIENT_OFF";
+
+test("ChatGPT 끄기: 켜져 있던 함수에 OFF=true를 주면 ID가 환경에서 빠지고, 나머지 이름은 그대로 남는다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD, OAUTH_RECONSENT_URL: RECONSENT_URL }, { [OFF_KEY]: "true" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal("OAUTH_CHATGPT_CLIENT_ID" in r.vars, false);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV, "OAUTH_RECONSENT_URL"].sort());
+  assert.match(r.stderr, /ChatGPT 클라이언트: 꺼짐/);
+  assert.match(r.stderr, /OAUTH_CHATGPT_CLIENT_ID: 바뀜/);
+});
+
+test("ChatGPT 끄기: 함수가 없는 새 배포에 OFF=true를 줘도 ID 없이 배포하고 꺼짐이라고 알린다", () => {
+  const r = runWithFunction(null, { [OFF_KEY]: "true" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(Object.keys(r.vars).sort(), [...REQUIRED_ENV].sort());
+  assert.match(r.stderr, /ChatGPT 클라이언트: 꺼짐/);
+});
+
+test("ChatGPT 끄기: OFF를 빈 값으로 두면 함수의 ID를 그대로 이어받고 이어받음이라고만 알린다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD }, { [OFF_KEY]: "" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_OLD);
+  assert.match(r.stderr, /ChatGPT 클라이언트: 이어받음/);
+  assert.doesNotMatch(r.stderr, /ChatGPT 클라이언트: 꺼짐/);
+});
+
+test("ChatGPT 상태 한 줄: 입력한 값은 켜짐, 입력도 함수 값도 없으면 꺼짐으로 알린다", () => {
+  const on = runWithFunction(null, { OAUTH_CHATGPT_CLIENT_ID: CHATGPT_ID });
+  assert.equal(on.status, 0, on.stderr);
+  assert.match(on.stderr, /ChatGPT 클라이언트: 켜짐/);
+  const off = runWithFunction(null, {});
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(off.stderr, /ChatGPT 클라이언트: 꺼짐 \(입력 없고 함수에도 없음\)/);
+});
+
+test("ChatGPT 끄기: OFF가 정확히 true도 빈 값도 아니면 AWS 호출 없이 중단하고 아무것도 바꾸지 않는다", () => {
+  for (const v of ["false", "TRUE", "1", "yes", " true", "true "]) {
+    const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD }, { [OFF_KEY]: v });
+    assertRefused(r, new RegExp(OFF_KEY), JSON.stringify(v));
+    assert.equal(r.calls, "", `${JSON.stringify(v)}: AWS 호출이 있었다`);
+  }
+});
+
+test("ChatGPT 끄기: OFF=true와 OAUTH_CHATGPT_CLIENT_ID를 함께 주면 AWS 호출 없이 중단한다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD }, { [OFF_KEY]: "true", OAUTH_CHATGPT_CLIENT_ID: CHATGPT_ID });
+  assertRefused(r, /함께 줄 수 없습니다/, "동시 입력");
+  assert.equal(r.calls, "");
+});
+
+test("ChatGPT 끄기: 함수의 ID가 형식에 어긋나거나 Claude ID와 같아도 OFF=true로 뺄 수 있다", () => {
+  for (const broken of ["bad.chatgpt", CLIENT_ID, "a".repeat(65)]) {
+    const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: broken }, { [OFF_KEY]: "true" });
+    assert.equal(r.status, 0, `${broken.length}자: ${r.stderr}`);
+    assert.equal("OAUTH_CHATGPT_CLIENT_ID" in r.vars, false);
+  }
+});
+
+test("ChatGPT 끄기: Claude 클라이언트 ID(OAUTH_CLIENT_ID)와 다른 서버 값은 끌 때도 그대로 남는다", () => {
+  const r = runWithFunction({ OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD, OAUTH_RECONSENT_URL: RECONSENT_URL }, { [OFF_KEY]: "true" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.vars.OAUTH_CLIENT_ID, CLIENT_ID);
+  assert.equal(r.vars.OAUTH_RECONSENT_URL, RECONSENT_URL);
+});
+
+test("ChatGPT 끄기 변이: 끄기 분기를 지우면 같은 입력이 ID를 남긴다 (시험이 끄기 분기를 고정)", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  const script = mutantScript(ctx, (s) => s.replace('  if [ "$OAUTH_CHATGPT_CLIENT_OFF" = true ]; then', '  if [ "$OAUTH_CHATGPT_CLIENT_OFF" = __no_such_value__ ]; then'));
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { [OFF_KEY]: "true" }, script });
+  assert.equal(r.status, 0, r.stderr);
+  const env = JSON.parse(fs.readFileSync(path.join(ctx.state, "last-env.json"), "utf8"));
+  assert.equal(env.Variables.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_OLD, "끄기 분기가 없으면 ID가 남아야 한다");
+});
+
+test("ChatGPT 끄기 가드 변이: 가드의 끄기 예외를 지우면 OFF=true 배포가 쓰기 전에 중단한다", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  const script = mutantScript(ctx, (s) => s.replace('    if [ "$CHATGPT_DROPPED" = 1 ] && [ "$n" = OAUTH_CHATGPT_CLIENT_ID ]; then continue; fi\n', ""));
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { [OFF_KEY]: "true" }, script });
+  assertRefused(r, /함수에 있는 OAUTH_CHATGPT_CLIENT_ID 이\(가\) 새 환경 파일에 없습니다/, "끄기 예외 없음");
+});
+
+// RPL-605 보강(검수 MINOR): 끄기와 함께 다른 이름이 환경 파일에서 빠지면 가드가 쓰기 전에 막아야 한다.
+test("ChatGPT 끄기 + 다른 이름 빠짐: 재동의 주소가 환경 파일에서 빠지는 변이는 OFF=true 배포를 가드에서 막고 쓰기 0건", () => {
+  const ctx = setup();
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_CHATGPT_CLIENT_ID"), CHATGPT_OLD);
+  fs.writeFileSync(path.join(ctx.state, "cur-OAUTH_RECONSENT_URL"), RECONSENT_URL);
+  const script = mutantScript(ctx, (s) => s.replace(`printf ',"OAUTH_RECONSENT_URL":"%s"' "$OAUTH_RECONSENT_URL"`, "true"));
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, extraEnv: { [OFF_KEY]: "true" }, script });
+  assertRefused(r, /함수에 있는 OAUTH_RECONSENT_URL 이\(가\) 새 환경 파일에 없습니다/, "재동의 주소 빠짐");
+  assert.equal(r.stderr.includes(RECONSENT_URL), false, "값이 출력됐다");
+});
+
+// RPL-605 보강(검수 MINOR): 모든 선택 설정을 켠 함수에서 끄면 ChatGPT ID만 빠지고 나머지 이름·값은 같아야 한다.
+test("ChatGPT 끄기 전체 비교: 연결 해제·재동의·폐기 재처리·문서 권한을 모두 켠 함수에서 끄면 ChatGPT ID만 빠진다", () => {
+  const since = String(Math.floor(Date.now() / 1000) - 9000); // 지난 시각의 기준 시각(이어받기 대상)
+  const current = {
+    OAUTH_DISCONNECT_ENABLED: "true",
+    OAUTH_ORIGIN: ORIGIN,
+    OAUTH_DISCONNECT_RETURN_URL: RETURN_URL,
+    [ALLOW_KEY]: ALLOW_A,
+    OAUTH_CHATGPT_CLIENT_ID: CHATGPT_OLD,
+    OAUTH_RECONSENT_URL: RECONSENT_URL,
+    OAUTH_REVOKE_RETRY_ENABLED: "true",
+    OAUTH_DOCUMENT_SCOPES: "on",
+    OAUTH_DOCUMENT_SCOPES_SINCE: since,
+  };
+  const before = runWithFunction(current);
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(before.vars.OAUTH_CHATGPT_CLIENT_ID, CHATGPT_OLD, "기준선에 ChatGPT ID가 있어야 한다");
+  const after = runWithFunction(current, { [OFF_KEY]: "true" });
+  assert.equal(after.status, 0, after.stderr);
+  const expected = { ...before.vars };
+  delete expected.OAUTH_CHATGPT_CLIENT_ID;
+  assert.deepEqual(after.vars, expected, "ChatGPT ID 말고 다른 이름이나 값이 달라졌다");
+  assert.equal(after.vars.OAUTH_CLIENT_ID, CLIENT_ID);
+});

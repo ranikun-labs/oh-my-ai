@@ -16,6 +16,7 @@
 #   선택(연결 해제, RPL-447): OAUTH_DISCONNECT_ENABLED(true|false), OAUTH_ORIGIN·OAUTH_DISCONNECT_RETURN_URL(둘이 함께). 기본 꺼짐.
 #         주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 true·false를 명시할 때만 되고, true면 주소 두 개도 함께 줘야 한다.
 #   선택: OAUTH_CHATGPT_CLIENT_ID (RPL-605, ChatGPT 전용 클라이언트. 주지 않으면 함수에 있던 값을 유지하고, 함수에도 없으면 ChatGPT는 꺼진 상태). 비밀값은 넣지 않는다. 키는 SSM Parameter 이름으로만 전달한다.
+#   선택: OAUTH_CHATGPT_CLIENT_OFF=true (RPL-605, ChatGPT 끄기. 정확히 true일 때만 함수의 ID를 뺀다. ID와 함께 주면 중단한다. 함수 값이 깨졌어도 뺄 수 있다).
 #   선택: OAUTH_RECONSENT_URL (재동의 주소, https. 서버가 읽는다. 주지 않으면 함수에 있던 값을 유지한다). 서버 검사(readOAuthEnv)에 어긋나면 쓰기 전에 중단한다.
 #   이름 목록(SERVER_ENV_NAMES)은 서버가 읽는 이름과 같아야 한다. scripts/test-oauth-lambda-deploy.mjs가 대조한다.
 # - 패키지는 git HEAD에 있는 server/oauth와 server/package*.json만 담는다. 커밋되지 않은 변경이 있으면 배포하지 않는다.
@@ -84,6 +85,8 @@ OAUTH_CONSENT_PATH="${OAUTH_CONSENT_PATH:-}"              # 상호작용 주소 
 OAUTH_IDENTITY_LOGIN_URL="${OAUTH_IDENTITY_LOGIN_URL:-}"    # Identity 로그인 주소(https, query·fragment 없음). 코드에 기본값 없음
 OAUTH_HANDOFF_TABLE="${OAUTH_HANDOFF_TABLE:-}"              # Identity 핸드오프 테이블 이름
 OAUTH_CHATGPT_CLIENT_ID="${OAUTH_CHATGPT_CLIENT_ID:-}"      # RPL-605: ChatGPT 전용 클라이언트 식별자(선택). 비면 함수에 있던 값을 유지한다
+OAUTH_CHATGPT_CLIENT_OFF="${OAUTH_CHATGPT_CLIENT_OFF:-}"    # RPL-605: ChatGPT 끄기 스위치. 정확히 true일 때만 함수의 값을 뺀다(깨진 값도 뺀다). 비면 이어받는다. 그 밖의 값은 거부한다
+CHATGPT_DROPPED=0     # 명시 끄기로 ChatGPT 클라이언트 값을 빼기로 했으면 1
 OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(https, 선택). 비면 함수에 있던 값을 유지한다
 OAUTH_REVOKE_RETRY_ENABLED="${OAUTH_REVOKE_RETRY_ENABLED:-}"  # 예약 폐기 재처리 스위치(true|false, RPL-448 M-20). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 스위치(on|off, RPL-633, 발효 전). 비면 함수의 현재 상태를 유지한다
@@ -110,6 +113,7 @@ usage() {
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
 환경변수(값은 출력하지 않는다): 필수 OAUTH_ISSUER(기본 https://oauth.devai.ranikunlabs.com) OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL OAUTH_REVOKE_RETRY_ENABLED(true 또는 false)
+ChatGPT 끄기: OAUTH_CHATGPT_CLIENT_OFF=true (ID와 함께 주면 중단. 값은 함수 환경에서 빠지고, 깨진 값도 뺄 수 있다)
 문서 권한(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_DOCUMENT_SCOPES(on 또는 off) OAUTH_DOCUMENT_SCOPES_SINCE(epoch 초). 꺼짐→켜짐이면 최근 10분 안의 시각(지금)을 함께 준다. MCP 함수에도 같은 값을 준다.
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
   꺼짐→켜짐과 허용 계정 변경은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
@@ -206,6 +210,14 @@ validate_inputs() {
   [[ "$OAUTH_RESOURCE_ID" =~ ^https://[A-Za-z0-9._/-]+$ ]] || die "환경변수 OAUTH_RESOURCE_ID가 없거나 https URL 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_ISSUER" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "환경변수 OAUTH_ISSUER가 https origin 형식이 아닙니다 (값은 출력하지 않음)."
   [[ "$OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "환경변수 OAUTH_CLIENT_ID가 없거나 형식이 올바르지 않습니다 (값은 출력하지 않음)."
+  # RPL-605: 끄기 스위치는 정확히 true 또는 빈 값만 받는다. 켜기 입력과 함께 주면 어느 쪽을 따를지 정할 수 없으니 막는다.
+  case "$OAUTH_CHATGPT_CLIENT_OFF" in
+    ""|true) ;;
+    *) die "환경변수 OAUTH_CHATGPT_CLIENT_OFF는 정확히 true이거나 비워 둬야 합니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다." ;;
+  esac
+  if [ "$OAUTH_CHATGPT_CLIENT_OFF" = true ] && [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
+    die "OAUTH_CHATGPT_CLIENT_OFF=true와 OAUTH_CHATGPT_CLIENT_ID를 함께 줄 수 없습니다 (값은 출력하지 않음). 끄려면 ID를 빼고, 켜려면 OFF를 빼세요. 아무것도 바꾸지 않았습니다."
+  fi
   # RPL-605: 선택 변수. 배포 때마다 함수 환경을 통째로 쓰므로 여기서 받지 않으면 다음 배포에 ChatGPT 설정이 지워진다.
   if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
     [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "환경변수 OAUTH_CHATGPT_CLIENT_ID의 형식이 올바르지 않습니다 (값은 출력하지 않음)."
@@ -501,7 +513,20 @@ resolve_disconnect_allow() {
 # RPL-447 2차: 입력이 없는 선택 값(ChatGPT 클라이언트 ID, 재동의 주소)은 함수에 있던 값을 이어받는다(lambda-pilot.sh RPL-545와 같은 규칙).
 # 이어받은 값도 환경 파일에 JSON으로 그대로 들어가므로 셸에서 모양을 본다. 서버 판정(readOAuthEnv)은 check_env_with_server가 한다.
 resolve_optional_env() {
-  if [ -z "$OAUTH_CHATGPT_CLIENT_ID" ]; then OAUTH_CHATGPT_CLIENT_ID="$CUR_CHATGPT"; fi
+  local chatgpt_in="$OAUTH_CHATGPT_CLIENT_ID"
+  CHATGPT_DROPPED=0
+  if [ "$OAUTH_CHATGPT_CLIENT_OFF" = true ]; then
+    # RPL-605 끄기: 명시 true면 함수 값을 이어받지 않는다. 함수 값이 깨졌어도 여기서 빠지므로 뺄 수 있다.
+    OAUTH_CHATGPT_CLIENT_ID=""
+    CHATGPT_DROPPED=1
+  elif [ -z "$OAUTH_CHATGPT_CLIENT_ID" ]; then
+    OAUTH_CHATGPT_CLIENT_ID="$CUR_CHATGPT"
+  fi
+  if [ "$CHATGPT_DROPPED" = 1 ]; then log "ChatGPT 클라이언트: 꺼짐 (끄기 입력, 값은 출력하지 않음)"
+  elif [ -n "$chatgpt_in" ]; then log "ChatGPT 클라이언트: 켜짐 (입력한 값, 값은 출력하지 않음)"
+  elif [ -n "$CUR_CHATGPT" ]; then log "ChatGPT 클라이언트: 이어받음 (함수 값 유지, 값은 출력하지 않음)"
+  else log "ChatGPT 클라이언트: 꺼짐 (입력 없고 함수에도 없음)"
+  fi
   RECON_INHERITED=0
   if [ -z "$OAUTH_RECONSENT_URL" ]; then
     OAUTH_RECONSENT_URL="$CUR_RECON"
@@ -509,7 +534,7 @@ resolve_optional_env() {
   fi
   if [ -n "$OAUTH_CHATGPT_CLIENT_ID" ]; then
     [[ "$OAUTH_CHATGPT_CLIENT_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [ "$OAUTH_CHATGPT_CLIENT_ID" != "$OAUTH_CLIENT_ID" ] \
-      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 함수의 값이 깨졌다면 스크립트로는 지울 수 없습니다. 올바른 값을 주거나 함수 설정을 직접 고치세요. 아무것도 바꾸지 않았습니다."
+      || die "OAUTH_CHATGPT_CLIENT_ID(입력 또는 함수의 기존 값)가 형식에 어긋나거나 OAUTH_CLIENT_ID와 같습니다 (값은 출력하지 않음). 함수의 값이 깨졌다면 OAUTH_CHATGPT_CLIENT_OFF=true로 빼거나 올바른 값을 주세요. 아무것도 바꾸지 않았습니다."
   fi
   if [ -n "$OAUTH_RECONSENT_URL" ] && ! return_url_shape_ok "$OAUTH_RECONSENT_URL"; then
     if [ "$DISC_EXPLICIT_OFF" = 1 ] && [ "$RECON_INHERITED" = 1 ]; then
@@ -569,6 +594,7 @@ guard_known_names() {
     if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
     if [ "$DISC_ALLOW_DROPPED" = 1 ] && [ "$n" = OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES ]; then continue; fi
     if [ "$RECON_DROPPED" = 1 ] && [ "$n" = OAUTH_RECONSENT_URL ]; then continue; fi
+    if [ "$CHATGPT_DROPPED" = 1 ] && [ "$n" = OAUTH_CHATGPT_CLIENT_ID ]; then continue; fi
     grep -q "\"$n\":" "$ENV_FILE" \
       || die "함수에 있는 $n 이(가) 새 환경 파일에 없습니다. 배포하면 지워지므로 중단합니다 (값은 출력하지 않음). 아무것도 바꾸지 않았습니다."
   done

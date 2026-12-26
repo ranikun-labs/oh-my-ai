@@ -318,7 +318,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_RESOURCE_ID` | `runtime-verifier.mjs` (https 형식) | 스크립트가 필수로 받는다 |
 | `OAUTH_ISSUER` | `assemble.mjs` (RPL-448) | 필수. 기본 `https://oauth.devai.ranikunlabs.com` |
 | `OAUTH_CLIENT_ID` | `assemble.mjs` | 필수. 공개 클라이언트 식별자. 형식은 `^[A-Za-z0-9_-]{1,64}$`(G3 로그인 쿼리 형식과 같다, 배포 스크립트가 검사) |
-| `OAUTH_CHATGPT_CLIENT_ID` | `assemble.mjs` (RPL-605), `oauth-lambda-deploy.sh` | 선택. ChatGPT 전용 공개 클라이언트(`devai-chatgpt`)의 식별자. 배포 스크립트가 받는다. 주지 않으면 함수에 있던 값을 유지하고, 함수에도 없으면 넣지 않는다(배포는 함수 환경을 통째로 쓰므로, 받지 않으면 다음 배포에 지워진다). 형식은 `^[A-Za-z0-9_-]{1,64}$`이고 `OAUTH_CLIENT_ID`와 같으면 중단한다. 콜백은 `https://chatgpt.com/connector_platform_oauth_redirect` 하나만 허용한다. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed) |
+| `OAUTH_CHATGPT_CLIENT_ID` | `assemble.mjs` (RPL-605), `oauth-lambda-deploy.sh` | 선택. ChatGPT 전용 공개 클라이언트(`devai-chatgpt`)의 식별자. 배포 스크립트가 받는다. 주지 않으면 함수에 있던 값을 유지하고, 함수에도 없으면 넣지 않는다(배포는 함수 환경을 통째로 쓰므로, 받지 않으면 다음 배포에 지워진다). 형식은 `^[A-Za-z0-9_-]{1,64}$`이고 `OAUTH_CLIENT_ID`와 같으면 중단한다. 콜백은 `https://chatgpt.com/connector_platform_oauth_redirect` 하나만 허용한다. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed). 끄려면 `OAUTH_CHATGPT_CLIENT_OFF=true`(아래 "ChatGPT 끄기") |
 | `OAUTH_CONSENT_TABLE` | `assemble.mjs` | 필수. 기본값 `dev-platform-oauth-state`(토큰 테이블과 같은 값, 동의 기록·인가 트랜잭션). 공용으로 둘지 별도 테이블로 분리할지는 **운영 세션·Owner 결정**이다. 두 경우의 IAM은 §3 A-2 참조 |
 | `OAUTH_PROVIDER_JWK_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
 | `OAUTH_COOKIE_KEYS_PARAM` | `assemble.mjs` | 필수. SSM Parameter **이름**만 전달한다 (값 아님) |
@@ -336,6 +336,18 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 1. 선행 조건: Identity 동의 클라이언트 표에 `devai-chatgpt`를 등록한다. platform-services 설정 `platform.identity.dev-ai.consent-clients[n].client-id / name / scopes-cap`(DevAiConsentClients.java)이며, 목록이 비어 있으면 동의가 fail-closed로 닫힌다. 이 저장소에서는 바꾸지 않는다.
 2. 그다음 `OAUTH_CHATGPT_CLIENT_ID=devai-chatgpt`를 넣고 배포한다. 순서가 거꾸로면 동의 기록이 생기지 않아 연결이 끝나지 않을 수 있다. 한 번 넣은 뒤의 배포는 이 값을 생략해도 함수에 있던 값이 유지된다.
 3. 기존 ChatGPT 연결은 `devai-claude` 이름의 grant로 남아 있다. 해제 또는 재연결로 정리한다.
+
+**ChatGPT 끄기 (RPL-605)**
+- 끄는 법: `OAUTH_CHATGPT_CLIENT_OFF=true`로 배포한다. `OAUTH_CHATGPT_CLIENT_ID`와 함께 주면 중단한다. 함수의 값이 깨졌어도 이 방법으로 뺄 수 있다.
+- 값을 비우면(또는 주지 않으면) 함수에 있던 값을 그대로 이어받는다. `true`가 아닌 다른 값(`false`, `TRUE`, `1` 등)은 AWS를 부르기 전에 중단한다.
+- 끈 뒤 Claude 클라이언트(`OAUTH_CLIENT_ID`)와 다른 설정은 그대로 남는다.
+- 확인 방법: 배포 로그의 `ChatGPT 클라이언트: 꺼짐`(끄기 입력)·`이어받음`·`켜짐` 중 하나가 한 줄로 나온다. 이 줄이 미리보기 역할이며, 별도 미리보기 모드는 없다. 값은 출력하지 않는다. 배포 뒤 함수에 키가 남았는지는 값 없이 확인한다: `aws lambda get-function-configuration --function-name dev-platform-oauth --query "contains(keys(Environment.Variables), 'OAUTH_CHATGPT_CLIENT_ID')" --output text` (`False`여야 한다, 계정 프로필·리전은 실행하는 쪽 설정을 쓴다).
+- 끄기는 Grant를 폐기하지 않는다. 연결까지 폐기하려면 끄기 전에 해제한다. 끈 뒤에는 `/disconnect/start`가 400으로 거부한다(`server/oauth/disconnect-flow.mjs`: 허용 클라이언트 목록에 없는 `clientId`는 `invalid_request`). 해제 흐름은 별도 스위치와 허용 계정이 필요하다.
+- 운영 주의: 같은 ID로 다시 켜면, 폐기하지 않은 갱신 토큰이 다시 쓰일 수 있다. 다시 켜기 전에 해제 여부와 남은 Grant를 확인한다.
+- 이미 발급된 토큰의 동작 (서버 코드 확인, 서버 코드는 바꾸지 않음):
+  - 갱신(refresh): 클라이언트 목록(`server/oauth/assemble.mjs`)에서 ChatGPT 클라이언트가 빠지므로, 그 ID로 오는 갱신 요청은 OIDC 라이브러리의 클라이언트 조회 단계에서 거부된다. 실제 응답은 호출로 확인하지 않았다(NOT_RUN).
+  - 접근 토큰: 불투명(opaque) 토큰이고 수명은 30분이다(`server/oauth/provider-config.mjs`). 접근 검증(`server/oauth/verify-access.mjs`)은 클라이언트 목록을 보지 않고 토큰 기록·Grant·계정 상태만 본다. 그래서 끈 뒤에도 만료(최대 30분)까지 동작할 수 있고, Grant가 폐기되면 그 즉시 거부된다.
+  - 갱신 토큰 기록은 끈 뒤에도 테이블에 남는다(절대 수명 90일까지). 쓸 수는 없지만 기록을 지우지는 않는다.
 
 **연결 해제 켜기 전 조건 (꺼짐→켜짐, RPL-447 3차)**
 - 켜기 조건의 원문은 harness-foundation-docs dev의 [platform-v2-auth-contract.md](https://github.com/ranikun-labs/harness-foundation-docs/blob/dev/docs/contracts/backend-service-foundation/platform-v2-auth-contract.md) §10.2.a(P1–P4)에 있다. 이 문서는 현재 상태값을 복사하지 않는다. 원문을 본다.
@@ -374,14 +386,14 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
   - 항상 열려 있는 것: 명시 `OAUTH_DISCONNECT_ENABLED=false`로 끌 때, 함수에서 이어받은 연결 해제 주소(깨졌거나 한쪽만 있거나 서버가 거부하는 값)와 재동의 주소(깨진 값)는 넣지 않고 끈다. 로그에 알린다. 근거: 서버는 깨진 `OAUTH_ORIGIN`이 있으면 스위치와 상관없이 모든 요청을 403으로 막는다(`readOAuthEnv`·조립의 `originInvalid`).
   - 입력 없는 재배포: 깨진 주소가 있으면 말없이 빼지 않고 중단한다. 해결 방법(명시 false, 또는 올바른 주소 입력)을 안내한다.
   - 입력한 값은 빼지 않는다. 입력한 주소·재동의 주소가 서버 검사에서 틀리면 중단한다.
-  - 예외 (끌 수 없음, 중단): ChatGPT 클라이언트 ID가 깨진 경우. 스크립트는 이 값을 뺄 수 없다. 올바른 값을 주거나 함수 설정을 직접 고친다.
+  - ChatGPT 클라이언트 ID: `OAUTH_CHATGPT_CLIENT_OFF=true`로 뺀다(함수 값이 깨졌어도 뺀다). 입력 없이 깨진 값을 그대로 두려 하면 중단한다. 끄기 방법은 위 "ChatGPT 끄기" 절을 따른다.
   - 예외 (끌 수 없음, 중단): 환경 조회 실패(`Environment.Error`, 읽기 오류). 값을 알 수 없어 추측하지 않는다.
 - 이전 버전으로 되돌리기 (허용 계정 판정이 없는 SHA, RPL-447 이전. 발급 이력의 목록이나 이어받기를 모르는 SHA도 같은 순서다):
   1. 현재 버전에서 `OAUTH_DISCONNECT_ENABLED=false`로 배포한다.
   2. 배포가 끝났고 로그가 `켜짐 → 꺼짐`(이미 꺼져 있었으면 `꺼짐 → 꺼짐`)인지, `/disconnect/start`가 503인지 확인한다.
   3. 확인한 뒤에만 이전 SHA를 배포한다. 1번이나 2번이 실패하면 되돌리기를 진행하지 않는다.
   4. 이전 버전에서는 연결 해제를 켜지 않는다. 다시 켜려면 허용 계정 판정이 있는 버전을 먼저 배포한다.
-- 되돌리기(ChatGPT 클라이언트 ID·재동의 주소): 스크립트로는 지울 수 없다. 함수 환경은 통째로 바뀌므로, 나머지 키를 보존해 직접 고치거나(Owner 승인 후) 바꿀 값을 명시해 다시 배포한다.
+- 되돌리기(ChatGPT 클라이언트 ID): `OAUTH_CHATGPT_CLIENT_OFF=true`로 뺀다. 재동의 주소는 스크립트로 지울 수 없다. 함수 환경은 통째로 바뀌므로, 나머지 키를 보존해 직접 고치거나(Owner 승인 후) 바꿀 값을 명시해 다시 배포한다.
 - 쓰기 직전 재확인: 이어받는 값은 첫 읽기 한 번으로 정하고, 설정 쓰기(`update-function`) 바로 앞에 같은 값을 다시 읽어 다르면 중단한다. 재확인과 설정 쓰기 사이에는 로그 그룹 확인·생성 호출이 한 번 있다. 그 사이에 바뀐 값은 이번 실행이 잡지 못한다(한계).
 
 **연결 해제 허용 계정 (RPL-447)**
