@@ -136,6 +136,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
       for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초`);
     }
     lines.push(...expressionLines(run.expression_rules));
+    if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 평가에 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}`).join(", ") || `쓰지 않음(${run.experience.reason})`}`);
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }

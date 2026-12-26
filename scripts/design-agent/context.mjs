@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -454,6 +455,27 @@ function addExpressionRules({ config, context, request }) {
       return absent("정본에서 읽지 못함");
     }
   });
+}
+
+// ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
+
+const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/evidence.md", import.meta.url));
+/**
+ * 관점, 질문, 결함 신호만 읽는다. 해결 방법은 제작이 정할 일이라 평가 입력에 넣지 않는다.
+ * 표를 읽지 못하면 멈추지 않고 이유를 남긴다. 관점 이름과 문장은 Skill에만 있고 여기에는 위치만 둔다.
+ */
+export function readReviewLenses(file = REVIEW_FILE) {
+  const where = { source: "skills/design/references/evidence.md" };
+  try {
+    const text = fs.readFileSync(file, "utf8"), lines = linesOf(text), cells = line => line.trim().slice(1, -1).split("|").map(cell => cell.trim());
+    const head = lines.findIndex(line => /^\|/.test(line) && ["관점", "질문"].every(name => cells(line).includes(name)));
+    if (head === -1) return { ...where, status: "NOT_RUN", reason: "관점 표를 찾지 못함", rows: [] };
+    const names = cells(lines[head]), at = ["관점", "질문", "결함 신호"].map(name => names.findIndex(cell => cell.includes(name)));
+    const end = lines.findIndex((line, index) => index > head && !/^\|/.test(line));
+    const rows = lines.slice(head + 2, end === -1 ? lines.length : end).map(cells);
+    if (at.includes(-1) || rows.length === 0 || rows.some(row => row.length !== names.length || at.some(index => row[index] === ""))) return { ...where, status: "NOT_RUN", reason: "관점 표의 형식이 다름", rows: [] };
+    return { ...where, status: "PASS", reason: null, sha256: sha256(text), rows: rows.map(row => at.map(index => row[index])) };
+  } catch { return { ...where, status: "NOT_RUN", reason: "파일을 읽지 못함", rows: [] }; }
 }
 
 export function collectKnowledge({ config, context, request }) {
