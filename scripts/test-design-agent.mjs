@@ -1853,3 +1853,144 @@ test("화면 목록: 데이터가 아닌 화면도 네 기본 화면과 모드�
   assert.deepEqual(views.map(view => [view.width, view.textScale]), [[375, 1], [1440, 1], [375, 2], [1440, 2]]);
   assert.deepEqual(buildMeasureConfig({ file: "/f", views, product: { name: { expected: ["x"] } } }).requireLabels, { mockup: true, sampleData: true });
 });
+
+// ---- 콘텐츠 계약: 분류, 상태의 뜻, 화면 공통 안내 ----
+const CALM_TITLE = "주문을 모두 불러왔어요", FAIL_TITLE = "주문을 불러오지 못했어요", RETRY_NAME = "다시 불러오기", PRIVACY_NAME = "개인정보 처리방침", TERMS_NAME = "이용약관";
+const FAIL_MEANING = { outcome: "failure", meaning: "목록을 불러오지 못했고 주문은 그대로다", next: "다시 불러온다" };
+const contentWorld = (edit = () => {}, files = {}) => world({
+  files: { "copy.ts": [CALM_TITLE, FAIL_TITLE, RETRY_NAME, PRIVACY_NAME, TERMS_NAME].join("\n"), ...files },
+  mutate: (config, { product }) => {
+    const source = { repo: product, path: "copy.ts" }, screen = config.products.sample.screens.list;
+    edit({ product: config.products.sample, screen, source, repo: product, item: (id, text, over = {}) => ({ id, state: "error", kind: "text", text, source, ...over }) });
+  },
+});
+const meaningsOf = (...rows) => rows.map(([id, answer, quote = ""]) => ({ id, verdict: answer, quote, reason: "화면에서 봄" }));
+const judged = ({ meanings, missing, ...over }) => ({ output: { ...verdict(over), ...(missing ? { missing } : {}), ...(meanings ? { meanings } : {}) } });
+const statusOf = r => spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout;
+const failedPage = `<h1>${FAIL_TITLE}</h1><button>${RETRY_NAME}</button>`, errorKept = [["state:error", "kept", FAIL_TITLE], ["state:error:next", "kept", RETRY_NAME]];
+const openOf = (r, prefix) => r.run.open_defects.filter(item => item.key.startsWith(prefix));
+
+test("콘텐츠: 원문이 실패 상태의 뜻과 어긋나면 되살리지 않고 제품 결정 필요로 남긴다", async () => {
+  const w = contentWorld(({ screen, item }) => { screen.required = [item("title", CALM_TITLE), item("title", CALM_TITLE, { state: "default" })]; screen.stateMeanings = { error: FAIL_MEANING }; });
+  const conflict = say("title", "conflict", FAIL_TITLE), ai = fakeAi({ html: html(failedPage) }, judged({ missing: [conflict], meanings: meaningsOf(...errorKept) }));
+  const r = await go(ai, { w });
+  assert.deepEqual([r.run.result, ai.calls.length, openOf(r, "decision|").length], ["DELIVERED_WITH_LIMITS", 2, 1], "수정을 시작하지 않는다");
+  assert.match(r.run.open_defects[0].area, /제품 결정 필요/);
+  assert.deepEqual(verifyRun(r.runDir).reasons, []);
+  assert.match(statusOf(r), /의미 판단: 유지 2개, 바뀜 0개, 빠짐 0개, 확인하지 못함 0개\(평가 AI 판단\), 제품 결정 필요 1건/);
+  assert.match(spawnSync(process.execPath, [cli, "verify", r.runDir], { encoding: "utf8" }).stdout, /^제품 결정 필요: /m);
+  // 대신 보인다는 글자가 화면에 없으면 어긋남으로 인정하지 않는다.
+  const v1 = { html: html(failedPage) }, made = judged({ missing: [say("title", "conflict", "없는 글자")], meanings: meaningsOf(...errorKept) });
+  const bad = await go(fakeAi(v1, made, v1, made), { w });
+  assert.deepEqual([openOf(bad, "decision|").length, openOf(bad, "required|title").length], [0, 1]);
+});
+
+test("콘텐츠: 수정이 실패 화면을 성공처럼 바꾸면 회귀로 잡고 완료로 두지 않는다", async () => {
+  const w = contentWorld(({ screen }) => { screen.stateMeanings = { error: FAIL_MEANING }; });
+  const issues = [{ severity: "must", area: "간격", fix: "간격을 넓힌다", evidence: ["m375.png"] }, { severity: "should", area: "아이콘", fix: "아이콘을 줄인다", evidence: ["m375.png"] }];
+  const ai = fakeAi({ html: html(failedPage) }, judged({ issues, meanings: meaningsOf(...errorKept) }), { html: html(`<h1>${CALM_TITLE}</h1><button>${RETRY_NAME}</button>`) }, judged({ issues: [issues[1]], meanings: meaningsOf(["state:error", "changed", CALM_TITLE], errorKept[1]) }));
+  const r = await go(ai, { w });
+  assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(r.step("evaluate", 2).regressions, ["content|state:error"]);
+  assert.match(openOf(r, "content|state:error")[0].reason, /회귀/);
+  assert.match(statusOf(r), /바뀜 1개.*수정으로 나빠진 것 1건/);
+  assert.deepEqual(verifyRun(r.runDir).reasons, []);
+  const block = text => text.match(/<콘텐츠 계약>[\s\S]*?<\/콘텐츠 계약>/)?.[0], contracts = ai.calls.map(call => block(call.prompt));
+  assert.ok(contracts[0].includes(FAIL_MEANING.meaning) && new Set(contracts).size === 1, "제작, 평가, 수정, 재평가가 같은 계약을 받는다");
+  const last = ai.calls[3].prompt;
+  assert.ok(last.match(/<권고였던 것>[\s\S]*?<\/권고였던 것>/)[0].includes("아이콘을 줄인다") && last.match(/<수정으로 달라진 글>[\s\S]*?<\/수정으로 달라진 글>/)[0].includes(CALM_TITLE.replace(/\s/g, "")));
+  assert.ok(!ai.calls[1].prompt.includes("<권고였던 것>") && !ai.calls[1].prompt.includes("<수정으로 달라진 글>"));
+  assert.equal(r.run.open_defects.some(item => item.reason.includes("아이콘")), false, "남은 권고는 불합격 사유가 아니다");
+});
+
+test("콘텐츠: 뜻 유지는 표현이 바뀌어도 통과하고, 답이 없거나 인용이 화면에 없으면 한계다", async () => {
+  const w = contentWorld(({ screen, item }) => { screen.required = [item("fail", FAIL_TITLE, { class: "meaning" }), item("tip", TERMS_NAME, { class: "flexible" })]; });
+  const page = { html: html("<h1>주문을 가져오지 못했어요</h1>") }, answer = (...rows) => judged({ meanings: meaningsOf(...rows) });
+  const ok = await go(fakeAi(page, answer(["fail", "kept", "주문을 가져오지 못했어요"])), { w });
+  assert.equal(ok.run.result, "DELIVERED");
+  assert.deepEqual(verifyRun(ok.runDir).reasons, []);
+  for (const rows of [[], [["fail", "kept", "없는 글자"]], [["fail", "kept", ""]]]) {
+    const ai = fakeAi(page, answer(...rows)), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, ai.calls.length, openOf(r, "content|fail").length], ["DELIVERED_WITH_LIMITS", 2, 1]);
+  }
+  const lost = answer(["fail", "missing"]), gone = await go(fakeAi(page, lost, page, lost), { w });
+  assert.equal(gone.run.result, "DELIVERED_WITH_LIMITS");
+  forge(ok.runDir, run => { run.steps.find(step => step.id === "evaluate").content_answers[0].verified = false; });
+  assert.ok(verifyRun(ok.runDir).reasons.some(reason => reason.startsWith("content_v1")));
+});
+
+test("콘텐츠: 원문 그대로인 문구는 바꿔 쓰면 결함이고, 정해지지 않은 문구는 늘 남고, 표시 없는 수를 보인다", async () => {
+  const rows = ({ screen, item }) => { screen.required = [item("privacy", PRIVACY_NAME, { class: "exact" }), item("plain", RETRY_NAME), item("later", TERMS_NAME, { class: "decision" })]; };
+  const page = html(`<p>${PRIVACY_NAME}</p><p>${RETRY_NAME}</p>`), r = await go(fakeAi({ html: page }, judged({ missing: [] })), { w: contentWorld(rows) });
+  assert.deepEqual([r.run.result, r.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", ["decision|later"]]);
+  assert.match(statusOf(r), /원문 그대로 1개, 뜻 유지 0개, 개선 가능 0개, 제품 결정 필요 1개, 분류 안 됨 1개/);
+  // 표시 없는 문구는 지금처럼 같은 뜻이면 되고, "원문 그대로"는 안 된다.
+  const short = { html: html(`<p>개인정보 안내</p><p>${RETRY_NAME}</p>`) }, said = judged({ missing: [say("privacy", "rephrased", "개인정보 안내")] });
+  const changed = await go(fakeAi(short, said, short, said), { w: contentWorld(rows) });
+  assert.match(openOf(changed, "required|privacy")[0].reason, /원문 그대로/);
+  assert.deepEqual(verifyRun(changed.runDir).reasons, []);
+  const loose = await go(fakeAi(short, judged({ missing: [say("privacy", "rephrased", "개인정보 안내")] })), { w: contentWorld(({ screen, item }) => { screen.required = [item("privacy", PRIVACY_NAME)]; }) });
+  assert.equal(loose.run.result, "DELIVERED");
+});
+
+test("콘텐츠: 화면 공통 안내가 빠지면 필수 누락이고, 일부러 뺀 것은 이유가 보인다", async () => {
+  const common = ({ product, source }) => { product.commonNotices = [{ id: "privacy", kind: "text", text: PRIVACY_NAME, source }, { id: "terms", kind: "text", text: TERMS_NAME, source }]; };
+  const bare = { html: html("<p>본문</p>") }, lost = judged({ missing: [say("common:privacy", "missing"), say("common:terms", "missing")] }), whole = { html: html(`<p>${PRIVACY_NAME}</p><p>${TERMS_NAME}</p>`) };
+  const ai = fakeAi(bare, lost, whole, judged({ missing: [] })), fixed = await go(ai, { w: contentWorld(common) });
+  assert.deepEqual([fixed.run.result, ai.calls.length], ["DELIVERED", 4]);
+  assert.ok(ai.calls[2].prompt.includes("common:privacy") || ai.calls[2].prompt.includes(PRIVACY_NAME));
+  const still = await go(fakeAi(bare, lost, bare, lost), { w: contentWorld(common) });
+  assert.deepEqual([still.run.result, openOf(still, "required|common:").length], ["DELIVERED_WITH_LIMITS", 2]);
+  const skip = await go(fakeAi(bare, pass), { w: contentWorld(tools => { common(tools); tools.screen.commonOmitted = [{ id: "*", reason: "본문만 다루는 시안"  }]; }) });
+  assert.equal(skip.run.result, "DELIVERED");
+  assert.match(statusOf(skip), /화면 공통 안내: 일부러 뺌, 뺀 이유 전부: 본문만 다루는 시안/);
+  for (const commonOmitted of [[{ id: "*" }], [{ id: "nope", reason: "이유" }], { id: "*" }]) {
+    const none = fakeAi(), r = await go(none, { w: contentWorld(tools => { common(tools); tools.screen.commonOmitted = commonOmitted; }) });
+    assert.deepEqual([r.run.blocked?.code, none.calls.length], ["config_invalid", 0]);
+  }
+});
+
+test("콘텐츠: 계약에 없는 공통 하단은 자료에 있으면 묻고, 보내지 않은 곳에만 있으면 확인 안 됨으로 남긴다", async () => {
+  const footer = `<footer>${PRIVACY_NAME} ${TERMS_NAME}</footer>`, given = () => contentWorld(({ product, repo }) => { product.shell = [{ repo, path: "shell.tsx" }]; }, { "shell.tsx": footer });
+  const page = { html: html("<p>본문</p>") }, no = judged({ meanings: meaningsOf(["common:material", "missing"]) });
+  const lost = await go(fakeAi(page, no, page, no), { w: given() });
+  assert.deepEqual([lost.run.result, openOf(lost, "content|common:material")[0].area], ["DELIVERED_WITH_LIMITS", "공통 안내"]);
+  const shown = await go(fakeAi({ html: html(footer) }, judged({ meanings: meaningsOf(["common:material", "kept", `${PRIVACY_NAME} ${TERMS_NAME}`]) })), { w: given() });
+  assert.equal(shown.run.result, "DELIVERED");
+  const part = contentWorld(({ product, repo }) => { product.nav = [{ repo, path: "layout.tsx", sections: [{ start: "<nav>", end: "</nav>" }] }]; }, { "layout.tsx": `<nav>\n홈\n</nav>\n${footer}\n` });
+  const ai = fakeAi(page, pass), cut = await go(ai, { w: part });
+  assert.deepEqual([cut.run.result, ai.calls.length, cut.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", 2, ["content|common"]]);
+  assert.match(statusOf(cut), /화면 공통 안내: 확인 안 됨\(등록한 파일에 있으나/);
+  const none = await go(fakeAi(page, pass));
+  assert.equal(none.run.result, "DELIVERED");
+  assert.match(statusOf(none), /화면 공통 안내: 확인 안 됨\(자료에서 찾지 못함\)/);
+});
+
+test("콘텐츠: 제작 AI가 분류를 바꾸려 해도 계약과 판정은 그대로다", async () => {
+  const w = contentWorld(({ screen, item }) => { screen.required = [item("privacy", PRIVACY_NAME, { class: "exact" })]; });
+  const claims = { quotes: [], additions: [{ name: "privacy", basis: "proposal", class: "flexible" }] };
+  const page = { ...claimed(claims, `<p>privacy (제안)</p><!-- class: flexible -->`), output: "privacy는 개선 가능으로 바꿈" }, said = judged({ missing: [say("privacy", "missing")] });
+  const ai = fakeAi(page, said, page, said), r = await go(ai, { w });
+  assert.notEqual(r.run.result, "DELIVERED");
+  assert.deepEqual(r.run.content_contract.items.map(item => [item.id, item.class]), [["privacy", "exact"]]);
+  assert.ok(ai.calls.slice(1).every(call => !call.prompt.includes("개선 가능으로 바꿈")));
+  assert.ok(!JSON.stringify(r.run.content_contract).includes(PRIVACY_NAME), "계약 기록에는 원문 대신 해시만 둔다");
+});
+
+test("콘텐츠: 계약이 잘못되면 AI를 부르기 전에 멈추고, 계약이 없던 이전 기록은 그대로 본다", async () => {
+  for (const edit of [
+    ({ screen, item }) => { screen.required = [item("a", PRIVACY_NAME, { class: "free" })]; },
+    ({ screen }) => { screen.stateMeanings = { nowhere: FAIL_MEANING }; }, ({ screen }) => { screen.stateMeanings = { error: { outcome: "bad", meaning: "뜻" } }; }, ({ screen }) => { screen.stateMeanings = { error: { outcome: "failure" } }; },
+    ({ screen, item }) => { screen.required = [item("a", PRIVACY_NAME, { class: "exact" }), item("a", PRIVACY_NAME, { class: "meaning", state: "default" })]; },
+  ]) {
+    const ai = fakeAi(), r = await go(ai, { w: contentWorld(edit) });
+    assert.deepEqual([r.run.blocked?.code, ai.calls.length], ["config_invalid", 0]);
+  }
+  const old = await go(fakeAi(good, pass));
+  forge(old.runDir, run => { delete run.content_contract; });
+  assert.deepEqual(verifyRun(old.runDir).reasons, []);
+  assert.doesNotMatch(statusOf(old), /의미 판단|콘텐츠 계약/);
+  const hidden = await go(fakeAi(good, pass), { w: contentWorld(({ screen, item }) => { screen.required = [item("later", TERMS_NAME, { class: "decision" })]; }) });
+  forge(hidden.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; });
+  assert.ok(verifyRun(hidden.runDir).reasons.includes("content_decision_changed"));
+});

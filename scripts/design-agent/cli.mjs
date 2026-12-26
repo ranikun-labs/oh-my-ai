@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
 import { parseClaims } from "./claims.mjs";
+import { CLASS_LABEL } from "./content.mjs";
 import { BlockedError, contextCleared } from "./context.mjs";
 import { noOtherOutputs } from "./deliverables.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
@@ -22,7 +23,7 @@ const USAGE = `사용법
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -78,6 +79,22 @@ function verdictLines({ status, run, runDir }) {
     `규칙 준수: ${evaluated ? `${ruleCounts(open, of, version => steps.find(step => step.id === "evaluate" && step.version === version))}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : of("checks")?.defect_count > 0 ? `. 자동 측정에서 찾은 결함 ${of("checks").defect_count}건` : ""}`}`,
     `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
     `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
+    ...contentLines(run, of, { unusable, evaluated, partial }),
+  ];
+}
+
+const COMMON = { contract: "계약에 있음", omitted: "일부러 뺌", in_material: "계약에는 없고 자료에 있어 평가 AI가 확인", not_given: "확인 안 됨(등록한 파일에 있으나 계약에도 준 자료에도 없음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
+const contractLine = ({ items, common }) => `콘텐츠 계약: ${["exact", "meaning", "flexible", "decision", null].map(name => `${CLASS_LABEL[name]} ${items.filter(item => item.class === name).length}개`).join(", ")}. 화면 공통 안내: ${COMMON[common.status]}${common.omitted.length > 0 ? `, 뺀 이유 ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}: ${item.reason}`).join(" / ")}` : ""}`;
+/** 코드가 잰 것, 평가 AI가 뜻을 본 것, 시각 품질은 서로를 대신하지 않는다. 계약을 기록하지 않던 이전 실행에는 나오지 않는다. */
+function contentLines(run, of, { unusable, evaluated, partial }) {
+  if (!run.content_contract) return [];
+  const checks = of("checks"), answers = of("evaluate")?.content_answers ?? [], measured = !unusable && ["PASS", "FAIL"].includes(checks?.status), open = run.open_defects ?? [];
+  const asked = new Set((run.required ?? []).map(item => item.id)).size, count = verdict => answers.filter(item => item.verdict === verdict && (verdict !== "kept" || item.verified)).length, decisions = open.filter(item => item.key?.startsWith("decision|")).length;
+  const sure = count("kept") + count("changed") + count("missing");
+  return [
+    `자동 검사: ${measured ? `결함 ${checks.defect_count}건, 필수 문구·조작 ${asked}개 중 원문 그대로 ${asked - (checks.required_not_found ?? []).length}개${partial}. 뜻이 맞는지와 시각 품질은 보지 않음` : "확인하지 못함"}`,
+    `의미 판단: ${evaluated ? `${answers.length > 0 ? `유지 ${count("kept")}개, 바뀜 ${count("changed")}개, 빠짐 ${count("missing")}개, 확인하지 못함 ${answers.length - sure}개(평가 AI 판단)` : "뜻을 물은 항목 없음"}${decisions > 0 ? `, 제품 결정 필요 ${decisions}건` : ""}${of("evaluate").regressions?.length > 0 ? `, 수정으로 나빠진 것 ${of("evaluate").regressions.length}건` : ""}${partial}` : "평가하지 못함"}`,
+    contractLine(run.content_contract),
   ];
 }
 
@@ -129,7 +146,7 @@ const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[ty
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
 
-const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `규칙 충돌(사람이 정할 일): ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
+const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `${item.id === "content" ? item.area : "규칙 충돌(사람이 정할 일)"}: ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
 
 /** 도구가 재지 못한 대비·색을 통과로 읽지 않게 보여 준다. 이 항목이 없던 이전 기록에는 나오지 않는다. */
 function unmeasuredLines(run) {
@@ -159,13 +176,13 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
     for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물", content: "콘텐츠" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
     if (judged) {
       lines.push(`필수 문구·조작 ${new Set(run.required.map(item => item.id)).size}개 중 원문이 없는 항목 ${judged.length}개(디자인 품질과 별개)`);
-      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)" }, unsure = { unanswered: "평가 AI의 답이 없거나 서로 달라 확인하지 못함(결함)" };
+      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)", conflict: "상태의 뜻과 어긋남(제품 결정 필요)" }, unsure = { unanswered: "평가 AI의 답이 없거나 서로 달라 확인하지 못함(결함)" };
       // 평가자의 이유는 요청 내용을 담을 수 있어 run.json에 복사하지 않고 평가 파일에서 읽는다.
       let reasons = [];
       try { reasons = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).missing ?? []; } catch { /* 파일이 바뀐 것은 verify가 알린다 */ }
@@ -223,6 +240,7 @@ function printContext(info) {
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
     ...info.gaps.map(gap => gapNotice(gap)), ...info.request_outputs.map(outputNotice),
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
+    ...(info.content_contract.items.length + info.content_contract.states.length > 0 || info.content_contract.common.status !== "unknown" ? [contractLine(info.content_contract)] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
     ...expressionLines(info.expression_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test),

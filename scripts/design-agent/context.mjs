@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { classOf, commonItems, commonStatus, contractBlock, readStateMeanings } from "./content.mjs";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -96,22 +97,26 @@ export function selectProduct(config, productId, screenId) {
 const REQUIRED_ID = /^[A-Za-z0-9._-]{1,80}$/;
 
 /** 화면에 있어야 하는 문구·조작 목록(선택). 원본 파일에 그 문구가 그대로 없으면 낡은 목록이므로 AI를 부르기 전에 멈춘다. */
-function readRequired(screen, bundle) {
-  const items = screen.required ?? [];
-  if (!Array.isArray(items)) block("config_invalid", "required는 목록이어야 합니다.");
+function readRequired(product, screen, bundle) {
+  if (screen.required !== undefined && !Array.isArray(screen.required)) block("config_invalid", "required는 목록이어야 합니다.");
+  const shared = commonItems(product, screen);
+  return { shared, items: [...readItems(screen.required ?? [], screen, bundle, "screen"), ...readItems(shared.items, screen, bundle, "common")] };
+}
+
+function readItems(items, screen, bundle, origin) {
   const byId = new Map(), seen = new Set();
   return items.map(item => {
     if (!isObject(item) || !REQUIRED_ID.test(item.id ?? "") || !["text", "action"].includes(item.kind)
       || typeof item.text !== "string" || item.text.replace(/\{\{[^{}]*\}\}/g, "").trim() === "" || item.text.length > 500) block("config_invalid", "required 항목에는 id, state, kind(text|action), text, source가 필요합니다.");
     if (!screen.states.includes(item.state)) block("config_invalid", `required ${item.id}의 state가 화면 states에 없습니다.`);
     const first = byId.get(item.id) ?? item;
-    if (seen.has(`${item.id}\0${item.state}`) || first.kind !== item.kind || first.text !== item.text) block("config_invalid", `required id가 겹칩니다: ${item.id}`);
+    if (seen.has(`${item.id}\0${item.state}`) || first.kind !== item.kind || first.text !== item.text || first.class !== item.class) block("config_invalid", `required id가 겹칩니다: ${item.id}`);
     byId.set(item.id, first);
     seen.add(`${item.id}\0${item.state}`);
     if (!bundle.add("required", item.source, { inject: false }).text.includes(item.text)) {
       block("required_text_stale", `필수 문구 목록이 원본과 다릅니다: ${item.id}. 원본 파일을 확인해 목록을 고치세요.`);
     }
-    return { id: item.id, state: item.state, kind: item.kind, text: item.text };
+    return { id: origin === "common" ? `common:${item.id}` : item.id, state: item.state, kind: item.kind, text: item.text, class: classOf(item), origin };
   });
 }
 
@@ -213,6 +218,8 @@ export function createBundle(reader) {
       const inside = (list, index) => list === null || list.some(([start, end]) => index >= start && index <= end);
       return linesOf(doc.file.text).some((line, index) => line.trim() !== "" && !/^ {0,3}#{1,6}[ \t]/.test(line) && inside(ranges, index) && inside(doc.ranges, index));
     },
+    /** 이 종류로 등록한 파일의 전체 글. 구역만 보낸 파일도 전체를 본다. */
+    wholeTexts: kinds => [...new Set(uses.filter(use => kinds.includes(use.kind)).map(use => use.file.text))],
     documents(kinds = null) {
       return [...documents.values()].filter(doc => !kinds || [...doc.kinds].some(kind => kinds.includes(kind))).map(({ file, kinds: own, notes, ranges }) => ({
         kinds: [...own], notes: [...notes], label: `${path.basename(file.repo)}:${file.path}`, partial: ranges !== null,
@@ -508,7 +515,10 @@ export function collectContext({ config, reader, productId, screenId, request = 
       gaps.push({ kind, registered: sources.length > 0, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있거나 빈 구역이 있음: ${empty.join(", ")}` : listed.length > 0 ? "이번 실행에서 빠짐(설정의 answersFor·useFor)" : "설정에 없음"}`, ...(needed ? {} : { needed: false }) });
     }
   }
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: readRequired(screen, bundle) };
+  const { items, shared } = readRequired(product, screen, bundle), frame = ["nav", "shell", "screen"];
+  const common = { status: commonStatus(shared, { given: bundle.documents(frame).map(doc => doc.text), registered: bundle.wholeTexts(frame) }), omitted: shared.omitted };
+  // required는 지금까지처럼 원문을 화면에서 찾는 항목이다. 뜻만 지킬 것과 바꿔도 되는 것은 content에만 둔다.
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states: readStateMeanings(screen), common } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -643,9 +653,9 @@ export function collectKnowledge({ config, context, request }) {
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
 export function measureInput({ context, request, limit }) {
   const documents = context.bundle.documents();
-  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length;
-  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + request.length;
-  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
+  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length;
+  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + request.length;
+  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
   if (chars > limit) throw Object.assign(new BlockedError("context_too_large", `넣을 자료가 ${chars}자로 상한 ${limit}자를 넘습니다.`), { detail });
   return detail;
 }

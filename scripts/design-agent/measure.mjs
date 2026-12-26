@@ -1,6 +1,7 @@
 // 디자인 전용: 측정할 화면 목록과 필수 검사. 범용 후보: 고정 SHA에서 도구를 꺼내 실행하고 종료 코드와 내용을 함께 대조.
 import fs from "node:fs";
 import path from "node:path";
+import { SCREEN_PROBE, askedMeanings } from "./content.mjs";
 import { BlockedError, git, sha256 } from "./context.mjs";
 import { runProcess } from "./process.mjs";
 
@@ -10,10 +11,14 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const REQUIRED_CHECKS = ["page-overflow", "text-clipped", "js-error", "state-rendered", "product-name", "mockup-label", "sample-data-label"];
 const EXCEPTION_CHECK = "text-clipped";
 
-export function buildViews({ product, screen, colors, required = [] }) {
+export function buildViews({ product, screen, colors, required = [], content }) {
   const [mainMode, ...otherModes] = product.modes;
   const [mainState, ...otherStates] = screen.states;
-  const expected = state => required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
+  const asked = content ? askedMeanings(content, screen.states) : [];
+  const expected = state => {
+    const items = required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
+    return items.length === 0 && asked.some(item => item.states.includes(state)) ? [SCREEN_PROBE] : items;
+  };
   const view = (id, width, textScale, state, mode) => ({
     id, width, height: width < 768 ? 812 : 900, textScale, hash: `state=${state}&mode=${mode}`,
     expectAttrs: { "data-state": state, "data-mode": mode }, allowedColors: [...new Set(Object.values(colors[mode]))],
@@ -118,7 +123,7 @@ export function judgeRequired({ result, config }) {
   const missing = new Map(), screens = {}, notRun = [];
   let expected = 0;
   for (const wanted of config.views.filter(view => view.expectTexts?.length > 0)) {
-    expected += wanted.expectTexts.length;
+    expected += wanted.expectTexts.filter(item => item.id !== SCREEN_PROBE.id).length;
     const view = result.views.find(item => item.id === wanted.id);
     const check = view?.checks?.find(item => item.id === "expected-text");
     const findings = Array.isArray(check?.findings) ? check.findings : [];
@@ -128,11 +133,11 @@ export function judgeRequired({ result, config }) {
     else if (typeof view.visibleText !== "string") notRun.push(`${wanted.id}:expected-text:visible_text_missing`);
     else {
       screens[wanted.id] = {
-        text: view.visibleText, textCut: Boolean(view.visibleTextTruncated),
+        state: wanted.expectAttrs["data-state"], text: view.visibleText, textCut: Boolean(view.visibleTextTruncated),
         // 실제로 보이는 조작의 이름. 도구가 주지 않았거나 잘렸으면 없는 이름을 확인할 수 없다.
         actions: Array.isArray(view.visibleActions) ? view.visibleActions.filter(name => typeof name === "string") : [],
       };
-      for (const id of new Set(findings.map(item => item.id))) {
+      for (const id of new Set(findings.map(item => item.id).filter(item => item !== SCREEN_PROBE.id))) {
         const { kind, text } = wanted.expectTexts.find(item => item.id === id);
         const item = missing.get(id) ?? { id, kind, text, states: [], views: [], details: {} };
         const state = wanted.expectAttrs["data-state"];
