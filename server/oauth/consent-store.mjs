@@ -24,6 +24,7 @@
 //   - dynamo-adapter에서는 TTL 정리 여유로 쓴다. 판정에는 쓰지 않는다.
 //   - 이 파일에서는 해제 마커를 시계 오차만큼 뒤로 미는 데 쓴다(판정 경계에 영향). 값을 바꾸면 판정 경계도 바뀐다.
 //   같은 값을 가져오는 이유는 같은 '시계 오차' 개념이기 때문이다. dynamo-adapter 파일은 고치지 않는다.
+import { afterSince, hasDocumentScope, supportedScopes } from "./document-scopes.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { ACCOUNT_ACTIVE, DEV_AI_GRANTED } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, StorageUnavailableError, cancellationOf, conflictDelay, grantHistoryKey, logGrantHistory, readGrantHistory } from "./dynamo-adapter.mjs";
@@ -310,6 +311,15 @@ export function consentTtl(consentedAt) {
 }
 
 const scopeIncludes = (scopeText, required) => typeof scopeText === "string" && scopeText.split(/\s+/).includes(required);
+// 저장된 동의가 요청한 권한을 모두 담는지 본다. 문서 권한(RPL-633, 발효 전, 기본 꺼짐)은 스위치가 켜졌고 기준 시각(since) 뒤의 동의일 때만 인정한다.
+// 켜져 있어도 모르는 권한이 섞였거나 mcp:read가 없는 요청은 담지 않은 것으로 본다.
+function consentCovers({ scope: recordScope, consentedAt }, requested, since) {
+  const tokens = typeof requested === "string" ? requested.split(" ") : [];
+  if (!hasDocumentScope(tokens)) return scopeIncludes(recordScope, requested);
+  if (!afterSince(consentedAt, since)) return false;
+  const known = supportedScopes(true);
+  return tokens.includes(DEFAULT_SCOPE) && tokens.every((t) => known.includes(t) && scopeIncludes(recordScope, t));
+}
 
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 
@@ -885,14 +895,15 @@ const appliedBy = (item, { consentRef, consentedAt }) => item !== undefined
  * @param {string} opts.clientId 요청 클라이언트
  * @param {string} opts.resource 요청 리소스
  * @param {string} [opts.scope=mcp:read] 요청 scope
+ * @param {number|null} [opts.documentScopesSince=null] 문서 권한 기준 시각. null이면 꺼짐이고 문서 권한이 든 요청은 무효다.
  * @param {boolean} [opts.forReuse=false] true면 AS 세션 재사용(R 8시간 적용). refresh 판정은 false다.
  * @returns {boolean}
  */
-export function isValidConsent(record, status, { now, accountId, clientId, resource, scope = DEFAULT_SCOPE, forReuse = false }) {
+export function isValidConsent(record, status, { now, accountId, clientId, resource, scope = DEFAULT_SCOPE, forReuse = false, documentScopesSince = null }) {
   if (!record || typeof record !== "object") return false;
   if (!isNumber(record.consentedAt)) return false; // tombstone 포함
   if (record.accountId !== accountId || record.clientId !== clientId || record.resource !== resource) return false;
-  if (!scopeIncludes(record.scope, scope)) return false;
+  if (!consentCovers(record, scope, documentScopesSince)) return false;
 
   const cutoffs = [];
   for (const v of [status?.mcpRevokedAfter, record.disconnectedAt]) {
