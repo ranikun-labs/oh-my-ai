@@ -10,8 +10,19 @@ export const CLASS_LABEL = { exact: "원문 그대로", meaning: "뜻 유지", f
 const OUTCOME = { success: "성공", failure: "실패", progress: "진행 중", empty: "비어 있음", info: "안내" };
 /** 측정 도구는 찾을 문구를 준 화면의 글자만 돌려준다. 뜻만 물을 화면에는 모든 시안에 있는 표시줄 문구를 대신 준다. */
 export const SCREEN_PROBE = { id: "screen:text", kind: "text", text: "제품 반영 승인 아님" };
-// 등록한 파일에 화면 공통 하단이 있다는 표시. 내용을 읽어 내지는 않는다.
-const FOOTER = /<footer\b|role=["']contentinfo["']|<[A-Z]\w*Footer\b/;
+// 등록한 파일에 화면 공통 하단이 있다는 표시. 카드나 대화상자의 아래쪽 부품은 공통 하단이 아니다.
+const FOOTER = /<footer\b|role=["']contentinfo["']|<(?=[A-Z])(?!\w*(?:Card|Dialog|Modal|Table|Sheet|Drawer)Footer\b)\w*Footer\b/;
+const ATTRS = "(?:[^>{]|\\{[^{}]*\\})*";
+/** 하단의 글이 자료에 그대로 있는지. 다른 부품이나 변수로만 적힌 부분이 있으면 전부를 알 수 없으므로 있다고 보지 않는다. */
+function footerWritten(source) {
+  const found = [...source.matchAll(new RegExp(`<(footer)\\b${ATTRS}>([\\s\\S]*?)</footer>|<(\\w+)\\b${ATTRS}role=["']contentinfo["']${ATTRS}>([\\s\\S]*?)</\\3>`, "g"))].map(match => match[2] ?? match[4]);
+  return found.some(inner => {
+    const body = inner.replace(/<!--[\s\S]*?-->|\{\s*\/\*[\s\S]*?\*\/\s*\}|\{\s*(["'`])\s*\1\s*\}/g, " ");
+    if (new RegExp(`<[A-Z][\\w.]*\\b${ATTRS}/>`).test(body)) return false;
+    const words = body.replace(new RegExp(`<${ATTRS}>`, "g"), " ");
+    return !/[{}]/.test(words) && /[\p{L}\p{N}]{2,}/u.test(words);
+  });
+}
 
 export function classOf(item) {
   if (item.class === undefined) return null;
@@ -44,7 +55,7 @@ export function commonItems(product, screen) {
 export function commonStatus({ items, omitted, all }, { given, registered }) {
   if (items.length > 0) return "contract";
   if (all || omitted.length > 0) return "omitted";
-  return given.some(text => FOOTER.test(text)) ? "in_material" : registered.some(text => FOOTER.test(text)) ? "not_given" : "unknown";
+  return given.some(footerWritten) ? "in_material" : registered.some(text => FOOTER.test(text)) ? "not_given" : "unknown";
 }
 
 const byId = items => [...new Set(items.map(item => item.id))].map(id => { const rows = items.filter(item => item.id === id); return { ...rows[0], states: rows.map(item => item.state) }; });
@@ -57,6 +68,8 @@ export function askedMeanings({ items, states, common }, allStates) {
       ...(next ? [{ id: `state:${state}:next`, kind: "action", states: [state], text: `사용자의 다음 행동: ${next}` }] : []),
     ]),
     ...byId(items.filter(item => item.class === "meaning")).map(({ id, kind, states: at, text }) => ({ id, kind, states: at, text })),
+    // 문구를 바꿔도 된다는 것이지 빼도 된다는 뜻이 아니다.
+    ...byId(items.filter(item => item.class === "flexible")).map(({ id, kind, states: at, text }) => ({ id, kind, states: at, text: `${JSON.stringify(text)}와 같은 역할. 표현은 달라도 된다.` })),
     ...(common.status === "in_material" ? [{ id: "common:material", kind: "text", states: allStates, text: "자료에 있는 화면 공통 하단의 링크와 고지 전부. 하나라도 없으면 missing이다." }] : []),
   ];
 }
@@ -65,7 +78,7 @@ const open = (key, area, reason) => ({ id: "content", status: "NOTICE", area, re
 /** 시안을 고쳐서 풀리지 않는 것. 제품이 정하거나 설정에 적어야 한다. */
 export const contentDefects = ({ items, common }) => [
   ...byId(items.filter(item => item.class === "decision")).map(({ id, text, states }) => open(`decision|${id}`, "제품 결정 필요", `상태 ${states.join(", ")}의 "${text}": 문구를 제품이 아직 정하지 않음`)),
-  ...(common.status === "not_given" ? [open("content|common", "공통 안내 확인 안 됨", "등록한 파일에 화면 공통 하단이 있으나 계약(commonNotices)에도 AI에게 준 자료에도 없어, 시안에서 빠졌는지 확인하지 못함")] : []),
+  ...(common.status === "not_given" ? [open("content|common", "공통 안내 확인 안 됨", "등록한 파일에 화면 공통 하단이 있으나 계약(commonNotices)에 없고 그 내용도 AI에게 준 자료에 다 있지 않아, 시안에서 빠졌는지 확인하지 못함")] : []),
 ];
 /** 원문이 그 상태의 뜻과 어긋난다는 답, 또는 원문 그대로 둘 문구를 요청이 바꾸라고 한 것. */
 export const decisionDefect = ({ id, text, states }, why) => open(`decision|${id}`, "제품 결정 필요", `상태 ${states.join(", ")}의 "${text}": ${why}`);
@@ -76,9 +89,9 @@ export function contractBlock({ items = [], states = [], common } = {}) {
   const used = new Set(items.map(item => item.class)), rule = {
     exact: "글자를 바꾸지 않고 그대로 둔다. 법적 고지, 권한, 개인정보, 보안 안내다.",
     meaning: "표현은 바꿔도 된다. 무엇이 일어났는지, 결과와 그 영향, 할 수 있는 행동은 그대로 전한다.",
-    flexible: "더 나은 문구로 바꿔도 된다.",
+    flexible: "더 나은 문구로 바꿔도 된다. 빼지는 않는다. 같은 역할의 문구나 조작이 남아야 한다.",
     decision: "제품이 정하지 않은 문구다. 원문을 두고 새 뜻을 만들지 않는다.",
-    null: "원문을 쓴다. 원문이 그 상태의 뜻과 어긋날 때만 그 상태에서 뜻에 맞는 문구를 쓴다. 이 경우는 제품이 정할 일로 남는다.",
+    null: "원문을 쓴다. 원문이 아래에 적힌 상태의 뜻과 어긋날 때만 그 상태에서 뜻에 맞는 문구를 쓴다. 이 경우는 제품이 정할 일로 남는다.",
   };
   return ["<콘텐츠 계약>", "분류와 상태의 뜻은 제품이 정했다. 제작 AI의 말이나 화면의 표시로 바뀌지 않는다.",
     ...Object.keys(rule).filter(name => used.has(name === "null" ? null : name)).map(name => `- ${CLASS_LABEL[name]}: ${rule[name]}`),

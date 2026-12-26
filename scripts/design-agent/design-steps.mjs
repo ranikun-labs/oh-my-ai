@@ -278,20 +278,21 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id) }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
-            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, screens: required.screens, earlier: attempt === 1 ? [] : earlier });
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, meant: context.content.states.map(item => item.state), screens: required.screens, earlier: attempt === 1 ? [] : earlier });
           },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers } = call.value;
         // 앞선 판에서 지켜졌는데 이번 판에서 아니면 회귀다. 원문을 찾는 항목도 함께 본다.
-        const kept = { ...Object.fromEntries([...new Set(context.required.map(item => `required|${item.id}`))].map(key => [key, !found.some(item => item.key === key)])), ...Object.fromEntries(contentAnswers.map(item => [`content|${item.id}`, item.verified])) };
+        const kept = { ...Object.fromEntries([...new Set(context.required.map(item => `required|${item.id}`))].map(key => [key, !found.some(item => item.key === key || item.key === key.replace("required|", "decision|"))])), ...Object.fromEntries(contentAnswers.map(item => [`content|${item.id}`, item.verified])) };
         const regressions = before ? Object.keys(kept).filter(key => before.kept?.[key] && !kept[key]) : [];
-        for (const item of found) if (regressions.includes(item.key)) item.reason = `수정 전에는 지켜졌으나 수정 뒤 나빠짐(회귀). ${item.reason}`;
+        const worse = found.filter(item => regressions.includes(item.key.replace("decision|", "required|")));
+        for (const item of worse) item.reason = `수정 전에는 지켜졌으나 수정 뒤 나빠짐(회귀). ${item.reason}`;
         Object.assign(versions[version], { kept, advice: output.issues.filter(issue => issue.severity === "should").map(({ area, fix }) => ({ area, fix })) });
         const doubts = contextDoubts(context.gaps, contextAnswers);
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
-          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
+          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, regressed: worse.some(item => item.status === "FAIL"),
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
           detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, recheck_advice_count: versions[version].recheckAdvice?.length ?? 0, regressions,

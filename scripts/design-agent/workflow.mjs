@@ -87,7 +87,7 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now, delive
     const own = [...machine, ...(evaluation.defects ?? [])];
     // 사람이 정할 결함(carry)은 이번 평가가 말하지 않아도 앞선 판의 것을 이어 붙인다.
     const carried = (earlier?.defects ?? []).filter(defect => defect.carry && !own.some(item => item.key === defect.key)).map(defect => ({ from_version: earlier.version, ...defect }));
-    return { version, defects: [...own, ...carried] };
+    return { version, defects: [...own, ...carried], regressed: evaluation.regressed === true };
   }
 
   await step("context");
@@ -111,6 +111,8 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now, delive
     if (revised.unchanged) { state.revisionNote = "revision_unchanged"; break; }
     const next = await inspect(version, best);
     if (!next) break;
+    // 지켜지던 뜻이나 필수 안내가 나빠진 판은 결함 수가 적어도 앞선 판을 대신하지 못한다.
+    if (next.regressed) { state.revisionNote = "revision_regressed_previous_kept"; break; }
     if (countDefects(next.defects) > countDefects(best.defects)) { state.revisionNote = "revision_worse_previous_kept"; break; }
     best = next;
     state.finalVersion = version;

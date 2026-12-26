@@ -64,7 +64,7 @@ function checkRequired(dir, run, version, required) {
   try {
     const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`)));
     const { judged, defects } = judgeMissing(output.missing, {
-      ...required, classes: Object.fromEntries((run.content_contract?.items ?? []).map(item => [item.id, item.class])), inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
+      ...required, classes: Object.fromEntries((run.content_contract?.items ?? []).map(item => [item.id, item.class])), meant: (run.content_contract?.states ?? []).map(item => item.state), inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
     });
     const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified])) === JSON.stringify(step.required_judgement?.map(item => [item.id, item.verdict, item.verified]));
     const open = version !== run.final_version || defects.every(defect => run.open_defects.some(item => item.key === defect.key));
