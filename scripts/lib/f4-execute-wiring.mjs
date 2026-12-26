@@ -14,6 +14,10 @@
 // - A stored DONE never becomes anything else here (DONE_REGRESSED). The source is read once per call, that reading is
 //   compared with the stored DONE rows first, and every save of the call uses the same reading.
 // - The input file, prompts, evidence and state live outside the places a Writer can write (worktree, temp folders).
+//
+// Goal mode (RPL-229, `runF4GoalExecute`): one Host-verified Owner approval covers several independent tasks, so the next
+// one may start before the previous one is DONE. f4-goal-approval.mjs holds every rule; this file only asks it. DONE,
+// the Checkpoint and the engine are the same as above.
 // Jira access is read-only: GET requests to a fixed Atlassian host, with a token taken from the environment only.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -27,6 +31,8 @@ import { createF4ScopePreservingCheckpoint } from "./f4-scope-preservation-check
 import { createF4ScopePreservationCheckpointUserLocalStore } from "./f4-scope-preservation-checkpoint-user-local-store.mjs";
 import { f4PhysicalStateBindingFromLocation, sameF4PhysicalStateBinding } from "./f4-physical-state-binding.mjs";
 import { createF4SourceObserver } from "./f4-source-observer.mjs";
+import { budgetProblem, createGoalApprovalGate, createGoalRecords, goalEnvironmentDigest, promptDigest } from "./f4-goal-approval.mjs";
+import { loadDeltaPolicy } from "./merge-boundary.mjs";
 import { checkCodeRetry, checkReleaseBlocker, evaluateScopeFailures, recordFailure, renderCriticalReport,
   resolveLedgerAnchor } from "./failure-ledger.mjs";
 import { readInstalledCapabilities } from "./model-policy.mjs";
@@ -41,6 +47,7 @@ const CLOUD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const GITHUB_REPOSITORY = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const RUN_LOCK_FILE = "f4/execute-run.json";
+const REPOSITORY_LOCK_FILE = "f4/execute-writer.json";
 const READ_TIMEOUT_MS = 20_000;
 const MAX_COMMENT_PAGES = 20;
 
@@ -198,7 +205,7 @@ function loadConfig({ objective, execution, stateRoot, runDir, inputPath, tempor
       return bad("EXECUTION_PATH_WRITABLE_BY_WRITER");
     }
   } catch { return bad("EXECUTION_PATH_INVALID"); }
-  return { ok: true, worktree, prompts, branches };
+  return { ok: true, worktree, prompts, branches, guarded };
 }
 
 // Exclusive run record. The physical state lock is synchronous, so it only guards this read-check-write; the record
@@ -256,6 +263,12 @@ function createRunHistory(anchor, objectiveId, env) {
   };
 }
 
+const gitRead = (cwd, args) => new Promise((resolve, reject) => {
+  // Fixed settings, so nothing configured in a worktree runs a program when it is read.
+  execFile("git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve(stdout));
+});
+
 const doneIds = checkpoint => (checkpoint?.inventory ?? []).filter(row => row.status === "DONE").map(row => row.id);
 
 const samePlan = (left, right) => {
@@ -268,16 +281,18 @@ const samePlan = (left, right) => {
  *   readInput    () => {approvals, stateBinding} read again from the Owner's input file on every use, so a revoked
  *                approval or a changed pin is seen right before the Writer starts
  *   retryTaskId  the one FAILED/BLOCKED task the operator asked to run again, or null
- *   deps         test seams: jiraFetch, githubGet, runnerDeps, temporaryRoots
+ *   goalMode     take the approval from readInput().goalApproval instead of approvals (RPL-229)
+ *   deps         verifyOwnerApproval: the Host's port, goal mode only. There is no default, and the CLI passes none.
+ *                Test seams: jiraFetch, githubGet, runnerDeps, temporaryRoots, protectedPolicy
  */
 export async function runF4ExecuteOnce({ objective, execution, readInput, stateRoot, runDir, inputPath = null,
-  retryTaskId = null, env = process.env, deps = {} }) {
+  retryTaskId = null, goalMode = false, env = process.env, deps = {} }) {
   const runnerCalls = [];
   const finish = (status, code, extra = {}) => ({ mode: "EXECUTE", status, code, runnerCalls: runnerCalls.length, ...extra });
   const config = loadConfig({ objective, execution, stateRoot, runDir, inputPath,
     temporaryRoots: deps.temporaryRoots ?? [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])] });
   if (!config.ok) return finish("BLOCKED", config.code, config.taskId ? { taskId: config.taskId } : {});
-  const { worktree, prompts, branches } = config;
+  const { worktree, prompts, branches, guarded } = config;
   const ids = objective.items.map(item => item.id);
   if (retryTaskId !== null && !ids.includes(retryTaskId)) return finish("STOPPED", "OUT_OF_SCOPE", { taskId: retryTaskId });
 
@@ -312,6 +327,12 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
   // Inside the state root, the history would disappear together with the records it backs up.
   if (isInside(physicalPath(stateRoot), physicalPath(history.filePath))) return finish("BLOCKED", "STATE_ROOT_HOLDS_RUN_HISTORY");
 
+  let gate = null, goal = null, records = null;
+  if (goalMode) {
+    const refused = await openGoal();
+    if (refused) return refused;
+  }
+
   const email = env[JIRA_EMAIL_ENV];
   const token = env[JIRA_TOKEN_ENV];
   if (!nonEmpty(email) || !nonEmpty(token)) {
@@ -321,19 +342,65 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
   const installed = readInstalledCapabilities(env);
   if (installed.state === "invalid") return finish("BLOCKED", "RUNTIME_CAPABILITIES_INVALID");
 
-  let lock;
-  try { lock = acquireRunLock(lockLocation); } catch { return finish("BLOCKED", "EXECUTE_LOCK_UNAVAILABLE"); }
-  if (!lock.ok) {
-    return finish("BLOCKED", "EXECUTE_ALREADY_RUNNING", { holder: { pid: lock.held?.pid ?? null, host: lock.held?.host ?? null } });
-  }
+  // The second lock is shared by every worktree and state root of this repository: one Writer at a time (RPL-229).
+  const locks = [];
   try {
+    for (const locate of [() => lockLocation, () => resolveUserLocalStateLocation(anchor, REPOSITORY_LOCK_FILE, { env })]) {
+      let lock;
+      try { lock = acquireRunLock(locate()); } catch { return finish("BLOCKED", "EXECUTE_LOCK_UNAVAILABLE"); }
+      if (!lock.ok) {
+        return finish("BLOCKED", "EXECUTE_ALREADY_RUNNING", { holder: { pid: lock.held?.pid ?? null, host: lock.held?.host ?? null } });
+      }
+      locks.push(lock);
+    }
     const result = await runLocked();
     return { ...result, ...writeEvidence(result) };
   } finally {
-    lock.release();
+    for (const lock of locks.reverse()) lock.release();
+  }
+
+  // Goal mode only. Sets gate, goal and records, or returns the refusal.
+  async function openGoal() {
+    if (execution.codex.writerCommit !== true) return finish("BLOCKED", "GOAL_REQUIRES_WRITER_COMMIT");
+    let policy;
+    try { policy = deps.protectedPolicy ?? loadDeltaPolicy(); } catch { return finish("BLOCKED", "PROTECTED_POLICY_UNAVAILABLE"); }
+    const readEnvironment = () => goalEnvironmentDigest({ env, codexHome: deps.runnerDeps?.codexHome,
+      executable: execution.codex.configuredExecutablePath });
+    gate = createGoalApprovalGate({ read: () => readInput().goalApproval, verifyHost: deps.verifyOwnerApproval, policy, git: gitRead,
+      expected: { objective, repository: execution.github.repository, codex: execution.codex, branches, controlWorktree: worktree,
+        promptDigests: Object.fromEntries(ids.map(id => [id, promptDigest(prompts[id])])), readEnvironment } });
+    goal = await gate.check();
+    if (goal.code) {
+      let observed = {};
+      if (goal.code === "GOAL_RUNTIME_CHANGED") {
+        try { observed = { observedEnvironmentSha256: readEnvironment() }; } catch { /* the code alone is reported */ }
+      }
+      return finish("BLOCKED", goal.code, observed);
+    }
+    try {
+      const writable = goal.record.approved_scope.tasks.map(task => fs.realpathSync(task.worktree_path));
+      if (guarded.map(physicalPath).some(file => writable.some(root => isInside(root, file)))) {
+        return finish("BLOCKED", "EXECUTION_PATH_WRITABLE_BY_WRITER");
+      }
+      const hit = await gate.protectedPath(goal.record);
+      if (hit) return finish("BLOCKED", "GOAL_PROTECTED_PATH", hit);
+      records = createGoalRecords(stateRoot, goal.digest);
+      return goalHalted();
+    } catch { return finish("BLOCKED", "GOAL_STATE_UNREADABLE"); }
+  }
+
+  function goalHalted() {
+    const halted = records.readHalt();
+    return halted ? finish("STOPPED", "GOAL_HALTED", { taskId: halted.taskId ?? null, haltCode: halted.code ?? null }) : null;
   }
 
   async function runLocked() {
+    if (goal) {
+      // Read again under the lock: the call that held it may have ended this approval in the meantime.
+      let halted;
+      try { halted = goalHalted(); } catch { return finish("BLOCKED", "GOAL_STATE_UNREADABLE"); }
+      if (halted) return halted;
+    }
     const objectiveId = objective.objectiveId;
     const created = createF4ScopePreservationCheckpointUserLocalStore({ cwd: worktree, stateRootOptions,
       userLocalState: { resolveUserLocalStateLocation, readUserLocalState, publishUserLocalStateAtomically, withPhysicalStateLock },
@@ -351,6 +418,7 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     const observe = createF4SourceObserver({ approvedScope: objective, ownerAccountId: execution.jira.ownerAccountId,
       // The whole line must match, so "승인하지 않음" is not read as "승인".
       approvalPattern: new RegExp(`^[ \\t]*${line}[ \\t]*$`, "m"),
+      ...(goal ? { verifiedApprovalId: taskId => gate.taskOf(goal.record, taskId) ? goal.digest : null } : {}),
       ...createJiraReader({ cloudId: execution.jira.cloudId, email, token, fetchImpl: deps.jiraFetch }),
       ...createGitHubReader({ repository: execution.github.repository, base: execution.github.base, branches,
         get: deps.githubGet }) });
@@ -359,8 +427,14 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       execFile("git", ["-C", worktreePath, "rev-parse", "--verify", "HEAD"], { encoding: "utf8" },
         (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
     });
+    let goalRefusal = null;
     // Exactly one record per task, for this worktree. Anything else is "no approval".
     const readOwnerApproval = async ({ taskId }) => {
+      if (goal) {
+        const now = await gate.check();
+        if (now.code) { goalRefusal = now.code; throw new Error(now.code); }
+        return gate.deriveTaskApproval(now, taskId);
+      }
       const { approvals } = readInput();
       const found = Array.isArray(approvals) ? approvals.filter(entry => entry?.taskId === taskId) : [];
       if (found.length !== 1 || !nonEmpty(found[0].worktreePath)) return null;
@@ -393,23 +467,36 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     const unread = checkpoint => ({ ...observed, sourceRevision: null, expectedPriorRevision: priorRevision(checkpoint),
       coverage: "PARTIAL_DISCOVERY", partialReasons: ["UNKNOWN"], observations: [] });
 
+    const worktreeOf = taskId => goal ? gate.taskOf(goal.record, taskId).worktree_path : worktree;
+    // Right before the runner commits: still approved, nobody else committed, and only approved, unprotected files changed.
+    const goalCommitAllowed = async (taskId, changed) => {
+      const now = await gate.check();
+      const task = gate.taskOf(goal.record, taskId);
+      goalRefusal = now.code ?? await gate.worktreeProblem(task, task.base_revision) ?? gate.changedPathsProblem(task, changed);
+      return goalRefusal === null;
+    };
+
     let runnerResult = null;
     const engine = createF4AutoContinue({
       ledger, checkpointStore: store, approvedScope: objective, readOwnerApproval, readWorktreeHead: readHead,
       observeSource: async () => engineObservation,
       newAttemptId: () => randomUUID(),
       buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
-        const approval = readInput().approvals.find(entry => entry?.taskId === taskId);
+        const approval = goal ? gate.deriveTaskApproval(goal, taskId)
+          : readInput().approvals.find(entry => entry?.taskId === taskId);
+        if (goal) records.startRun({ taskId, attemptId });
         history.replace(taskId, ranBefore[taskId] ?? null, attemptId);
         const { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent, writerCommit } = execution.codex;
         return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
           mode: "NEW", configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent,
-          promptText: prompts[taskId], worktreeRoots: [], ...(writerCommit === undefined ? {} : { writerCommit }),
+          promptText: prompts[taskId], worktreeRoots: [],
+          ...(goal ? { confineWrites: true, preCommitCheck: changed => goalCommitAllowed(taskId, changed) } : {}),
+          ...(writerCommit === undefined ? {} : { writerCommit }),
           writerLease: { taskId, attemptId, worktreePath: approval?.worktreePath, ownerApproval: approval,
             ownerApprovalRef: ownerApprovalDigest(approval) } };
       },
       failureGate: async ({ taskId, invariantKey }) => checkCodeRetry(anchor, { scope: taskId, invariantKey,
-        candidateHeadSha: await readHead({ worktreePath: worktree }) }, ledgerOptions),
+        candidateHeadSha: await readHead({ worktreePath: worktreeOf(taskId) }) }, ledgerOptions),
       runner: async request => {
         if (runnerCalls.length > 0) return { status: "BLOCKED", code: "ONE_TASK_PER_CALL" };
         runnerCalls.push({ taskId: request.taskId, attemptId: request.attemptId });
@@ -427,6 +514,9 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     });
 
     // 1. Attempts left by earlier calls. An unproven one stops everything; a finished one must be confirmed first.
+    // Goal mode: `executed` holds the tasks whose run was proven under this approval, DONE or not. Only for such a task
+    // the chain may go on without DONE, and only to a task that it cannot affect (step 3).
+    const executed = new Map();
     for (const taskId of ids) {
       const attempt = ledger.readAttempt(taskId);
       const lastRun = ranBefore[taskId] ?? null;
@@ -439,8 +529,21 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       if (engine.inspect(taskId).status === "RECOVERY_REQUIRED") {
         return finish("STOPPED", "RECOVERY_REQUIRED", { taskId, attemptId: attempt.attemptId });
       }
-      if (!["DISPATCHED", "COMPLETED"].includes(attempt.state) || doneIds(stored.value).includes(taskId)) continue;
+      if (goal) {
+        let execution;
+        try { execution = records.readExecution(taskId); } catch { return finish("STOPPED", "GOAL_STATE_UNREADABLE", { taskId }); }
+        if (execution !== null && execution.attemptId !== attempt.attemptId) return finish("STOPPED", "GOAL_STATE_UNREADABLE", { taskId });
+        if (execution !== null) executed.set(taskId, execution);
+      }
+      const settledRun = ["DISPATCHED", "COMPLETED"].includes(attempt.state);
+      // Goal mode: a failed or refused run may have left changes, so its effect on the other tasks is unknown. This does
+      // not depend on the approval version, on the task being in the approval, or on what Jira says apart from DONE.
+      if (goal && !settledRun && !doneIds(stored.value).includes(taskId) && statusOf.get(taskId) !== "DONE") {
+        return finish("STOPPED", "PRIOR_RUN_UNPROVEN", { taskId, attemptId: attempt.attemptId, attemptState: attempt.state });
+      }
+      if (!settledRun || doneIds(stored.value).includes(taskId)) continue;
       if (statusOf.get(taskId) !== "DONE") {
+        if (executed.has(taskId) && attempt.state === "COMPLETED") continue;
         return finish("STOPPED", "COMPLETION_NOT_CONFIRMED_BY_SOURCE", { taskId, attemptId: attempt.attemptId });
       }
       const event = ledger.readEvent(`cli-runner:cli:${attempt.attemptId}`)?.event ?? null;
@@ -471,7 +574,10 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     const waiting = [];
     let next = null;
     for (const row of first.checkpoint.inventory.filter(entry => entry.scopeMember && entry.status === "READY")) {
-      const unmet = (objective.items.find(item => item.id === row.id).dependsOn ?? []).filter(dep => !done.has(dep));
+      if (executed.has(row.id)) continue;
+      const dependsOn = objective.items.find(item => item.id === row.id).dependsOn ?? [];
+      // A goal approval fixes the base commit before the predecessor ran, so it never covers a dependent task.
+      const unmet = goal ? dependsOn : dependsOn.filter(dep => !done.has(dep));
       if (unmet.length === 0 || ledger.readAttempt(row.id) !== null) { next = row.id; break; }
       waiting.push({ taskId: row.id, dependsOn: unmet });
     }
@@ -484,6 +590,12 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     }
     if (next === null) {
       if (projected.checkpoint.goalDoneEligible) return finish("GOAL_DONE", null);
+      const awaiting = [...executed.keys()].filter(id => !done.has(id));
+      if (goal && waiting.length > 0) {
+        return finish("STOPPED", waiting.some(row => row.dependsOn.some(dep => !done.has(dep))) ? "DEPENDS_ON_UNFINISHED"
+          : "DEPENDENT_NEEDS_TASK_APPROVAL", { waiting, awaiting });
+      }
+      if (awaiting.length > 0) return finish("EXECUTION_VERIFIED", "AWAITING_SOURCE_COMPLETION", { awaiting });
       return waiting.length > 0 ? finish("STOPPED", "DEPENDS_ON_UNFINISHED", { waiting })
         : finish("STOPPED", projected.checkpoint.stopReason ?? "NO_VERIFIED_READY");
     }
@@ -501,9 +613,21 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     // no Attempt, so it does not need a retry later. The engine still runs its own approval gate after this.
     let approval = null;
     try { approval = await readOwnerApproval({ taskId: next }); } catch { /* reported as required below */ }
-    if (approval === null) return finish("STOPPED", "OWNER_APPROVAL_REQUIRED", { taskId: next });
+    if (approval === null) return finish("STOPPED", goalRefusal ?? "OWNER_APPROVAL_REQUIRED", { taskId: next });
+    if (goal) {
+      const task = gate.taskOf(goal.record, next);
+      const code = await gate.worktreeProblem(task, task.base_revision);
+      if (code) return finish("STOPPED", code, { taskId: next });
+      for (const [priorId, execution] of executed) {
+        const influence = await gate.influenceProblem(goal.record, next, priorId, execution);
+        if (influence) return finish("STOPPED", influence, { taskId: next, priorTaskId: priorId });
+      }
+      let budget;
+      try { budget = budgetProblem(goal.record, records.spent()); } catch { return finish("STOPPED", "GOAL_STATE_UNREADABLE", { taskId: next }); }
+      if (budget) return finish("STOPPED", budget, { taskId: next });
+    }
     let head = null;
-    try { head = await readHead({ worktreePath: worktree }); } catch { return finish("BLOCKED", "WORKTREE_HEAD_UNREADABLE"); }
+    try { head = await readHead({ worktreePath: worktreeOf(next) }); } catch { return finish("BLOCKED", "WORKTREE_HEAD_UNREADABLE"); }
     if (head !== approval.revision) return finish("STOPPED", "OWNER_APPROVAL_STALE", { taskId: next, worktreeHead: head });
 
     // 4. The one run of this call.
@@ -512,9 +636,33 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     const dispatched = await engine.dispatch(next, latest.value);
     const ran = { taskId: next, attemptId: dispatched.attemptId ?? null, runner: runnerResult === null ? null
       : { status: runnerResult.status ?? null, code: runnerResult.code ?? null, postHead: runnerResult.writer?.postHead ?? null } };
-    if (dispatched.status !== "DISPATCHED") return finish("STOPPED", dispatched.code ?? "DISPATCH_REFUSED", ran);
+    // Goal mode: a run that was started and is not proven ends this approval. Only a new approval version goes on.
+    let proven = null;
+    if (goal && runnerResult !== null) {
+      const { input_tokens: input, output_tokens: output } = runnerResult.usage ?? {};
+      const known = Number.isSafeInteger(input) && Number.isSafeInteger(output);
+      let code = goalRefusal ?? (dispatched.status === "DISPATCHED" ? null : dispatched.code ?? "DISPATCH_REFUSED");
+      if (code === null) {
+        const checked = await gate.verifyExecution(gate.taskOf(goal.record, next), runnerResult.writer);
+        code = checked.code ?? (await gate.check()).code;
+        proven = code ? null : checked.evidence;
+      }
+      try { records.finishRun({ ...runnerCalls[0], tokens: known ? input + output : null }); } catch { code ??= "GOAL_STATE_UNREADABLE"; }
+      if (code) {
+        // If this write fails too, the next call still stops: the Attempt has no EXECUTION_VERIFIED record (step 1).
+        try { records.halt({ taskId: next, attemptId: ran.attemptId, code }); } catch { return finish("STOPPED", code, { ...ran, haltRecorded: false }); }
+        return finish("STOPPED", code, ran);
+      }
+    }
+    if (dispatched.status !== "DISPATCHED") return finish("STOPPED", goalRefusal ?? dispatched.code ?? "DISPATCH_REFUSED", ran);
     engineObservation = unread(latest.value);
     const { last } = await engine.onCompletion(dispatched.completion);
+    if (proven && last.code === "COMPLETION_NOT_CONFIRMED_BY_SOURCE") {
+      // Written last: a crash before this line leaves a finished run without proof, and the next call stops on it.
+      try { records.saveExecution({ taskId: next, attemptId: ran.attemptId, ...proven }); }
+      catch { return finish("STOPPED", "GOAL_STATE_UNREADABLE", ran); }
+      return finish("EXECUTION_VERIFIED", "NEXT_TASK_ALLOWED", ran);
+    }
     // The only expected answer is "not confirmed yet". Anything else is reported as it is, never as finished.
     return last.code === "COMPLETION_NOT_CONFIRMED_BY_SOURCE"
       ? finish("TASK_FINISHED", "AWAITING_SOURCE_COMPLETION", ran) : finish("STOPPED", last.code ?? last.status, ran);
@@ -535,4 +683,18 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       return { evidencePath };
     } catch { return { evidencePath: null, evidenceCode: "EVIDENCE_WRITE_FAILED" }; }
   }
+}
+
+/**
+ * One goal call (RPL-229): runs the approved tasks one after another until nothing more may start. Each step is a whole
+ * runF4ExecuteOnce call with its own locks and a fresh read of the sources and the approval, so there is no second path.
+ */
+export async function runF4GoalExecute(options) {
+  const steps = [];
+  let result;
+  do {
+    result = await runF4ExecuteOnce({ ...options, goalMode: true });
+    steps.push({ status: result.status, code: result.code, taskId: result.taskId ?? null, runnerCalls: result.runnerCalls });
+  } while (result.status === "EXECUTION_VERIFIED" && result.code === "NEXT_TASK_ALLOWED" && steps.length <= options.objective.items.length);
+  return { ...result, runnerCalls: steps.reduce((sum, step) => sum + step.runnerCalls, 0), steps };
 }
