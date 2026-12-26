@@ -470,8 +470,11 @@ export function readReviewLenses(file = REVIEW_FILE) {
     const text = fs.readFileSync(file, "utf8"), lines = linesOf(text), cells = line => line.trim().slice(1, -1).split("|").map(cell => cell.trim());
     const head = lines.findIndex(line => /^\|/.test(line) && ["관점", "질문"].every(name => cells(line).includes(name)));
     if (head === -1) return { ...where, status: "NOT_RUN", reason: "관점 표를 찾지 못함", rows: [] };
+    if (!/^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/.test(lines[head + 1] ?? "")) return { ...where, status: "NOT_RUN", reason: "관점 표의 구분선이 없음", rows: [] };
     const names = cells(lines[head]), at = ["관점", "질문", "결함 신호"].map(name => names.findIndex(cell => cell.includes(name)));
     const end = lines.findIndex((line, index) => index > head && !/^\|/.test(line));
+    // 빈 줄 없이 이어진 줄은 표의 행이 깨진 것일 수 있어, 일부만 읽고 전부라고 하지 않는다.
+    if (end !== -1 && lines[end].trim() !== "") return { ...where, status: "NOT_RUN", reason: "관점 표 바로 뒤에 다른 줄이 이어짐", rows: [] };
     const rows = lines.slice(head + 2, end === -1 ? lines.length : end).map(cells);
     if (at.includes(-1) || rows.length === 0 || rows.some(row => row.length !== names.length || at.some(index => row[index] === ""))) return { ...where, status: "NOT_RUN", reason: "관점 표의 형식이 다름", rows: [] };
     return { ...where, status: "PASS", reason: null, sha256: sha256(text), rows: rows.map(row => at.map(index => row[index])) };

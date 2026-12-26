@@ -8,13 +8,13 @@ import {
   BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, readReviewLenses, sha256, snapshotRepos,
 } from "./context.mjs";
 import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
-import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables } from "./deliverables.mjs";
+import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
 import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
 const MAX_HTML = 3 * 1024 * 1024;
@@ -266,11 +266,14 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       async evaluate({ version }) {
         const { images, defects, notices, exceptions, required, claimNotices } = versions[version];
         const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered);
-        const names = images.map(image => image.file);
+        const names = images.map(image => image.file), earlier = [];
         const call = await callAi({
           step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices, lenses: reviewLenses, composition: versions[version].composition, words: run.request_words }),
-          files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired, asked.length > 0), maxUsd: limits.evaluateUsd,
-          accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs }),
+          files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null }), maxUsd: limits.evaluateUsd,
+          accept: (result, _, attempt) => {
+            if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, earlier: attempt === 1 ? [] : earlier });
+          },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers } = call.value;

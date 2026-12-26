@@ -709,15 +709,25 @@ test("별도 결과물: 여섯 요청 모두 평가의 정직한 답에서 완�
   }
 });
 
-test("별도 결과물: 답이 없거나 형식이 틀리면 미검수이고, 답과 결함을 기록에서 바꾸면 무효다", async () => {
+test("별도 결과물: 빠진 답은 다시 부르거나 고치지 않고 확인하지 못한 결함으로 두며, 답과 결함을 기록에서 바꾸면 무효다", async () => {
   const request = "모바일 화면에 맞는 앱 아이콘을 만들어 주세요";
   const partial = pass, none = { output: (({ outputs, ...rest }) => rest)(verdict()) }, blank = call => { const reply = saysOutputs("none")(call); reply.output.outputs[0].reason = " "; return reply; };
   const twice = call => { const reply = saysOutputs("none")(call); reply.output.outputs.push(reply.output.outputs[0]); return reply; };
-  for (const reply of [partial, none, blank, twice, { output: verdict({ outputs: [{ id: "request", verdict: "yes", quote: "", reason: "x" }] }) }]) {
-    const ai = fakeAi(good, reply, reply), r = await go(ai, { request });
-    assert.deepEqual([r.run.result, ai.calls.length, verifyRun(r.runDir).status], ["INCOMPLETE", 3, "INCOMPLETE"]);
+  const strange = { output: verdict({ outputs: [{ id: "앱아이콘", verdict: "none", quote: "앱 아이콘", reason: "화면 안" }, { id: "request", verdict: "none", quote: "", reason: "화면만" }] }) };
+  for (const reply of [partial, none, blank, strange]) {
+    const ai = fakeAi(good, reply), r = await go(ai, { request });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, verifyRun(r.runDir).status], ["DELIVERED_WITH_LIMITS", 2, 0, "DELIVERED_WITH_LIMITS"], "다시 평가하거나 고치는 데 돈을 쓰지 않는다");
+    assert.ok(r.run.open_defects.length > 0 && r.run.open_defects.every(item => item.id === "deliverable" && item.fixable === false && item.reason.includes("확인하지 못함")));
+    assert.ok(!spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout.includes("별도 결과물 없음"));
   }
-  assert.equal((await go(fakeAi(good, none, none))).run.result, "INCOMPLETE", "낱말이 없는 요청도 답해야 한다");
+  assert.equal((await go(fakeAi(good, none))).run.result, "DELIVERED_WITH_LIMITS", "낱말이 없는 요청도 답해야 한다");
+  assert.equal((await go(fakeAi(good, twice), { request })).run.result, "DELIVERED", "같은 답이 겹친 것은 답이 있는 것이다");
+  const ids = fakeAi(good, saysOutputs("none"));
+  await go(ids, { request });
+  assert.deepEqual(ids.calls[1].schema.properties.outputs.items.properties.id.enum, ["request", "앱 아이콘"], "답 형식이 물은 id만 받는다");
+  // 평가 전체를 읽을 수 없는 것은 그대로 미검수다.
+  const broken = { output: verdict({ outputs: [{ id: "request", verdict: "yes", quote: "", reason: "x" }] }) };
+  for (const reply of [broken, { output: null }]) assert.equal((await go(fakeAi(good, reply, reply), { request })).run.result, "INCOMPLETE");
   const left = async () => go(fakeAi(good, saysOutputs("separate")), { request }), done = run => { run.open_defects = []; run.result = "DELIVERED"; };
   assert.ok(forge((await left()).runDir, done).reasons.includes("output_answer_changed"));
   assert.ok(forge((await left()).runDir, (run, step) => { done(run); for (const item of step("evaluate").output_answers) Object.assign(item, { verdict: "none", verified: true }); }).reasons.includes("output_answer_changed"));
@@ -725,6 +735,32 @@ test("별도 결과물: 답이 없거나 형식이 틀리면 미검수이고, �
   const kept = await go(fakeAi({ html: html("<!--fake-over=1-->") }, saysOutputs("separate"), good, saysOutputs("none")), { request });
   assert.deepEqual([kept.run.final_version, kept.run.result, verifyRun(kept.runDir).reasons], [2, "DELIVERED_WITH_LIMITS", []]);
   assert.ok(!fs.readFileSync(path.join(kept.runDir, "run.json"), "utf8").includes(request));
+});
+
+test("별도 결과물: 앞뒤에 붙은 따옴표·말줄임표·목록 기호만 떼고 인용을 대조한다", async () => {
+  const request = "빈 상태에 보일 그림을 만들고 문구를 줄여 주세요";
+  const ends = async quote => (await go(fakeAi(good, saysOutputs("none", quote)), { request })).run.result;
+  for (const quote of ["빈 상태에 보일 그림을", ' "빈 상태에 보일 그림을" ', "“빈 상태에 보일 그림을 만들고…”", "- 빈 상태에 보일 그림을", "...보일 그림을 만들고...", "1. '빈 상태에 보일 그림을'"]) assert.equal(await ends(quote), "DELIVERED", quote);
+  for (const quote of ["빈 상태의 그림을", "빈 상태에 … 그림을", "빈 상태에 '보일' 그림을", "그림 문구를", "…", '""', "그림을 만들고 줄여"]) assert.equal(await ends(quote), "DELIVERED_WITH_LIMITS", quote);
+});
+
+test("별도 결과물: 형식이 틀려 버린 첫 답의 '따로 바란다'는 다시 물은 답이 지우지 못한다", async () => {
+  const request = "모바일 화면에 맞는 앱 아이콘을 만들어 주세요";
+  const dropped = call => { const reply = saysOutputs("separate")(call); reply.output.gates.pop(); return reply; };
+  const ai = fakeAi(good, dropped, saysOutputs("none")), r = await go(ai, { request });
+  assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, verifyRun(r.runDir).reasons], ["DELIVERED_WITH_LIMITS", 3, 0, []]);
+  assert.deepEqual(r.step("evaluate").output_answers.map(item => [item.id, item.verdict, item.from_attempt]), [["request", "separate", 1], ["앱 아이콘", "separate", 1]]);
+  assert.equal(forge(r.runDir, run => { run.open_defects = []; }).status, "INVALIDATED");
+  assert.equal(forge(r.runDir, run => { run.steps.find(step => step.id === "evaluate").output_answers.forEach(item => { item.verdict = "none"; delete item.from_attempt; }); }).status, "INVALIDATED");
+  const calm = call => { const reply = saysOutputs("none")(call); reply.output.gates.pop(); return reply; };
+  assert.equal((await go(fakeAi(good, calm, saysOutputs("none")), { request })).run.result, "DELIVERED");
+});
+
+test("별도 결과물: 없다고 본 것이 평가 AI의 판단임을 완료 요약에 적는다", async () => {
+  const shown = async (reply, request) => { const { runDir } = await go(fakeAi(good, reply), request ? { request } : {}); return ["status", "verify"].map(command => spawnSync(process.execPath, [cli, command, runDir], { encoding: "utf8" }).stdout.includes("별도 결과물 없음(평가 AI 판단)")); };
+  assert.deepEqual(await shown(pass), [true, true]);
+  assert.deepEqual(await shown(saysOutputs("none"), "파비콘 추가해줘"), [false, false], "코드가 찾은 것이 있으면 없다고 적지 않는다");
+  assert.deepEqual(await shown(saysOutputs("unknown")), [false, false]);
 });
 
 test("별도 결과물: 기존 화면을 고치는 요청은 그림 이야기가 있어도 완료된다", async () => {
@@ -1333,10 +1369,11 @@ test("렌더 검토 관점: Skill의 표를 그대로 읽어 평가에만 넣고
   assert.deepEqual(r.run.review_lenses, { source: "skills/design/references/evidence.md", status: "PASS", reason: null, sha256: crypto.createHash("sha256").update(source).digest("hex"), count: 8 });
   assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /렌더 검토 관점: 8개를 평가에 넣음/);
   // 관점 이름을 붙이거나 다른 칭찬이 있어도 필수 결함은 그대로 남는다.
+  assert.match(evaluate, /고지와 안전 안내는 줄이거나 빼라고 하지 않는다/);
   const failed = verdict({ G4: "FAIL", issues: [advice] }), must = verdict({ issues: [advice, { ...advice, severity: "must" }] });
   for (const output of [failed, must]) assert.equal((await go(fakeAi(good, { output }, { html: html("<p>고침</p>") }, { output }))).run.result, "DELIVERED_WITH_LIMITS");
   const bad = path.join(fresh("lens"), "evidence.md"), read = text => { fs.writeFileSync(bad, text); return readReviewLenses(bad); };
-  for (const text of ["표 없음", source.replace("| 정보 위계 |", "| |"), source.replace("흔한 결함 신호", "신호")]) assert.deepEqual([read(text).status, read(text).rows], ["NOT_RUN", []]);
+  for (const text of ["표 없음", source.replace("| 정보 위계 |", "| |"), source.replace("흔한 결함 신호", "신호"), source.replace("|---|---|---|---|\n| 정보 위계", "| 정보 위계"), source.replace("\n| 브랜드 표현 |", "\n 브랜드 표현 |"), source.replace(/(\n\| 브랜드 표현 \|[^\n]*\n)\n/, "$1이어진 줄\n")]) assert.deepEqual([read(text).status, read(text).rows], ["NOT_RUN", []]);
   assert.equal(readReviewLenses(`${bad}.none`).reason, "파일을 읽지 못함");
 });
 

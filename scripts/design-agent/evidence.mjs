@@ -8,7 +8,7 @@ import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "
 import { contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
-import { WHOLE, answerDefects, deliverableDefects, requestDefects } from "./deliverables.mjs";
+import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
@@ -150,10 +150,10 @@ export function checkDeliverables(dir, run, version) {
 function outputAnswersKept(dir, run) {
   if (run.deliverables === undefined) return true;
   try {
-    const pick = (list, quote) => JSON.stringify([WHOLE, ...run.request_words].map(id => { const item = list.find(row => row.id === id); return [id, item.verdict, quote(item)]; }));
     return run.steps.filter(step => step.id === "evaluate" && step.version <= run.final_version && ["PASS", "FAIL"].includes(step.status)).every(step => {
-      const { outputs } = JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
-      return pick(outputs, item => sha256(item.quote)) === pick(step.output_answers, item => item.quote_sha256)
+      const { outputs, first_attempt_outputs: earlier = [] } = JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
+      const same = (list, quote) => JSON.stringify(list.map(item => [item.id, item.verdict, quote(item), item.from_attempt ?? null]));
+      return same(collectAnswers(outputs, run.request_words, earlier), item => sha256(item.quote)) === same(step.output_answers, item => item.quote_sha256)
         && answerDefects(step.output_answers, run.request_outputs).every(item => run.open_defects.some(defect => defect.key === item.key));
     });
   } catch { return false; }
