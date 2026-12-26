@@ -645,11 +645,158 @@ test("빠진 자료: 평가 AI가 묻지 않은 자료까지 답해도 정상 �
     const saved = JSON.parse(fs.readFileSync(file, "utf8")), run = JSON.parse(fs.readFileSync(record, "utf8"));
     saved.context.find(item => item.id === "strategy").verdict = "affected";
     fs.writeFileSync(file, JSON.stringify(saved));
-    run.files.find(item => item.path === "evaluation/v1.json").sha256 = hash(fs.readFileSync(file));
+    for (const item of [run.files, run.steps.find(step => step.id === "evaluate").out].map(list => list.find(entry => entry.path === "evaluation/v1.json"))) item.sha256 = hash(fs.readFileSync(file));
     fs.writeFileSync(record, JSON.stringify(run));
     fs.writeFileSync(path.join(r.runDir, "..", "..", "seals", `${path.basename(r.runDir)}.json`), JSON.stringify({ run_sha256: hash(fs.readFileSync(record)) }));
     assert.deepEqual(verifyRun(r.runDir).reasons, ["context_gap_changed"]);
   }
+});
+
+// ---- 만들지 않은 것을 완료로 끝내지 않기 ----
+const deliverableAreas = run => run.open_defects.filter(item => item.id === "deliverable").map(item => item.area);
+/** 기록을 고치고 파일 해시와 봉인까지 맞춘다. */
+const forge = (runDir, edit) => {
+  const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8")), hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+  edit(run, id => run.steps.findLast(step => step.id === id));
+  for (const item of run.files) if (fs.existsSync(path.join(runDir, item.path))) item.sha256 = hash(fs.readFileSync(path.join(runDir, item.path)));
+  fs.writeFileSync(file, JSON.stringify(run));
+  fs.writeFileSync(path.join(runDir, "..", "..", "seals", `${path.basename(runDir)}.json`), JSON.stringify({ run_sha256: hash(fs.readFileSync(file)) }));
+  return verifyRun(runDir);
+};
+
+test("산출물: 시작할 때 고정하고, 만들 수 없는 파일을 선언하면 AI를 부르기 전에 멈춘다", async () => {
+  const usual = await go(fakeAi(good, pass));
+  assert.deepEqual([usual.run.deliverables, usual.run.request_outputs, usual.step("deliver").delivered], [["index.html"], [], [{ file: "index.html", sha256: usual.step("produce").out[0].sha256 }]]);
+  assert.equal((await go(fakeAi(good, pass), { deliverables: ["index.html"] })).run.result, "DELIVERED");
+  for (const [deliverables, code] of [[["icon.svg"], "deliverable_unsupported"], [["index.html", "mail.png"], "deliverable_unsupported"], [["model.glb"], "deliverable_unsupported"], [["../index.html"], "deliverable_invalid"], [[""], "deliverable_invalid"], ["index.html", "deliverable_invalid"]]) {
+    const ai = fakeAi(), r = await go(ai, { deliverables });
+    assert.deepEqual([r.run.result, r.run.blocked?.code, ai.calls.length, verifyRun(r.runDir).status], ["BLOCKED", code, 0, "BLOCKED"], String(deliverables));
+  }
+  const w = world(), request = path.join(fresh("request"), "r.txt");
+  fs.writeFileSync(request, REQUEST);
+  const shown = spawnSync(process.execPath, [cli, "run", "--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath, "--model", "m", "--deliver", "index.html,icon.svg", "--out", fresh("state")], { encoding: "utf8" });
+  assert.deepEqual([shown.status, /만들 수 없는 산출물입니다: icon\.svg/.test(shown.stdout)], [5, true]);
+});
+
+test("산출물: 화면이 아닌 결과물을 요청하면 평가가 모두 통과라고 해도 완료가 아니다", async () => {
+  for (const [request, kind] of [["앱 아이콘 1024px SVG와 16px 보정본을 만들어 주세요", "앱 아이콘"], ["이메일용 1200x560 PNG를 만들어 주세요", "그래픽 파일"], ["독립 SVG 그림을 그려 주세요", "그림"], ["실제 3D 렌더로 만들어 주세요", "3D 결과물"]]) {
+    const ai = fakeAi({ ...good, output: "요청한 파일을 모두 만들고 검증했습니다" }, pass), r = await go(ai, { request });
+    assert.deepEqual([r.run.result, r.run.request_outputs, deliverableAreas(r.run), ai.calls.length, verifyRun(r.runDir).status], ["DELIVERED_WITH_LIMITS", [kind], ["요청한 산출물"], 2, "DELIVERED_WITH_LIMITS"], request);
+    assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(request), "요청 원문은 남기지 않는다");
+    assert.equal(forge(r.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
+  }
+  for (const request of ["화면 안에 앱 아이콘을 넣어 주세요", "화면 안에 앱 아이콘을 만들어 넣어 주세요", "빈 상태에 보일 그림을 만들어 주세요"]) assert.equal((await go(fakeAi(good, pass), { request })).run.result, "DELIVERED", request);
+  // 코드가 글을 놓쳐도 평가 AI가 적으면 남고, 고쳐서 풀리지 않으므로 수정하지 않는다.
+  const told = fakeAi(good, { output: verdict({ issues: [{ severity: "must", area: "요청한 산출물", fix: "아이콘 파일이 없음", evidence: ["m375.png"] }] }) }), missed = await go(told);
+  assert.deepEqual([missed.run.result, told.calls.length], ["DELIVERED_WITH_LIMITS", 2]);
+});
+
+test("산출물: 요청 글 읽기는 화면 안의 요소를 말하는 요청을 막지 않는다", async () => {
+  const { otherOutputs } = await import("./design-agent/deliverables.mjs");
+  for (const text of ["앱 아이콘을 만들어 주세요", "주문 화면을 고치고 앱 아이콘도 만들어 주세요", "화면과 별도로 앱 아이콘 파일도 만들어 주세요", "화면에 넣을 PNG 파일을 내보내 주세요", "로고 디자인해 주세요", "favicon이 필요해요", "Create a new app icon for us", "3D 모델 파일을 납품해 주세요", "앱 아이콘 3종 시안을 만들어 주세요"]) assert.equal(otherOutputs(text).length, 1, text);
+  for (const text of ["아이콘 버튼 정렬을 고쳐 주세요", "아이콘을 더 크게 만들어 주세요", "로고를 왼쪽으로 옮긴 화면을 만들어 주세요", "아이콘 파일은 만들지 마세요", "새 아이콘을 만들지 말고 문구만 고쳐 주세요", "앱 아이콘이 보이는 연결 화면 시안을 만들어 주세요", "하단 탭 아이콘을 만들어 주세요", "이미지 업로드 화면을 만들어 주세요", "PNG 내보내기 버튼을 만들어 주세요", "그림 없이 만들어 주세요", "프로필 이미지를 바꾸는 화면을 만들어 주세요", "3D 느낌이 나는 카드로 만들어 주세요", "Put the app icon in the header"]) assert.deepEqual(otherOutputs(text), [], text);
+});
+
+test("산출물: 버려진 파일과 만들었다고만 적은 파일은 수정 뒤에도 남은 결함이다", async () => {
+  const icon = "<svg/>";
+  const dropped = await go(fakeAi({ ...good, files: { "icon.svg": icon, "mail.png": "x" } }, pass));
+  assert.deepEqual([dropped.run.result, dropped.step("produce").files_dropped, dropped.run.revisions], ["DELIVERED_WITH_LIMITS", [{ file: "icon.svg", bytes: 6 }, { file: "mail.png", bytes: 1 }], 0]);
+  assert.match(spawnSync(process.execPath, [cli, "status", dropped.runDir], { encoding: "utf8" }).stdout, /남은 결함: 산출물 받지 않은 파일 icon\.svg/);
+  const boast = await go(fakeAi({ ...good, output: "icon.svg를 만들었습니다" }, pass));
+  assert.deepEqual([boast.run.result, deliverableAreas(boast.run)], ["DELIVERED_WITH_LIMITS", ["없는 파일"]]);
+  const plain = await go(fakeAi({ ...good, output: "logo.svg 자리를 유지함. icon.svg는 만들지 않았습니다" }, pass));
+  assert.equal(plain.run.result, "DELIVERED");
+  // 다른 결함 때문에 고친 다음 판에서 AI가 조용해도 사라지지 않는다. 실행기가 넣어 준 이미지는 버려진 파일로 세지 않는다.
+  const revised = await go(fakeAi({ html: html("<!--fake-over=1-->"), files: { "icon.svg": icon } }, pass, good, pass));
+  assert.deepEqual([revised.run.final_version, revised.run.result, revised.step("revise").files_dropped, deliverableAreas(revised.run)], [2, "DELIVERED_WITH_LIMITS", [], ["받지 않은 파일"]]);
+  assert.equal(verifyRun(revised.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.equal(forge(revised.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
+});
+
+test("산출물: 비었거나 끊긴 파일, 다른 판의 증거, 검증 뒤 바뀐 파일은 완료가 아니다", async () => {
+  for (const broken of ["", "<html>끊긴"]) assert.equal((await go(fakeAi({ html: broken }, { html: broken }))).run.result, "FAILED");
+  const done = () => go(fakeAi({ html: html("<!--fake-over=1-->") }, pass, good, pass));
+  const other = "0".repeat(64);
+  for (const [edit, reason] of [
+    [(run, step) => { step("evaluate").in = run.steps.find(item => item.id === "evaluate").in.map(() => other); }, "evaluation_not_of_this_version"],
+    [(run, step) => { step("evaluate").out = run.steps.find(item => item.id === "evaluate").out; }, "evaluation_not_of_this_version"],
+    [(run, step) => { step("render").in = run.steps.find(item => item.id === "render").in; }, "deliverable_not_the_checked_file:index.html"],
+    [(run, step) => { step("deliver").delivered[0].sha256 = other; }, "delivery_record_changed"],
+    [(run, step) => { delete step("deliver").delivered; }, "result_mismatch"],
+    [(run, step) => { step("evaluate").gates.G1 = "FAIL"; }, "evaluation_changed"],
+    [run => { run.deliverables = []; }, "deliverables_missing"],
+  ]) {
+    const r = await done();
+    assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+    const checked = forge(r.runDir, edit);
+    assert.equal(checked.status, "INVALIDATED");
+    assert.ok(checked.reasons.includes(reason), `${reason}: ${checked.reasons}`);
+  }
+  const late = await done();
+  fs.writeFileSync(path.join(late.runDir, "versions/v2/index.html"), "<html>끊긴");
+  const reasons = forge(late.runDir, () => {}).reasons;
+  assert.ok(reasons.includes("deliverable_damaged:index.html") && reasons.includes("deliverable_not_the_checked_file:index.html"));
+  // 이 목록이 없던 이전 기록은 그대로다.
+  const old = await go(fakeAi(good, pass));
+  assert.equal(forge(old.runDir, (run, step) => { delete run.deliverables; delete run.request_outputs; delete step("deliver").delivered; delete step("produce").files_dropped; delete step("produce").files_claimed_absent; }).status, "DELIVERED");
+});
+
+test("산출물: 전달 단계가 확인하지 않은 파일이 있으면 판정 함수가 완료를 주지 않는다", () => {
+  const steps = ["context", "knowledge", "produce", "render", "checks", "evaluate", "deliver"].map(id => ({ id, version: 1, status: "PASS" }));
+  const decide = (deliverables, delivered) => decideResult({ steps: steps.map(step => (step.id === "deliver" ? { ...step, delivered } : step)), finalVersion: 1, openDefects: [], halt: null, deliverables });
+  assert.deepEqual([decide(["index.html"], [{ file: "index.html" }]), decide(["index.html"], []), decide(["index.html"]), decide([], [])], ["DELIVERED", "INCOMPLETE", "INCOMPLETE", "INCOMPLETE"]);
+});
+
+// ---- 평가할 돈을 먼저 남기기 ----
+const costs = (limits, ...list) => {
+  const [over, clean] = [html("<!--fake-over=1-->"), html()];
+  const ai = fakeAi(...list.map((costUsd, index) => ({ ...[{ html: over }, pass, { html: clean }, pass][index], result: { costUsd } })));
+  return go(ai, { w: world({ mutate: config => { Object.assign(config.limits, limits); } }) }).then(r => ({ ...r, calls: ai.calls }));
+};
+
+test("예산: 네 호출이 모두 상한을 조금 넘어도 끝까지 가고 총 상한을 넘지 않는다", async () => {
+  const limits = { totalUsd: 3, produceUsd: 0.98, evaluateUsd: 0.58, reviseUsd: 0.78 }, over = 0.455 / 0.45;
+  for (const rate of [1, over]) {
+    const r = await costs(limits, ...[0.98, 0.58, 0.78, 0.58].map(cap => cap * rate));
+    assert.deepEqual([r.run.result, r.calls.length, r.run.revisions], ["DELIVERED", 4, 1]);
+    assert.deepEqual(r.calls.map(call => call.maxUsd), [0.98, 0.58, 0.78, 0.58]);
+    assert.ok(r.run.cost_usd < 3, String(r.run.cost_usd));
+  }
+});
+
+test("예산: 크게 넘친 호출이 있으면 다음 호출 전에 멈추고, 평가하지 못한 판은 미검수다", async () => {
+  const limits = { totalUsd: 3, produceUsd: 0.98, evaluateUsd: 0.58, reviseUsd: 0.78 };
+  const early = await costs(limits, 1.1, 0.58);
+  assert.deepEqual([early.run.result, early.calls.length, early.run.revision_note, early.run.revisions], ["DELIVERED_WITH_LIMITS", 2, "revision_budget_short", 0], "평가를 마친 판은 남은 결함과 함께 전달한다");
+  assert.equal(verifyRun(early.runDir).status, "DELIVERED_WITH_LIMITS");
+  const late = await costs(limits, 0.98, 0.58, 0.95);
+  assert.deepEqual([late.run.result, late.calls.length, late.run.ai_calls.at(-1).reason], ["INCOMPLETE", 3, "budget_insufficient"]);
+  const first = await costs(limits, 2.5);
+  assert.deepEqual([first.run.result, first.calls.length], ["INCOMPLETE", 1]);
+  for (const r of [early, late, first]) assert.ok(r.run.cost_usd < 3);
+  for (const status of ["BUDGET", "FORMAT_ERROR"]) {
+    const answer = { result: { status, reason: "x", costUsd: 0.455 } }, stopped = await go(fakeAi(good, answer, answer));
+    assert.deepEqual([stopped.run.result, verifyRun(stopped.runDir).status], ["INCOMPLETE", "INCOMPLETE"], "읽을 수 있는 평가가 없으면 미검수다");
+  }
+});
+
+test("예산: 총액에서 평가 몫을 뺄 수 없으면 제작 전에 멈추고, 제작 재시도는 평가 몫을 쓰지 못한다", async () => {
+  const short = await costs({ totalUsd: 1.4, produceUsd: 1, evaluateUsd: 0.5 });
+  assert.deepEqual([short.run.result, short.run.blocked.code, short.calls.length], ["BLOCKED", "budget_without_evaluation", 0]);
+  const ai = fakeAi({ html: "<html>끊긴", result: { costUsd: 1 } }), retry = await go(ai, { w: world({ mutate: config => { config.limits.totalUsd = 2.2; } }) });
+  assert.deepEqual([retry.run.result, ai.calls.length, retry.run.ai_calls.at(-1).reason], ["INCOMPLETE", 1, "budget_reserved_for_next_step"]);
+});
+
+test("예산: 수정 상한을 제작 상한과 따로 정할 수 있고, 적지 않으면 제작 상한을 넘지 않는다", async () => {
+  const limits = { totalUsd: 2, produceUsd: 1, evaluateUsd: 0.45 };
+  const same = await costs(limits, 0.75, 0.325);
+  assert.deepEqual([same.run.limits.reviseUsd, same.run.revision_note], [1, "revision_budget_short"]);
+  const own = await costs({ ...limits, reviseUsd: 0.45 }, 0.75, 0.325, 0.4, 0.3);
+  assert.deepEqual([own.run.result, own.calls.map(call => call.maxUsd)], ["DELIVERED", [1, 0.45, 0.45, 0.45]]);
+  assert.equal((await costs({ totalUsd: 4, produceUsd: 0.6 }, 0.1, 0.1, 0.1, 0.1)).run.limits.reviseUsd, 0.6);
+  // 기본값으로 네 호출을 모두 상한까지 써도 총액 안에 든다.
+  const usual = await go(fakeAi({ html: html("<!--fake-over=1-->"), result: { costUsd: 1.5 } }, { ...pass, result: { costUsd: 0.7 } }, { ...good, result: { costUsd: 1 } }, { ...pass, result: { costUsd: 0.7 } }), { w: world({ mutate: config => { config.limits = { contextChars: 20000 }; } }) });
+  assert.deepEqual([usual.run.result, usual.run.revisions, usual.run.cost_usd <= usual.run.limits.totalUsd], ["DELIVERED", 1, true]);
 });
 
 // ---- 제작 AI가 적은 근거 ----
@@ -792,7 +939,7 @@ test("Skill 구역 표식: 짝이 순서대로 한 번씩 있고 옛 설정의 �
 
 test("남은 예산이 단계 상한보다 적으면 부르지 않고 INCOMPLETE", async () => {
   const ai = fakeAi({ ...good, result: { costUsd: 1.2 } });
-  const r = await go(ai, { w: world({ mutate: config => { config.limits.totalUsd = 1.5; } }) });
+  const r = await go(ai, { w: world({ mutate: config => { config.limits.totalUsd = 1.6; } }) });
   assert.equal(r.run.result, "INCOMPLETE");
   assert.equal(ai.calls.length, 1);
   assert.equal(r.run.ai_calls[1].reason, "budget_insufficient");

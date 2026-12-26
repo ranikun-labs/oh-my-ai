@@ -21,8 +21,9 @@ export function git(repo, args, { encoding = "utf8" } = {}) {
   });
 }
 
+// 평가 상한은 실측한 평가 비용의 1.5배쯤이다. 제작, 평가, 수정 1회, 재평가를 모두 상한까지 써도 총액 안에 든다.
 const DEFAULT_LIMITS = {
-  contextChars: 120000, totalUsd: 4, produceUsd: 1.5, evaluateUsd: 0.7, timeoutSec: 900, totalTimeoutSec: 3600,
+  contextChars: 120000, totalUsd: 4, produceUsd: 1.5, reviseUsd: 1, evaluateUsd: 0.7, timeoutSec: 900, totalTimeoutSec: 3600,
   measureTimeoutSec: 300, maxOutputTokens: 64000,
 };
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -57,6 +58,8 @@ export function loadConfig(file, reposRoot = process.env.OH_MY_AI_DESIGN_REPOS_R
   if (!has(config, "designSystem") || typeof config.designSystem.repo !== "string") block("config_invalid", "designSystem.repo가 없습니다.");
   if (!has(config, "products")) block("config_invalid", "products가 없습니다.");
   const limits = { ...DEFAULT_LIMITS, ...(config.limits ?? {}) };
+  // 수정 상한을 따로 적지 않았으면 제작 상한을 넘기지 않는다.
+  if (config.limits?.reviseUsd === undefined && limits.produceUsd < limits.reviseUsd) limits.reviseUsd = limits.produceUsd;
   for (const [key, value] of Object.entries(limits)) {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) block("config_invalid", `limits.${key}는 0보다 큰 수여야 합니다.`);
   }

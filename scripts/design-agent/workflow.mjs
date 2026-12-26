@@ -28,23 +28,25 @@ const executed = step => Boolean(step) && (step.status === "PASS" || (step.statu
 export const countDefects = defects => new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key)).size;
 
 /** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
-export function decideResult({ steps, finalVersion, openDefects, halt }) {
+export function decideResult({ steps, finalVersion, openDefects, halt, deliverables }) {
   if (halt) return halt.result;
   const required = ["context", "knowledge", finalVersion > 1 ? "revise" : "produce", "render", "checks", "evaluate", "deliver"];
   const rows = required.map(id => find(steps, id, finalVersion));
   if (!rows.every(executed)) return "INCOMPLETE";
+  // 시작할 때 정한 산출물을 전달 단계가 하나씩 확인했을 때만 끝난 것이다. 이 목록이 없던 이전 기록은 그대로 둔다.
+  if (deliverables && !(deliverables.length > 0 && deliverables.every(file => rows.at(-1).delivered?.some(item => item.file === file)))) return "INCOMPLETE";
   return openDefects.length === 0 && rows.every(row => row.status === "PASS") ? "DELIVERED" : "DELIVERED_WITH_LIMITS";
 }
 
 const HALT_BY_STATUS = { BLOCKED: "BLOCKED", NOT_RUN: "INCOMPLETE", FAIL: "FAILED" };
 
 /**
- * ops: context, knowledge, produce, revise, render, checks, evaluate, deliver, guard
+ * ops: context, knowledge, produce, revise, render, checks, evaluate, deliver, guard, reviseBlocked?(수정을 시작할 수 없는 이유)
  * 각 op는 {status, reason?, halt?, detail?, defects?, adopted?, unchanged?}를 돌려준다.
  * save(state)는 단계마다 불려 중단돼도 어디까지 했는지 남긴다.
  */
-export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
-  const state = { steps: [], finalVersion: null, revisions: 0, openDefects: [], halt: null, revisionNote: null, result: null };
+export async function runWorkflow({ ops, save = () => {}, now = Date.now, deliverables }) {
+  const state = { deliverables, steps: [], finalVersion: null, revisions: 0, openDefects: [], halt: null, revisionNote: null, result: null };
 
   async function step(id, version = null, input = {}) {
     if (state.halt) return null;
@@ -99,6 +101,9 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now }) {
   }
 
   while (best && !state.halt && state.revisions < MAX_REVISIONS && best.defects.some(defect => defect.fixable !== false)) {
+    // 고친 판을 다시 평가할 돈까지 없으면 시작하지 않는다. 평가를 마친 이번 판을 남은 결함과 함께 전달한다.
+    const blocked = ops.reviseBlocked?.();
+    if (blocked) { state.revisionNote = blocked; break; }
     state.revisions += 1;
     const version = best.version + 1;
     const revised = await step("revise", version, { from: best.version, defects: best.defects });

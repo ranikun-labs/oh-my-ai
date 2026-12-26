@@ -8,7 +8,8 @@ import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "
 import { contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
-import { judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { deliverableDefects, requestDefects } from "./deliverables.mjs";
+import { GATES, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -112,6 +113,46 @@ export function checkFiles(dir, run) {
   return reasons;
 }
 
+/** HTML이 비었거나 중간에 끊겼는지. 받을 때와 전달할 때 같은 기준을 쓴다. */
+export const htmlFinished = source => /<html[\s>]/i.test(source) && /<\/html>\s*$/i.test(source);
+
+/**
+ * 필수 산출물마다 지금 파일 → 렌더 → 이미지 → 평가가 같은 해시로 이어지는지 본다. 앞선 판이나 다른 파일의 증거는 인정하지 않는다.
+ * 산출물 목록을 고정하지 않던 이전 기록은 그대로 둔다.
+ */
+export function checkDeliverables(dir, run, version) {
+  if (run.deliverables === undefined) return { delivered: [], reasons: [] };
+  const reasons = [], delivered = [];
+  const known = new Map(run.files.map(file => [file.path, file.sha256]));
+  const step = id => run.steps.find(item => item.id === id && item.version === version);
+  const same = (a, b) => Array.isArray(a) && a.length > 0 && JSON.stringify(a) === JSON.stringify(b);
+  if (!Array.isArray(run.deliverables) || run.deliverables.length === 0) return { delivered, reasons: ["deliverables_missing"] };
+  const render = step("render"), evaluate = step("evaluate");
+  for (const file of run.deliverables) {
+    try {
+      const bytes = readRegular(path.join(dir, `versions/v${version}/${file}`)), hash = sha256(bytes);
+      if (!htmlFinished(bytes.toString("utf8"))) reasons.push(`deliverable_damaged:${file}`);
+      if (known.get(`versions/v${version}/${file}`) !== hash || !same(render?.in, [hash])) reasons.push(`deliverable_not_the_checked_file:${file}`);
+      delivered.push({ file, sha256: hash });
+    } catch { reasons.push(`deliverable_missing:${file}`); }
+  }
+  if (!same(render?.out, render?.views?.map(view => known.get(`render/v${version}/${view}.png`))) || !same(evaluate?.in, render?.out)) reasons.push("evaluation_not_of_this_version");
+  try {
+    const name = `evaluation/v${version}.json`, bytes = readRegular(path.join(dir, name)), output = JSON.parse(bytes);
+    if (!evaluate?.out?.some(item => item.path === name && item.sha256 === sha256(bytes))) reasons.push("evaluation_not_of_this_version");
+    const failed = output.gates.some(gate => gate.status !== "PASS") || output.issues.some(issue => issue.severity === "must");
+    if (!Object.keys(GATES).every(id => evaluate.gates[id] === output.gates.find(gate => gate.id === id).status) || (failed && evaluate.status === "PASS")) reasons.push("evaluation_changed");
+  } catch { reasons.push("evaluation_unreadable"); }
+  return { delivered, reasons: [...new Set(reasons)] };
+}
+
+/** 받지 않은 파일, 없는 파일, 다른 결과물 요청은 최종 판까지 남은 결함에 있어야 한다. */
+function deliverableDefectsKept(run) {
+  if (run.deliverables === undefined || !run.steps.some(step => step.id === "evaluate" && step.version === run.final_version && ["PASS", "FAIL"].includes(step.status))) return true;
+  const wanted = [...requestDefects(run.request_outputs), ...run.steps.filter(step => ["produce", "revise"].includes(step.id) && step.version <= run.final_version).flatMap(step => deliverableDefects({ dropped: step.files_dropped, absent: step.files_claimed_absent }))];
+  return wanted.every(item => run.open_defects.some(defect => defect.key === item.key));
+}
+
 export function readRun(dir) {
   const bytes = readRegular(path.join(dir, "run.json"));
   const run = JSON.parse(bytes);
@@ -158,8 +199,14 @@ export function verifyRun(runDir) {
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
+    if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
+    if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {
+      const { delivered, reasons: problems } = checkDeliverables(dir, run, run.final_version);
+      const recorded = run.steps.find(step => step.id === "deliver" && step.version === run.final_version)?.delivered;
+      reasons.push(...problems, ...(JSON.stringify(recorded) === JSON.stringify(delivered) ? [] : ["delivery_record_changed"]));
+    }
     if (run.product_applied !== false) reasons.push("product_applied_changed");
-    if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt }) !== run.result) reasons.push("result_mismatch");
+    if (decideResult({ steps: run.steps, finalVersion: run.final_version, openDefects: run.open_defects, halt: run.halt, deliverables: run.deliverables }) !== run.result) reasons.push("result_mismatch");
     return reasons.length > 0 ? invalid(reasons, run) : { status: run.result, reasons: [], run };
   } catch { return invalid(["run_record_malformed"], run); }
 }

@@ -1,5 +1,5 @@
 // 범용 후보: 실행 환경에 묶이지 않은 AI 호출 계약, 예산 확인, 형식 오류 1회 재시도. 디자인 지식 없음.
-// 요청: {step, prompt, workDir, allowedTools, schema?, maxUsd, timeoutMs, maxOutputTokens?, model, effort}
+// 요청: {step, prompt, workDir, allowedTools, schema?, maxUsd, reserveUsd?(다음 단계 몫), timeoutMs, maxOutputTokens?, model, effort}
 // 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null}
 // readFiles: AI가 실제로 끝까지 열어 본 작업 폴더 안 이미지의 상대 이름. 도구 기록을 읽지 못했으면 null이다.
 export const AI_STATUSES = ["OK", "FORMAT_ERROR", "UNKNOWN", "DENIED", "BUDGET", "FAILED"];
@@ -21,6 +21,11 @@ export function createBudget({ totalUsd, totalMs, now = Date.now }) {
   };
 }
 
+/** 호출 상한은 끝난 뒤에 멈추므로 실측으로 1%쯤 넘는다. 총액을 지키려고 상한보다 이만큼 더 남아 있어야 부른다. */
+const OVERRUN = 1.02;
+/** 이 상한들로 차례로 부를 때 남아 있어야 하는 돈. 뒤에 꼭 필요한 호출의 몫을 앞 호출이 쓰지 못하게 할 때도 쓴다. */
+export const budgetFor = (...caps) => caps.reduce((sum, cap) => sum + cap, 0) * OVERRUN;
+
 const finiteCost = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 /** 예산을 확인하고 한 번만 부른다. 부르지 못했으면 called=false다. */
@@ -33,7 +38,8 @@ export async function callOnce({ adapter, budget, request, onRecord = () => {} }
     onRecord(Object.assign(entry, { reason }));
     return { called: false, status: "BUDGET", reason };
   };
-  if (budget.remainingUsd() < request.maxUsd) return refuse("budget_insufficient");
+  if (budget.remainingUsd() < budgetFor(request.maxUsd)) return refuse("budget_insufficient");
+  if (budget.remainingUsd() < budgetFor(request.maxUsd, request.reserveUsd ?? 0)) return refuse("budget_reserved_for_next_step");
   const remainingMs = budget.remainingMs();
   if (remainingMs <= 0) return refuse("time_exhausted");
   entry.status = "RUNNING"; // 도중에 죽어도 호출한 사실이 남는다.

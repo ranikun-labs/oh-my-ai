@@ -11,13 +11,15 @@ import { killActiveProcesses } from "./process.mjs";
 import { PRODUCT_APPLICATION } from "./prompts.mjs";
 
 const USAGE = `사용법
-  node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--json]
+  node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--deliver <파일,...>] [--json]
   node scripts/design-agent/cli.mjs context --product <id> --screen <id> --config <비공개 설정> [--request-file <파일>] [--json]   (AI를 부르지 않고 자료만 확인)
   node scripts/design-agent/cli.mjs verify <실행 폴더> [--json]
   node scripts/design-agent/cli.mjs status <실행 폴더> [--json]
 모델은 --model 또는 OH_MY_AI_DESIGN_MODEL, 강도는 --effort 또는 OH_MY_AI_DESIGN_EFFORT로 정한다.
 종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수, 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
 저장소 위치가 설정과 다르면 OH_MY_AI_DESIGN_REPOS_ROOT에 저장소들이 있는 폴더의 절대 경로를 적는다(폴더 이름은 설정과 같아야 한다).
+--deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
+요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -30,7 +32,7 @@ const LABEL = {
 };
 class UsageError extends Error {}
 
-const FLAGS = { run: ["product", "screen", "request-file", "config", "model", "effort", "out", "tier"], context: ["product", "screen", "request-file", "config"], verify: [], status: [] };
+const FLAGS = { run: ["product", "screen", "request-file", "config", "model", "effort", "out", "tier", "deliver"], context: ["product", "screen", "request-file", "config"], verify: [], status: [] };
 
 function parse(argv) {
   const [command, ...rest] = argv;
@@ -93,7 +95,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
     for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
@@ -124,7 +126,9 @@ function summarize({ status, run, runDir, reasons = [] }) {
     lines.push(...gapLines(run));
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
+    if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
+    if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
     lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));
     if (run.ai_calls.length > 0) {
@@ -144,13 +148,15 @@ function summarize({ status, run, runDir, reasons = [] }) {
 
 const gapNotice = gap => `주의: ${gap.reason}. ${gap.registered ? '완료가 아니라 "한계 있음"으로 끝납니다' : '이번 요청에 필요한 자료면 "한계 있음"으로 끝날 수 있습니다'}.`;
 
+const outputNotice = kind => `주의: 요청이 ${kind}도 달라고 한 것으로 읽힙니다. 이 실행기는 화면 시안만 만들어 "한계 있음"으로 끝납니다.`;
+
 function printContext(info) {
   return [
     `자료 확인 통과: ${info.product}/${info.screen}, AI 호출 0회`,
     `이름 ${info.name.join(" / ")}, 모드 ${info.modes.join(", ")}, 상태 ${info.states.join(", ")}`,
     `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
-    ...info.gaps.map(gap => gapNotice(gap)),
+    ...info.gaps.map(gap => gapNotice(gap)), ...info.request_outputs.map(outputNotice),
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
@@ -194,7 +200,8 @@ async function main(argv) {
     ...common, request: readRequestFile(options["request-file"]), adapter: createClaudeCliAdapter(),
     model: options.model ?? process.env.OH_MY_AI_DESIGN_MODEL, effort: options.effort ?? process.env.OH_MY_AI_DESIGN_EFFORT,
     stateRoot: options.out ? path.resolve(options.out) : undefined,
-    onContext: gaps => { for (const gap of gaps) process.stderr.write(`${gapNotice(gap)}\n`); },
+    deliverables: options.deliver?.split(",").map(name => name.trim()),
+    onContext: (gaps, outputs) => { for (const line of [...gaps.map(gap => gapNotice(gap)), ...outputs.map(outputNotice)]) process.stderr.write(`${line}\n`); },
     onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
   });
   const checked = verifyRun(runDir);
