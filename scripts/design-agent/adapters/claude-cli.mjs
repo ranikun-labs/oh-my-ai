@@ -49,8 +49,50 @@ function readImages(events, workDir) {
   return [...read].sort();
 }
 
+const FILE_TOOLS = ["Read", "Write", "Edit"];
+const OUTSIDE = "작업 폴더 밖";
+
+/** 작업 폴더 안이면 상대 경로, 밖이면 위치를 적지 않는다. 안의 링크가 밖을 가리켜도 밖으로 본다. */
+function placeOf(file, workDir) {
+  const base = fs.realpathSync(workDir);
+  let target = path.resolve(base, file);
+  // 없는 파일(지웠거나 여는 데 실패)은 실제로 있는 가장 가까운 폴더까지만 풀어 본다.
+  for (let rest = "", at = target; ; rest = path.join(path.basename(at), rest), at = path.dirname(at)) {
+    try { target = path.join(fs.realpathSync(at), rest); break; } catch { if (path.dirname(at) === at) break; }
+  }
+  const name = path.relative(base, target);
+  return name === "" ? "." : name === ".." || name.startsWith(`..${path.sep}`) || path.isAbsolute(name) ? OUTSIDE : name.split(path.sep).join("/");
+}
+
+/**
+ * 파일 도구가 연 경로와 성공 여부. 기록일 뿐 판정에 쓰지 않고, 내용은 담지 않는다. 하위 작업의 사용도 센다.
+ * 줄이 깨졌거나 AI의 말이 하나도 없거나 요청과 응답의 짝이 맞지 않으면 "없음"이 아니라 "알 수 없음"(null)이다.
+ */
+function openedFiles(events, workDir) {
+  if (!events?.some(event => event?.type === "assistant")) return null;
+  const asked = new Map(), rows = new Map();
+  for (const event of events) {
+    if (!["assistant", "user"].includes(event?.type) || !Array.isArray(event.message?.content)) continue;
+    for (const block of event.message.content) {
+      if (block?.type === "tool_use") {
+        if (typeof block.id !== "string" || asked.has(block.id)) return null;
+        asked.set(block.id, FILE_TOOLS.includes(block.name) ? { tool: block.name, file: block.input?.file_path } : null);
+      } else if (block?.type === "tool_result") {
+        const use = asked.get(block.tool_use_id);
+        if (use === undefined) return null;
+        if (use === null) continue;
+        asked.set(block.tool_use_id, null);
+        if (typeof use.file !== "string" || use.file === "") { if (block.is_error === true) continue; return null; }
+        const row = { tool: use.tool, path: placeOf(use.file, workDir), ok: block.is_error !== true };
+        rows.set(JSON.stringify(row), row);
+      }
+    }
+  }
+  return [...asked.values()].some(Boolean) ? null : [...rows.values()];
+}
+
 export function classify(run, { schema, workDir }) {
-  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, readFiles: null, treeConfirmed: run.treeConfirmed };
+  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, readFiles: null, filesOpened: null, treeConfirmed: run.treeConfirmed };
   if (run.spawnError) return { ...base, status: "FAILED", reason: `spawn:${run.spawnError}`, costUsd: 0 };
   // 시간 초과는 결과가 출력됐더라도 성공으로 보지 않는다.
   if (run.timedOut) return { ...base, status: "UNKNOWN", reason: "timeout" };
@@ -63,6 +105,7 @@ export function classify(run, { schema, workDir }) {
     costUsd: typeof result.total_cost_usd === "number" ? result.total_cost_usd : null,
     denials: Array.isArray(result.permission_denials) ? result.permission_denials.length : 0,
     readFiles: readImages(events, workDir),
+    filesOpened: openedFiles(events, workDir),
   };
   const as = (status, reason, output = null) => ({ ...seen, status, reason, output });
   if (result.subtype === "error_max_budget_usd") return as("BUDGET", "call_budget_exceeded");

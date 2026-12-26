@@ -1,7 +1,10 @@
 // 범용 후보: 실행 환경에 묶이지 않은 AI 호출 계약, 예산 확인, 형식 오류 1회 재시도. 디자인 지식 없음.
 // 요청: {step, prompt, workDir, allowedTools, schema?, maxUsd, reserveUsd?(다음 단계 몫), timeoutMs, maxOutputTokens?, model, effort}
-// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null}
+// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null, filesOpened|null}
 // readFiles: AI가 실제로 끝까지 열어 본 작업 폴더 안 이미지의 상대 이름. 도구 기록을 읽지 못했으면 null이다.
+// filesOpened: 파일 도구가 연 [{tool, path, ok}]. path는 작업 폴더 안 상대 경로이거나 "작업 폴더 밖"이다. 기록이 불완전하면 null이고, 성공·실패 판정에는 쓰지 않는다.
+import path from "node:path";
+
 export const AI_STATUSES = ["OK", "FORMAT_ERROR", "UNKNOWN", "DENIED", "BUDGET", "FAILED"];
 
 /** AI 결과물이 약속한 형식이 아닐 때만 던진다. 이 오류만 새 폴더에서 1회 다시 시도한다. */
@@ -28,11 +31,14 @@ export const budgetFor = (...caps) => caps.reduce((sum, cap) => sum + cap, 0) * 
 
 const finiteCost = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
+const openedRecord = rows => (Array.isArray(rows) && rows.every(row => typeof row?.tool === "string" && typeof row.path === "string" && !path.isAbsolute(row.path) && !row.path.split("/").includes("..") && typeof row.ok === "boolean")
+  ? rows.map(row => ({ tool: row.tool, path: row.path, ok: row.ok })) : null);
+
 /** 예산을 확인하고 한 번만 부른다. 부르지 못했으면 called=false다. */
 export async function callOnce({ adapter, budget, request, onRecord = () => {} }) {
   const entry = {
     step: request.step, attempt: request.attempt ?? 1, runtime: adapter.id, requested_model: request.model, effort: request.effort ?? null,
-    served_models: [], cap_usd: request.maxUsd, cost_usd: null, overrun_usd: 0, ms: 0, denials: 0, read_files: null, status: "NOT_RUN", reason: null,
+    served_models: [], cap_usd: request.maxUsd, cost_usd: null, overrun_usd: 0, ms: 0, denials: 0, read_files: null, files_opened: null, status: "NOT_RUN", reason: null,
   };
   const refuse = reason => {
     onRecord(Object.assign(entry, { reason }));
@@ -59,7 +65,7 @@ export async function callOnce({ adapter, budget, request, onRecord = () => {} }
   budget.charge(costUsd, request.maxUsd);
   Object.assign(entry, {
     status, reason, denials, cost_usd: costUsd, ms: result.ms ?? 0, served_models: result.servedModels ?? [],
-    read_files: Array.isArray(result.readFiles) ? result.readFiles : null,
+    read_files: Array.isArray(result.readFiles) ? result.readFiles : null, files_opened: openedRecord(result.filesOpened),
     overrun_usd: costUsd === null ? 0 : Math.max(0, costUsd - request.maxUsd),
   });
   onRecord(entry);
