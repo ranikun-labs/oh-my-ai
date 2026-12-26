@@ -243,7 +243,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
     `이미지: ${images.map(image => `${image.file}(폭 ${image.width}, 글자 ${image.textScale}배, ${image.hash})`).join(", ")}`,
     ...(before.length > 0 ? [`<고치기 전 화면>
 수정으로 그림이 달라진 화면의 앞선 판이다. 이것도 모두 열어 짝끼리 비교한다: ${before.map(row => `${row.file} → ${row.view}.png`).join(", ")}
-- compared에 짝마다 정확히 한 번 답한다. id는 지금 화면 이름(${before[0].view} 형식)이다. 앞선 판에는 없던 문제가 새로 생겼으면 worse, 없으면 none, 알 수 없으면 unknown이다. 달라진 것 자체는 문제가 아니다. reason에 두 그림에서 본 것을 적는다.
+- compared에 짝마다 정확히 한 번 답한다. id는 지금 화면 이름(${before[0].view} 형식)이다. 앞선 판에는 없던 문제가 새로 생겼으면 worse, 없으면 none, 알 수 없으면 unknown이다. 답이 없거나 unknown이면 남은 결함이 된다. 달라진 것 자체는 문제가 아니다. reason에 두 그림에서 본 것을 적는다.
 - gates와 issues는 지금 화면만 보고 판정한다. 앞선 판보다 나아졌다는 이유로 결함을 낮추거나 빼지 않는다. evidence에는 지금 화면의 이름만 쓴다.
 </고치기 전 화면>`] : []),
     `<판정 항목>\n${Object.entries(GATES).map(([id, label]) => `${id} ${label}`).join("\n")}\n</판정 항목>`,
@@ -434,7 +434,7 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
   const defects = [
     ...lost.defects, ...meaningDefects(contentAnswers, meanings, images),
     // 남은 결함에 더하기만 한다. "나빠지지 않음"은 다른 결함을 없애지 않는다.
-    ...compared.filter(item => item.verdict === "worse").map(({ id, reason }) => ({ id: "notice", status: "NOTICE", area: `수정 뒤 나빠짐 ${id}`, reason, evidence: [`${id}.png`], key: `compared|${id}`, fixable: false })),
+    ...compared.filter(item => item.verdict !== "none").map(({ id, verdict, reason }) => ({ id: "notice", status: "NOTICE", area: `${verdict === "worse" ? "수정 뒤 나빠짐" : "수정 뒤 나빠졌는지 확인하지 못함"} ${id}`, reason: verdict === "unanswered" ? "평가 AI의 답이 없거나, 앞선 그림을 열지 않았거나, 이유가 없음" : reason, evidence: [`${id}.png`], key: `compared|${id}`, fixable: false })),
     ...output.gates.filter(gate => gate.status !== "PASS").map(gate => ({ id: gate.id, status: gate.status, area: "", reason: gate.reason, evidence: gate.evidence, key: gate.id, fixable: gate.status === "FAIL" })),
     ...ruleConflicts(output), ...answerDefects(outputAnswers, foundOutputs),
     ...output.issues.filter(issue => issue.severity === "must" && !conflictOf(issue)).map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),

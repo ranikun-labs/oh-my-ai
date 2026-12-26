@@ -2107,7 +2107,7 @@ test("그림: 재평가는 달라진 화면의 앞선 그림을 짝으로 받고
   assert.ok(verifyRun(worse.runDir).reasons.includes("compared_v2:judgement_changed"));
   // 그림이 그대로면 짝을 주지 않는다.
   const same = fakeAi(good, mustOne, { html: html("<!--고침-->") }, pass);
-  await go(same);
+  assert.equal((await go(same)).run.result, "DELIVERED", "묻지 않은 비교는 한계가 아니다");
   assert.equal(imagesOf(same.calls[3]).length, 7);
 });
 
@@ -2120,9 +2120,10 @@ test("그림: 나빠지지 않았다는 답은 결함을 없애지 않고, 확�
   assert.deepEqual([failed.run.result, failed.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", ["G3"]]);
   // 앞선 그림을 열지 않은 "없음"과 빠진 답은 확인하지 못한 것으로 센다. 다시 부르지는 않는다.
   const blind = call => ({ ...comparing(none)(call), result: { readFiles: fs.readdirSync(call.workDir).filter(name => !name.startsWith("before-")) } });
-  for (const answer of [blind, pass]) {
+  for (const answer of [blind, pass, comparing(id => [{ id, verdict: "unknown", reason: "구분이 안 됨" }])]) {
     const ai = fakeAi(good, first, drawn(2), answer), r = await go(ai);
-    assert.equal(ai.calls.length, 4);
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.final_version], ["DELIVERED_WITH_LIMITS", 4, 2]);
+    assert.ok(r.run.open_defects.length === 7 && r.run.open_defects.every(item => item.key.startsWith("compared|") && item.area.includes("확인하지 못함")));
     assert.match(statusOf(r), /달라진 화면 7개 중 새로 나빠짐 0개, 확인하지 못함 7개/);
     assert.deepEqual(verifyRun(r.runDir).reasons, []);
   }
