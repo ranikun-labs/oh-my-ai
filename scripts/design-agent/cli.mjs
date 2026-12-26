@@ -105,12 +105,12 @@ function summarize({ status, run, runDir, reasons = [] }) {
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
     if (judged) {
       lines.push(`필수 문구·조작 ${new Set(run.required.map(item => item.id)).size}개 중 원문이 없는 항목 ${judged.length}개(디자인 품질과 별개)`);
-      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)" };
+      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)" }, unsure = { unanswered: "평가 AI의 답이 없거나 서로 달라 확인하지 못함(결함)" };
       // 평가자의 이유는 요청 내용을 담을 수 있어 run.json에 복사하지 않고 평가 파일에서 읽는다.
       let reasons = [];
       try { reasons = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).missing ?? []; } catch { /* 파일이 바뀐 것은 verify가 알린다 */ }
       const said = id => reasons.find(item => item.id === id)?.reason?.replace(/\s+/g, " ").slice(0, 200);
-      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${item.verified ? why[item.verdict] : `${why[item.verdict]}이라고 했으나 확인하지 못함(결함)`}${item.quote ? ` → "${item.quote}"` : ""}${said(item.id) ? `. 평가자 이유: ${said(item.id)}` : ""}`);
+      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${item.verified ? why[item.verdict] : unsure[item.verdict] ?? `${why[item.verdict]}이라고 했으나 확인하지 못함(결함)`}${item.quote ? ` → "${item.quote}"` : ""}${said(item.id) ? `. 평가자 이유: ${said(item.id)}` : ""}`);
     }
     const of = id => run.steps.find(step => step.version === run.final_version && (Array.isArray(id) ? id : [id]).includes(step.id));
     const claims = of("checks")?.claims;

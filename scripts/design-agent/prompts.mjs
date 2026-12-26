@@ -1,6 +1,6 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
-import { EXPRESSION_KIND, PRODUCT_KINDS, colorTable, sha256 } from "./context.mjs";
+import { EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
@@ -112,13 +112,14 @@ const describeDefect = defect => (defect.check
 const missingLine = item => `- ${JSON.stringify({ id: item.id, 종류: item.kind === "action" ? "조작(버튼·링크 등)" : "문구", 상태: item.states, 화면: item.views, 원문: item.text, "코드가 본 이유": item.details })}`;
 
 export function revisePrompt({ context, request, defects, images }) {
-  const required = defects.filter(defect => defect.required).map(defect => defect.required);
+  const required = defects.filter(defect => defect.required).map(defect => defect.required), unconfirmed = defects.filter(defect => defect.unconfirmed).map(defect => defect.unconfirmed);
   return [
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
     images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
     `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && defect.id !== "context" && !(defect.carry && defect.fixable === false) && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
     required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
+    unconfirmed.length ? `<확인하지 못한 필수 항목>\n화면에 남아 있는지 평가가 확인하지 못했다. 요청이 빼거나 바꾸라고 한 것은 그대로 둔다. 그 밖에는 원문을 쓰거나 같은 뜻과 같은 행동이 적힌 화면에서 분명히 보이게 한다.\n${unconfirmed.map(missingLine).join("\n")}\n</확인하지 못한 필수 항목>` : "",
     ROLE_LIMITS, HTML_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
@@ -283,46 +284,42 @@ const sameAsOriginal = (quote, original) => new RegExp(`^${original.split(/\{\{[
 const isControlName = (quote, original, names) => bareName(quote) !== "" && !sameAsOriginal(quote, original) && names.some(name => bareName(name) === bareName(quote));
 
 /**
- * 빠진 항목마다 답이 정확히 하나 있고 인용이 실제로 있는지 확인한다. 진짜 누락만 필수 결함이 된다.
+ * 빠진 항목마다 답을 하나로 모으고 인용이 실제로 있는지 확인한다. 진짜 누락만 고쳐야 할 필수 결함이 된다.
  * - 문구는 보이는 글자에서, 조작은 보이는 조작의 이름에서만 확인한다. 버튼이 사라지고 글자만 남은 것은 조작이 아니다.
- * - 확인하지 못한 항목은 verified: false로 두고 통과로 세지 않는다. strict(첫 답)일 때 화면이나 요청문에 없는 문구 인용은
- *   형식 오류로 한 번 다시 묻는다. 다시 답해도 틀리면 평가 전체가 아니라 그 항목만 확인 불가로 남긴다.
+ * - 인용이 틀렸거나 답이 없거나 서로 다른 답이 겹친 항목은 평가를 다시 부르지 않고 그 항목만 확인하지 못한 결함으로 남긴다.
+ *   "빠졌다"는 답이 하나라도 있으면 빠진 것이다.
  * - inRequest(item, quote)는 요청문 인용이 맞는지 답한다. 끝난 기록을 다시 볼 때는 요청 원문이 없어 기록된 결과를 쓴다.
  */
-export function judgeMissing(answers, { missing, screens, inRequest, strict }) {
-  if (answers.length !== missing.length || !missing.every(item => answers.filter(answer => answer.id === item.id).length === 1)) {
-    throw new FormatError("missing_answers_incomplete");
-  }
+export function judgeMissing(answers, { missing, screens, inRequest }) {
   const judged = missing.map(item => {
-    const { verdict, quote, reason } = answers.find(answer => answer.id === item.id);
-    if (reason.trim() === "") throw new FormatError(`missing_reason_empty:${item.id}`);
-    let verified = true;
+    const rows = answers.filter(answer => answer.id === item.id && (answer.verdict === "missing" || answer.reason.trim() !== ""));
+    const agreed = rows.find(row => row.verdict === "missing") ?? (rows.every(row => row.verdict === rows[0].verdict && squash(row.quote) === squash(rows[0].quote)) ? rows[0] : undefined);
+    const { verdict, quote, reason } = agreed ?? { verdict: "unanswered", quote: "", reason: "" };
+    let verified = verdict !== "unanswered";
     if (verdict === "requested") {
       verified = inRequest(item, quote);
-      if (!verified && strict) throw new FormatError(`missing_quote_not_in_request:${item.id}`);
     } else if (verdict === "rephrased" && item.kind === "action") {
       verified = item.views.every(view => isControlName(quote, item.text, screens[view].actions));
     } else if (verdict === "rephrased") {
-      const unseen = item.views.filter(view => !quoted(quote, screens[view].text));
-      verified = unseen.length === 0;
-      if (strict && unseen.some(view => !screens[view].textCut)) throw new FormatError(`missing_quote_not_on_screen:${item.id}`);
+      verified = item.views.every(view => quoted(quote, screens[view].text));
     }
     return { ...item, verdict, quote, reason, verified };
   });
   const defects = judged.filter(item => item.verdict === "missing" || !item.verified).map(({ id, kind, text: original, states, views, details, reason, verdict, quote }) => {
     const where = `상태 ${states.join(", ")}`;
     const common = { id: "G1", area: `필수 ${kind === "action" ? "조작" : "문구"} ${id}`, evidence: views.map(view => `${view}.png`), key: `required|${id}` };
-    if (verdict === "missing") return { ...common, status: "FAIL", reason: `${where}에서 "${original}" 빠짐. ${reason}`, required: { id, kind, text: original, states, views, details } };
-    const claim = verdict === "requested" ? "요청에 따라 바꿨다고 했으나 인용한 말을 요청문에서" : `"${quote}"(으)로 바꿨다고 했으나 ${kind === "action" ? "누를 수 있는 조작으로" : "화면 글자로"}`;
-    return { ...common, status: "UNKNOWN", fixable: false, reason: `${where}의 "${original}": ${claim} 확인하지 못함` };
+    const item = { id, kind, text: original, states, views, details };
+    if (verdict === "missing") return { ...common, status: "FAIL", reason: `${where}에서 "${original}" 빠짐. ${reason}`, required: item };
+    const claim = verdict === "unanswered" ? "평가 AI의 답이 없거나 서로 달라" : verdict === "requested" ? "요청에 따라 바꿨다고 했으나 인용한 말을 요청문에서" : `"${quote}"(으)로 바꿨다고 했으나 ${kind === "action" ? "누를 수 있는 조작으로" : "화면 글자로"}`;
+    return { ...common, status: "UNKNOWN", fixable: false, reason: `${where}의 "${original}": ${claim} 확인하지 못함`, unconfirmed: item };
   });
   return { judged, defects };
 }
 
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", strict = true, claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [] }) {
-  // 별도 결과물 답이 통째로 빠진 것은 평가 전체의 형식 오류가 아니다. 물은 것에 답이 없다고 본다. 버린 첫 답에서 이어받은 것은 근거 파일에 함께 남긴다.
-  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [] };
+export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [] }) {
+  // 따로 물은 답(별도 결과물, 빠진 항목, 빠진 자료)이 통째로 빠진 것은 평가 전체의 형식 오류가 아니다. 물은 것에 답이 없다고 본다. 버린 첫 답에서 이어받은 것은 근거 파일에 함께 남긴다.
+  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [], ...(required !== null ? { missing: answer.missing ?? [] } : {}), ...(gaps.length > 0 ? { context: answer.context ?? [] } : {}) };
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
@@ -336,26 +333,18 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
   for (const item of [...output.gates, ...output.issues]) {
     if (!item.evidence.every(file => images.includes(file))) throw new FormatError("evaluation_evidence_unknown_file");
   }
-  const lost = required ? judgeMissing(output.missing, { ...required, strict, inRequest: (_, quote) => quoted(quote, request) }) : { judged: [], defects: [] };
-  const claimAnswers = claimNotices.map(item => {
-    const answers = output.notices.filter(notice => notice.check === "claim" && notice.view === item.id);
-    if (answers.length !== 1 || answers[0].reason.trim() === "") throw new FormatError(`claim_notice_unanswered:${item.id}`);
-    return { id: item.id, code: item.code, verdict: answers[0].verdict };
-  });
+  const lost = required ? judgeMissing(output.missing, { ...required, inRequest: (_, quote) => quoted(quote, request) }) : { judged: [], defects: [] };
   // 답이 여럿이면 가장 나쁜 쪽을 쓴다. 이유 없는 "괜찮음"은 답으로 치지 않는다. 답이 없으면 다시 부르지 않고(비용) 남은 결함으로 둔다.
-  const noticeAnswers = notices.filter(mustAnswer).map(({ check, view }) => {
+  const askNotice = ({ check, view }) => {
     const answers = output.notices.filter(notice => notice.check === check && notice.view === view && (notice.verdict !== "ok" || notice.reason.trim() !== ""));
     const worst = ["issue", "unknown", "ok"].map(verdict => answers.find(answer => answer.verdict === verdict)).find(Boolean);
-    return worst ?? { check, view, verdict: "unanswered", reason: "평가 AI가 이 측정 알림에 답하지 않음" };
-  });
-  const answered = notice => noticeAnswers.some(item => item.check === notice.check && item.view === notice.view);
+    return worst ?? { check, view, verdict: "unanswered", reason: "평가 AI가 이 알림에 답하지 않아 확인하지 못함" };
+  };
+  const noticeAnswers = notices.filter(mustAnswer).map(askNotice), claimRows = claimNotices.map(item => askNotice({ check: "claim", view: item.id }));
+  const claimAnswers = claimNotices.map((item, index) => ({ id: item.id, code: item.code, verdict: claimRows[index].verdict }));
+  const answered = notice => [...noticeAnswers, ...claimRows].some(item => item.check === notice.check && item.view === notice.view);
   // "영향 없음"은 인용한 구절이 요청문에 실제로 있을 때만 인정한다.
-  const contextAnswers = gaps.map(({ kind }) => {
-    const answers = output.context.filter(answer => answer.id === kind);
-    if (answers.length !== 1 || answers[0].reason.trim() === "") throw new FormatError(`context_unanswered:${kind}`);
-    const { verdict, quote } = answers[0];
-    return { id: kind, verdict, quote, verified: quoted(quote, request) };
-  });
+  const contextAnswers = gaps.length === 0 ? [] : collectGapAnswers(output.context, gaps.map(gap => gap.kind)).map(item => ({ ...item, verified: quoted(item.quote, request) }));
   // "아니다"는 그 낱말이 든 구절을 요청문에서 그대로 옮겼을 때만 인정한다.
   const outputAnswers = collectAnswers(output.outputs, words, earlier).map(item => ({ ...item, verified: item.id === WHOLE ? item.verdict === "none" : quoted(item.quote, request) && mentions(item.id, item.quote) }));
   // 제안된 예외만 받는다. 같은 예외에 채택과 거절이 함께 있으면 채택하지 않는다.
@@ -368,7 +357,7 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
     ...output.issues.filter(issue => issue.severity === "must" && !conflictOf(issue)).map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),
     // 평가자가 문제라고 한 측정 알림은 다른 항목이 PASS여도 남은 결함으로 전달한다. 이것만으로 수정을 시작하지는 않는다.
     // 근거 알림과 대비·승인되지 않은 색 알림은 "알 수 없음"도 확인되지 않은 채로 전달한다.
-    ...[...noticeAnswers.filter(item => item.verdict !== "ok"), ...output.notices.filter(notice => !answered(notice) && (notice.verdict === "issue" || (notice.verdict === "unknown" && claimAnswers.some(item => notice.check === "claim" && item.id === notice.view))))].map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
+    ...[...[...noticeAnswers, ...claimRows].filter(item => item.verdict !== "ok"), ...output.notices.filter(notice => !answered(notice) && notice.verdict === "issue")].map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
   ];
   return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers };
 }

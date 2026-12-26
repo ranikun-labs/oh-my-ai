@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
-import { contextCleared, sha256 } from "./context.mjs";
+import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
@@ -64,7 +64,7 @@ function checkRequired(dir, run, version, required) {
   try {
     const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`)));
     const { judged, defects } = judgeMissing(output.missing, {
-      ...required, strict: false, inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
+      ...required, inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
     });
     const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified])) === JSON.stringify(step.required_judgement?.map(item => [item.id, item.verdict, item.verified]));
     const open = version !== run.final_version || defects.every(defect => run.open_defects.some(item => item.key === defect.key));
@@ -181,9 +181,22 @@ function contextGapsValid(dir, run) {
   try {
     // 평가 AI가 묻지 않은 자료까지 답할 수 있다. 실행 때처럼 물은 자료의 답만 본다.
     const asked = gaps.filter(gap => gap.registered === false).map(gap => gap.kind);
-    const written = asked.length > 0 ? JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).context.filter(item => asked.includes(item.id)) : [];
-    const same = JSON.stringify(written.map(item => [item.id, item.verdict, sha256(item.quote)]).sort()) === JSON.stringify((step.context_answers ?? []).map(item => [item.id, item.verdict, item.quote_sha256]).sort());
+    const written = asked.length > 0 ? JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).context : [];
+    const same = JSON.stringify((asked.length > 0 ? collectGapAnswers(written, asked) : []).map(item => [item.id, item.verdict, sha256(item.quote)]).sort()) === JSON.stringify((step.context_answers ?? []).map(item => [item.id, item.verdict, item.quote_sha256]).sort());
     return same && gaps.every(gap => contextCleared(gap, step.context_answers) || run.open_defects.some(defect => defect.key === `context|${gap.kind}`));
+  } catch { return false; }
+}
+
+/** 근거 알림에 "괜찮음"이라고 답하지 않은 것은 남은 결함에 있어야 한다. 답을 저장된 평가에서 다시 찾아 본다. 산출물 확인 전의 기록은 그대로 둔다. */
+function claimAnswersKept(dir, run) {
+  const step = run.steps.find(item => item.id === "evaluate" && item.version === run.final_version && ["PASS", "FAIL"].includes(item.status));
+  if (run.deliverables === undefined || !step) return true;
+  try {
+    const { notices } = JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
+    const asked = run.steps.find(item => item.id === "checks" && item.version === step.version)?.claims?.notices ?? [];
+    return asked.length === step.claim_answers.length && step.claim_answers.every((item, index) => item.id === asked[index].id
+      && (item.verdict === "ok" ? notices.some(notice => notice.check === "claim" && notice.view === item.id && notice.verdict === "ok" && notice.reason.trim() !== "")
+        : run.open_defects.some(defect => defect.key === `notice|claim|${item.id}`)));
   } catch { return false; }
 }
 
@@ -211,6 +224,7 @@ export function verifyRun(runDir) {
     } catch { reasons.push("seal_missing"); }
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
+    if (!claimAnswersKept(dir, run)) reasons.push("claim_answer_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
