@@ -121,12 +121,12 @@ const describeDefect = defect => (defect.check
 
 const missingLine = item => `- ${JSON.stringify({ id: item.id, 종류: item.kind === "action" ? "조작(버튼·링크 등)" : "문구", 상태: item.states, 화면: item.views, 원문: item.text, "코드가 본 이유": item.details })}`;
 
-export function revisePrompt({ context, request, defects, images }) {
+export function revisePrompt({ context, request, defects, images, withoutImage = [] }) {
   const required = defects.filter(defect => defect.required).map(defect => defect.required), unconfirmed = defects.filter(defect => defect.unconfirmed).map(defect => defect.unconfirmed);
   return [
     "너는 시안을 고치는 시니어 프로덕트 디자이너다. 작업 폴더의 index.html에서 아래 결함만 고친다. 수정 기회는 이번 한 번이다.",
     "결함과 관계없는 부분은 바꾸지 않는다. 고치면서 다른 폭·상태·모드에 새 문제를 만들지 않는다.",
-    images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}` : "",
+    images.length ? `지금 화면 이미지(작업 폴더): ${images.join(", ")}. 고치기 전에 모두 열어 본다.${withoutImage.length ? ` 상태 ${withoutImage.join(", ")}에도 결함이 있으나 그림을 주지 못했다. index.html에서 그 상태를 읽고 고친다.` : ""}` : "",
     `<결함>\n${defects.filter(defect => defect.status !== "UNKNOWN" && defect.id !== "context" && !(defect.carry && defect.fixable === false) && !defect.required).slice(0, 80).map(describeDefect).join("\n")}\n</결함>`,
     required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 되살릴 때 그 상태의 뜻을 전하던 제목이나 문장을 지우거나 밀어내지 않는다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
     unconfirmed.length ? `<확인하지 못한 필수 항목>\n화면에 남아 있는지 평가가 확인하지 못했다. 요청이 빼거나 바꾸라고 한 것은 그대로 둔다. 원문을 넣으면 그 상태의 뜻이 뒤집히는 것도 넣지 않는다. 그 밖에는 원문을 쓰거나 같은 뜻과 같은 행동이 적힌 화면에서 분명히 보이게 한다.\n${unconfirmed.map(missingLine).join("\n")}\n</확인하지 못한 필수 항목>` : "",
@@ -174,15 +174,16 @@ const EVALUATION = {
 const MISSING = list(object({ id: text, verdict: choice("requested", "rephrased", "conflict", "missing"), quote: text, reason: text }));
 const CONTEXT = list(object({ id: text, verdict: choice("none", "affected", "unknown"), quote: text, reason: text }));
 const MEANINGS = list(object({ id: text, verdict: choice("kept", "changed", "missing"), quote: text, reason: text }));
+const COMPARED = list(object({ id: text, verdict: choice("none", "worse", "unknown"), reason: text }));
 const OUTPUTS = list(object({ id: text, verdict: choice("none", "separate", "unknown"), quote: text, reason: text }));
 /** 별도 결과물을 요청했는지는 언제나 답하게 한다. 필수 항목을 정한 화면, 등록하지 않은 제품 자료가 있는 실행에서만 그 답을 요구한다. */
-export const evaluationSchema = (withRequired, withGaps = false, withMeanings = false) => object({ ...EVALUATION, outputs: OUTPUTS, ...(withRequired ? { missing: MISSING } : {}), ...(withGaps ? { context: CONTEXT } : {}), ...(withMeanings ? { meanings: MEANINGS } : {}) });
+export const evaluationSchema = (withRequired, withGaps = false, withMeanings = false, withBefore = false) => object({ ...EVALUATION, outputs: OUTPUTS, ...(withRequired ? { missing: MISSING } : {}), ...(withGaps ? { context: CONTEXT } : {}), ...(withMeanings ? { meanings: MEANINGS } : {}), ...(withBefore ? { compared: COMPARED } : {}) });
 
 /** 평가 AI에 주는 형식. id를 실제로 물은 값으로 좁혀 다른 이름으로 답하지 못하게 한다. 받은 답은 위의 넓은 형식으로 읽는다. */
-export const askedSchema = ({ words, gaps, missing, meanings = [] }) => {
+export const askedSchema = ({ words, gaps, missing, meanings = [], before = [] }) => {
   const asks = (schema, ids) => ({ ...schema, items: { ...schema.items, properties: { ...schema.items.properties, id: choice(...ids) } } });
-  const { properties, ...rest } = evaluationSchema(missing !== null, gaps.length > 0, meanings.length > 0);
-  return { ...rest, properties: { ...properties, outputs: asks(OUTPUTS, [WHOLE, ...words]), ...(missing?.length > 0 ? { missing: asks(MISSING, missing) } : {}), ...(gaps.length > 0 ? { context: asks(CONTEXT, gaps) } : {}), ...(meanings.length > 0 ? { meanings: asks(MEANINGS, meanings) } : {}) } };
+  const { properties, ...rest } = evaluationSchema(missing !== null, gaps.length > 0, meanings.length > 0, before.length > 0);
+  return { ...rest, properties: { ...properties, outputs: asks(OUTPUTS, [WHOLE, ...words]), ...(missing?.length > 0 ? { missing: asks(MISSING, missing) } : {}), ...(gaps.length > 0 ? { context: asks(CONTEXT, gaps) } : {}), ...(meanings.length > 0 ? { meanings: asks(MEANINGS, meanings) } : {}), ...(before.length > 0 ? { compared: asks(COMPARED, before) } : {}) } };
 };
 const CONTEXT_RULES = `빠진 제품 자료 판정
 - <빠진 제품 자료>는 제품 설정에 등록되지 않은 자료다. 자료마다 "이 자료가 없어서 이 화면에서 실제로 정하지 못한 판단이 무엇인가"를 스스로 묻고, context에 정확히 한 번 답한다.
@@ -230,7 +231,7 @@ export function evaluationDocuments(context) {
   return documents.some(doc => doc.kinds.includes("screen")) ? { documents, omitted: all.filter(style) } : { documents: all, omitted: [] };
 }
 
-export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [], claimNotices = [], gaps = [], lenses = [], recheck = [], advice = [], meanings = [], changes = [], words = [] }) {
+export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [], claimNotices = [], gaps = [], lenses = [], recheck = [], advice = [], meanings = [], changes = [], before = [], words = [] }) {
   const { documents, omitted } = evaluationDocuments(context);
   const withRequired = context.required.length > 0;
   const measured = [
@@ -240,6 +241,11 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
   return [
     "너는 시안을 만든 사람과 별개인 독립 디자인 평가자다. 작업 폴더의 화면 이미지를 하나도 빠짐없이 직접 전체로 열어 보고 판정한다. 파일은 읽기만 한다. 실행기가 실제로 연 이미지를 확인하며, 하나라도 열지 않으면 평가 전체가 무효다.",
     `이미지: ${images.map(image => `${image.file}(폭 ${image.width}, 글자 ${image.textScale}배, ${image.hash})`).join(", ")}`,
+    ...(before.length > 0 ? [`<고치기 전 화면>
+수정으로 그림이 달라진 화면의 앞선 판이다. 이것도 모두 열어 짝끼리 비교한다: ${before.map(row => `${row.file} → ${row.view}.png`).join(", ")}
+- compared에 짝마다 정확히 한 번 답한다. id는 지금 화면 이름(${before[0].view} 형식)이다. 앞선 판에는 없던 문제가 새로 생겼으면 worse, 없으면 none, 알 수 없으면 unknown이다. 달라진 것 자체는 문제가 아니다. reason에 두 그림에서 본 것을 적는다.
+- gates와 issues는 지금 화면만 보고 판정한다. 앞선 판보다 나아졌다는 이유로 결함을 낮추거나 빼지 않는다. evidence에는 지금 화면의 이름만 쓴다.
+</고치기 전 화면>`] : []),
     `<판정 항목>\n${Object.entries(GATES).map(([id, label]) => `${id} ${label}`).join("\n")}\n</판정 항목>`,
     `판정 규칙
 - gates에는 여섯 항목을 정확히 한 번씩 적는다. 이미지와 제품 자료로 알 수 없으면 UNKNOWN이다. 보이지 않는 것을 PASS로 하지 않는다.
@@ -372,21 +378,33 @@ export function judgeMeanings(answers, { asked, screens }) {
 function meaningDefects(judged, asked, images) {
   return judged.filter(item => !item.verified).map(({ id, verdict, quote, reason }) => {
     const { kind, states, text: meaning } = asked.find(item => item.id === id), broken = ["changed", "missing"].includes(verdict);
-    return { id: "content", status: broken ? "FAIL" : "UNKNOWN", area: id.startsWith("common:") ? "공통 안내" : kind === "action" ? "사용자 행동" : "상태와 결과의 뜻", evidence: images.filter(image => image === `m375-state-${states[0]}.png`), key: `content|${id}`, fixable: broken,
+    return { id: "content", status: broken ? "FAIL" : "UNKNOWN", area: id.startsWith("common:") ? "공통 안내" : kind === "action" ? "사용자 행동" : "상태와 결과의 뜻", evidence: images.filter(image => image === `m375-state-${states[0]}.png`), key: `content|${id}`, fixable: broken, states,
       reason: `상태 ${states.join(", ")}, 지킬 뜻 "${meaning}": ${broken ? `${verdict === "changed" ? "뜻이 바뀜" : "없음"}${quote ? `("${quote}")` : ""}. ${reason}` : verdict === "kept" ? "유지된다고 했으나 인용한 글자를 화면에서 확인하지 못함" : "평가 AI가 답하지 않아 확인하지 못함"}` };
   });
 }
 
+export const beforeName = view => `before-${view}.png`;
+/** 바뀐 화면마다 앞선 판보다 나빠졌는지의 답. 겹치면 나쁜 쪽을 쓴다. 앞선 그림을 열지 않았거나 이유가 없으면 "없음"으로 치지 않는다. */
+export function judgeCompared(answers, views, readFiles) {
+  return views.map(view => {
+    const rows = answers.filter(row => row.id === view && (row.verdict !== "none" || (row.reason.trim() !== "" && readFiles.includes(beforeName(view)))));
+    const { verdict = "unanswered", reason = "" } = ["worse", "unknown", "none"].map(verdict => rows.find(row => row.verdict === verdict)).find(Boolean) ?? {};
+    return { id: view, verdict, reason };
+  });
+}
+
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [], meanings = [], screens = {}, classes = {}, meant = [] }) {
+export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [], meanings = [], screens = {}, classes = {}, meant = [], before = [] }) {
   // 따로 물은 답(별도 결과물, 빠진 항목, 빠진 자료)이 통째로 빠진 것은 평가 전체의 형식 오류가 아니다. 물은 것에 답이 없다고 본다. 버린 첫 답에서 이어받은 것은 근거 파일에 함께 남긴다.
-  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [], ...(required !== null ? { missing: answer.missing ?? [] } : {}), ...(gaps.length > 0 ? { context: answer.context ?? [] } : {}), ...(meanings.length > 0 ? { meanings: answer.meanings ?? [] } : {}) };
+  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [], ...(required !== null ? { missing: answer.missing ?? [] } : {}), ...(gaps.length > 0 ? { context: answer.context ?? [] } : {}), ...(meanings.length > 0 ? { meanings: answer.meanings ?? [] } : {}), ...(before.length > 0 ? { compared: answer.compared ?? [] } : {}) };
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
   if (unread.length > 0) throw new FormatError(`evaluation_images_not_read:${unread.join(",")}`);
-  const errors = schemaErrors(output, evaluationSchema(required !== null, gaps.length > 0, meanings.length > 0), "evaluation");
+  const errors = schemaErrors(output, evaluationSchema(required !== null, gaps.length > 0, meanings.length > 0, before.length > 0), "evaluation");
   if (errors.length > 0) throw new FormatError(`evaluation_schema:${errors.slice(0, 5).join(",")}`);
+  // 앞선 판의 그림은 지금 화면의 근거가 아니다. 그것만 적었으면 아래에서 근거 없음이 된다.
+  for (const item of [...output.gates, ...output.issues]) item.evidence = item.evidence.filter(file => !before.some(view => beforeName(view) === file));
   if (output.gates.map(gate => gate.id).sort().join() !== Object.keys(GATES).sort().join()) throw new FormatError("evaluation_gates_incomplete");
   for (const gate of output.gates) {
     if (gate.reason.trim() === "" || gate.evidence.length === 0) throw new FormatError(`evaluation_evidence_missing:${gate.id}`);
@@ -412,8 +430,11 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
   const votes = id => output.exceptions.filter(item => item.id === id);
   const adopted = exceptions.map(item => item.id).filter(id => votes(id).length > 0 && votes(id).every(item => item.adopt));
   const contentAnswers = meanings.length > 0 ? judgeMeanings(output.meanings, { asked: meanings, screens }) : [];
+  const compared = before.length > 0 ? judgeCompared(output.compared, before, readFiles) : [];
   const defects = [
     ...lost.defects, ...meaningDefects(contentAnswers, meanings, images),
+    // 남은 결함에 더하기만 한다. "나빠지지 않음"은 다른 결함을 없애지 않는다.
+    ...compared.filter(item => item.verdict === "worse").map(({ id, reason }) => ({ id: "notice", status: "NOTICE", area: `수정 뒤 나빠짐 ${id}`, reason, evidence: [`${id}.png`], key: `compared|${id}`, fixable: false })),
     ...output.gates.filter(gate => gate.status !== "PASS").map(gate => ({ id: gate.id, status: gate.status, area: "", reason: gate.reason, evidence: gate.evidence, key: gate.id, fixable: gate.status === "FAIL" })),
     ...ruleConflicts(output), ...answerDefects(outputAnswers, foundOutputs),
     ...output.issues.filter(issue => issue.severity === "must" && !conflictOf(issue)).map((issue, index) => ({ id: "must", status: "FAIL", area: issue.area, reason: issue.fix, evidence: issue.evidence, key: `must|${index}|${issue.area}` })),
@@ -421,5 +442,5 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
     // 근거 알림과 대비·승인되지 않은 색 알림은 "알 수 없음"도 확인되지 않은 채로 전달한다.
     ...[...[...noticeAnswers, ...claimRows].filter(item => item.verdict !== "ok"), ...output.notices.filter(notice => !answered(notice) && notice.verdict === "issue")].map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
   ];
-  return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers };
+  return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared };
 }

@@ -9,7 +9,7 @@ import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
-import { GATES, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { GATES, judgeCompared, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -84,6 +84,16 @@ function checkContent(dir, run, version, { screens }) {
   } catch { return [`content_v${version}:judgement_unreadable`]; }
 }
 
+/** 앞선 판과 비교한 실행이면 저장된 답으로 다시 계산한다. 비교하지 않던 이전 실행은 그대로 둔다. */
+function checkCompared(dir, run, step) {
+  if (step?.compared_views === undefined) return [];
+  try {
+    const judged = judgeCompared(JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).compared, step.compared_views.map(item => item.id), step.before_images_read);
+    const same = judged.every((item, index) => item.verdict === step.compared_views[index].verdict);
+    return same && (step.version !== run.final_version || judged.every(item => item.verdict !== "worse" || run.open_defects.some(defect => defect.key === `compared|${item.id}`))) ? [] : [`compared_v${step.version}:judgement_changed`];
+  } catch { return [`compared_v${step.version}:judgement_unreadable`]; }
+}
+
 /** 근거 확인을 한 실행이면 적힌 인용과 기록된 판정이 서로 맞는지 본다. 이 확인이 없던 이전 기록은 그대로 둔다. */
 function checkClaims(dir, run, step, known) {
   if (!step.claims) return [];
@@ -120,7 +130,7 @@ export function checkFiles(dir, run) {
     if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
     const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
     if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
-    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known), ...checkContent(dir, run, step.version, judged.required));
+    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known), ...checkContent(dir, run, step.version, judged.required), ...checkCompared(dir, run, run.steps.find(item => item.id === "evaluate" && item.version === step.version)));
   }
   return reasons;
 }

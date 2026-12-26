@@ -11,6 +11,21 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const REQUIRED_CHECKS = ["page-overflow", "text-clipped", "js-error", "state-rendered", "product-name", "mockup-label", "sample-data-label"];
 const EXCEPTION_CHECK = "text-clipped";
 
+const stateOf = image => image.hash.match(/^state=([^&]*)/)[1];
+/** 수정 AI에게 줄 그림. 결함이 있는 상태마다 한 장을 먼저 넣고 남는 자리를 화면 순서대로 채운다. 고칠 수 있는 결함의 상태가 먼저다. */
+export function pickDefectImages(images, defects, max) {
+  // 결함이 가리킨 화면. 상태만 적힌 결함은 그 상태의 첫 화면을 쓴다.
+  const filesOf = defect => {
+    const named = images.filter(image => image.file === `${defect.view}.png` || defect.evidence?.includes(image.file));
+    return [...named, ...(defect.states ?? []).filter(state => !named.some(image => stateOf(image) === state)).flatMap(state => images.find(image => stateOf(image) === state) ?? [])];
+  };
+  const inOrder = [...defects.filter(defect => defect.fixable !== false), ...defects.filter(defect => defect.fixable === false)].flatMap(filesOf);
+  const wanted = images.filter(image => inOrder.includes(image)), urgent = new Set(defects.filter(defect => defect.fixable !== false).flatMap(filesOf).map(stateOf));
+  const states = [...new Set(wanted.map(stateOf))].sort((a, b) => urgent.has(b) - urgent.has(a));
+  const first = states.slice(0, max).map(state => inOrder.find(image => stateOf(image) === state)), rest = wanted.filter(image => !first.includes(image)).slice(0, max - first.length);
+  return { images: images.filter(image => first.includes(image) || rest.includes(image)), withoutImage: states.slice(max) };
+}
+
 export function buildViews({ product, screen, colors, required = [], content }) {
   const [mainMode, ...otherModes] = product.modes;
   const [mainState, ...otherStates] = screen.states;
