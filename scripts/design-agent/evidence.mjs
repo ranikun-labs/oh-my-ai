@@ -9,7 +9,7 @@ import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
-import { GATES, judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { GATES, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -64,12 +64,24 @@ function checkRequired(dir, run, version, required) {
   try {
     const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`)));
     const { judged, defects } = judgeMissing(output.missing, {
-      ...required, inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
+      ...required, classes: Object.fromEntries((run.content_contract?.items ?? []).map(item => [item.id, item.class])), inRequest: item => step.required_judgement?.find(row => row.id === item.id)?.verified === true,
     });
     const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified])) === JSON.stringify(step.required_judgement?.map(item => [item.id, item.verdict, item.verified]));
     const open = version !== run.final_version || defects.every(defect => run.open_defects.some(item => item.key === defect.key));
     return same && open && !(defects.length > 0 && step.status === "PASS") ? [] : [`required_v${version}:judgement_changed`];
   } catch { return [`required_v${version}:judgement_unreadable`]; }
+}
+
+/** 뜻을 물은 실행이면 저장된 답과 측정한 글로 판정을 다시 계산한다. 계약을 기록하지 않던 이전 실행은 그대로 둔다. */
+function checkContent(dir, run, version, { screens }) {
+  const step = run.steps.find(item => item.id === "evaluate" && item.version === version && ["PASS", "FAIL"].includes(item.status));
+  const asked = run.content_contract?.asked ?? [];
+  if (asked.length === 0 || !step) return [];
+  try {
+    const judged = judgeMeanings(JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`))).meanings, { asked, screens });
+    const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified, sha256(item.quote)])) === JSON.stringify(step.content_answers.map(item => [item.id, item.verdict, item.verified, item.quote_sha256]));
+    return same && (version !== run.final_version || judged.every(item => item.verified || run.open_defects.some(defect => defect.key === `content|${item.id}`))) ? [] : [`content_v${version}:judgement_changed`];
+  } catch { return [`content_v${version}:judgement_unreadable`]; }
 }
 
 /** 근거 확인을 한 실행이면 적힌 인용과 기록된 판정이 서로 맞는지 본다. 이 확인이 없던 이전 기록은 그대로 둔다. */
@@ -108,7 +120,7 @@ export function checkFiles(dir, run) {
     if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
     const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
     if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
-    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known));
+    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known), ...checkContent(dir, run, step.version, judged.required));
   }
   return reasons;
 }
@@ -229,6 +241,7 @@ export function verifyRun(runDir) {
     if (!claimAnswersKept(dir, run)) reasons.push("claim_answer_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
+    if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && !(run.content_contract?.open ?? []).every(key => run.open_defects.some(defect => defect.key === key))) reasons.push("content_decision_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
     if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {
       const { delivered, reasons: problems } = checkDeliverables(dir, run, run.final_version);

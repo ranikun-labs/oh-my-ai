@@ -7,6 +7,7 @@ import { FormatError, budgetFor, callWithFormatRetry, createBudget } from "./ai-
 import {
   BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
+import { askedMeanings, contentDefects, contractRecord, textChanges } from "./content.mjs";
 import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
 import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
@@ -83,7 +84,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   const context = collectContext({ config, reader, productId, screenId, request });
   const knowledge = collectKnowledge({ config, context, request });
   return {
-    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length,
+    product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length, content_contract: contractRecord(context.content, context.screen.states),
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
     request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
@@ -170,6 +171,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.context_missing = context.missing;
           run.context_gaps = context.gaps;
           if (context.required.length > 0) run.required = context.required.map(({ id, state, kind, text }) => ({ id, state, kind, text_sha256: sha256(text) }));
+          run.content_contract = contractRecord(context.content, context.screen.states);
           run.colors = { light: Object.keys(colors.light).length, dark: Object.keys(colors.dark).length, alpha: colors.alpha, unresolved: colors.unresolved };
           const { repo, ref = "HEAD" } = config.designSystem;
           const dir = path.join(scratch, "tool");
@@ -222,6 +224,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         versions[version].previousClaims = previous.claims;
         // 다시 볼 것은 평가가 찾아 고치라고 한 지적뿐이다. 측정 결함과 빠진 문구는 코드가 다시 확인하고, 사람이 정할 것은 그대로 이어진다.
         versions[version].recheck = defects.filter(defect => defect.status === "FAIL" && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ area, reason }) => ({ area, reason }));
+        Object.assign(versions[version], { from: previous, recheckAdvice: previous.advice ?? [] });
         return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
@@ -255,10 +258,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           claims: versions[version].claims, previous: versions[version].previousClaims,
           sources: claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }), screens: Object.values(required.screens).map(screen => screen.text),
         });
-        const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs)];
+        const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs), ...contentDefects(context.content)];
         Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
         return {
-          status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : claimDefects.length > 0 ? "claim_defects_found" : all.length > 0 ? "deliverable_defects_found" : null, defects: all,
+          status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : claimDefects.length > 0 ? "claim_defects_found" : all.length > 0 && all.every(item => item.id === "content") ? "content_decision_needed" : all.length > 0 ? "deliverable_defects_found" : null, defects: all,
           detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, unmeasured: unmeasured(notices), exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
             // 알림의 질문에는 제작 AI가 옮긴 자료 문장이 들어갈 수 있어 종류만 남긴다.
             claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
@@ -268,24 +271,31 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       async evaluate({ version }) {
         const { images, defects, notices, exceptions, required, claimNotices } = versions[version];
         const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered && gap.needed !== false), recheck = versions[version].recheck ?? [];
+        const meanings = askedMeanings(context.content, context.screen.states), classes = Object.fromEntries(context.required.map(item => [item.id, item.class])), before = versions[version].from;
         const names = images.map(image => image.file), earlier = [];
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, words: run.request_words }),
-          files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null }), maxUsd: limits.evaluateUsd,
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], words: run.request_words }),
+          files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id) }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
-            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, earlier: attempt === 1 ? [] : earlier });
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, screens: required.screens, earlier: attempt === 1 ? [] : earlier });
           },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
-        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers } = call.value;
+        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers } = call.value;
+        // 앞선 판에서 지켜졌는데 이번 판에서 아니면 회귀다. 원문을 찾는 항목도 함께 본다.
+        const kept = { ...Object.fromEntries([...new Set(context.required.map(item => `required|${item.id}`))].map(key => [key, !found.some(item => item.key === key)])), ...Object.fromEntries(contentAnswers.map(item => [`content|${item.id}`, item.verified])) };
+        const regressions = before ? Object.keys(kept).filter(key => before.kept?.[key] && !kept[key]) : [];
+        for (const item of found) if (regressions.includes(item.key)) item.reason = `수정 전에는 지켜졌으나 수정 뒤 나빠짐(회귀). ${item.reason}`;
+        Object.assign(versions[version], { kept, advice: output.issues.filter(issue => issue.severity === "should").map(({ area, fix }) => ({ area, fix })) });
         const doubts = contextDoubts(context.gaps, contextAnswers);
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
-          detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
+          detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, recheck_advice_count: versions[version].recheckAdvice?.length ?? 0, regressions,
+            ...(meanings.length > 0 ? { content_answers: contentAnswers.map(({ id, verdict, verified, quote }) => ({ id, verdict, verified, quote_sha256: sha256(quote) })) } : {}), producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),
