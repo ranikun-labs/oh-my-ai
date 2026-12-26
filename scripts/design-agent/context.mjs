@@ -206,6 +206,13 @@ export function createBundle(reader) {
       uses.push(use);
       return file;
     },
+    /** 이 파일에서 이 줄들 가운데 이미 넣은 것. 구역의 끝 줄이 다음 구역의 제목인 경우가 많아 제목과 빈 줄은 세지 않는다. */
+    given(key, ranges) {
+      const doc = documents.get(key);
+      if (!doc) return false;
+      const inside = (list, index) => list === null || list.some(([start, end]) => index >= start && index <= end);
+      return linesOf(doc.file.text).some((line, index) => line.trim() !== "" && !/^ {0,3}#{1,6}[ \t]/.test(line) && inside(ranges, index) && inside(doc.ranges, index));
+    },
     documents(kinds = null) {
       return [...documents.values()].filter(doc => !kinds || [...doc.kinds].some(kind => kinds.includes(kind))).map(({ file, kinds: own, notes, ranges }) => ({
         kinds: [...own], notes: [...notes], label: `${path.basename(file.repo)}:${file.path}`, partial: ranges !== null,
@@ -394,12 +401,14 @@ export function requestTypeOf(request, screen = {}) {
 /**
  * 이번 실행에 넣지 않을 이유. 넣을 것이면 null이다.
  * - answersFor: 그 화면에서 고른 답(채택 이유 등)이 담긴 자료. 화면에 미노출 시험(blindTest)을 켰을 때만 뺀다.
- * - useFor: 자료가 쓰이는 요청 유형. 적지 않은 절차(skill)는 화면 전체를 설계하는 절차로 보고 부분 수정에서 뺀다. 규칙은 언제나 넣는다.
+ * - useFor: 자료가 쓰이는 요청 유형. 적지 않은 절차(skill)는 화면 전체를 설계하는 절차로 보고 부분 수정에서 뺀다.
+ *   절차와 전략에만 적을 수 있다. 규칙, 정책, 메뉴, 앱 틀, 화면은 유형을 이유로 뺄 수 없다.
  */
 function leaveOut(kind, source, { type, screenId, blind }) {
   for (const [key, allowed] of [["answersFor", value => ID.test(value)], ["useFor", value => Object.hasOwn(REQUEST_TYPES, value)]]) {
     if (isObject(source) && source[key] !== undefined && !(strings(source[key]) && source[key].every(allowed))) block("config_invalid", `${kind}: ${key} 형식이 올바르지 않습니다.`);
   }
+  if (source?.useFor !== undefined && !["skill", "strategy"].includes(kind)) block("config_invalid", `${kind}: useFor는 절차(skillRefs)와 전략(strategy) 자료에만 적을 수 있습니다.`);
   if (blind && source?.answersFor?.includes(screenId)) return "blind_test";
   if (source?.useFor ? !source.useFor.includes(type) : kind === "skill" && type === "partial") return "not_for_request_type";
   return kind === "strategy" && type === "partial" ? "not_needed_for_partial" : null;
@@ -441,8 +450,8 @@ export const contextDoubts = (gaps, answers) => gaps.filter(gap => !contextClear
 function omission(reader, kind, source, reason) {
   const file = reader.read(source, kind), ranges = source.sections === undefined ? null : cutSections(file, source.sections, kind);
   const text = ranges === null ? file.text : mergeRanges(ranges).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n");
-  // 글은 새는지 확인할 때만 쓰고 실행 기록에는 남기지 않는다.
-  return Object.defineProperty({ kind, label: `${path.basename(file.repo)}:${file.path}`, sha: file.sha, chars: text.length, reason }, "text", { value: text });
+  // 글과 위치는 새는지 확인할 때만 쓰고 실행 기록에는 남기지 않는다.
+  return Object.defineProperties({ kind, label: `${path.basename(file.repo)}:${file.path}`, sha: file.sha, chars: text.length, reason }, { text: { value: text }, at: { value: [file.key, ranges] } });
 }
 
 export function collectContext({ config, reader, productId, screenId, request = "" }) {
@@ -468,7 +477,7 @@ export function collectContext({ config, reader, productId, screenId, request = 
     // 부분 수정에서 뺀 전략 자료도 비어 있는지는 확인해 알린다. 미노출 시험에서 뺀 자료는 없는 것과 같다.
     const sources = listed.filter(source => why.get(source) !== "blind_test" && why.get(source) !== "not_for_request_type"), needed = !(kind === "strategy" && requestType.value === "partial");
     for (const source of listed.filter(item => why.get(item))) omitted.push(omission(reader, kind, source, why.get(source)));
-    if (!Object.hasOwn(GAP_KINDS, kind) && sources.length === 0) block(`${kind}_missing`, `제품 자료(${kind})가 이번 실행에서 모두 빠졌습니다. 설정의 answersFor·useFor를 확인하세요.`);
+    if (!Object.hasOwn(GAP_KINDS, kind) && sources.length === 0) block(`${kind}_missing`, `제품 자료(${kind})가 이번 실행에서 모두 빠졌습니다. 설정의 answersFor를 확인하세요.`);
     if (sources.length === 0) missing.push(kind);
     const empty = sources.filter(source => {
       const file = bundle.add(kind, source, { inject: needed });
@@ -608,9 +617,9 @@ export function collectKnowledge({ config, context, request }) {
       experience = { status: "NOT_RUN", reason: error.code, selected: [], rejected: [] };
     }
   }
-  // 뺀 답이 다른 항목의 같은 파일로 들어왔으면 미노출 시험이 아니다.
+  // 뺀 답이 다른 항목이나 자동으로 넣는 기준으로 한 줄이라도 들어왔으면 미노출 시험이 아니다. 다른 파일에 복사된 글은 전체가 같을 때만 찾는다.
   const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
-  const leaked = omitted.find(item => item.reason === "blind_test" && flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))));
+  const leaked = omitted.find(item => item.reason === "blind_test" && (bundle.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
   if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);
   return { experience, expression: context.expression, added: bundle.documents().length - before };
 }

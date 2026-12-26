@@ -1,7 +1,7 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
-import { WHOLE, answerDefects, collectAnswers, mentions } from "./deliverables.mjs";
+import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
 const KIND_LABEL = {
@@ -218,7 +218,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
   const { documents, omitted } = evaluationDocuments(context);
   const withRequired = context.required.length > 0;
   const measured = [
-    ...defects.map(describeDefect),
+    ...withoutFileNames(defects).map(describeDefect),
     ...notices.map(item => `- [알림 ${item.check}] 화면 ${item.view}, ${[item.count > 0 && `${item.count}건`, (item.status === "NOT_RUN" || item.reason) && `재지 못함(${item.reason})`].filter(Boolean).join(", ")} ${item.findings.map(row => `${row.selector} ${row.detail}`).join(" / ").slice(0, 600)}`),
   ].join("\n").slice(0, 40000);
   return [
