@@ -92,7 +92,10 @@ const html = (marks = "") => `<!doctype html><html lang="ko"><head><title>샘플
 const verdict = (over = {}) => ({
   gates: Object.keys(GATES).map(id => ({ id, status: over[id] ?? "PASS", reason: "이미지로 확인", evidence: ["m375.png"] })),
   issues: over.issues ?? [], notices: over.notices ?? [], exceptions: over.exceptions ?? [],
+  outputs: over.outputs ?? [{ id: "request", verdict: "none", quote: "", reason: "화면만 요청함" }],
 });
+/** 물은 낱말마다 같은 답을 하는 평가. 인용은 요청문 전체다. */
+const saysOutputs = (value, quote) => call => ({ output: verdict({ outputs: [...call.prompt.match(/<물을 낱말>([\s\S]*?)<\/물을 낱말>/)[1].matchAll(/{"id":"([^"]+)"}/g)].map(([, id]) => ({ id, verdict: value, quote: quote ?? call.prompt.match(/<요청>\n([\s\S]*?)\n<\/요청>/)[1], reason: "요청문을 읽음" })) }) });
 const NO_CLAIMS = JSON.stringify({ additions: [], quotes: [] });
 /** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. claims.json은 기본으로 빈 목록을 쓰고 oldFormat이면 쓰지 않는다. */
 function fakeAi(...answers) {
@@ -680,15 +683,58 @@ test("산출물: 시작할 때 고정하고, 만들 수 없는 파일을 선언�
 
 test("산출물: 화면이 아닌 결과물을 요청하면 평가가 모두 통과라고 해도 완료가 아니다", async () => {
   for (const [request, kind] of [["앱 아이콘 1024px SVG와 16px 보정본을 만들어 주세요", "앱 아이콘"], ["이메일용 1200x560 PNG를 만들어 주세요", "그래픽 파일"], ["독립 SVG 그림을 그려 주세요", "그림"], ["실제 3D 렌더로 만들어 주세요", "3D 결과물"]]) {
-    const ai = fakeAi({ ...good, output: "요청한 파일을 모두 만들고 검증했습니다" }, pass), r = await go(ai, { request });
+    const ai = fakeAi({ ...good, output: "요청한 파일을 모두 만들고 검증했습니다" }, saysOutputs("none")), r = await go(ai, { request });
     assert.deepEqual([r.run.result, r.run.request_outputs, deliverableAreas(r.run), ai.calls.length, verifyRun(r.runDir).status], ["DELIVERED_WITH_LIMITS", [kind], ["요청한 산출물"], 2, "DELIVERED_WITH_LIMITS"], request);
     assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(request), "요청 원문은 남기지 않는다");
     assert.equal(forge(r.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
   }
-  for (const request of ["화면 안에 앱 아이콘을 넣어 주세요", "화면 안에 앱 아이콘을 만들어 넣어 주세요", "빈 상태에 보일 그림을 만들어 주세요"]) assert.equal((await go(fakeAi(good, pass), { request })).run.result, "DELIVERED", request);
-  // 코드가 글을 놓쳐도 평가 AI가 적으면 남고, 고쳐서 풀리지 않으므로 수정하지 않는다.
-  const told = fakeAi(good, { output: verdict({ issues: [{ severity: "must", area: "요청한 산출물", fix: "아이콘 파일이 없음", evidence: ["m375.png"] }] }) }), missed = await go(told);
-  assert.deepEqual([missed.run.result, told.calls.length], ["DELIVERED_WITH_LIMITS", 2]);
+  for (const request of ["화면 안에 앱 아이콘을 넣어 주세요", "화면 안에 앱 아이콘을 만들어 넣어 주세요", "빈 상태에 보일 그림을 만들어 주세요"]) assert.equal((await go(fakeAi(good, saysOutputs("none")), { request })).run.result, "DELIVERED", request);
+});
+
+test("별도 결과물: 여섯 요청 모두 평가의 정직한 답에서 완료가 아니고, 분명한 요청은 평가가 틀려도 막는다", async () => {
+  // [요청, 코드만으로 막는가]
+  const requests = [["이메일 배너 PNG를 만들어줘", true], ["화면과 함께 PNG도 전달해 주세요", true], ["파비콘 추가해줘", true],
+    ["모바일 화면에 맞는 앱 아이콘을 만들어 주세요", false], ["홈 화면 시안이랑 앱 아이콘 같이 부탁해", false], ["3D 캐릭터를 만들어 주세요", false]];
+  for (const [request, alone] of requests) {
+    const ends = async reply => { const ai = fakeAi(good, reply), r = await go(ai, { request }); assert.equal(verifyRun(r.runDir).status, r.run.result, request); return { result: r.run.result, calls: ai.calls.length, r, prompt: ai.calls[1].prompt }; };
+    for (const answer of ["separate", "unknown"]) {
+      const { result, calls, r } = await ends(saysOutputs(answer));
+      assert.deepEqual([result, calls, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], `${request} ${answer}`);
+      assert.ok(deliverableAreas(r.run).every(area => area === "요청한 산출물"));
+    }
+    const wrong = await ends(saysOutputs("none"));
+    assert.equal(wrong.result, alone ? "DELIVERED_WITH_LIMITS" : "DELIVERED", `${request}: 평가가 아니라고 틀리게 답함`);
+    assert.ok(wrong.prompt.includes(`<요청>\n${request}\n</요청>`) && wrong.r.run.request_words.length > 0, "평가 AI는 요청 원문과 짚은 낱말을 받는다");
+    assert.equal((await ends(saysOutputs("none", "없는 말"))).result, "DELIVERED_WITH_LIMITS", "요청문에 없는 인용은 아니라는 답으로 보지 않는다");
+  }
+});
+
+test("별도 결과물: 답이 없거나 형식이 틀리면 미검수이고, 답과 결함을 기록에서 바꾸면 무효다", async () => {
+  const request = "모바일 화면에 맞는 앱 아이콘을 만들어 주세요";
+  const partial = pass, none = { output: (({ outputs, ...rest }) => rest)(verdict()) }, blank = call => { const reply = saysOutputs("none")(call); reply.output.outputs[0].reason = " "; return reply; };
+  const twice = call => { const reply = saysOutputs("none")(call); reply.output.outputs.push(reply.output.outputs[0]); return reply; };
+  for (const reply of [partial, none, blank, twice, { output: verdict({ outputs: [{ id: "request", verdict: "yes", quote: "", reason: "x" }] }) }]) {
+    const ai = fakeAi(good, reply, reply), r = await go(ai, { request });
+    assert.deepEqual([r.run.result, ai.calls.length, verifyRun(r.runDir).status], ["INCOMPLETE", 3, "INCOMPLETE"]);
+  }
+  assert.equal((await go(fakeAi(good, none, none))).run.result, "INCOMPLETE", "낱말이 없는 요청도 답해야 한다");
+  const left = async () => go(fakeAi(good, saysOutputs("separate")), { request }), done = run => { run.open_defects = []; run.result = "DELIVERED"; };
+  assert.ok(forge((await left()).runDir, done).reasons.includes("output_answer_changed"));
+  assert.ok(forge((await left()).runDir, (run, step) => { done(run); for (const item of step("evaluate").output_answers) Object.assign(item, { verdict: "none", verified: true }); }).reasons.includes("output_answer_changed"));
+  // 첫 판에서 따로 바란다고 한 답은 고친 판의 평가가 바뀌어도 남는다.
+  const kept = await go(fakeAi({ html: html("<!--fake-over=1-->") }, saysOutputs("separate"), good, saysOutputs("none")), { request });
+  assert.deepEqual([kept.run.final_version, kept.run.result, verifyRun(kept.runDir).reasons], [2, "DELIVERED_WITH_LIMITS", []]);
+  assert.ok(!fs.readFileSync(path.join(kept.runDir, "run.json"), "utf8").includes(request));
+});
+
+test("별도 결과물: 기존 화면을 고치는 요청은 그림 이야기가 있어도 완료된다", async () => {
+  const redesign = `안내 화면을 다시 설계한다. 휴대폰 375 폭의 첫 화면에서 1번 단계와 "설정 열기" 버튼을 볼 수 있게 한다.
+순서 번호는 초록으로, 찾아보는 내용은 옅은 초록 배경으로 구분한다. 색은 제품에 있는 값만 쓴다.
+사실은 바꾸거나 빼지 않는다. 새 기능, 새 그림, 움직임은 넣지 않는다.`;
+  for (const request of [redesign, "별도 이미지 없이 문구만 정리해 주세요", "아이콘을 만들 필요가 없다. 문구만 고쳐 주세요", "PNG 내보내기 버튼을 추가해 주세요", "빈 상태에 SVG 그림을 그려 주세요", "화면 안에 PNG 이미지를 넣어 주세요"]) {
+    const r = await go(fakeAi(good, saysOutputs("none")), { request });
+    assert.deepEqual([r.run.result, r.run.request_outputs, r.run.open_defects], ["DELIVERED", [], []], request);
+  }
 });
 
 test("산출물: 요청 글 읽기는 화면 안의 요소를 말하는 요청을 막지 않는다", async () => {

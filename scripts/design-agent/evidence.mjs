@@ -8,7 +8,7 @@ import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "
 import { contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
-import { deliverableDefects, requestDefects } from "./deliverables.mjs";
+import { WHOLE, answerDefects, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, decideResult } from "./workflow.mjs";
 
@@ -146,6 +146,19 @@ export function checkDeliverables(dir, run, version) {
   return { delivered, reasons: [...new Set(reasons)] };
 }
 
+/** 별도 결과물에 대한 저장된 답이 기록과 같고, 아니라고 확인되지 않은 답이 남은 결함에 있는지 본다. 인용이 맞는지는 기록된 결과를 쓴다. */
+function outputAnswersKept(dir, run) {
+  if (run.deliverables === undefined) return true;
+  try {
+    const pick = (list, quote) => JSON.stringify([WHOLE, ...run.request_words].map(id => { const item = list.find(row => row.id === id); return [id, item.verdict, quote(item)]; }));
+    return run.steps.filter(step => step.id === "evaluate" && step.version <= run.final_version && ["PASS", "FAIL"].includes(step.status)).every(step => {
+      const { outputs } = JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
+      return pick(outputs, item => sha256(item.quote)) === pick(step.output_answers, item => item.quote_sha256)
+        && answerDefects(step.output_answers, run.request_outputs).every(item => run.open_defects.some(defect => defect.key === item.key));
+    });
+  } catch { return false; }
+}
+
 /** 받지 않은 파일, 없는 파일, 다른 결과물 요청은 최종 판까지 남은 결함에 있어야 한다. */
 function deliverableDefectsKept(run) {
   if (run.deliverables === undefined || !run.steps.some(step => step.id === "evaluate" && step.version === run.final_version && ["PASS", "FAIL"].includes(step.status))) return true;
@@ -199,6 +212,7 @@ export function verifyRun(runDir) {
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
+    if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
     if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {
       const { delivered, reasons: problems } = checkDeliverables(dir, run, run.final_version);
