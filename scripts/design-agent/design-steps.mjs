@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { FormatError, budgetFor, callWithFormatRetry, createBudget } from "./ai-step.mjs";
 import {
-  BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
+  BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, readReviewLenses, sha256, snapshotRepos,
 } from "./context.mjs";
 import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables } from "./deliverables.mjs";
@@ -14,7 +14,7 @@ import {
   buildMeasureConfig, buildViews, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, evaluatePrompt, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, evaluationSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
 const MAX_HTML = 3 * 1024 * 1024;
@@ -125,7 +125,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     const limits = config?.limits;
     const budget = limits && createBudget({ totalUsd: limits.totalUsd, totalMs: limits.totalTimeoutSec * 1000 });
     const measureMs = () => Math.min(limits.measureTimeoutSec * 1000, budget.remainingMs());
-    let context, tool, folders = 0;
+    let context, tool, reviewLenses = [], folders = 0;
     const versions = {};
 
     const onRecord = entry => { if (!run.ai_calls.includes(entry)) run.ai_calls.push(entry); record.save(); };
@@ -148,8 +148,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const claimsFile = claims ? record.write(`versions/v${version}/claims.json`, claims) : null;
       // 제작 AI의 말은 검사 결과와 섞지 않는다. "확인했다"고 적혀 있어도 증거로 세지 않는다.
       const said = statement ? record.write(`versions/v${version}/statement.txt`, statement) : null;
-      versions[version] = { html: saved, dropped, absent, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
-      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, files_dropped: dropped, files_claimed_absent: absent } };
+      versions[version] = { html: saved, dropped, absent, proposals, claims: parseClaims(claims), claimsSha: claimsFile?.sha256 ?? null, composition: compositionOf(statement), choices: [{ version, reason: choiceReason(statement) }].filter(item => item.reason) };
+      return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, composition_stated: versions[version].composition !== null, files_dropped: dropped, files_claimed_absent: absent } };
     };
 
     const ops = {
@@ -186,6 +186,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.context = context.bundle.provenance();
           run.experience = experience;
           run.expression_rules = expression;
+          const { rows, ...lenses } = readReviewLenses();
+          reviewLenses = rows;
+          run.review_lenses = { ...lenses, count: rows.length };
           run.input = measureInput({ context, request, limit: limits.contextChars });
           return { status: "PASS", detail: { documents_added: added, chars: run.input.chars, experience: experience.status } };
         } catch (error) {
@@ -216,6 +219,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const stored = storeMockup(version, call.value);
         versions[version].previousClaims = previous.claims;
         versions[version].choices.unshift(...previous.choices); // 처음 고른 이유가 수정 뒤 평가에서 빠지지 않게 한다.
+        versions[version].composition ??= previous.composition;
         return { ...stored, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
@@ -264,7 +268,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const withRequired = context.required.length > 0, asked = context.gaps.filter(gap => !gap.registered);
         const names = images.map(image => image.file);
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices, words: run.request_words }),
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, choices: versions[version].choices, lenses: reviewLenses, composition: versions[version].composition, words: run.request_words }),
           files: images.map(image => [image.file, readRegular(image.path)]), allowedTools: ["Read"], schema: evaluationSchema(withRequired, asked.length > 0), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, strict: attempt === 1, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs }),
         });
@@ -276,7 +280,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted,
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
-          detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles,
+          detail: { in: images.map(image => image.sha256), out: [saved], images_read: readFiles, documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),
