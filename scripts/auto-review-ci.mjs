@@ -8,7 +8,9 @@
 // - GitHub 요청 토큰, JWT, access token 은 결과·코멘트·stdout 어디에도 싣지 않는다(scrub).
 // - 호출은 1회, 재시도 0회. 추론 강도는 output_config.effort 로 medium 고정 요청하고, 관측 강도는 항상 null(UNKNOWN)이다.
 // - 비용 금액은 계산하지 않는다(가격표 검증 불가). 토큰만 기록한다.
-// 사용: node scripts/auto-review-ci.mjs --repo <owner/repo> --pr <N> --head <40자 SHA> --base <40자 SHA> [--out-json <경로>] [--out-md <경로>]
+// RPL-541 DELTA: 이전 검수 HEAD(--prev)가 새 HEAD의 확실한 조상이고 그 사이 변경이 있을 때만 이번 변경분 patch 만 보낸다. 그 밖은 전체 base...head 다.
+// 보호 경로 검사는 항상 PR 전체 파일로 한다. 이전 지적이 닫혔는지는 확인하지 않는다(후속 과제).
+// 사용: node scripts/auto-review-ci.mjs --repo <owner/repo> --pr <N> --head <40자 SHA> --base <40자 SHA> [--prev <40자 SHA>] [--out-json <경로>] [--out-md <경로>]
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -34,7 +36,7 @@ const TIMEOUT_MS = 120000;
 const ADVISORY_HEADLINE = "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님";
 
 function defaultGit(args) {
-  return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 function base(extra) {
@@ -52,6 +54,8 @@ function base(extra) {
     // RPL-541: 지적 내용(항목 목록과 보이지 않은 지적 수). 문장은 AI가 쓴 글이라 확인되지 않은 내용이다.
     finding_details: null,
     finding_details_omitted: null,
+    // RPL-541 DELTA: 검수 범위. kind 는 FULL(PR 전체) 또는 DELTA(이전 검수 HEAD 이후 변경분)다.
+    scope: null,
     model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
@@ -115,36 +119,96 @@ export async function exchangeWifToken({ env, fetchImpl }) {
 
 const WIF_VARS = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"];
 
-export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
+// RPL-541 DELTA: 이번 호출이 보낼 검수 범위를 정한다. 확실하지 않으면 전체(FULL)다. 예외를 던지지 않는다.
+// (a) 이전 SHA 가 40자 소문자 16진수이고 새 HEAD 와 다름 (b) 로컬 git 에 있음 (c) 이전 HEAD 가 새 HEAD 의 조상
+// (d) base 와의 merge-base 가 이전 HEAD·새 HEAD 에서 같음(dev 를 합친 커밋이 섞이면 전체) (e) 이전 HEAD 이후 merge 커밋 없음 (f) 변경 파일이 있음
+export function decideScope({ prevSha, headSha, baseSha, git }) {
+  const full = (reason, prev = null) => ({ kind: "FULL", prev_head: prev, reason, paths: null });
+  if (prevSha === undefined || prevSha === null || prevSha === "") return full("이전 검수 HEAD 없음");
+  if (typeof prevSha !== "string" || !FULL_SHA.test(prevSha)) return full("이전 검수 HEAD 형식 오류");
+  if (prevSha === headSha) return full("이전 검수 HEAD 가 새 HEAD 와 같음", prevSha);
+  const tryGit = (args) => {
+    try {
+      return { ok: true, out: git(args) };
+    } catch {
+      return { ok: false, out: "" };
+    }
+  };
+  if (!tryGit(["cat-file", "-e", `${prevSha}^{commit}`]).ok) return full("이전 HEAD 가 로컬 git 에 없음", prevSha);
+  if (!tryGit(["merge-base", "--is-ancestor", prevSha, headSha]).ok) return full("이전 HEAD 가 새 HEAD 의 조상이 아님(rebase·force push 등)", prevSha);
+  const mbPrev = tryGit(["merge-base", baseSha, prevSha]);
+  const mbHead = tryGit(["merge-base", baseSha, headSha]);
+  if (!mbPrev.ok || !mbHead.ok) return full("git 오류로 판정 불가(전체 검수로 전환)", prevSha);
+  if (mbPrev.out.trim() === "" || mbPrev.out.trim() !== mbHead.out.trim()) return full("base 와의 합류점이 달라짐(dev 를 합친 커밋 가능성, 전체 검수로 전환)", prevSha);
+  const merges = tryGit(["rev-list", "--merges", "--count", `${prevSha}..${headSha}`]);
+  if (!merges.ok) return full("git 오류로 판정 불가(전체 검수로 전환)", prevSha);
+  if (merges.out.trim() !== "0") return full("이전 HEAD 이후에 merge 커밋이 있음(전체 검수로 전환)", prevSha);
+  const names = tryGit(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", `${prevSha}..${headSha}`]);
+  if (!names.ok) return full("git 오류로 판정 불가(전체 검수로 전환)", prevSha);
+  const paths = names.out.split("\0").filter((s) => s !== "");
+  if (paths.length === 0) return full("이전 HEAD 이후 변경 파일 없음(전체 검수로 전환)", prevSha);
+  return { kind: "DELTA", prev_head: prevSha, reason: "이전 검수 HEAD 이후 변경분만 검수", paths };
+}
+
+// 변경 파일 목록(경로만). --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
+const gitNames = (git, range) => git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", range]).split("\0").filter((s) => s !== "");
+const gitPatches = (git, range, paths) => paths.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", range, "--", path]) }));
+
+export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
   let secrets = [];
-  const ctx = { repo: isValidRepo(repo) ? repo : null, pr: Number.isInteger(pr) && pr > 0 ? pr : null, head_sha: FULL_SHA.test(headSha ?? "") ? headSha : null };
+  const ctx = {
+    repo: isValidRepo(repo) ? repo : null,
+    pr: Number.isInteger(pr) && pr > 0 ? pr : null,
+    head_sha: FULL_SHA.test(headSha ?? "") ? headSha : null,
+    scope: { kind: "FULL", prev_head: null, reason: "검수 범위 판정 전" },
+  };
   const out = (extra) => scrub(base({ ...ctx, ...extra }), secrets);
 
   if (!ctx.repo || !ctx.pr || !ctx.head_sha || !FULL_SHA.test(baseSha ?? "")) {
     return out({ status: "BLOCKED", reason: "입력 확인 불가(저장소·PR 번호·고정 HEAD·base SHA 형식 오류)" });
   }
 
-  let files;
+  let fullNames;
   try {
-    // --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
-    const names = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", `${baseSha}...${headSha}`]).split("\0").filter((s) => s !== "");
-    files = names.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", `${baseSha}...${headSha}`, "--", path]) }));
+    fullNames = gitNames(git, `${baseSha}...${headSha}`);
   } catch {
     return out({ status: "BLOCKED", reason: "git 으로 변경 파일·patch 를 얻지 못함(판정 불가)" });
   }
-  if (files.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
+  if (fullNames.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
 
-  const prot = files.filter((f) => (policy === undefined ? isProtectedAutoPath(f.path) : isProtectedAutoPath(f.path, policy)));
+  // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다.
+  const prot = fullNames.filter((p) => (policy === undefined ? isProtectedAutoPath(p) : isProtectedAutoPath(p, policy)));
   if (prot.length > 0) {
-    return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).map((f) => f.path).join(", ")}` });
+    return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
   }
+
+  // 검수 범위. DELTA 의 git 이 실패하면 BLOCKED 가 아니라 전체 검수로 돌아간다.
+  const decided = decideScope({ prevSha, headSha, baseSha, git });
+  ctx.scope = { kind: decided.kind, prev_head: decided.prev_head, reason: decided.reason };
+  let files = null;
+  if (decided.kind === "DELTA") {
+    try {
+      files = gitPatches(git, `${prevSha}..${headSha}`, decided.paths);
+    } catch {
+      ctx.scope = { kind: "FULL", prev_head: decided.prev_head, reason: "git 오류로 이전 HEAD 이후 변경분을 얻지 못해 전체 검수로 전환" };
+    }
+  }
+  if (files === null) {
+    try {
+      files = gitPatches(git, `${baseSha}...${headSha}`, fullNames);
+    } catch {
+      return out({ status: "BLOCKED", reason: "git 으로 변경 파일·patch 를 얻지 못함(판정 불가)" });
+    }
+  }
+  if (files.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
 
   const model = typeof env.AI_REVIEW_MODEL === "string" ? env.AI_REVIEW_MODEL.trim() : "";
   if (!MODEL_FORMAT.test(model)) return out({ status: "NOT_RUN", reason: "모델 미설정(AI_REVIEW_MODEL)" });
   ctx.model = { requested: model, observed: null };
 
   ctx.effort = { requested: EFFORT_REQUESTED, observed: null };
-  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort: EFFORT_REQUESTED, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS });
+  const scopeForPrompt = ctx.scope.kind === "DELTA" ? { kind: "DELTA", prevHead: ctx.scope.prev_head } : null;
+  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort: EFFORT_REQUESTED, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeForPrompt });
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
   const missing = WIF_VARS.filter((k) => typeof env[k] !== "string" || env[k].trim() === "");
@@ -207,6 +271,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, env = {}, fe
       findings_count: c.blocker + c.major + c.minor,
       finding_details: parsed.findings,
       finding_details_omitted: parsed.findingsOmitted,
+      // scope 는 ctx 에서 이미 들어가 있다(out 이 ctx 를 합친다).
       // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
       model: { requested: model, observed: parsed.model },
       effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
@@ -246,6 +311,17 @@ function renderFindings(r) {
   return lines;
 }
 
+// RPL-541 DELTA: 검수 범위 한 줄. 줄 머리는 "- 검수 범위: " 이라 중복 확인("- 상태: NOT_RUN")·완료 검색("- 상태: COMPLETED")과 섞이지 않는다.
+// DELTA 는 이전 지적이 닫혔는지 확인하지 못했다는 점과 PR 전체 통과가 아니라는 점을 적는다(후속 과제).
+function scopeLine(r) {
+  const s = r.scope;
+  if (s?.kind === "DELTA") {
+    return `- 검수 범위: 이번 변경분만 (이전 검수 HEAD ${show(s.prev_head)} → 새 HEAD ${show(r.head_sha)}). 이전 지적이 닫혔는지는 확인하지 못했다. PR 전체 통과가 아니다.`;
+  }
+  if (s?.kind === "FULL") return `- 검수 범위: PR 전체(base...head)${s.reason ? ` — 사유: ${codeText(s.reason, 200)}` : ""}`;
+  return "- 검수 범위: UNKNOWN";
+}
+
 export function renderComment(r) {
   return [
     // 숨은 마커: 워크플로가 같은 HEAD 의 재호출을 막는 데 쓴다.
@@ -254,6 +330,7 @@ export function renderComment(r) {
     "",
     `- 상태: ${r.status}${r.reason ? ` (${codeText(r.reason, 500)})` : ""}`,
     `- HEAD SHA: ${show(r.head_sha)}`,
+    scopeLine(r),
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
     `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
@@ -267,7 +344,7 @@ export function renderComment(r) {
 }
 
 function parseArgs(argv) {
-  const allowed = new Set(["--repo", "--pr", "--head", "--base", "--out-json", "--out-md"]);
+  const allowed = new Set(["--repo", "--pr", "--head", "--base", "--prev", "--out-json", "--out-md"]);
   const o = {};
   for (let i = 0; i < argv.length; i += 2) {
     if (!allowed.has(argv[i]) || argv[i + 1] === undefined) throw new Error("알 수 없는 옵션 또는 값 누락");
@@ -289,6 +366,7 @@ async function main() {
     pr: Number(a.pr),
     headSha: a.head,
     baseSha: a.base,
+    prevSha: a.prev,
     env: process.env,
     fetchImpl: globalThis.fetch,
   });

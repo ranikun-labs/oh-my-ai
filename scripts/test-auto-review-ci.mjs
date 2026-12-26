@@ -2,7 +2,7 @@
 // RPL-541: CI transport(scripts/auto-review-ci.mjs) 테스트. 가짜 fetch·가짜 git 만 쓴다. 네트워크·실제 토큰·모델 호출 없음.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -745,13 +745,24 @@ case "$*" in
     case "$FAKE_GH_MODE" in create_fail) exit 1 ;; create_empty) exit 0 ;; esac
     echo 4242; exit 0 ;;
   *)
-    case "$FAKE_GH_MODE" in list_fail) exit 1 ;; list_hit) echo 1 ;; esac
+    case "$FAKE_GH_MODE" in
+      list_fail) exit 1 ;;
+      list_hit) echo 1 ;;
+      list_json)
+        # 실제 jq 로 --jq 식을 코멘트 JSON 파일에 적용한다(gh 의 --jq 와 같은 결과 형식).
+        jqexpr=""; take=0
+        for a in "$@"; do
+          if [ "$take" = 1 ]; then jqexpr="$a"; take=0; fi
+          if [ "$a" = "--jq" ]; then take=1; fi
+        done
+        jq -r "$jqexpr" "$FAKE_GH_LIST" || exit 1 ;;
+    esac
     exit 0 ;;
 esac
 `;
 
 // 실제 run 블록을 bash -eo pipefail 로 실행한다(워크플로 기본 셸과 같은 옵션). env 의 ${{ }} 는 값 표로 치환한다.
-function runStep(step, { values, ghMode = "ok", resultMd } = {}) {
+function runStep(step, { values, ghMode = "ok", resultMd, listFile = "" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "rpl541-"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -771,7 +782,7 @@ function runStep(step, { values, ghMode = "ok", resultMd } = {}) {
       return table[expr];
     });
   }
-  Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode });
+  Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode, FAKE_GH_LIST: listFile });
   const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], { env, encoding: "utf8" });
   const calls = [];
   for (let n = 1; existsSync(join(callsDir, `call-${n}.args`)); n++) {
@@ -882,6 +893,265 @@ await t("중복 기준: STARTED 표시와 완료 표시는 걸리고 NOT_RUN 은
   const notRun = renderComment(await harness(okResponse(["src/foo.mjs"])).run(withoutKey(WIF_ENV, "ANTHROPIC_FEDERATION_RULE_ID")));
   assert.match(notRun, /- 상태: NOT_RUN/);
   assert.equal(hits(notRun), false, "NOT_RUN 이 중복으로 걸린다");
+});
+
+// ---- RPL-541 DELTA: 이전 검수 HEAD 이후 변경분만 보내는 범위 판정(실제 git 임시 저장소) ----
+const gitIn = (dir, ...args) =>
+  execFileSync("git", ["-C", dir, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.test", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.test" },
+  }).trim();
+function mkRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-repo-"));
+  gitIn(dir, "init", "-q", "-b", "main");
+  const commit = (files, msg) => {
+    for (const [p, body] of Object.entries(files)) {
+      mkdirSync(join(dir, p, ".."), { recursive: true });
+      writeFileSync(join(dir, p), body);
+    }
+    gitIn(dir, "add", "-A");
+    gitIn(dir, "commit", "-q", "-m", msg);
+    return gitIn(dir, "rev-parse", "HEAD");
+  };
+  return { dir, commit, g: (...a) => gitIn(dir, ...a) };
+}
+// 실제 git 을 쓰되 호출 인자를 기록하고, 필요하면 특정 호출만 실패시킨다.
+const realGit = (dir, failIf = () => false) => (args) => {
+  if (failIf(args)) throw new Error("주입된 git 실패");
+  return gitIn(dir, ...args);
+};
+// 보낸 요청 본문을 기록하는 가짜 fetch. 응답 reviewed_files 는 보낸 파일 목록 기준으로 맞춘다.
+function captureFetch() {
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    if (String(url).startsWith(TOKEN_REQ_URL)) return jsonOk({ value: JWT });
+    if (String(url) === OAUTH_URL) return jsonOk({ access_token: ACCESS });
+    bodies.push(String(init?.body ?? ""));
+    // 요청 JSON 안의 "FILE: <경로>\n" 에서 경로만 뽑는다(\n 은 JSON 이스케이프 두 글자).
+    const sent = [...bodies.at(-1).matchAll(/FILE: (.+?)\\n/g)].map((m) => m[1]);
+    return jsonOk({ model: "claude-observed-model", stop_reason: "end_turn", content: [{ type: "text", text: goodVerdict(sent) }], usage: { input_tokens: 1, output_tokens: 1 } });
+  };
+  return { bodies, fetchImpl };
+}
+async function scopeRun(repo, { head, prev, base, failIf, policy } = {}) {
+  const cap = captureFetch();
+  const r = await runAutoReviewCi({
+    repo: REPO, pr: 541, headSha: head, baseSha: base, prevSha: prev, env: WIF_ENV, fetchImpl: cap.fetchImpl,
+    git: realGit(repo.dir, failIf), policy,
+  });
+  return { r, body: cap.bodies.at(-1) ?? null, bodies: cap.bodies };
+}
+
+// 공통 저장소: dev(base) = c0, 작업 브랜치 c1 → c2(기존 검수 HEAD = c1 가 아니라 c1 까지 검수됐다고 가정)
+const repoA = mkRepo();
+const c0 = repoA.commit({ "README.md": "base\n" }, "base");
+repoA.g("checkout", "-q", "-b", "feat");
+const c1 = repoA.commit({ "src/a.mjs": "export const a = 1;\n" }, "feat c1");
+const c2 = repoA.commit({ "src/b.mjs": "export const b = 2;\n" }, "feat c2");
+
+await t("DELTA: 이전 검수 HEAD 가 새 HEAD 의 조상이면 이번 변경분 파일만 보내고 범위를 DELTA 로 기록한다", async () => {
+  const { r, body } = await scopeRun(repoA, { head: c2, prev: c1, base: c0 });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.scope.kind, "DELTA");
+  assert.equal(r.scope.prev_head, c1);
+  assert.match(body, /FILE: src\/b\.mjs/);
+  assert.ok(!body.includes("FILE: src/a.mjs"), "이전 검수 때 본 파일이 다시 전송됐다");
+  assert.match(body, /이전 검수 HEAD .* 이후 변경분/);
+});
+
+await t("FULL: 이전 SHA 가 없거나 형식이 틀리거나 새 HEAD 와 같으면 전체 base...head 를 보낸다", async () => {
+  for (const prev of [undefined, "", "x".repeat(40), "A".repeat(40), "a".repeat(39), c2]) {
+    const { r, body } = await scopeRun(repoA, { head: c2, prev, base: c0 });
+    assert.equal(r.status, "COMPLETED", `prev=${prev}: ${r.reason}`);
+    assert.equal(r.scope.kind, "FULL", `prev=${prev}`);
+    assert.match(body, /FILE: src\/a\.mjs/, `prev=${prev}: 전체 검수인데 이전 파일이 빠졌다`);
+    assert.match(body, /FILE: src\/b\.mjs/);
+  }
+});
+
+await t("FULL: 이전 SHA 가 로컬 git 에 없으면 전체 검수로 돌아간다", async () => {
+  const { r } = await scopeRun(repoA, { head: c2, prev: "c".repeat(40), base: c0 });
+  assert.equal(r.scope.kind, "FULL");
+  assert.match(r.scope.reason, /로컬 git/);
+});
+
+await t("FULL: rebase 로 이전 HEAD 가 조상이 아니면 전체 검수로 돌아간다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "src/a.mjs": "a\n" }, "old");
+  repo.g("checkout", "-q", "-b", "rebased", b0);
+  const h1 = repo.commit({ "src/a.mjs": "a2\n" }, "rebased");
+  const { r } = await scopeRun(repo, { head: h1, prev: p1, base: b0 });
+  assert.equal(r.scope.kind, "FULL");
+  assert.match(r.scope.reason, /조상/);
+});
+
+await t("FULL: dev 를 합친 커밋이 섞이면(합류점 변경·merge 커밋) 전체 검수로 돌아간다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "src/a.mjs": "a\n" }, "feat");
+  repo.g("checkout", "-q", "-b", "devline", b0);
+  const d1 = repo.commit({ "docs/d.md": "dev\n" }, "dev moves");
+  repo.g("checkout", "-q", "feat");
+  repo.g("-c", "commit.gpgsign=false", "merge", "-q", "--no-edit", "devline");
+  const m = repo.g("rev-parse", "HEAD");
+  const { r } = await scopeRun(repo, { head: m, prev: p1, base: d1 });
+  assert.equal(r.scope.kind, "FULL");
+  assert.match(r.scope.reason, /합류점|merge/);
+});
+
+await t("FULL: delta 의 git 호출이 실패하면 전체 검수로 돌아가고 BLOCKED 가 되지 않는다", async () => {
+  const { r } = await scopeRun(repoA, { head: c2, prev: c1, base: c0, failIf: (a) => a.includes("--name-only") && a.includes(`${c1}..${c2}`) });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.scope.kind, "FULL");
+  assert.match(r.scope.reason, /git 오류/);
+});
+
+await t("BLOCKED: 보호 파일이 이전 커밋에만 있어도 Delta 가 아니라 PR 전체로 판정해 BLOCKED 가 된다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "scripts/lib/auto-review.mjs": "// 바뀐 보호 파일\n" }, "protected earlier");
+  const h1 = repo.commit({ "src/b.mjs": "b\n" }, "later plain");
+  const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, base: b0 });
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /보호 경로/);
+  assert.equal(bodies.length, 0, "보호 경로인데 Messages 호출이 있었다");
+});
+
+await t("코멘트: DELTA 는 이전·새 HEAD 와 PR 전체 통과가 아니라는 문구를, FULL 은 전체 범위 문구를 한 줄로 쓴다", async () => {
+  const d = await scopeRun(repoA, { head: c2, prev: c1, base: c0 });
+  const md = renderComment(d.r);
+  const scopeLines = md.split("\n").filter((l) => l.startsWith("- 검수 범위: "));
+  assert.equal(scopeLines.length, 1);
+  assert.match(scopeLines[0], /이번 변경분만/);
+  assert.ok(scopeLines[0].includes(c1) && scopeLines[0].includes(c2));
+  assert.match(scopeLines[0], /PR 전체 통과가 아니다/);
+  assert.equal(md.split("\n").find((l) => l.startsWith("- 상태: ")).startsWith("- 상태: COMPLETED"), true, "범위 줄이 상태 줄을 밀어냈다");
+  const f = await scopeRun(repoA, { head: c2, base: c0 });
+  assert.match(renderComment(f.r), /- 검수 범위: PR 전체/);
+});
+
+await t("결과 JSON: scope 는 kind·prev_head·reason 세 필드를 가진다", async () => {
+  const { r } = await scopeRun(repoA, { head: c2, prev: c1, base: c0 });
+  assert.deepEqual(Object.keys(r.scope).sort(), ["kind", "prev_head", "reason"]);
+  const f = await scopeRun(repoA, { head: c2, base: c0 });
+  assert.equal(f.r.scope.prev_head, null);
+});
+
+// ---- 워크플로: 이전 검수 HEAD 찾기 step (실제 jq 로 코멘트 JSON 에 식 적용) ----
+const prevStep = steps.find((s) => s.id === "prev");
+const LIST_FIXTURE = [
+  { id: 10, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"1".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n` },
+  { id: 20, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"2".repeat(40)} -->\nADVISORY\n\n- 상태: STARTED (x)\n` },
+  { id: 30, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"3".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n` },
+  { id: 35, user: { login: "someone" }, body: `<!-- auto-review-advisory head=${"5".repeat(40)} -->\n- 상태: COMPLETED\n` },
+  { id: 40, user: { login: "github-actions[bot]" }, body: `ADVISORY\n<!-- auto-review-advisory head=${"4".repeat(40)} -->\n- 상태: COMPLETED\n` },
+  { id: 45, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"A".repeat(40)} -->\n- 상태: COMPLETED\n` },
+  { id: 50, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"6".repeat(40)} -->\n- 상태: ERROR (x)\n` },
+  { id: 55, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"7".repeat(40)} -->\n- 상태: NOT_RUN (x)\n` },
+];
+const lookupPrev = (listJson) => {
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-list-"));
+  const f = join(dir, "comments.json");
+  writeFileSync(f, JSON.stringify(listJson));
+  return runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f });
+};
+
+await t("워크플로 이전 검수 HEAD: 자기 봇이 쓴 첫 줄 마커의 최신 COMPLETED 만 고른다(STARTED·ERROR·NOT_RUN·사람 글·형식 오류 제외)", async () => {
+  assert.ok(prevStep, "id: prev step 없음");
+  const r = lookupPrev(LIST_FIXTURE);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.outputs.prev_head, "3".repeat(40));
+});
+
+await t("워크플로 이전 검수 HEAD: 조회에 실패하거나 완료 코멘트가 없으면 빈 값으로 정상 종료한다", async () => {
+  const fail = runStep(prevStep, { values: baseValues, ghMode: "list_fail" });
+  assert.equal(fail.code, 0, fail.stderr);
+  assert.equal(fail.outputs.prev_head, "");
+  const none = lookupPrev(LIST_FIXTURE.filter((c) => c.id !== 10 && c.id !== 30));
+  assert.equal(none.code, 0, none.stderr);
+  assert.equal(none.outputs.prev_head, "");
+});
+
+await t("워크플로 호출 step: PREV_HEAD 를 env 로 받고 run 에 --prev 를 조건부로 넘기며 run 에 식을 넣지 않는다", async () => {
+  assert.equal(callStep.env.PREV_HEAD, "${{ steps.prev.outputs.prev_head }}");
+  assert.ok(callStep.run.includes('--prev "$PREV_HEAD"') || callStep.run.includes('${PREV_HEAD:+--prev "$PREV_HEAD"}'), "--prev 조건부 전달 없음");
+  assert.ok(!/\$\{\{[^}]*\}\}/.test(callStep.run) && !/\$\{\{[^}]*\}\}/.test(prevStep.run));
+  assert.ok(!("GH_TOKEN" in callStep.env), "유료 호출 step 에 GH_TOKEN 금지");
+  assert.equal(prevStep.if, "steps.dedupe.outputs.skip != 'true'");
+  assert.ok(!/continue-on-error/.test(prevStep.run));
+  assert.ok(steps.indexOf(prevStep) < steps.indexOf(callStep), "이전 검수 조회가 호출 뒤에 있다");
+});
+
+// ---- RPL-541 DELTA 실제 경로: 실제 결과 본문(renderComment·선점 step)을 실제 워크플로 jq 식에 넣고, 고른 HEAD 로 다음 실행이 DELTA 가 되는지 잇는다 ----
+function apiFetch(apiResp) {
+  return async (url) => {
+    if (String(url).startsWith(TOKEN_REQ_URL)) return jsonOk({ value: JWT });
+    if (String(url) === OAUTH_URL) return jsonOk({ access_token: ACCESS });
+    return apiResp;
+  };
+}
+await t("워크플로 실제 경로: 실제 COMPLETED·ERROR·BLOCKED·NOT_RUN·STARTED 본문 중 COMPLETED 만 고르고, 그 HEAD 로 다음 실행이 DELTA 가 된다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const heads = [];
+  for (let k = 1; k <= 6; k += 1) heads.push(repo.commit({ [`src/f${k}.mjs`]: `export const f${k} = ${k};\n` }, `feat c${k}`));
+  const [h1, h2, h3, h4, h5, h6] = heads;
+  const git = realGit(repo.dir);
+
+  const completed = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h1, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(completed.status, "COMPLETED", completed.reason);
+  const errored = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h2, baseSha: b0, env: WIF_ENV, fetchImpl: apiFetch(failResponse(500)), git });
+  assert.equal(errored.status, "ERROR", errored.reason);
+  const blocked = await runAutoReviewCi({ repo: "", pr: 541, headSha: h3, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(blocked.status, "BLOCKED", blocked.reason);
+  const notRun = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h4, baseSha: b0, env: {}, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(notRun.status, "NOT_RUN", notRun.reason);
+  const started = runStep(reserve, { values: { ...baseValues, "github.event.pull_request.head.sha": h5 } }).calls[0].body;
+  assert.ok(started.includes("- 상태: STARTED"), started);
+
+  const hasDeltaTrap = "8".repeat(40);
+  const comments = [
+    { id: 10, user: { login: "github-actions[bot]" }, body: renderComment(completed) },
+    { id: 20, user: { login: "github-actions[bot]" }, body: renderComment(errored) },
+    { id: 30, user: { login: "github-actions[bot]" }, body: renderComment(blocked) },
+    { id: 40, user: { login: "github-actions[bot]" }, body: renderComment(notRun) },
+    { id: 50, user: { login: "github-actions[bot]" }, body: started },
+    // 첫 상태 줄이 NOT_RUN 이고 뒤쪽 줄에만 COMPLETED 문자열이 있는 글은 완료 검수가 아니다.
+    { id: 60, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${hasDeltaTrap} -->\nADVISORY\n- 상태: NOT_RUN (x)\n지적 글: - 상태: COMPLETED\n` },
+    // 사람 글은 제외된다.
+    { id: 70, user: { login: "someone" }, body: renderComment(completed).replaceAll(h1, h6) },
+  ];
+  const list = runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: (() => { const d = mkdtempSync(join(tmpdir(), "rpl541-jq-")); const f = join(d, "c.json"); writeFileSync(f, JSON.stringify(comments)); return f; })() });
+  assert.equal(list.code, 0, list.stderr);
+  assert.equal(list.outputs.prev_head, h1, "실제 COMPLETED 본문이 선택되지 않았다");
+
+  const next = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h6, baseSha: b0, prevSha: list.outputs.prev_head, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git });
+  assert.equal(next.status, "COMPLETED", next.reason);
+  assert.equal(next.scope.kind, "DELTA", next.scope.reason);
+  assert.equal(next.scope.prev_head, h1);
+});
+
+await t("워크플로 실제 경로: CRLF 로 저장된 완료 본문도 마커와 상태 줄을 읽는다", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const h1 = repo.commit({ "src/a.mjs": "a\n" }, "c1");
+  const h2 = repo.commit({ "src/b.mjs": "b\n" }, "c2");
+  const done = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: h1, baseSha: b0, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git: realGit(repo.dir) });
+  assert.equal(done.status, "COMPLETED", done.reason);
+  const crlf = renderComment(done).replaceAll(h1, h2).replace(/\n/g, "\r\n");
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-crlf-"));
+  const f = join(dir, "c.json");
+  writeFileSync(f, JSON.stringify([{ id: 10, user: { login: "github-actions[bot]" }, body: crlf }]));
+  const list = runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f });
+  assert.equal(list.code, 0, list.stderr);
+  assert.equal(list.outputs.prev_head, h2);
 });
 
 console.log(`OK ${passed} tests`);
