@@ -515,8 +515,8 @@ export function collectContext({ config, reader, productId, screenId, request = 
       gaps.push({ kind, registered: sources.length > 0, reason: `${GAP_KINDS[kind]} 자료가 ${empty.length > 0 ? `비어 있거나 빈 구역이 있음: ${empty.join(", ")}` : listed.length > 0 ? "이번 실행에서 빠짐(설정의 answersFor·useFor)" : "설정에 없음"}`, ...(needed ? {} : { needed: false }) });
     }
   }
-  const { items, shared } = readRequired(product, screen, bundle), frame = ["nav", "shell", "screen"];
-  const common = { status: commonStatus(shared, { given: bundle.documents(frame).map(doc => doc.text), registered: bundle.wholeTexts(frame) }), omitted: shared.omitted };
+  const { items, shared } = readRequired(product, screen, bundle);
+  const common = { status: commonStatus(shared, bundle.wholeTexts(["nav", "shell", "screen"])), omitted: shared.omitted };
   // required는 지금까지처럼 원문을 화면에서 찾는 항목이다. 뜻만 지킬 것과 바꿔도 되는 것은 content에만 둔다.
   return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states: readStateMeanings(screen), common } };
 }

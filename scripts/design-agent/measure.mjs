@@ -14,7 +14,7 @@ const EXCEPTION_CHECK = "text-clipped";
 export function buildViews({ product, screen, colors, required = [], content }) {
   const [mainMode, ...otherModes] = product.modes;
   const [mainState, ...otherStates] = screen.states;
-  const asked = content ? askedMeanings(content, screen.states) : [];
+  const asked = content ? askedMeanings(content) : [];
   const expected = state => {
     const items = required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
     return items.length === 0 && asked.some(item => item.states.includes(state)) ? [SCREEN_PROBE] : items;

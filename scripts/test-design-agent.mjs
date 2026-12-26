@@ -1982,26 +1982,33 @@ test("콘텐츠: 화면 공통 안내가 빠지면 필수 누락이고, 일부�
   }
 });
 
-test("콘텐츠: 계약에 없는 공통 하단은 자료에 있으면 묻고, 보내지 않은 곳에만 있으면 확인 안 됨으로 남긴다", async () => {
-  const footer = `<footer>${PRIVACY_NAME} ${TERMS_NAME}</footer>`, given = () => contentWorld(({ product, repo }) => { product.shell = [{ repo, path: "shell.tsx" }]; }, { "shell.tsx": footer });
-  const page = { html: html("<p>본문</p>") }, no = judged({ meanings: meaningsOf(["common:material", "missing"]) });
-  const lost = await go(fakeAi(page, no, page, no), { w: given() });
-  assert.deepEqual([lost.run.result, openOf(lost, "content|common:material")[0].area], ["DELIVERED_WITH_LIMITS", "공통 안내"]);
-  const shown = await go(fakeAi({ html: html(footer) }, judged({ meanings: meaningsOf(["common:material", "kept", `${PRIVACY_NAME} ${TERMS_NAME}`]) })), { w: given() });
-  assert.equal(shown.run.result, "DELIVERED");
-  const part = contentWorld(({ product, repo }) => { product.nav = [{ repo, path: "layout.tsx", sections: [{ start: "<nav>", end: "</nav>" }] }]; }, { "layout.tsx": `<nav>\n홈\n</nav>\n${footer}\n` });
-  const ai = fakeAi(page, pass), cut = await go(ai, { w: part });
-  assert.deepEqual([cut.run.result, ai.calls.length, cut.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", 2, ["content|common"]]);
-  assert.match(statusOf(cut), /화면 공통 안내: 확인 안 됨\(등록한 파일에 있으나/);
-  // 이름만 있거나 일부가 다른 부품·변수로 적힌 하단은 내용을 받은 것이 아니다. 카드의 아래쪽 부품은 공통 하단이 아니다.
-  const shellOf = text => contentWorld(({ product, repo }) => { product.shell = [{ repo, path: "shell.tsx" }]; }, { "shell.tsx": text }), named = { html: html("<p>회사 이름</p>") };
-  for (const text of ["<Main /><SiteFooter />", "<Main /><Footer />", "<footer><LegalLinks /></footer>", "<footer>회사 이름 {NOTICE_TEXT}</footer>", "<footer className={wide ? 'a' : 'b'}></footer>"]) {
-    const tagOnly = await go(fakeAi(named, call => judged(call.prompt.includes("common:material") ? { meanings: meaningsOf(["common:material", "kept", "회사 이름"]) } : {})), { w: shellOf(text) });
-    assert.deepEqual([tagOnly.run.content_contract.common.status, tagOnly.run.result], ["not_given", "DELIVERED_WITH_LIMITS"], text);
+test("콘텐츠: 공통 하단이 있을 수 있는데 설정에 없으면 화면이나 평가와 관계없이 확인 안 됨으로 남긴다", async () => {
+  const written = `<footer>${PRIVACY_NAME} ${TERMS_NAME}</footer>`, page = { html: html("<p>본문</p>") };
+  const shellOf = (text, nav, edit = () => {}) => contentWorld(tools => {
+    const { product, repo } = tools;
+    product.shell = [{ repo, path: "shell.tsx" }];
+    if (nav) product.nav = [{ repo, path: "layout.tsx", ...(nav.sections ? { sections: nav.sections } : {}) }];
+    edit(tools);
+  }, { "shell.tsx": text, ...(nav ? { "layout.tsx": nav.text } : {}) });
+  // 글로 적힌 하단이 하나 있어도 다른 하단의 내용까지 받았다는 뜻이 아니다. 어느 것이 공통 하단인지 코드는 모른다.
+  const worlds = {
+    "같은 파일에 다른 하단": shellOf("<main><footer>저장 버튼 안내</footer></main><SiteFooter />"), "다른 파일에 다른 하단": shellOf("<Main /><SiteFooter />", { text: "홈 <footer>메뉴 끝 안내</footer>" }),
+    "글로 적힌 하단": shellOf(written), "역할": shellOf('<div role="contentinfo">안내</div>'), "이름만": shellOf("<Main /><Footer />"),
+    "보내지 않은 구역": shellOf("틀", { text: `<nav>\n홈\n</nav>\n${written}\n`, sections: [{ start: "<nav>", end: "</nav>" }] }),
+  };
+  for (const [name, w] of Object.entries(worlds)) for (const shown of [{ html: html(`${written}<footer>저장 버튼 안내 메뉴 끝 안내</footer>`) }, page]) {
+    const answer = call => judged(call.prompt.includes("common:material") ? { meanings: meaningsOf(["common:material", "kept", "안내"]) } : {});
+    const ai = fakeAi(shown, answer), r = await go(ai, { w });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", 2, ["content|common"]], name);
+    assert.match(r.run.open_defects[0].reason, /commonNotices에 적거나.*commonOmitted에 이유를 적는다/);
+    assert.match(statusOf(r), /화면 공통 안내: 확인 안 됨\(등록한 파일에 있는 것으로 보이나 설정에 없음/);
   }
+  // 설정에 적으면 항목마다 확인하고, 이유를 적어 빼면 남지 않는다.
+  const listed = ({ product, source }) => { product.commonNotices = [{ id: "privacy", kind: "text", text: PRIVACY_NAME, source }]; };
+  assert.equal((await go(fakeAi({ html: html(written) }, judged({ missing: [] })), { w: shellOf("<SiteFooter />", null, listed) })).run.result, "DELIVERED");
+  assert.equal((await go(fakeAi(page, pass), { w: shellOf("<SiteFooter />", null, ({ screen }) => { screen.commonOmitted = [{ id: "*", reason: "본문만 다룸" }]; }) })).run.result, "DELIVERED");
+  // 카드나 대화상자의 아래쪽 부품은 공통 하단이 아니다.
   for (const name of ["CardFooter", "DialogFooter", "ModalFooter", "TableFooter"]) assert.equal((await go(fakeAi(page, pass), { w: shellOf(`<${name}>닫기</${name}>`) })).run.result, "DELIVERED", name);
-  const linked = await go(fakeAi({ html: html(footer) }, judged({ meanings: meaningsOf(["common:material", "kept", PRIVACY_NAME]) })), { w: shellOf(`<footer className="a"><Link to={PATHS.privacy}>${PRIVACY_NAME}</Link>{" "}{/* 구분 */}</footer>`) });
-  assert.deepEqual([linked.run.content_contract.common.status, linked.run.result], ["in_material", "DELIVERED"]);
   const none = await go(fakeAi(page, pass));
   assert.equal(none.run.result, "DELIVERED");
   assert.match(statusOf(none), /화면 공통 안내: 확인 안 됨\(자료에서 찾지 못함\)/);

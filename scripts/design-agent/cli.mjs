@@ -23,7 +23,7 @@ const USAGE = `사용법
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -83,7 +83,7 @@ function verdictLines({ status, run, runDir }) {
   ];
 }
 
-const COMMON = { contract: "계약에 있음", omitted: "일부러 뺌", in_material: "계약에는 없고 자료에 있어 평가 AI가 확인", not_given: "확인 안 됨(등록한 파일에 있으나 계약에도 준 자료에도 없음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
+const COMMON = { contract: "계약에 있음", omitted: "일부러 뺌", undeclared: "확인 안 됨(등록한 파일에 있는 것으로 보이나 설정에 없음. commonNotices에 적거나 commonOmitted에 뺀 이유를 적음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
 const contractLine = ({ items, common }) => `콘텐츠 계약: ${["exact", "meaning", "flexible", "decision", null].map(name => `${CLASS_LABEL[name]} ${items.filter(item => item.class === name).length}개`).join(", ")}. 화면 공통 안내: ${COMMON[common.status]}${common.omitted.length > 0 ? `, 뺀 이유 ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}: ${item.reason}`).join(" / ")}` : ""}`;
 /** 코드가 잰 것, 평가 AI가 뜻을 본 것, 시각 품질은 서로를 대신하지 않는다. 계약을 기록하지 않던 이전 실행에는 나오지 않는다. */
 function contentLines(run, of, { unusable, evaluated, partial }) {
