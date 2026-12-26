@@ -5,6 +5,7 @@ import path from "node:path";
 import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
 import { parseClaims } from "./claims.mjs";
 import { BlockedError, contextCleared } from "./context.mjs";
+import { noOtherOutputs } from "./deliverables.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
@@ -82,6 +83,9 @@ function unmeasuredLines(run) {
   return rows.map(row => `  재지 못함(통과 아님): ${row.check} ${row.view} ${row.reason}. ${said[Array.isArray(answers) ? answers.find(item => item.check === row.check && item.view === row.view)?.verdict : ""] ?? "평가 전"}`);
 }
 
+/** 별도 결과물이 없다는 것은 평가 AI의 판단이다. 사람이 요청과 맞는지 볼 수 있게 적는다. 이 답이 없던 이전 기록에는 나오지 않는다. */
+const outputLines = run => (noOtherOutputs((Array.isArray(run?.steps) ? run.steps : []).find(step => step.id === "evaluate" && step.version === run.final_version)?.output_answers, run?.request_outputs) ? ["별도 결과물 없음(평가 AI 판단)"] : []);
+
 /** 권고는 결함이 아니다. 필수 위반을 권고로 낮춰 적은 경우를 사람이 볼 수 있게 보여 준다. */
 function adviceLines(run, runDir) {
   let advice = [];
@@ -122,7 +126,7 @@ function summarize({ status, run, runDir, reasons = [] }) {
       const said = of(["produce", "revise"])?.producer_statement;
       if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
     }
-    lines.push(...unmeasuredLines(run), ...adviceLines(run, runDir));
+    lines.push(...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir));
     lines.push(...gapLines(run));
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
@@ -173,7 +177,7 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir }), ...gapLines(run), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
     else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
     return EXIT[status];
   }

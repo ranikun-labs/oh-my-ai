@@ -1,7 +1,7 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { EXPRESSION_KIND, PRODUCT_KINDS, colorTable, sha256 } from "./context.mjs";
-import { WHOLE, answerDefects, mentions } from "./deliverables.mjs";
+import { WHOLE, answerDefects, collectAnswers, mentions } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
 const KIND_LABEL = {
@@ -164,6 +164,12 @@ const OUTPUTS = list(object({ id: text, verdict: choice("none", "separate", "unk
 /** 별도 결과물을 요청했는지는 언제나 답하게 한다. 필수 항목을 정한 화면, 등록하지 않은 제품 자료가 있는 실행에서만 그 답을 요구한다. */
 export const evaluationSchema = (withRequired, withGaps = false) => object({ ...EVALUATION, outputs: OUTPUTS, ...(withRequired ? { missing: MISSING } : {}), ...(withGaps ? { context: CONTEXT } : {}) });
 
+/** 평가 AI에 주는 형식. id를 실제로 물은 값으로 좁혀 다른 이름으로 답하지 못하게 한다. 받은 답은 위의 넓은 형식으로 읽는다. */
+export const askedSchema = ({ words, gaps, missing }) => {
+  const asks = (schema, ids) => ({ ...schema, items: { ...schema.items, properties: { ...schema.items.properties, id: choice(...ids) } } });
+  const { properties, ...rest } = evaluationSchema(missing !== null, gaps.length > 0);
+  return { ...rest, properties: { ...properties, outputs: asks(OUTPUTS, [WHOLE, ...words]), ...(missing?.length > 0 ? { missing: asks(MISSING, missing) } : {}), ...(gaps.length > 0 ? { context: asks(CONTEXT, gaps) } : {}) } };
+};
 const CONTEXT_RULES = `빠진 제품 자료 판정
 - <빠진 제품 자료>는 제품 설정에 등록되지 않은 자료다. context에 자료마다 정확히 한 번, 이번 요청을 판단하는 데 그 자료가 필요한지 답한다.
 - none: 요청이 좁아 그 자료 없이도 맞는지 판단할 수 있다. 예: 정해진 문구·간격·상태 표시를 고치는 요청. quote에 그렇게 본 요청문 구절을 그대로 옮긴다.
@@ -237,6 +243,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
     ...(lenses.length > 0 ? [`<렌더 검토 관점>
 아래 관점을 하나씩, 화면을 끝까지 내려가며 본다. 문제가 있는 관점만 issues에 적고 area를 관점 이름으로 쓴다. 어느 관점에도 들지 않는 표현 의견만 "표현 판단"으로 쓴다.
 - 관점에 대한 의견은 should다. 필수를 어겼거나, 그 때문에 실제로 읽기 어렵거나 할 일을 찾지 못할 때만 must다.
+- 고지와 안전 안내는 줄이거나 빼라고 하지 않는다.
 - 점수를 매기지 않는다. 다른 관점이 좋다는 이유로 결함을 낮추거나 빼지 않는다.
 ${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n")}
 </렌더 검토 관점>`] : []),
@@ -264,7 +271,10 @@ function schemaErrors(value, schema, where) {
 
 // 뜻이 같은 글자 모양(말줄임표·따옴표·가운뎃점)만 하나로 맞춘다. 그 밖의 글자는 그대로 비교한다.
 export const squash = value => value.normalize("NFC").replace(/\s+/g, "").replace(/[…⋯]/g, "...").replace(/[“”„]/g, '"').replace(/[‘’‚]/g, "'").replace(/[•‧∙・･ㆍ]/g, "·");
-const quoted = (quote, source) => squash(quote).length >= 2 && squash(source).includes(squash(quote));
+// 옮겨 적으면서 앞뒤에 붙인 따옴표, 말줄임표, 목록 기호, 공백만 뗀다. 가운데가 다르면 같은 인용이 아니다.
+const WRAP = "[\\s\"'`“”„‘’‚「」『』…⋯]|\\.{3,}";
+const trimQuote = quote => quote.replace(new RegExp(`^(?:${WRAP}|[-*+•·]\\s|\\d+[.)]\\s)+|(?:${WRAP})+$`, "g"), "");
+const quoted = (quote, source) => { const bare = squash(trimQuote(quote)); return bare.length >= 2 && squash(source).includes(bare); };
 // 조작 이름은 일부가 아니라 전체가 같아야 한다. 앞뒤 기호와 공백, 글자 모양 차이만 봐준다.
 const bareName = value => squash(value).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 /** 원문과 같은 이름인지. {{이름}} 자리는 아무 값이나 된다. 측정 도구가 이미 없다고 한 이름이라 재작성의 근거가 될 수 없다. */
@@ -310,7 +320,9 @@ export function judgeMissing(answers, { missing, screens, inRequest, strict }) {
 }
 
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(output, { images, exceptions, readFiles, required = null, request = "", strict = true, claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [] }) {
+export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", strict = true, claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [] }) {
+  // 별도 결과물 답이 통째로 빠진 것은 평가 전체의 형식 오류가 아니다. 물은 것에 답이 없다고 본다. 버린 첫 답에서 이어받은 것은 근거 파일에 함께 남긴다.
+  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [] };
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
@@ -344,13 +356,8 @@ export function acceptEvaluation(output, { images, exceptions, readFiles, requir
     const { verdict, quote } = answers[0];
     return { id: kind, verdict, quote, verified: quoted(quote, request) };
   });
-  // 물은 낱말마다 답이 하나씩 있어야 한다. "아니다"는 그 낱말이 든 구절을 요청문에서 그대로 옮겼을 때만 인정한다.
-  const outputAnswers = [WHOLE, ...words].map(id => {
-    const answers = output.outputs.filter(answer => answer.id === id);
-    if (answers.length !== 1 || answers[0].reason.trim() === "") throw new FormatError(`output_unanswered:${id}`);
-    const { verdict, quote } = answers[0];
-    return { id, verdict, quote, verified: id === WHOLE ? verdict === "none" : quoted(quote, request) && mentions(id, quote) };
-  });
+  // "아니다"는 그 낱말이 든 구절을 요청문에서 그대로 옮겼을 때만 인정한다.
+  const outputAnswers = collectAnswers(output.outputs, words, earlier).map(item => ({ ...item, verified: item.id === WHOLE ? item.verdict === "none" : quoted(item.quote, request) && mentions(item.id, item.quote) }));
   // 제안된 예외만 받는다. 같은 예외에 채택과 거절이 함께 있으면 채택하지 않는다.
   const votes = id => output.exceptions.filter(item => item.id === id);
   const adopted = exceptions.map(item => item.id).filter(id => votes(id).length > 0 && votes(id).every(item => item.adopt));
@@ -363,5 +370,5 @@ export function acceptEvaluation(output, { images, exceptions, readFiles, requir
     // 근거 알림과 대비·승인되지 않은 색 알림은 "알 수 없음"도 확인되지 않은 채로 전달한다.
     ...[...noticeAnswers.filter(item => item.verdict !== "ok"), ...output.notices.filter(notice => !answered(notice) && (notice.verdict === "issue" || (notice.verdict === "unknown" && claimAnswers.some(item => notice.check === "claim" && item.id === notice.view))))].map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false })),
   ];
-  return { adopted, defects, output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers };
+  return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers };
 }

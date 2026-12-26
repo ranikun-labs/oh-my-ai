@@ -113,7 +113,23 @@ export const deliverableDefects = ({ dropped = [], absent = [] }) => [
   ...(dropped.length > MAX_LISTED ? [defect("dropped|more", "받지 않은 파일", `목록 밖에 ${dropped.length - MAX_LISTED}개 더 있음`)] : []),
   ...absent.map(name => defect(`absent|${name}`, "없는 파일", `${name}: 제작 AI가 만들었다고 적었지만 파일이 없음`)),
 ];
+/**
+ * 물은 id마다 답 하나로 모은다. 답이 여럿이면 나쁜 쪽을 쓰고, 이유 없는 "아니다"와 빠진 답은 "답하지 않음"이다.
+ * 평가를 다시 부르지 않는다. 시안 평가는 쓸 수 있고, 답하지 않은 것은 남은 결함으로 전달한다.
+ */
+export const collectAnswers = (outputs, words, earlier = []) => [WHOLE, ...words].map(id => {
+  const rows = outputs.filter(row => row.id === id && (row.verdict !== "none" || row.reason.trim() !== ""));
+  const worst = ["separate", "unknown", "none"].map(verdict => rows.find(row => row.verdict === verdict)).find(Boolean);
+  const kept = worst?.verdict === "separate" ? undefined : earlier.find(row => row.id === id);
+  return kept ? { ...kept, from_attempt: 1 } : { id, verdict: worst?.verdict ?? "unanswered", quote: worst?.quote ?? "" };
+});
+/** 형식이 틀려 버린 답이라도 "따로 바란다"고 했으면 다시 물은 답이 지우지 못한다. */
+export const separateAnswers = (output, words) => (Array.isArray(output?.outputs) ? output.outputs : [])
+  .filter(row => row?.verdict === "separate" && typeof row.quote === "string" && [WHOLE, ...words].includes(row.id)).map(({ id, quote }) => ({ id, verdict: "separate", quote }));
+/** 요청에 별도 결과물이 없다고 확인된 실행인지. 코드가 찾은 것이 없고 모든 답이 "아니다"여야 한다. */
+export const noOtherOutputs = (answers, found) => Array.isArray(answers) && answers.length > 0 && Array.isArray(found) && found.length === 0 && answers.every(item => item.verdict === "none" && item.verified);
+
 /** 평가 AI의 답 가운데 "별도 결과물이 아님"이 확인되지 않은 것. 코드가 이미 찾은 종류는 다시 적지 않는다. */
 export const answerDefects = (answers, found) => answers.filter(item => !(item.verdict === "none" && item.verified) && !found.includes(item.id) && !(item.id === WHOLE && (found.length > 0 || answers.some(other => other.id !== WHOLE && other.verdict === "separate"))))
-  .map(({ id, verdict }) => defect(`answer|${id}`, "요청한 산출물", `${id === WHOLE ? "요청" : `요청의 "${id}"`}: ${verdict === "separate" ? `화면 시안 말고 따로 받을 결과물을 바란다고 평가 AI가 답함. 이 실행기는 ${MOCKUP}만 전달함` : verdict === "unknown" ? "따로 받을 결과물을 바라는지 평가 AI가 알 수 없다고 답함" : "평가 AI가 별도 결과물이 아니라고 했으나 인용한 말을 요청문에서 확인하지 못함"}`));
+  .map(({ id, verdict }) => defect(`answer|${id}`, "요청한 산출물", `${id === WHOLE ? "요청" : `요청의 "${id}"`}: ${verdict === "separate" ? `화면 시안 말고 따로 받을 결과물을 바란다고 평가 AI가 답함. 이 실행기는 ${MOCKUP}만 전달함` : verdict === "unanswered" ? "따로 받을 결과물을 바라는지 확인하지 못함(평가 AI가 답하지 않음)" : verdict === "unknown" ? "따로 받을 결과물을 바라는지 평가 AI가 알 수 없다고 답함" : "평가 AI가 별도 결과물이 아니라고 했으나 인용한 말을 요청문에서 확인하지 못함"}`));
 export const requestDefects = kinds => kinds.map(kind => defect(`request|${kind}`, "요청한 산출물", `요청이 ${kind}도 달라고 한 것으로 읽힘. 이 실행기는 화면 시안(${MOCKUP})만 만들어 전달하지 않음`));
