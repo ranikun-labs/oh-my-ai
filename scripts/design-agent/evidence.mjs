@@ -90,7 +90,7 @@ function checkCompared(dir, run, step) {
   try {
     const judged = judgeCompared(JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`))).compared, step.compared_views.map(item => item.id), step.before_images_read);
     const same = judged.every((item, index) => item.verdict === step.compared_views[index].verdict);
-    return same && (step.version !== run.final_version || judged.every(item => item.verdict !== "worse" || run.open_defects.some(defect => defect.key === `compared|${item.id}`))) ? [] : [`compared_v${step.version}:judgement_changed`];
+    return same && (step.version !== run.final_version || judged.every(item => item.verdict === "none" || run.open_defects.some(defect => defect.key === `compared|${item.id}`))) ? [] : [`compared_v${step.version}:judgement_changed`];
   } catch { return [`compared_v${step.version}:judgement_unreadable`]; }
 }
 
