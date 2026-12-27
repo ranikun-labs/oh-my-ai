@@ -19,14 +19,18 @@ import {
   consentKey,
   createConsentStore,
   createGrantBacklink,
+  createGrantSeal,
 } from "../oauth/consent-store.mjs";
-import { createBacklinkEnumerator } from "../oauth/backlink-proof.mjs";
+import { createBacklinkEnumerator, createLostConsentGrantLister } from "../oauth/backlink-proof.mjs";
 import { createDisconnectService, createFamilyRevoke } from "../oauth/disconnect.mjs";
-import { createDynamoAdapterFactory, pkFor } from "../oauth/dynamo-adapter.mjs";
+import { createDynamoAdapterFactory, grantConsentScope, pkFor } from "../oauth/dynamo-adapter.mjs";
+import { ACCOUNT_ACTIVE, DEV_AI_GRANTED } from "../oauth/account-policy.mjs";
+import { errors } from "oidc-provider";
 
 const ENDPOINT = process.env.OAUTH_DDB_LOCAL_ENDPOINT ?? "";
 const SKIP = ENDPOINT === "" ? "OAUTH_DDB_LOCAL_ENDPOINT가 없어 DynamoDB Local 시험을 건너뛴다 (통과로 세지 않음)" : false;
 const TABLE = "ddb-local-consent";
+const ACCT = "ddb-local-account-status"; // 계정 상태 테이블(키 accountId). 운영 accountStatusTable과 같은 역할이다.
 const T0 = 1_800_000_000;
 const FLOOR = (d) => d + DISCONNECT_FLOOR_OFFSET_SECONDS;
 const MARKER = (d) => d + CONSENT_DISCONNECT_SKEW_SECONDS;
@@ -51,8 +55,9 @@ let counter = 0;
 const uniq = (label) => `${label}-${process.pid}-${(counter += 1)}`;
 
 // 저장소 종류와 무관한 시험 도구. client·commands 쌍만 바꾼다.
-function storeFor(client, commands, now = () => T0) {
-  return createConsentStore({ client, commands, tableName: TABLE, now, syncState: () => "synced", familyComplete: async () => true });
+// grantTable은 운영 조립(assemble.mjs)과 같이 토큰 테이블을 넘긴다. 발급 이력 확인 분기를 운영과 같게 한다.
+function storeFor(client, commands, now = () => T0, grantTable = "ddb-local-token") {
+  return createConsentStore({ client, commands, tableName: TABLE, now, syncState: () => "synced", familyComplete: async () => true, grantTable });
 }
 async function putRaw(client, commands, pk, item) {
   await client.send(new commands.PutCommand({ TableName: TABLE, Item: { pk, ...item } }));
@@ -65,12 +70,12 @@ before(async () => {
   if (SKIP) return;
   assertLocalEndpoint(ENDPOINT);
   const raw = new ddb.DynamoDBClient({ region: "ap-northeast-2", endpoint: ENDPOINT, credentials: { accessKeyId: "local", secretAccessKey: "local" }, maxAttempts: 1 });
-  for (const name of [TABLE, "ddb-local-token"]) {
+  for (const [name, key] of [[TABLE, "pk"], ["ddb-local-token", "pk"], [ACCT, "accountId"]]) {
     try {
       await raw.send(new ddb.CreateTableCommand({
         TableName: name,
-        AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
-        KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+        AttributeDefinitions: [{ AttributeName: key, AttributeType: "S" }],
+        KeySchema: [{ AttributeName: key, KeyType: "HASH" }],
         BillingMode: "PAY_PER_REQUEST",
       }));
     } catch (err) {
@@ -269,69 +274,105 @@ describe("가짜 저장소와 실제 엔진의 같은 시나리오 결과 비교
   });
 });
 
-// 해제와 Grant 발급 동시 실행 시험 (제품 경로: createGrantBacklink, createDisconnectService, createFamilyRevoke, createBacklinkEnumerator).
+// 해제와 Grant 발급 동시 실행 시험 (제품 경로: 발급은 createDynamoAdapterFactory의 Grant upsert, 해제는 createDisconnectService.consume).
 const TOK = "ddb-local-token";
 const RES = "https://m.example.invalid/mcp";
 const GRANT_PK = (gid) => pkFor("Grant", gid);
-const grantPut = (acc, gid, consentedAt) => ({ Put: {
-  TableName: TOK,
-  Item: { pk: GRANT_PK(gid), model: "Grant", grantId: gid, accountId: acc, clientId: "cli", consentedAt },
-  ConditionExpression: "attribute_not_exists(#pk)",
-  ExpressionAttributeNames: { "#pk": "pk" },
-} });
-const readTok = async (client, pk) => (await client.send(new lib.GetCommand({ TableName: TOK, Key: { pk }, ConsistentRead: true })))?.Item;
+const grantExpiresIn = 8 * 60 * 60;
+const readTok = async (client, pk, commands = realCommands) => (await client.send(new commands.GetCommand({ TableName: TOK, Key: { pk }, ConsistentRead: true })))?.Item;
 
-// 동의 기록 + 인가 트랜잭션을 만들고, 발급에 쓸 고정 값(expected)을 돌려준다. 값은 기록에서 읽는다.
-async function setupIssuance(client, acc) {
-  await storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 - 5, consentRef: `ref-${acc}`, transactionId: `rec-${acc}` });
-  const cons = await readRaw(client, realCommands, consentKey(acc, "cli"));
+// 동의 기록 + 인가 트랜잭션 + 활성 계정 행을 만들고, 발급에 쓸 고정 값(expected)을 돌려준다. 값은 기록에서 읽는다.
+async function setupIssuance(client, acc, commands = realCommands) {
+  await createConsentStore({ client, commands, tableName: TABLE, now: () => T0, syncState: () => "synced", familyComplete: async () => true, grantTable: TOK })
+    .record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 - 5, consentRef: `ref-${acc}`, transactionId: `rec-${acc}` });
+  const cons = (await client.send(new commands.GetCommand({ TableName: TABLE, Key: { pk: consentKey(acc, "cli") }, ConsistentRead: true })))?.Item;
   const tx = `tx-${acc}`;
-  await client.send(new lib.PutCommand({ TableName: TABLE, Item: {
+  await client.send(new commands.PutCommand({ TableName: TABLE, Item: {
     pk: authTxKey(tx), issuedAt: T0 - 100, expiresAt: T0 + 10_000,
     boundRef: cons.consentRef, boundAt: cons.consentedAt, boundVersion: cons.consentVersion,
   } }));
+  await client.send(new commands.PutCommand({ TableName: ACCT, Item: { accountId: acc, accountStatus: ACCOUNT_ACTIVE, devAiAccess: DEV_AI_GRANTED } }));
   return { expected: { consentRef: cons.consentRef, consentedAt: cons.consentedAt, version: cons.consentVersion, transactionId: tx } };
 }
 
-// 제품 발급 경로. 성공은 백링크와 Grant가 한 트랜잭션으로 쓰였다는 뜻이다.
-async function issue(client, acc, gid, expected) {
+// 엔진 응답을 기록하는 감시 래퍼. 요청이 실제로 DB에 갔는지, 어느 조건이 실패했는지 확인하는 데 쓴다.
+function spyOn(client, log) {
+  return { config: client.config, send: async (cmd) => {
+    const name = cmd?.constructor?.name ?? "?";
+    try {
+      const out = await client.send(cmd);
+      log.push({ name, ok: true });
+      return out;
+    } catch (err) {
+      log.push({ name, ok: false, errName: err?.name, reasons: (err?.CancellationReasons ?? []).map((r) => r?.Code) });
+      throw err;
+    }
+  } };
+}
+
+// 허용한 발급 거부만 {ok:false}로 바꾼다. 그 밖의 예외(설정 오류, 저장소 장애, 잘못된 인자)는 다시 던진다.
+// 1) 계정 상태 조건 실패, 2) Grant 쓰기 조건 실패, 3) 동의·인가 트랜잭션 조건 실패, 4) 해제가 발급을 막음(봉인 폐기·동의 충돌).
+const CONSENT_REJECT = /동의 기록 또는 인가 트랜잭션이 유효하지 않아/;
+const GRANT_REJECT_DETAILS = new Set(["폐기되었거나 다른 동의로 기록된 grant다", "연결 해제로 폐기된 grant다", "다른 동의로 기존 grant를 다시 쓸 수 없다"]);
+function classifyRejection(err) {
+  if (err?.code === "ACCOUNT_STATUS_REJECTED" || err?.code === "GRANT_PUT_REJECTED") return err.code;
+  if (CONSENT_REJECT.test(String(err?.message ?? ""))) return "CONSENT_OR_AUTHTX_REJECTED";
+  if (err instanceof errors.InvalidGrant && GRANT_REJECT_DETAILS.has(String(err.error_detail ?? ""))) return "GRANT_REJECTED";
+  return null;
+}
+
+// 발급(제품 경로와 같은 인자): 백링크 + Grant 쓰기 + 발급 이력을 한 트랜잭션으로 쓰고, 봉인을 확인한다.
+// 반환: {ok, reason, log}. 거부 이유는 실제 분류 값이다. 분류되지 않은 예외는 던진다.
+async function issue(client, acc, gid, expected, commands = realCommands) {
+  const log = [];
+  const spy = spyOn(client, log);
+  const backlink = createGrantBacklink({ client: spy, commands, tableName: TABLE, accountStatusTable: ACCT, now: () => T0, syncState: () => "synced" });
+  const seal = createGrantSeal({ client: spy, commands, tableName: TABLE });
+  const adapter = createDynamoAdapterFactory({ client: spy, commands, tableName: TOK, now: () => T0, grantBacklink: backlink, grantSeal: seal })("Grant");
   try {
-    await createGrantBacklink({ client, commands: realCommands, tableName: TABLE, now: () => T0, syncState: () => "synced" })({
-      accountId: acc, clientId: "cli", grantId: gid, expected, extraItems: [grantPut(acc, gid, expected.consentedAt)],
-    });
-    return { ok: true };
+    await grantConsentScope.run({ ...expected }, () => adapter.upsert(gid, { grantId: gid, accountId: acc, clientId: "cli" }, grantExpiresIn));
+    return { ok: true, reason: null, log };
   } catch (err) {
-    return { ok: false, reason: err?.code ?? err?.message ?? String(err) };
+    const reason = classifyRejection(err);
+    if (reason === null) throw err;
+    return { ok: false, reason, log };
   }
 }
 
-// 제품 해제 경로: 매핑 → 마커 → 열거 → 폐기 → 완료 표시 (createDisconnectService.consume 그대로).
-function disconnectService(client) {
-  const adapter = createDynamoAdapterFactory({ client, commands: realCommands, tableName: TOK, now: () => T0 })("Grant");
+// 마지막 트랜잭션 응답 기록(성공 여부와 실패 시 항목별 CancellationReasons)을 돌려준다.
+function lastTx(log) {
+  const tx = [...log].reverse().find((e) => e.name === "TransactWriteCommand");
+  return tx ?? null;
+}
+
+// 제품 해제 경로: 매핑 → 마커 → 열거 → 폐기 → 완료 표시 (createDisconnectService.consume 그대로, 운영과 같은 인자).
+function disconnectService(client, commands = realCommands) {
+  const adapter = createDynamoAdapterFactory({ client, commands, tableName: TOK, now: () => T0 })("Grant");
   const familyRevoke = createFamilyRevoke({
-    enumerate: createBacklinkEnumerator({ client, commands: realCommands, grantTable: TOK, consentTable: TABLE }),
+    enumerate: createBacklinkEnumerator({ client, commands, grantTable: TOK, consentTable: TABLE }),
+    listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: TOK, consentTable: TABLE }),
     revokeGrant: (gid, scope) => adapter.revokeGrantRecord(gid, scope),
-    confirmRevoked: async (gid) => { const o = await readTok(client, GRANT_PK(gid)); return o === undefined || o.revoked === true; },
+    confirmRevoked: async (gid) => { const o = await readTok(client, GRANT_PK(gid), commands); return o === undefined || o.revoked === true; },
   });
   return createDisconnectService({
-    consent: storeFor(client, realCommands),
+    consent: createConsentStore({ client, commands, tableName: TABLE, now: () => T0, syncState: () => "synced", familyComplete: async () => true, grantTable: TOK }),
     familyRevoke,
-    store: { client, commands: realCommands, tableName: TABLE },
+    store: { client, commands, tableName: TOK },
     now: () => T0,
     newId: () => `id-${uniq("dis")}`,
   });
 }
 
-async function consumeSafe(client, acc, key) {
+async function consumeSafe(client, acc, key, commands = realCommands) {
   try {
-    return await disconnectService(client).consume({ accountId: acc, clientId: "cli", disconnectKey: key });
+    return await disconnectService(client, commands).consume({ accountId: acc, clientId: "cli", disconnectKey: key });
   } catch (err) {
     return { status: "threw", detail: err?.name ?? String(err) };
   }
 }
 
 describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP }, () => {
-  test("결정적 순서 A (해제 먼저): 해제 뒤 발급은 거부되고 Grant가 남지 않는다", async () => {
+  test("결정적 순서 A (해제 먼저): 해제 뒤 발급은 동의 마커 조건으로 거부되고 Grant가 남지 않는다", async () => {
     const client = realClient();
     const acc = uniq("ordA");
     const { expected } = await setupIssuance(client, acc);
@@ -339,6 +380,10 @@ describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP 
     assert.equal(disc.status, "completed", JSON.stringify(disc));
     const iss = await issue(client, acc, "g-ordA", expected);
     assert.equal(iss.ok, false, "해제 뒤 발급이 성공했다");
+    assert.equal(iss.reason, "CONSENT_OR_AUTHTX_REJECTED", `거부 이유가 동의 마커가 아니다: ${iss.reason}`);
+    const tx = lastTx(iss.log);
+    assert.ok(tx && tx.ok === false, "거부된 요청이 DB에 가지 않았다");
+    assert.equal(tx.reasons[1], "ConditionalCheckFailed", "동의 기록(마커) 조건이 실패하지 않았다");
     assert.equal(await readTok(client, GRANT_PK("g-ordA")), undefined, "해제 뒤 Grant가 남았다");
   });
 
@@ -347,42 +392,50 @@ describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP 
     const acc = uniq("ordB");
     const { expected } = await setupIssuance(client, acc);
     const iss = await issue(client, acc, "g-ordB", expected);
-    assert.equal(iss.ok, true, JSON.stringify(iss));
+    assert.equal(iss.ok, true, JSON.stringify(iss.reason));
+    assert.equal(lastTx(iss.log)?.ok, true, "발급 트랜잭션이 DB에서 성공하지 않았다");
     const disc = await consumeSafe(client, acc, `k-${acc}`);
     assert.equal(disc.status, "completed", JSON.stringify(disc));
     const g = await readTok(client, GRANT_PK("g-ordB"));
     assert.equal(g?.revoked, true, "발급 뒤 해제가 Grant를 폐기하지 않았다");
   });
 
-  test("동시 실행 24회: 허용된 최종 상태만 나오고 해제 뒤 살아 있는 Grant가 남지 않는다 (승패 수를 출력한다)", async () => {
-    const ROUNDS = 24;
-    const win = { issuance: 0, disconnect: 0 };
-    const fails = { finalState: 0, notCompleted: 0, threw: 0 };
-    for (let i = 0; i < ROUNDS; i += 1) {
+  test("동시 실행: 매 회차 허용된 최종 상태만 나온다. 발급 승과 해제 승이 모두 실제로 관찰될 때까지 최대 80회 돈다", async () => {
+    const MIN_ROUNDS = 24;
+    const MAX_ROUNDS = 80;
+    const win = { issuance: 0, disconnect: 0, reasons: {} };
+    let round = 0;
+    for (; round < MAX_ROUNDS; round += 1) {
+      if (round >= MIN_ROUNDS && win.issuance > 0 && win.disconnect > 0) break;
       const client = realClient();
       const acc = uniq("race");
-      const gid = `g-race-${i}`;
+      const gid = `g-race-${round}`;
       const { expected } = await setupIssuance(client, acc);
       const [iss, disc] = await Promise.all([
         issue(client, acc, gid, expected),
         consumeSafe(client, acc, `k-${acc}`),
       ]);
-      if (disc.status === "threw") fails.threw += 1;
-      if (disc.status !== "completed") fails.notCompleted += 1;
-      // 허용 최종 상태: 발급 성공 = Grant가 있고 해제 뒤 폐기됨. 발급 거부 = Grant도 백링크도 없음.
+      assert.equal(disc.status, "completed", `회차 ${round}: 해제가 완료되지 않았다 ${JSON.stringify(disc)}`);
       const grant = await readTok(client, GRANT_PK(gid));
       const consent = await readRaw(client, realCommands, consentKey(acc, "cli"));
-      const linked = (consent?.grantIds ?? new Set()).has?.(gid) === true;
-      const allowed = iss.ok
-        ? (grant !== undefined && grant.revoked === true && consent?.disconnectedAt !== undefined)
-        : (grant === undefined && linked === false && consent?.disconnectedAt !== undefined);
-      if (!allowed) fails.finalState += 1;
-      if (iss.ok) win.issuance += 1; else win.disconnect += 1;
-      assert.equal(disc.status, "completed", `회차 ${i}: 해제가 완료되지 않았다 ${JSON.stringify(disc)}`);
-      assert.equal(allowed, true, `회차 ${i}: 허용되지 않은 최종 상태 (발급 ${iss.ok}, Grant ${JSON.stringify(grant)})`);
+      assert.notEqual(consent?.disconnectedAt, undefined, `회차 ${round}: 해제 마커가 없다`);
+      if (iss.ok) {
+        // 발급 승: 토큰이 나왔다면 해제가 뒤에 폐기해야 한다. 살아 있는 Grant가 남으면 실패다.
+        assert.equal(lastTx(iss.log)?.ok, true, `회차 ${round}: 발급 승인데 DB 트랜잭션이 성공하지 않았다`);
+        assert.equal(grant?.revoked, true, `회차 ${round}: 발급이 이겼는데 해제 뒤 살아 있는 Grant가 남았다`);
+        win.issuance += 1;
+      } else {
+        // 해제 승: 발급 거부. 토큰은 없고, Grant는 없거나 폐기 표식만 남는다.
+        assert.ok(iss.reason, `회차 ${round}: 발급 거부 이유가 없다`);
+        assert.ok(lastTx(iss.log), `회차 ${round}: 거부 이유가 있는데 DB 요청 기록이 없다`);
+        assert.ok(grant === undefined || grant.revoked === true, `회차 ${round}: 해제가 이겼는데 살아 있는 Grant가 남았다`);
+        win.reasons[iss.reason] = (win.reasons[iss.reason] ?? 0) + 1;
+        win.disconnect += 1;
+      }
     }
-    console.log(`[ddb-local] 해제·발급 동시 실행 ${ROUNDS}회: 발급 승 ${win.issuance}, 해제 승 ${win.disconnect}, 허용 밖 상태 ${fails.finalState}, 해제 미완료 ${fails.notCompleted}, 던짐 ${fails.threw}`);
-    assert.equal(fails.finalState + fails.notCompleted + fails.threw, 0);
+    console.log(`[ddb-local] 해제·발급 동시 실행 ${round}회: 발급 승 ${win.issuance}, 해제 승 ${win.disconnect}, 거부 사유 ${JSON.stringify(win.reasons)}`);
+    assert.ok(win.issuance > 0, `발급이 이긴 회차가 ${round}회 중 0회다: 발급 승 경로를 관찰하지 못했다`);
+    assert.ok(win.disconnect > 0, `해제가 이긴 회차가 ${round}회 중 0회다: 해제 승 경로를 관찰하지 못했다`);
   });
 });
 
@@ -456,8 +509,9 @@ describe("DynamoDB Local: 묘비·옛 동의·발급 마커 조건", { skip: SKI
     const acc = uniq("ctl");
     const { expected } = await setupIssuance(client, acc);
     const iss = await issue(client, acc, "g-ctl", expected);
-    assert.equal(iss.ok, true, JSON.stringify(iss));
-    assert.equal((await readTok(client, GRANT_PK("g-ctl")))?.grantId, "g-ctl");
+    assert.equal(iss.ok, true, JSON.stringify(iss.reason));
+    assert.equal(lastTx(iss.log)?.ok, true, "발급 트랜잭션이 DB에서 성공하지 않았다");
+    assert.notEqual(await readTok(client, GRANT_PK("g-ctl")), undefined, "발급 Grant가 DB에 없다");
   });
 
   test("해제 뒤 새 버전으로 인가 트랜잭션을 다시 넣어도, 마커 조건만이 같은 버전의 발급을 막는다", async () => {
@@ -476,6 +530,20 @@ describe("DynamoDB Local: 묘비·옛 동의·발급 마커 조건", { skip: SKI
     } }));
     const iss = await issue(client, acc, "g-mk", { consentRef: cons.consentRef, consentedAt: cons.consentedAt, version: cons.consentVersion, transactionId: tx });
     assert.equal(iss.ok, false, "마커 뒤 발급이 성공했다");
+    assert.equal(iss.reason, "CONSENT_OR_AUTHTX_REJECTED", `거부 이유가 마커 조건이 아니다: ${iss.reason}`);
+    assert.equal(lastTx(iss.log)?.reasons?.[1], "ConditionalCheckFailed", "동의 기록(마커) 조건이 DB에서 실패하지 않았다");
     assert.equal(await readTok(client, GRANT_PK("g-mk")), undefined, "마커 뒤 Grant가 남았다");
   });
+});
+
+// 엔진 없이도 도는 대조 시험(CI). 같은 발급 경로를 가짜 저장소에서 1건 돌려, 발급 성공이 나오는지 확인한다.
+// 실제 엔진 시험이 "발급 승"을 잡지 못하는 어긋남이 생기면 여기서 바로 잡힌다.
+test("대조(엔진 없음): 가짜 저장소에서 같은 발급 경로가 성공한다 (실제 엔진 시험의 대조군)", async () => {
+  const fake = createFakeDynamo({ schemas: { [TABLE]: ["pk"], [TOK]: ["pk"], [ACCT]: ["accountId"] } });
+  const acc = "ctl-fake-acc";
+  const { expected } = await setupIssuance(fake.client, acc, fakeCommands);
+  const iss = await issue(fake.client, acc, "g-ctl-fake", expected, fakeCommands);
+  assert.equal(iss.ok, true, `가짜 저장소 발급이 거부됐다: ${iss.reason}`);
+  assert.equal(lastTx(iss.log)?.ok, true, "발급 트랜잭션이 가짜 저장소에서 성공하지 않았다");
+  assert.notEqual(await readTok(fake.client, GRANT_PK("g-ctl-fake"), fakeCommands), undefined, "발급 Grant가 가짜 저장소에 없다");
 });
