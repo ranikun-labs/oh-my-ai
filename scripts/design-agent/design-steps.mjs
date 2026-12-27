@@ -15,7 +15,7 @@ import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, beforeName, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
 /** 수정 AI에게 주는 그림의 상한. 넘친 상태는 기록과 요약에 남긴다. */
@@ -216,7 +216,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const previous = versions[from];
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
-          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage }),
+          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [] }),
           files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)])],
           allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd, accept: (result, dir) => acceptMockup(dir, result.output, images.map(image => image.file)),
         });
@@ -224,9 +224,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const stored = storeMockup(version, call.value);
         versions[version].previousClaims = previous.claims;
         // 다시 볼 것은 평가가 찾아 고치라고 한 지적뿐이다. 측정 결함과 빠진 문구는 코드가 다시 확인하고, 사람이 정할 것은 그대로 이어진다.
-        versions[version].recheck = defects.filter(defect => defect.status === "FAIL" && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ area, reason }) => ({ area, reason }));
+        versions[version].recheck = defects.filter(defect => defect.status === "FAIL" && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ key, area, reason }) => ({ key, area, reason }));
         Object.assign(versions[version], { from: previous, recheckAdvice: previous.advice ?? [] });
-        return { ...stored, detail: { ...stored.detail, images_given: images.map(image => image.file), image_limit: MAX_REVISE_IMAGES, states_without_image: withoutImage }, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
+        return { ...stored, detail: { ...stored.detail, images_given: images.map(image => image.file), image_limit: MAX_REVISE_IMAGES, states_without_image: withoutImage, keep_given: (previous.keep ?? []).map(item => item.view) }, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
       async render({ version }) {
         const base = `render/v${version}`;
@@ -276,31 +276,31 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const names = images.map(image => image.file), earlier = [];
         // 바이트가 같은 화면은 나빠질 수 없으므로 달라진 화면만 짝지어 준다.
         const pairs = !before ? [] : images.flatMap(image => { const old = before.images.find(item => item.file === image.file && item.sha256 !== image.sha256); return old ? [{ view: image.file.replace(/\.png$/, ""), old }] : []; });
-        const compareViews = pairs.map(pair => pair.view), beforeFiles = compareViews.map(beforeName);
+        const compareViews = pairs.map(pair => pair.view), beforeFiles = compareViews.map(beforeName), fixIds = recheck.map((_, index) => fixId(index)), askKeep = !before;
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), words: run.request_words }),
-          files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: compareViews }), maxUsd: limits.evaluateUsd,
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words }),
+          files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: [...compareViews, ...fixIds], withKeep: askKeep }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
-            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, meant: context.content.states.map(item => item.state), screens: required.screens, before: compareViews, earlier: attempt === 1 ? [] : earlier });
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, meant: context.content.states.map(item => item.state), screens: required.screens, before: compareViews, recheck, askKeep, earlier: attempt === 1 ? [] : earlier });
           },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
-        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared } = call.value;
+        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared, fixes, keep } = call.value;
         // 앞선 판에서 지켜졌는데 이번 판에서 아니면 회귀다. 원문을 찾는 항목도 함께 본다.
         const kept = { ...Object.fromEntries([...new Set(context.required.map(item => `required|${item.id}`))].map(key => [key, !found.some(item => item.key === key || item.key === key.replace("required|", "decision|"))])), ...Object.fromEntries(contentAnswers.map(item => [`content|${item.id}`, item.verified])) };
         const regressions = before ? Object.keys(kept).filter(key => before.kept?.[key] && !kept[key]) : [];
         const worse = found.filter(item => regressions.includes(item.key.replace("decision|", "required|")));
         for (const item of worse) item.reason = `수정 전에는 지켜졌으나 수정 뒤 나빠짐(회귀). ${item.reason}`;
-        Object.assign(versions[version], { kept, advice: output.issues.filter(issue => issue.severity === "should").map(({ area, fix }) => ({ area, fix })) });
+        Object.assign(versions[version], { kept, keep, advice: output.issues.filter(issue => issue.severity === "should").map(({ area, fix }) => ({ area, fix })) });
         const doubts = contextDoubts(context.gaps, contextAnswers);
         const saved = record.write(`evaluation/v${version}.json`, `${JSON.stringify(output, null, 2)}\n`);
         return {
-          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, regressed: worse.some(item => item.status === "FAIL"),
+          status: found.length > 0 ? "FAIL" : "PASS", reason: found.length > 0 ? "evaluation_defects_found" : null, adopted, regressed: worse.some(item => item.status === "FAIL"), fixes: fixes.map(({ key, verdict }) => ({ key, verdict })), worse: compared.filter(item => item.verdict === "worse").map(item => item.id),
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
           detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, recheck_advice_count: versions[version].recheckAdvice?.length ?? 0, regressions,
-            ...(meanings.length > 0 ? { content_answers: contentAnswers.map(({ id, verdict, verified, quote }) => ({ id, verdict, verified, quote_sha256: sha256(quote) })) } : {}), producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles.filter(file => !beforeFiles.includes(file)), ...(pairs.length > 0 ? { compared_views: compared.map(({ id, verdict }) => ({ id, verdict, before_sha256: pairs.find(pair => pair.view === id).old.sha256 })), before_images_read: readFiles.filter(file => beforeFiles.includes(file)) } : {}), documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
+            ...(meanings.length > 0 ? { content_answers: contentAnswers.map(({ id, verdict, verified, quote }) => ({ id, verdict, verified, quote_sha256: sha256(quote) })) } : {}), producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles.filter(file => !beforeFiles.includes(file)), ...(pairs.length > 0 ? { compared_views: compared.map(({ id, verdict }) => ({ id, verdict, before_sha256: pairs.find(pair => pair.view === id).old.sha256 })), before_images_read: readFiles.filter(file => beforeFiles.includes(file)) } : {}), ...(fixes.length > 0 ? { fix_answers: fixes.map(({ id, key, verdict }) => ({ id, key, verdict })) } : {}), ...(askKeep ? { keep_views: keep.map(item => item.view) } : {}), documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),
@@ -326,7 +326,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
 
     const save = state => {
       Object.assign(run, {
-        steps: state.steps, final_version: state.finalVersion, revisions: state.revisions, revision_note: state.revisionNote,
+        steps: state.steps, final_version: state.finalVersion, revisions: state.revisions, revision_note: state.revisionNote, ...(state.selection ? { selection: state.selection } : {}),
         open_defects: state.openDefects, halt: state.halt, result: state.result, cost_usd: budget?.spentUsd ?? 0,
         cost_has_estimate: run.ai_calls.some(call => call.cost_usd === null && !["NOT_RUN"].includes(call.status)),
       });

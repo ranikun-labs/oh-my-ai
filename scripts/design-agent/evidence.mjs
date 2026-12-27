@@ -9,8 +9,8 @@ import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
-import { GATES, judgeCompared, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
-import { WORKFLOW, decideResult } from "./workflow.mjs";
+import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { WORKFLOW, chooseVersion, comparable, decideResult } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -92,6 +92,21 @@ function checkCompared(dir, run, step) {
     const same = judged.every((item, index) => item.verdict === step.compared_views[index].verdict);
     return same && (step.version !== run.final_version || judged.every(item => item.verdict === "none" || run.open_defects.some(defect => defect.key === `compared|${item.id}`))) ? [] : [`compared_v${step.version}:judgement_changed`];
   } catch { return [`compared_v${step.version}:judgement_unreadable`]; }
+}
+
+/** 두 판을 비교해 고른 실행이면 저장된 값으로 다시 고른다. 고칠 항목의 답은 평가 파일에서, 결함은 남은 기록에서 대조한다. */
+function selectionKept(dir, run) {
+  const answers = run.steps.filter(step => step.id === "evaluate" && step.fix_answers);
+  const read = step => JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
+  if (!answers.every(step => judgeFixes(read(step).compared, step.fix_answers.map(item => item.id)).every((item, index) => item.verdict === step.fix_answers[index].verdict)
+    && (step.version !== run.final_version || step.fix_answers.every(item => item.verdict === "fixed" || run.open_defects.some(defect => defect.key === `compared|${item.id}`))))) return false;
+  // 고른 기록 없이 고친 판을 쓴 것은 이 기록을 남기기 전의 실행이거나 지운 것이다. 답이 있으면 지운 것이다.
+  if (!run.selection) return !answers.some(step => step.version === run.final_version);
+  const { inputs, from, to, ...stored } = run.selection, step = run.steps.find(item => item.id === "evaluate" && item.version === to);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), failed = version => Object.entries(run.steps.find(item => item.id === "evaluate" && item.version === version).gates).filter(([, status]) => status !== "PASS").map(([id]) => id);
+  return same(chooseVersion(inputs), stored) && run.final_version === (stored.use === "previous" ? from : to) && (stored.use !== "previous" || run.revision_note === stored.reason)
+    && same(inputs.fixes, (step.fix_answers ?? []).map(({ key, verdict }) => ({ key, verdict }))) && same(inputs.worse, (step.compared_views ?? []).filter(item => item.verdict === "worse").map(item => item.id))
+    && same(stored.use === "previous" ? inputs.before : inputs.after, comparable(run.open_defects)) && failed(from).every(id => inputs.before.includes(id)) && failed(to).every(id => inputs.after.includes(id));
 }
 
 /** 근거 확인을 한 실행이면 적힌 인용과 기록된 판정이 서로 맞는지 본다. 이 확인이 없던 이전 기록은 그대로 둔다. */
@@ -252,6 +267,7 @@ export function verifyRun(runDir) {
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && !(run.content_contract?.open ?? []).every(key => run.open_defects.some(defect => defect.key === key))) reasons.push("content_decision_changed");
+    if (!selectionKept(dir, run)) reasons.push("selection_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
     if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {
       const { delivered, reasons: problems } = checkDeliverables(dir, run, run.final_version);
