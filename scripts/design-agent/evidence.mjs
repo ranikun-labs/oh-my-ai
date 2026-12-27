@@ -10,7 +10,7 @@ import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from ".
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
-import { WORKFLOW, chooseVersion, comparable, decideResult } from "./workflow.mjs";
+import { WORKFLOW, chooseVersion, comparable, decideResult, keptNote } from "./workflow.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -104,7 +104,7 @@ function selectionKept(dir, run) {
   if (!run.selection) return !answers.some(step => step.version === run.final_version);
   const { inputs, from, to, ...stored } = run.selection, step = run.steps.find(item => item.id === "evaluate" && item.version === to);
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), failed = version => Object.entries(run.steps.find(item => item.id === "evaluate" && item.version === version).gates).filter(([, status]) => status !== "PASS").map(([id]) => id);
-  return same(chooseVersion(inputs), stored) && run.final_version === (stored.use === "previous" ? from : to) && (stored.use !== "previous" || run.revision_note === stored.reason)
+  return same(chooseVersion(inputs), stored) && run.final_version === (stored.use === "previous" ? from : to) && (stored.use !== "previous" || run.revision_note === keptNote(stored))
     && same(inputs.fixes, (step.fix_answers ?? []).map(({ key, verdict }) => ({ key, verdict }))) && same(inputs.worse, (step.compared_views ?? []).filter(item => item.verdict === "worse").map(item => item.id))
     && same(stored.use === "previous" ? inputs.before : inputs.after, comparable(run.open_defects)) && failed(from).every(id => inputs.before.includes(id)) && failed(to).every(id => inputs.after.includes(id));
 }

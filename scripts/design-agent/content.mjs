@@ -34,18 +34,29 @@ export function readStateMeanings(screen) {
 const DATA_KIND = { text: "이름·문구", number: "숫자", amount: "금액", date: "날짜" };
 /** 줄이거나 가리면 뜻이 바뀌는 값. */
 export const mustShowWhole = kind => kind !== "text";
-// 설정에 실제 사람의 값이 들어오지 않게 하는 최소한의 확인이다. 이름은 코드로 가려낼 수 없다.
-const REAL_VALUE = /@(?!example\.)[\w-]+\.\w|01[016789][-\s]?\d{3,4}[-\s]?(?!0000)\d{4}|\b\d{6}-?[1-4]\d{6}\b/;
+// 설정에 실제 사람의 값이 들어오지 않게 하는 최소한의 확인이다. 이름, 주소, 붙여 쓴 계좌·카드 번호는 가려내지 못한다. 끝자리 0000은 지어낸 값으로 본다.
+const SEP = "[\\s.\\-()·]*", END = "(?!0000)\\d{4}(?!\\d)", PHONE = "(?<!\\d)(?:\\+82[\\s.\\-()]*0?|0)";
+const REAL_VALUE = [
+  /@(?!example\.)[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/u,
+  new RegExp(`${PHONE}1[016789]${SEP}\\d{3,4}${SEP}${END}`), new RegExp(`${PHONE}(?:2|[3-6][1-5]|70|50\\d)${SEP}\\d{3,4}${SEP}${END}`),
+  /(?<!\d)\d{6}-[1-8]\d{6}(?!\d)/, /(?<!\d)\d{4}([\s.-])\d{4}\1\d{4}\1(?!0000)\d{4}(?!\d)/,
+];
+// 세 묶음 이상을 줄표로 이은 10~14자리. 날짜(8자리)와 쉼표로 나눈 금액은 걸리지 않는다.
+const looksAccount = value => (value.match(/(?<![\d-])\d{2,6}(?:-\d{2,8}){2,3}(?![\d-])/g) ?? []).some(text => { const digits = text.replace(/-/g, ""); return digits.length >= 10 && digits.length <= 14 && !digits.endsWith("0000"); });
+const looksReal = ({ kind, long }) => REAL_VALUE.some(rule => rule.test(long)) || (["text", "number"].includes(kind) && looksAccount(long));
 /** 제품에 있는 데이터 칸(선택). 칸 이름이 원본에 있는지는 부른 쪽이 확인한다. */
 export function readDataFields(screen) {
   const listed = screen.dataFields ?? [];
   if (!Array.isArray(listed) || listed.length > 12) block("dataFields는 12개까지의 목록이어야 합니다.");
   return listed.map((item, index) => {
-    if (!isObject(item) || !filled(item.field) || !Object.hasOwn(DATA_KIND, item.kind) || !filled(item.long) || item.long.length > 200 || ![undefined, true, false].includes(item.optional) || listed.findIndex(row => row?.field === item.field) !== index) block(`dataFields에는 겹치지 않는 field(원본에 적힌 칸 이름), kind(${Object.keys(DATA_KIND).join("|")}), long(있을 법한 가장 긴 값, 200자까지), source와 선택으로 optional(비울 수 있음)이 필요합니다.`);
-    if (REAL_VALUE.test(item.long)) block(`dataFields ${item.field}: 실제 연락처나 주민등록번호로 보이는 값은 쓸 수 없습니다. 지어낸 값(example.com, 끝자리 0000)을 쓰세요.`);
-    return { field: item.field, kind: item.kind, long: item.long, optional: item.optional === true };
+    if (!isObject(item) || !filled(item.field) || !Object.hasOwn(DATA_KIND, item.kind) || !filled(item.long) || item.long.length > 200 || ![undefined, true, false].includes(item.optional) || (item.states !== undefined && !(Array.isArray(item.states) && item.states.length > 0 && item.states.every(state => screen.states.includes(state)))) || listed.findIndex(row => row?.field === item.field) !== index) block(`dataFields에는 겹치지 않는 field(원본에 적힌 칸 이름), kind(${Object.keys(DATA_KIND).join("|")}), long(있을 법한 가장 긴 값, 200자까지), source와 선택으로 optional(비울 수 있음), states(칸이 보이는 상태)가 필요합니다.`);
+    if (looksReal(item)) block(`dataFields ${item.field}: 실제 연락처, 주민등록번호, 카드·계좌 번호로 보이는 값은 쓸 수 없습니다. 지어낸 값(example.com, 끝자리 0000)을 쓰세요.`);
+    return { field: item.field, kind: item.kind, long: item.long, optional: item.optional === true, states: item.states ?? null };
   });
 }
+
+/** 칸 이름이 원본에 한 낱말로 있는지. 다른 낱말의 일부는 인정하지 않는다. */
+export const hasField = (source, field) => new RegExp(`(?<![\\p{L}\\p{N}_$])${field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_$])`, "u").test(source);
 
 /** 나쁜 값 검증에서 실제로 볼 것과, 계약에 없어 보지 않는 것. 상태는 있는 것만 쓰고 새로 만들지 않는다. */
 export function dataPlan(fields, states, allStates) {

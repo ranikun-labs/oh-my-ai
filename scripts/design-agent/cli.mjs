@@ -23,7 +23,7 @@ const USAGE = `사용법
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·source. 실제 고객 값은 쓰지 않는다), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·states(칸이 보이는 상태)·source. 실제 고객 값은 쓰지 않는다), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -101,17 +101,18 @@ function contentLines(run, of, { unusable, evaluated, partial }) {
 /** 나쁜 값을 넣어 본 범위. 데이터 칸을 적지 않은 설정과 이전 실행에는 나오지 않는다. */
 function dataLines(run) {
   const data = run.data_check;
-  if (!data?.fields.length) return [];
-  const found = (run.open_defects ?? []).filter(item => item.view?.startsWith("m375-data-")).length;
-  return [`나쁜 값 확인(첫 번째 상태, 폭 375): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
+  if (!data || data.fields.length + data.no_slot.length === 0) return [];
+  const open = (run.open_defects ?? []).filter(item => item.view?.startsWith("m375-data-")), unseen = open.filter(item => item.check === "data-no-slot"), found = open.length - unseen.length;
+  return [`나쁜 값 확인(${data.state} 상태, 폭 375, 보통 글자 크기, ${data.mode === "light" ? "밝은" : data.mode === "dark" ? "어두운" : data.mode} 모드만): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
+    ...(data.no_slot.length > 0 ? [`이 상태에 칸이 없어 확인 안 함: ${data.no_slot.join(", ")}`] : []), ...unseen.map(item => `이 상태에 칸이 없거나 값이 들어가지 않아 확인 안 함: ${item.selector === "long" ? "긴 값" : "빈 값"}`),
     ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
 }
 
-const CHOICE = {
-  required_improved: "필수 결함이 줄고 새로 생기지 않아 고친 판을 씀", required_improved_quality_worse: "필수 결함이 줄어 고친 판을 쓰고, 나빠진 품질은 한계로 남김",
-  no_new_problem: "새 문제가 없어 고친 판을 씀", fewer_or_same_defects: "새 필수 결함이 있으나 전체가 늘지 않아 고친 판을 씀",
-  revision_quality_worse_previous_kept: "필수 결함은 줄지 않고 품질만 나빠져 이전 판을 유지함", revision_worse_previous_kept: "필수 결함이 늘어 이전 판을 유지함", revision_regressed_previous_kept: "지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지함",
-};
+/** 고른 이유는 실제로 센 수로 말한다. */
+function choiceText({ use, by, counts }) {
+  const why = { regression: "지켜지던 뜻이나 필수 안내가 나빠짐", required: `필수 결함이 ${use === "previous" ? "늘어남" : "줄어듦"}`, design: `필수 결함 수는 같고 디자인 지적이 ${use === "previous" ? "늘어남" : "줄어듦"}`, quality: use === "previous" ? "결함 수는 같고 품질이 나빠진 화면이 있음" : "결함 수가 같고 나빠졌다고 확인된 화면이 없음" }[by];
+  return `${use === "previous" ? "이전 판을 유지함" : "고친 판을 씀"}: ${why}(필수 결함 ${counts.required.join("→")}건, 디자인 지적 ${counts.design.join("→")}건, 품질이 나빠진 화면 ${counts.worse}개)${use === "revised" && counts.worse > 0 ? ". 나빠진 품질은 한계로 남김" : ""}`;
+}
 /** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
 function revisionLines(run) {
   const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
@@ -120,7 +121,7 @@ function revisionLines(run) {
     ...unseen.map(step => `수정 AI가 그림을 받지 못한 결함 상태: ${step.states_without_image.join(", ")}(그림은 최대 ${step.image_limit}장)`),
     ...(compared ? [`수정 전후 그림 비교(${compared.version}판, 평가 AI 판단): 달라진 화면 ${compared.compared_views.length}개 중 새로 나빠짐 ${count("worse")}개, 확인하지 못함 ${count("unknown", "unanswered")}개`] : []),
     ...run.steps.filter(step => step.id === "evaluate" && step.fix_answers).map(step => { const of = (...verdicts) => step.fix_answers.filter(item => verdicts.includes(item.verdict)).length; return `고칠 항목 ${step.fix_answers.length}개(${step.version}판, 평가 AI 판단): 해결 ${of("fixed")}개, 일부 ${of("partial")}개, 미해결 ${of("unfixed")}개, 확인하지 못함 ${of("unknown", "unanswered")}개`; }),
-    ...(run.selection ? [`고른 판: ${run.final_version}판. ${CHOICE[run.selection.reason]}(줄어든 필수 결함 ${run.selection.resolved}건, 새 필수 결함 ${run.selection.added}건, 품질이 나빠진 화면 ${run.selection.worse}개)`] : []),
+    ...(run.selection ? [`고른 판: ${run.final_version}판. ${choiceText(run.selection)}`] : []),
   ];
 }
 

@@ -284,7 +284,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
     ...(meanings.length > 0 ? [MEANING_RULES, `<뜻을 지킬 항목>\n${meanings.map(({ id, kind, states, text: meaning }) => `- ${JSON.stringify({ id, 종류: kind === "action" ? "조작" : "문구", 상태: states, 뜻: meaning })}`).join("\n")}\n</뜻을 지킬 항목>`] : []),
     ...(withRequired ? [MISSING_RULES, `<빠진 항목>\n${missing.map(missingLine).join("\n") || "없음. missing은 빈 목록이다."}\n</빠진 항목>`] : []),
     expressionBlock(context, [
-      "- 필수를 어기면 must나 해당 gates의 FAIL로 적는다. 제작 AI가 표현 판단이라고 하거나 이유를 적었어도 낮추지 않는다.",
+      "- 필수를 어기면 must나 해당 gates의 FAIL로 적는다. 기능, 접근성, 권한, 고지, 상태를 어긴 것은 issues에만 적지 않고 해당 gates도 FAIL로 한다. 두 판을 비교할 때 gates는 필수 결함으로, 나머지 must는 디자인 지적으로 센다. 제작 AI가 표현 판단이라고 하거나 이유를 적었어도 낮추지 않는다.",
       '- 표현 판단에 대한 의견은 should로 적고 area를 "표현 판단"으로 쓴다. fix에는 화면 목적에 비춰 왜 그런지와 제안을 적는다. 이것만으로 must나 FAIL을 주지 않는다. 그 선택 때문에 실제로 읽기 어렵거나 할 일을 찾지 못하면, 개수나 크기가 아니라 그 결과를 must로 적는다.',
       "- 기본 권장과 다른 선택이 보이면 화면 목적에 맞는지 화면만 보고 should로 의견을 적는다. 다르게 고른 것 자체는 규칙 충돌이 아니다.",
       `- 요청이 시킨 표현이 필수 규칙과 부딪칠 때만 must로 적고 area를 정확히 "${RULE_CONFLICT}"로 쓴다. fix에는 부딪친 절과 "규칙을 넓힐지, 시안을 고칠지 승인 요청 전에 정해야 함"을 적는다.`]),

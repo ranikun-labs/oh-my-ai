@@ -33,7 +33,8 @@ export function buildViews({ product, screen, colors, required = [], content, da
   const asked = content ? askedMeanings(content) : [];
   const expected = state => {
     const items = required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
-    return items.length === 0 && asked.some(item => item.states.includes(state)) ? [SCREEN_PROBE] : items;
+    // 나쁜 값을 넣은 화면은 평소 화면의 글과 비교하므로 첫 화면의 글도 받는다.
+    return items.length === 0 && (asked.some(item => item.states.includes(state)) || (state === mainState && data?.cases.length > 0)) ? [SCREEN_PROBE] : items;
   };
   const view = (id, width, textScale, state, mode) => ({
     id, width, height: width < 768 ? 812 : 900, textScale, hash: `state=${state}&mode=${mode}`,
@@ -132,19 +133,27 @@ function identicalStates(result, config) {
 }
 
 const dataId = field => `data:${field}`;
+const shows = (text, word) => new RegExp(`(?<![A-Za-z0-9_])${word.replace(/[[\]]/g, "\\$&")}(?![A-Za-z0-9_])`).test(text ?? "");
 const bare = value => String(value ?? "").replace(/\s+/g, "");
 /**
  * 긴 값·빈 값을 넣은 화면을 본다. 넘침과 잘림은 측정 도구가 다른 화면과 똑같이 판정하고, 여기서는 값이 실제로 들어갔는지와 뜻이 바뀌게 줄었는지만 본다.
  * 이름이나 문구를 말줄임으로 줄인 것은 알림이다.
  */
 function judgeData(result, config) {
-  const defects = [], notices = [], notRun = [], shot = id => result.views.find(view => view.id === id)?.screenshotSha256;
+  const usual = result.views.find(view => view.id === config.views[0].id), defects = [], notices = [], notRun = [], shot = id => result.views.find(view => view.id === id)?.screenshotSha256;
   for (const wanted of config.views.filter(view => view.data)) {
     const view = result.views.find(item => item.id === wanted.id), check = view?.checks?.find(item => item.id === "expected-text");
     if (!["PASS", "FAIL"].includes(check?.status) || typeof view.visibleText !== "string") { notRun.push(`${wanted.id}:expected-text:${check?.status ?? "missing"}`); continue; }
     const add = (id, selector, detail) => defects.push({ check: id, view: wanted.id, selector, text: "", detail });
-    if (shot(wanted.id) === shot(config.views[0].id)) { add("data-not-rendered", wanted.data.case, "평소 화면과 완전히 같음. 값이 실제로 들어가지 않음"); continue; }
-    const broken = view.visibleText.match(/\bundefined\b|\bnull\b|\bNaN\b|\[object Object\]/)?.[0];
+    if (shot(wanted.id) === shot(usual.id)) {
+      // data 값을 받았다고 표시했는데 그대로면 이 상태에 칸이 없는 것일 수 있다. 결함으로 고치게 하지 않고 확인하지 못했다고 남긴다.
+      const received = view.checks.find(item => item.id === "state-rendered")?.status === "PASS";
+      if (received) defects.push({ check: "data-no-slot", view: wanted.id, selector: wanted.data.case, text: "", detail: "평소 화면과 같음. 이 상태에 칸이 없거나 값이 들어가지 않아 확인 안 함", status: "UNKNOWN", fixable: false });
+      else add("data-not-rendered", wanted.data.case, "평소 화면과 완전히 같음. 값이 실제로 들어가지 않음");
+      continue;
+    }
+    // 평소 화면에도 있는 낱말은 빈 값이 드러난 것이 아니라 원래 문구다.
+    const broken = ["undefined", "null", "NaN", "[object Object]"].find(word => shows(view.visibleText, word) && !shows(usual.visibleText, word));
     if (broken) add("data-placeholder-shown", wanted.data.case, `값 대신 ${broken}이 보임`);
     if (wanted.data.case !== "long") continue;
     const cut = (view.checks.find(item => item.id === "text-ellipsis")?.findings ?? []).map(item => bare(item?.text).replace(/(?:…|\.{3})$/, "").slice(0, 12)).filter(text => text.length >= 2);

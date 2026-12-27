@@ -16,7 +16,7 @@ import { previewContext, runDesign } from "./design-agent/design-steps.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { buildMeasureConfig, buildViews, runMeasure } from "./design-agent/measure.mjs";
 import { GATES, choiceReason } from "./design-agent/prompts.mjs";
-import { STEPS, decideResult, runWorkflow } from "./design-agent/workflow.mjs";
+import { STEPS, chooseVersion, decideResult, runWorkflow } from "./design-agent/workflow.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.join(here, "design-agent/cli.mjs");
@@ -47,11 +47,12 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   fs.writeFileSync(path.join(out, v.id + ".png"), png);
   const checks = ids.map(id => ({ id, level: "fail", status: "PASS", findings: [] }));
   if (v.id === "m375") for (const [key, at] of [["over", 0], ["clip", 1]]) if (n(key)) Object.assign(checks[at], { status: "FAIL", findings: Array.from({ length: n(key) }, (_, i) => ({ selector: "#" + key + i, text: "글자", detail: "d" })) });
-  const words = html.replace(/<[^>]*>/g, "").replace(/\\s+/g, ""), old = html.match(/fake-old=(\\w+)/)?.[1];
+  const words = html.replace(/<[^>]*>/g, "").replace(/\\s+/g, "") + (v.data ? html.match(/fake-dataonly=(\\w+)/)?.[1] ?? "" : ""), old = html.match(/fake-old=(\\w+)/)?.[1];
   const lost = (v.expectTexts ?? []).filter(t => !words.includes(t.text.replace(/\\s+/g, "")) || html.includes("fake-hide=" + v.id + ":" + t.id)).map(t => ({ ...t, detail: "이유-" + v.id }));
   if (old !== "missing") checks.push({ id: "expected-text", level: "notice", status: old ?? (v.expectTexts ? lost.length ? "FAIL" : "PASS" : "SKIPPED"), findings: lost });
   if (v.data && html.includes("fake-ellipsis")) checks.push({ id: "text-ellipsis", level: "notice", status: "FAIL", findings: [{ selector: "h2", text: html.match(/fake-ellipsis=([^-]+)/)[1], detail: "줄임" }] });
   if (v.data && v.data.case === html.match(/fake-dataclip=(\\w+)/)?.[1]) Object.assign(checks[1], { status: "FAIL", findings: [{ selector: "#name", text: "긴", detail: "가로 40px 잘림" }] });
+  if (v.data && html.includes("fake-dataignored")) Object.assign(checks[3], { status: "FAIL", findings: [{ selector: "html", text: "", detail: "data-values 없음" }] });
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
   for (const [mark, id] of [["contrast", "contrast"], ["color", "off-theme-color"]]) if (v.id === "m375" && n(mark)) checks.push({ id, level: "notice", status: "FAIL", findings: [{ selector: "p", detail: "대비 3.10:1" }] });
   if (v.id === "m375" && n("gradient")) checks.push({ id: "contrast", level: "notice", status: "PASS", findings: [], reason: "이미지·그라데이션 위 글자 2개는 재지 못함" });
@@ -1636,7 +1637,7 @@ test("독립 평가: 제작 AI가 지은 파일 이름은 확장자와 개수로
 });
 
 test("요약: 불합격을 따로 세고, 이어받은 결함은 그 결함을 적은 판의 답으로 나눈다", async () => {
-  const first = call => { const reply = saysOutputs("separate")(call); reply.output.issues = [{ severity: "must", area: "정렬", fix: "맞춘다", evidence: ["m375.png"] }]; return reply; };
+  const first = call => { const reply = saysOutputs("separate")(call); reply.output.issues = [{ severity: "must", area: "정렬", fix: "맞춘다", evidence: ["m375.png"] }]; reply.output.gates.find(gate => gate.id === "G4").status = "FAIL"; return reply; };
   const r = await go(fakeAi(good, first, { html: html("<p>고침</p>") }, call => { const reply = saysOutputs("none")(call); reply.output.gates.find(gate => gate.id === "G4").status = "FAIL"; return reply; }));
   const carried = r.run.open_defects.filter(item => item.from_version === 1).length, line = shownBy("status", r.runDir).stdout.split("\n")[1];
   assert.ok(carried > 0);
@@ -2121,7 +2122,7 @@ test("그림: 나빠지지 않았다는 답은 결함을 없애지 않고, 확�
   const kept = await go(fakeAi(good, first, drawn(2, "<!--fake-over=1-->"), comparing(none, first.output)));
   assert.notEqual(kept.run.result, "DELIVERED");
   assert.ok(kept.run.open_defects.some(item => item.id === "must"));
-  const failed = await go(fakeAi(good, first, drawn(2), comparing(none, verdict({ G3: "FAIL" }))));
+  const failed = await go(fakeAi(good, { output: verdict({ G3: "FAIL", issues: first.output.issues }) }, drawn(2), comparing(none, verdict({ G3: "FAIL" }))));
   assert.deepEqual([failed.run.result, failed.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", ["G3"]]);
   // 앞선 그림을 열지 않은 "없음"과 빠진 답은 확인하지 못한 것으로 센다. 다시 부르지는 않는다.
   const blind = call => ({ ...comparing(none)(call), result: { readFiles: fs.readdirSync(call.workDir).filter(name => !name.startsWith("before-")) } });
@@ -2147,38 +2148,38 @@ const recheckOf = ({ fix = [], worse = [], ...over } = {}) => call => ({
   output: { ...verdict(over), compared: call.schema.properties.compared.items.properties.id.enum.flatMap(id => id.startsWith("fix:")
     ? (fix[Number(id.slice(4)) - 1] === null ? [] : [{ id, verdict: fix[Number(id.slice(4)) - 1] ?? "fixed", reason: "지금 화면에서 봄" }]) : [{ id, verdict: worse.includes(id) ? "worse" : "none", reason: "제목이 약해졌는지 봄" }]) },
 });
-const chosen = r => [r.run.result, r.run.final_version, r.run.selection.reason];
+const chosen = r => [r.run.result, r.run.final_version, `${r.run.selection.by}:${r.run.selection.use}`];
 const twoGoals = { output: verdict({ issues: [goal("여백"), goal("정렬")] }) };
 
-test("판 고르기: 필수 결함이 줄었으면 품질이 나빠져도 고친 판을 쓰고 한계로 남긴다", async () => {
+test("판 고르기: 디자인 지적이 줄었으면 품질이 나빠져도 고친 판을 쓰고 한계로 남긴다", async () => {
   const r = await go(fakeAi(good, twoGoals, drawn(2), recheckOf({ worse: ["m375"], issues: [goal("정렬")], fix: ["fixed", "unfixed"] })));
-  assert.deepEqual(chosen(r), ["DELIVERED_WITH_LIMITS", 2, "required_improved_quality_worse"]);
+  assert.deepEqual(chosen(r), ["DELIVERED_WITH_LIMITS", 2, "design:revised"]);
   assert.ok(openOf(r, "compared|m375").length === 1 && openOf(r, "compared|fix:2").length === 1);
-  assert.match(statusOf(r), /고른 판: 2판\. 필수 결함이 줄어 고친 판을 쓰고, 나빠진 품질은 한계로 남김\(줄어든 필수 결함 1건, 새 필수 결함 0건, 품질이 나빠진 화면 1개\)/);
+  assert.match(statusOf(r), /고른 판: 2판\. 고친 판을 씀: 필수 결함 수는 같고 디자인 지적이 줄어듦\(필수 결함 0→0건, 디자인 지적 2→1건, 품질이 나빠진 화면 1개\)\. 나빠진 품질은 한계로 남김/);
   assert.match(statusOf(r), /고칠 항목 2개\(2판, 평가 AI 판단\): 해결 1개, 일부 0개, 미해결 1개, 확인하지 못함 0개/);
   assert.deepEqual(verifyRun(r.runDir).reasons, []);
 });
 
-test("판 고르기: 필수 결함은 그대로인데 품질만 나빠졌으면 이전 판을 두고 완료로 하지 않는다", async () => {
+test("판 고르기: 결함 수는 그대로인데 품질만 나빠졌으면 이전 판을 두고 완료로 하지 않는다", async () => {
   const r = await go(fakeAi(good, twoGoals, drawn(2), recheckOf({ worse: ["m375"], issues: [goal("여백"), goal("정렬")], fix: ["unfixed", "partial"] })));
-  assert.deepEqual(chosen(r), ["DELIVERED_WITH_LIMITS", 1, "revision_quality_worse_previous_kept"]);
+  assert.deepEqual(chosen(r), ["DELIVERED_WITH_LIMITS", 1, "quality:previous"]);
   assert.equal(r.run.open_defects.filter(item => item.id === "must").length, 2, "유지한 판의 필수 결함은 그대로 남는다");
-  assert.match(statusOf(r), /고른 판: 1판\. 필수 결함은 줄지 않고 품질만 나빠져 이전 판을 유지함/);
+  assert.match(statusOf(r), /고른 판: 1판\. 이전 판을 유지함: 결함 수는 같고 품질이 나빠진 화면이 있음\(필수 결함 0→0건, 디자인 지적 2→2건, 품질이 나빠진 화면 1개\)/);
   assert.deepEqual(verifyRun(r.runDir).reasons, []);
   // "해결"이라고 답해도 같은 자리의 지적이 남아 있으면 줄어든 것이 아니다.
   const said = await go(fakeAi(good, twoGoals, drawn(2), recheckOf({ worse: ["m375"], issues: [goal("여백"), goal("정렬")] })));
   assert.equal(said.run.final_version, 1);
   // 품질이 그대로면 고친 판을 쓴다.
   const plain = await go(fakeAi(good, twoGoals, drawn(2), recheckOf({ issues: [goal("여백"), goal("정렬")], fix: ["unfixed", "unfixed"] })));
-  assert.deepEqual(chosen(plain), ["DELIVERED_WITH_LIMITS", 2, "no_new_problem"]);
+  assert.deepEqual(chosen(plain), ["DELIVERED_WITH_LIMITS", 2, "quality:revised"]);
 });
 
-test("판 고르기: 새 필수 결함이 생기면 전체가 늘었을 때 이전 판을 둔다", async () => {
+test("판 고르기: 필수 결함이나 디자인 지적이 늘면 이전 판을 둔다", async () => {
   const one = { output: verdict({ issues: [goal("여백")] }) };
   const more = await go(fakeAi(good, one, drawn(2), recheckOf({ issues: [goal("제목"), goal("버튼")] })));
-  assert.deepEqual(chosen(more), ["DELIVERED_WITH_LIMITS", 1, "revision_worse_previous_kept"]);
+  assert.deepEqual(chosen(more), ["DELIVERED_WITH_LIMITS", 1, "design:previous"]);
   const swapped = await go(fakeAi(good, one, drawn(2), recheckOf({ G4: "FAIL" })));
-  assert.deepEqual(chosen(swapped), ["DELIVERED_WITH_LIMITS", 2, "fewer_or_same_defects"]);
+  assert.deepEqual(chosen(swapped), ["DELIVERED_WITH_LIMITS", 1, "required:previous"]);
   for (const r of [more, swapped]) assert.deepEqual(verifyRun(r.runDir).reasons, []);
 });
 
@@ -2188,7 +2189,7 @@ test("판 고르기: 근거 없는 나빠짐은 판을 되돌리지 못하고 �
   const edit = change => call => { const spec = base(call); spec.output.compared = spec.output.compared.flatMap(row => row.id === "m375" ? change(row) : [row]); return spec; };
   for (const answer of [unopened, edit(row => [{ ...row, reason: " " }]), edit(row => [{ ...row, id: "없는 화면" }])]) {
     const r = await go(fakeAi(good, twoGoals, drawn(2), answer));
-    assert.deepEqual([r.run.final_version, r.run.selection.worse, r.step("evaluate", 2).compared_views.find(item => item.id === "m375").verdict], [2, 0, "unanswered"]);
+    assert.deepEqual([r.run.final_version, r.run.selection.counts.worse, r.step("evaluate", 2).compared_views.find(item => item.id === "m375").verdict], [2, 0, "unanswered"]);
     assert.match(openOf(r, "compared|m375")[0].area, /확인하지 못함/);
     assert.deepEqual(verifyRun(r.runDir).reasons, []);
   }
@@ -2200,7 +2201,7 @@ test("고칠 항목: 답이 없거나 덜 고쳐졌으면 완료가 아니고, �
     assert.deepEqual([r.run.result, r.run.open_defects.map(item => item.key)], ["DELIVERED_WITH_LIMITS", ["compared|fix:1"]], String(fix));
   }
   const done = await go(fakeAi(good, { output: verdict({ issues: [goal("여백")] }) }, drawn(2), recheckOf()));
-  assert.deepEqual(chosen(done), ["DELIVERED", 2, "required_improved"]);
+  assert.deepEqual(chosen(done), ["DELIVERED", 2, "design:revised"]);
   const other = await go(fakeAi(good, { output: verdict({ issues: [goal("여백")] }) }, drawn(2), recheckOf({ G3: "UNKNOWN" })));
   assert.equal(other.run.result, "DELIVERED_WITH_LIMITS");
 });
@@ -2223,7 +2224,7 @@ test("지킬 것: 평가가 적은 것을 필수 보존과 나눠 수정에 주�
 
 test("판 고르기: 고른 이유나 근거를 기록에서 바꾸면 무효다", async () => {
   const make = () => go(fakeAi(good, twoGoals, drawn(2), recheckOf({ worse: ["m375"], issues: [goal("여백"), goal("정렬")], fix: ["unfixed", "unfixed"] })));
-  for (const edit of [run => { run.selection.reason = "required_improved"; }, run => { run.selection.inputs.worse = []; }, run => { run.selection.inputs.before = run.selection.inputs.before.slice(1); }, run => { run.steps.findLast(step => step.id === "evaluate").fix_answers[0].verdict = "fixed"; }]) {
+  for (const edit of [run => { run.selection.use = "revised"; }, run => { run.selection.inputs.worse = []; }, run => { run.selection.inputs.before = run.selection.inputs.before.slice(1); }, run => { run.steps.findLast(step => step.id === "evaluate").fix_answers[0].verdict = "fixed"; }]) {
     const r = await make();
     forge(r.runDir, edit);
     assert.ok(verifyRun(r.runDir).reasons.includes("selection_changed"));
@@ -2260,7 +2261,7 @@ test("나쁜 값: 긴 값과 빈 값을 넣은 화면을 기존 측정으로 다
   const views = JSON.parse(fs.readFileSync(path.join(r.runDir, "render/v1.config.json"), "utf8")).views;
   assert.deepEqual(views.slice(-2).map(view => [view.id, view.hash, view.expectAttrs["data-values"]]), [["m375-data-long", "state=default&mode=light&data=long", "long"], ["m375-data-empty", "state=default&mode=light&data=empty", "empty"]]);
   assert.ok(ai.calls[0].prompt.includes(LONG_NAME) && ai.calls[1].seen.includes("m375-data-long.png"));
-  assert.match(statusOf(r), /나쁜 값 확인\(첫 번째 상태, 폭 375\): 긴 값 3칸, 빈 값 1칸, 남은 결함 0건\. 같은 측정에서 본 상태: 0건 empty, 오류 error/);
+  assert.match(statusOf(r), /나쁜 값 확인\(default 상태, 폭 375, 보통 글자 크기, 밝은 모드만\): 긴 값 3칸, 빈 값 1칸, 남은 결함 0건\. 같은 측정에서 본 상태: 0건 empty, 오류 error/);
   assert.match(statusOf(r), /계약에 없어 확인 안 함: 불러오는 중$/m);
   assert.deepEqual(verifyRun(r.runDir).reasons, []);
   assert.ok(!JSON.stringify(r.run.data_check).includes(LONG_NAME));
@@ -2273,8 +2274,8 @@ test("나쁜 값: 잘리거나, 금액이 줄거나, 값이 안 들어갔거나,
   assert.deepEqual(await run(`${valued}<!--fake-dataclip=empty-->`), limited("text-clipped"));
   assert.deepEqual(await run(valued.replace(BIG, "12.3억")), limited("data-value-lost"));
   assert.deepEqual(await run(valued.replace(LONG_NAME, "아주긴")), limited("data-value-missing"));
-  assert.deepEqual(await run(`${valued}<!--fake-nodata-->`), limited("data-not-rendered"));
-  assert.deepEqual(await run(`${valued}<u>메모 undefined</u>`), limited("data-placeholder-shown"));
+  assert.deepEqual(await run(`${valued}<!--fake-nodata--><!--fake-dataignored-->`), ["DELIVERED_WITH_LIMITS", ["state-rendered", "data-not-rendered"]]);
+  assert.deepEqual(await run(`${valued}<!--fake-dataonly=undefined-->`), limited("data-placeholder-shown"));
 });
 
 test("나쁜 값: 이름을 말줄임으로 줄인 것은 알림이고, 금액은 말줄임이어도 결함이다", async () => {
@@ -2303,5 +2304,60 @@ test("나쁜 값: 제품에 없는 칸, 실제 연락처로 보이는 값, 잘�
     const ai = fakeAi(), r = await go(ai, { w: dataWorld(edit) });
     assert.deepEqual([r.run.blocked?.code, ai.calls.length], [code, 0]);
   }
-  for (const long of ["name@example.com", "010-0000-0000"]) assert.equal((await go(fakeAi({ html: html(long) }, pass), { w: dataWorld(change({ long })) })).run.result, "DELIVERED");
+  for (const long of ["name@example.com", "010-0000-0000", "02-123-0000", "2026-12-27 오전 10:30", "1,234,567,890원", "1234567890123", "2026.12.27 ~ 2027.01.31"]) assert.equal((await go(fakeAi({ html: html(long) }, pass), { w: dataWorld(change({ long })) })).run.result, "DELIVERED");
+});
+
+test("판 고르기: 네 단계의 모든 조합에서 처음 갈리는 단계가 정한다", () => {
+  const keys = (required, design) => [...Array.from({ length: required }, (_, i) => ["page-overflow|#a", "G4", "required|x", "content|y", "claim|z"][i]), ...Array.from({ length: design }, (_, i) => `must|${i}|여백`)];
+  // 필수 변화, 디자인 변화마다 [나빠짐 없음, 나빠짐 있음]에서 쓸 판
+  const table = {
+    "-1,-1": "RR", "-1,0": "RR", "-1,1": "RR", "0,-1": "RR", "0,0": "RP", "0,1": "PP", "1,-1": "PP", "1,0": "PP", "1,1": "PP",
+  };
+  for (const regressed of [false, true]) for (const [change, wanted] of Object.entries(table)) for (const worse of [0, 1]) {
+    const [required, design] = change.split(",").map(Number);
+    const got = chooseVersion({ before: keys(2, 2), after: keys(2 + required, 2 + design), worse: worse ? ["m375"] : [], regressed }).use;
+    assert.equal(got, regressed || wanted[worse] === "P" ? "previous" : "revised", JSON.stringify({ regressed, change, worse }));
+  }
+});
+
+test("판 고르기: 같은 자리의 지적을 건수로 세고, 이름을 바꿔도 나빠짐을 놓치지 않는다", async () => {
+  const one = { output: verdict({ issues: [goal("여백")] }) }, many = count => ({ output: verdict({ issues: Array.from({ length: count }, () => goal("여백")) }) });
+  const run = async (first, answer) => { const r = await go(fakeAi(good, first, drawn(2), recheckOf(answer))); assert.deepEqual(verifyRun(r.runDir).reasons, []); return r; };
+  const grown = await run(one, { fix: ["unfixed"], issues: [goal("여백"), goal("여백"), goal("여백")] });
+  assert.deepEqual(chosen(grown), ["DELIVERED_WITH_LIMITS", 1, "design:previous"]);
+  assert.match(statusOf(grown), /디자인 지적이 늘어남\(필수 결함 0→0건, 디자인 지적 1→3건/);
+  assert.deepEqual(chosen(await run(many(2), { fix: ["fixed", "unfixed"], issues: [goal("여백")], worse: ["m375"] })), ["DELIVERED_WITH_LIMITS", 2, "design:revised"]);
+  for (const answer of [{ issues: [goal("버튼")] }, { fix: ["unfixed"], issues: [goal("간격")] }]) assert.deepEqual(chosen(await run(one, { ...answer, worse: ["m375"] })), ["DELIVERED_WITH_LIMITS", 1, "quality:previous"]);
+  // 고치지 못했다고 답하고 지적에는 적지 않은 것은 줄어든 것이 아니다.
+  assert.deepEqual(chosen(await run(one, { fix: ["unfixed"], worse: ["m375"] })), ["DELIVERED_WITH_LIMITS", 1, "quality:previous"]);
+});
+
+test("판 고르기: 디자인을 풀며 접근성 결함이 생긴 판은 쓰지 않고, 필수 결함이 풀렸으면 품질이 나빠져도 쓴다", async () => {
+  const traded = await go(fakeAi(good, { output: verdict({ issues: [goal("여백"), goal("정렬"), goal("제목")] }) }, drawn(2), recheckOf({ G4: "FAIL" })));
+  assert.deepEqual([...chosen(traded), traded.run.selection.counts], ["DELIVERED_WITH_LIMITS", 1, "required:previous", { required: [0, 1], design: [3, 0], worse: 0 }]);
+  const solved = await go(fakeAi(good, { output: verdict({ G4: "FAIL" }) }, drawn(2), recheckOf({ worse: ["m375"], issues: [goal("여백"), goal("정렬")] })));
+  assert.deepEqual(chosen(solved), ["DELIVERED_WITH_LIMITS", 2, "required:revised"]);
+  assert.match(statusOf(solved), /고친 판을 씀: 필수 결함이 줄어듦\(필수 결함 1→0건, 디자인 지적 0→2건, 품질이 나빠진 화면 1개\)\. 나빠진 품질은 한계로 남김/);
+  // 뜻이 나빠졌다는 지적("회귀")은 디자인이 아니라 필수로 센다.
+  const meaning = await go(fakeAi(good, twoGoals, drawn(2), recheckOf({ issues: [goal("회귀: 실패 안내")] })));
+  assert.deepEqual(chosen(meaning), ["DELIVERED_WITH_LIMITS", 1, "required:previous"]);
+});
+
+test("나쁜 값: 평소 문구의 null은 결함이 아니고, 이 상태에 없는 칸은 확인 안 함으로 남긴다", async () => {
+  const code = await go(fakeAi({ html: html(`${valued}<p>값이 null 이면 건너뜁니다</p>`) }, pass), { w: dataWorld() });
+  assert.equal(code.run.result, "DELIVERED");
+  const ai = fakeAi({ html: html(`${valued}<!--fake-nodata-->`) }, pass), still = await go(ai, { w: dataWorld() });
+  assert.deepEqual([still.run.result, ai.calls.length, [...new Set(still.run.open_defects.map(item => item.check))]], ["DELIVERED_WITH_LIMITS", 2, ["data-no-slot"]]);
+  assert.match(statusOf(still), /이 상태에 칸이 없거나 값이 들어가지 않아 확인 안 함: 긴 값/);
+  assert.match(statusOf(still), /남은 결함 0건/);
+  const other = dataWorld(screen => { screen.dataFields = screen.dataFields.map(item => ({ ...item, states: ["error"] })); }), plain = fakeAi(good, pass), none = await go(plain, { w: other });
+  assert.deepEqual([none.run.result, none.run.data_check.cases, imagesOf(plain.calls[1]).length], ["DELIVERED", [], 7]);
+  assert.match(statusOf(none), /이 상태에 칸이 없어 확인 안 함: customerName, amount, memo/);
+});
+
+test("나쁜 값: 낱말의 일부인 칸 이름과 실제 값처럼 보이는 연락처·카드·계좌를 받지 않는다", async () => {
+  const change = over => dataWorld(screen => { screen.dataFields = [{ ...screen.dataFields[0], ...over }]; });
+  const blocked = async over => { const ai = fakeAi(), r = await go(ai, { w: change(over) }); return [r.run.blocked?.code, ai.calls.length]; };
+  for (const field of ["s", "customer", "mount"]) assert.deepEqual(await blocked({ field }), ["data_field_stale", 0], field);
+  for (const long of ["02-345-6789", "031 345 6789", "(051)345-6789", "010.1234.5678", "010 1234 5678", "+82 10-1234-5678", "+82-2-345-6789", "minji@gmail.com", "kim@naver.com", "1234-5678-9012-3456", "110-123-456789", "900101-1234567"]) assert.deepEqual(await blocked({ long }), ["config_invalid", 0], long);
 });
