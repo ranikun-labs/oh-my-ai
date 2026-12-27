@@ -1,7 +1,7 @@
 // 디자인 전용: 측정할 화면 목록과 필수 검사. 범용 후보: 고정 SHA에서 도구를 꺼내 실행하고 종료 코드와 내용을 함께 대조.
 import fs from "node:fs";
 import path from "node:path";
-import { SCREEN_PROBE, askedMeanings } from "./content.mjs";
+import { SCREEN_PROBE, askedMeanings, mustShowWhole } from "./content.mjs";
 import { BlockedError, git, sha256 } from "./context.mjs";
 import { runProcess } from "./process.mjs";
 
@@ -11,7 +11,8 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const REQUIRED_CHECKS = ["page-overflow", "text-clipped", "js-error", "state-rendered", "product-name", "mockup-label", "sample-data-label"];
 const EXCEPTION_CHECK = "text-clipped";
 
-const stateOf = image => image.hash.match(/^state=([^&]*)/)[1];
+// 나쁜 값을 넣은 화면은 같은 상태라도 따로 본다.
+const stateOf = image => image.hash.match(/^state=([^&]*)/)[1] + ({ long: "(긴 값)", empty: "(빈 값)" }[image.hash.match(/&data=(\w+)/)?.[1]] ?? "");
 /** 수정 AI에게 줄 그림. 결함이 있는 상태마다 한 장을 먼저 넣고 남는 자리를 화면 순서대로 채운다. 고칠 수 있는 결함의 상태가 먼저다. */
 export function pickDefectImages(images, defects, max) {
   // 결함이 가리킨 화면. 상태만 적힌 결함은 그 상태의 첫 화면을 쓴다.
@@ -26,7 +27,7 @@ export function pickDefectImages(images, defects, max) {
   return { images: images.filter(image => first.includes(image) || rest.includes(image)), withoutImage: states.slice(max) };
 }
 
-export function buildViews({ product, screen, colors, required = [], content }) {
+export function buildViews({ product, screen, colors, required = [], content, data }) {
   const [mainMode, ...otherModes] = product.modes;
   const [mainState, ...otherStates] = screen.states;
   const asked = content ? askedMeanings(content) : [];
@@ -44,6 +45,11 @@ export function buildViews({ product, screen, colors, required = [], content }) 
     view("m375-text2", 375, 2, mainState, mainMode), view("d1440-text2", 1440, 2, mainState, mainMode),
     ...otherModes.map(mode => view(`m375-mode-${mode}`, 375, 1, mainState, mode)),
     ...otherStates.map(state => view(`m375-state-${state}`, 375, 1, state, mainMode)),
+    ...(data?.cases ?? []).map(name => {
+      const base = view(`m375-data-${name}`, 375, 1, mainState, mainMode), fields = data.fields.filter(item => name === "long" || item.optional);
+      return { ...base, hash: `${base.hash}&data=${name}`, expectAttrs: { ...base.expectAttrs, "data-values": name }, data: { case: name, fields: fields.map(({ field, kind }) => ({ field, kind })) },
+        expectTexts: name === "long" ? fields.map(item => ({ id: dataId(item.field), kind: "text", text: item.long })) : [SCREEN_PROBE] };
+    }),
   ];
 }
 
@@ -125,6 +131,34 @@ function identicalStates(result, config) {
   return defects;
 }
 
+const dataId = field => `data:${field}`;
+const bare = value => String(value ?? "").replace(/\s+/g, "");
+/**
+ * 긴 값·빈 값을 넣은 화면을 본다. 넘침과 잘림은 측정 도구가 다른 화면과 똑같이 판정하고, 여기서는 값이 실제로 들어갔는지와 뜻이 바뀌게 줄었는지만 본다.
+ * 이름이나 문구를 말줄임으로 줄인 것은 알림이다.
+ */
+function judgeData(result, config) {
+  const defects = [], notices = [], notRun = [], shot = id => result.views.find(view => view.id === id)?.screenshotSha256;
+  for (const wanted of config.views.filter(view => view.data)) {
+    const view = result.views.find(item => item.id === wanted.id), check = view?.checks?.find(item => item.id === "expected-text");
+    if (!["PASS", "FAIL"].includes(check?.status) || typeof view.visibleText !== "string") { notRun.push(`${wanted.id}:expected-text:${check?.status ?? "missing"}`); continue; }
+    const add = (id, selector, detail) => defects.push({ check: id, view: wanted.id, selector, text: "", detail });
+    if (shot(wanted.id) === shot(config.views[0].id)) { add("data-not-rendered", wanted.data.case, "평소 화면과 완전히 같음. 값이 실제로 들어가지 않음"); continue; }
+    const broken = view.visibleText.match(/\bundefined\b|\bnull\b|\bNaN\b|\[object Object\]/)?.[0];
+    if (broken) add("data-placeholder-shown", wanted.data.case, `값 대신 ${broken}이 보임`);
+    if (wanted.data.case !== "long") continue;
+    const cut = (view.checks.find(item => item.id === "text-ellipsis")?.findings ?? []).map(item => bare(item?.text).replace(/(?:…|\.{3})$/, "").slice(0, 12)).filter(text => text.length >= 2);
+    for (const { id } of check.findings ?? []) {
+      const item = wanted.data.fields.find(row => dataId(row.field) === id), value = bare(wanted.expectTexts.find(row => row.id === id)?.text);
+      if (!item) continue;
+      if (mustShowWhole(item.kind)) add("data-value-lost", id, "숫자·금액·날짜가 그대로 보이지 않음. 줄이거나 가리면 뜻이 바뀜");
+      else if (cut.some(text => value.startsWith(text) || text.startsWith(value))) notices.push({ check: "data-value-shortened", view: wanted.id, status: "FAIL", reason: "", count: 1, findings: [{ check: "data-value-shortened", view: wanted.id, selector: id, text: "", detail: "긴 값을 말줄임으로 줄임. 전체를 볼 길이 있는지 확인" }] });
+      else add("data-value-missing", id, "긴 값이 화면에 다 보이지 않음");
+    }
+  }
+  return { defects, notices, notRun };
+}
+
 /** 시안은 파일 하나로 완성돼야 한다. 도구가 막은 외부 요청이 있으면 불합격이다. */
 const externalRequests = result => result.blockedRequests.map(item => ({
   check: "external-request", view: clip(item?.view, 80), selector: clip(item?.url ?? item, 300), text: "", detail: "index.html 밖의 파일이나 주소를 요청함",
@@ -137,7 +171,7 @@ const externalRequests = result => result.blockedRequests.map(item => ({
 export function judgeRequired({ result, config }) {
   const missing = new Map(), screens = {}, notRun = [];
   let expected = 0;
-  for (const wanted of config.views.filter(view => view.expectTexts?.length > 0)) {
+  for (const wanted of config.views.filter(view => view.expectTexts?.length > 0 && !view.data)) {
     expected += wanted.expectTexts.filter(item => item.id !== SCREEN_PROBE.id).length;
     const view = result.views.find(item => item.id === wanted.id);
     const check = view?.checks?.find(item => item.id === "expected-text");
@@ -205,7 +239,10 @@ export function judgeMeasurement({ result, config, exitCode }) {
   const expected = anyNotRun ? 2 : defects.length > 0 ? 1 : 0;
   if (exitCode !== expected) notRun.push(`exit_code_mismatch:${exitCode}_expected_${expected}`);
   if ((result.summary?.fail > 0) !== (defects.length > 0)) notRun.push("summary_mismatch");
-  defects.push(...identicalStates(result, config), ...externalRequests(result));
+  const data = judgeData(result, config);
+  defects.push(...identicalStates(result, config), ...externalRequests(result), ...data.defects);
+  notices.push(...data.notices);
+  notRun.push(...data.notRun);
   for (const defect of defects) defect.key = `${defect.check}|${defect.selector}`;
   const required = judgeRequired({ result, config });
   notRun.push(...required.notRun);

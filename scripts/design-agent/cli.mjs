@@ -23,7 +23,7 @@ const USAGE = `사용법
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
 요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·source. 실제 고객 값은 쓰지 않는다), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -96,6 +96,15 @@ function contentLines(run, of, { unusable, evaluated, partial }) {
     `의미 판단: ${evaluated ? `${answers.length > 0 ? `유지 ${count("kept")}개, 바뀜 ${count("changed")}개, 빠짐 ${count("missing")}개, 확인하지 못함 ${answers.length - sure}개(평가 AI 판단)` : "뜻을 물은 항목 없음"}${decisions > 0 ? `, 제품 결정 필요 ${decisions}건` : ""}${of("evaluate").regressions?.length > 0 ? `, 수정으로 나빠진 것 ${of("evaluate").regressions.length}건` : ""}${partial}` : "평가하지 못함"}`,
     contractLine(run.content_contract),
   ];
+}
+
+/** 나쁜 값을 넣어 본 범위. 데이터 칸을 적지 않은 설정과 이전 실행에는 나오지 않는다. */
+function dataLines(run) {
+  const data = run.data_check;
+  if (!data?.fields.length) return [];
+  const found = (run.open_defects ?? []).filter(item => item.view?.startsWith("m375-data-")).length;
+  return [`나쁜 값 확인(첫 번째 상태, 폭 375): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
+    ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
 }
 
 const CHOICE = {
@@ -226,7 +235,7 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
     if (run.revision_note === "revision_regressed_previous_kept") lines.push("수정했더니 지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지했습니다.");
     if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
-    lines.push(...revisionLines(run));
+    lines.push(...revisionLines(run), ...dataLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
     lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));

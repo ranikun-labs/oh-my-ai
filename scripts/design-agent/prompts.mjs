@@ -1,6 +1,6 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
-import { contractBlock, decisionDefect } from "./content.mjs";
+import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
 import { EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
@@ -101,6 +101,7 @@ export const choiceReason = statement => labelled(statement, "선택 이유", 30
 export const compositionOf = statement => labelled(statement, "구성", 500);
 
 const contract = context => { const text = contractBlock(context.content); return text === "" ? [] : [text]; };
+const badValues = context => { const text = dataBlock(context.data?.fields); return text === "" ? [] : [text]; };
 /** 사례를 넣었을 때만 붙인다. */
 const caseRule = context => (context.bundle.documents().some(doc => doc.kinds.some(kind => /^case(?:-|$)/.test(kind))) ? ["사례는 화면을 베끼지 말고, 적용 조건과 제외 조건이 이 화면에 맞을 때만 원리를 쓴다. 맞지 않으면 쓰지 않는다."] : []);
 /** 제작·수정이 스스로 답할 질문. 문장은 design Skill의 표에서 읽는다. */
@@ -114,7 +115,7 @@ export function producePrompt({ context, request }) {
     ROLE_LIMITS, HTML_RULES, TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
     ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."),
-    ...contract(context),
+    ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
   ].join("\n\n");
@@ -147,7 +148,7 @@ export function revisePrompt({ context, request, defects, images, withoutImage =
     ROLE_LIMITS, HTML_RULES, TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
     ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."),
-    ...contract(context),
+    ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
   ].filter(Boolean).join("\n\n");
@@ -256,6 +257,7 @@ export function evaluatePrompt({ context, request, images, defects, notices, exc
   return [
     "너는 시안을 만든 사람과 별개인 독립 디자인 평가자다. 작업 폴더의 화면 이미지를 하나도 빠짐없이 직접 전체로 열어 보고 판정한다. 파일은 읽기만 한다. 실행기가 실제로 연 이미지를 확인하며, 하나라도 열지 않으면 평가 전체가 무효다.",
     `이미지: ${images.map(image => `${image.file}(폭 ${image.width}, 글자 ${image.textScale}배, ${image.hash})`).join(", ")}`,
+    ...(context.data?.cases.length > 0 ? ["주소에 data=long이 있는 이미지는 있을 법한 가장 긴 값, data=empty는 빈 값을 일부러 넣은 화면이다. 값이 어색한 것은 결함이 아니다. 겹치거나 가려지거나, 숫자·금액·날짜가 줄어 뜻이 바뀌거나, 줄인 이름의 전체를 볼 길이 없는지 본다."] : []),
     ...(before.length > 0 ? [`<고치기 전 화면>
 수정으로 그림이 달라진 화면의 앞선 판이다. 이것도 모두 열어 짝끼리 비교한다: ${before.map(row => `${row.file} → ${row.view}.png`).join(", ")}
 - compared에 짝마다 정확히 한 번 답한다. id는 지금 화면 이름(${before[0].view} 형식)이다. 앞선 판에는 없던 문제가 새로 생겼으면 worse, 없으면 none, 알 수 없으면 unknown이다. 답이 없거나 unknown이면 남은 결함이 된다. 달라진 것 자체는 문제가 아니다. reason에 두 그림에서 본 것을 적는다.
