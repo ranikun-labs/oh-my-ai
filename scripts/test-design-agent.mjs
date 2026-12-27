@@ -2230,3 +2230,12 @@ test("판 고르기: 고른 이유나 근거를 기록에서 바꾸면 무효다
   forge(lost.runDir, run => { delete run.selection; });
   assert.ok(verifyRun(lost.runDir).reasons.includes("selection_changed"));
 });
+
+test("한국어 제목: 짧은 제목만 줄을 고르게 나누라고 제작과 수정에 똑같이 알리고, 줄이거나 자르는 방법은 막는다", async () => {
+  const ai = fakeAi(good, twoGoals, drawn(2), recheckOf());
+  await go(ai);
+  const rule = call => call.prompt.match(/한국어 제목\n(?:- .*\n?)+/)?.[0].trim();
+  assert.ok(rule(ai.calls[0]) && rule(ai.calls[0]) === rule(ai.calls[2]));
+  for (const wanted of [/짧은 제목에는 text-wrap: balance/, /긴 제목과 본문에는 쓰지 않는다/, /모든 제목의 줄 길이를 같게 만들라는 뜻이 아니다/, /글자를 줄이거나, 잘라 숨기거나, 줄바꿈을 억지로 넣어 맞추지 않는다/, /글자 2배에서 읽히는 것이 먼저/]) assert.match(rule(ai.calls[0]), wanted);
+  assert.equal(rule(ai.calls[1]), undefined, "평가는 기존 줄바꿈 관점으로 본다");
+});
