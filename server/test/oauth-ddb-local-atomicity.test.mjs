@@ -235,7 +235,7 @@ describe("DynamoDB Local: 해제끼리 동시 실행", { skip: SKIP }, () => {
   });
 });
 
-describe("DynamoDB Local: 해제와 재동의", { skip: SKIP }, () => {
+describe("DynamoDB Local: 해제와 재동의 동시 실행", { skip: SKIP }, () => {
   // 순서 강제 A(해제 먼저, 재동의 뒤): 재동의 성공 경로가 반드시 실행된다.
   test("순서 강제 A (해제 먼저): 해제 뒤 새 재동의는 기록되고 자기 값을 유지한다", async () => {
     const client = realClient();
@@ -275,7 +275,7 @@ describe("DynamoDB Local: 해제와 재동의", { skip: SKIP }, () => {
       const client = realClient();
       const acc = uniq("rc");
       const pk = consentKey(acc, "cli");
-      const consentedAt = T0 + 5;
+      const consentedAt = T0 + 20;
       const ref = `ref-${i}`;
       const [rec, dis] = await Promise.all([
         storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: RES, consentedAt, consentRef: ref, transactionId: `tx-${i}` }).catch((e) => ({ thrown: e?.name })),
@@ -291,7 +291,8 @@ describe("DynamoDB Local: 해제와 재동의", { skip: SKIP }, () => {
         assert.equal(item?.disconnectedAt, MARKER(T0), "해제가 성공했는데 마커가 없다");
       }
     }
-    console.log(`[ddb-local] 재동의·해제 동시 실행(기록만): ${ROUNDS}회, 재동의 기록 성공 ${recordOk}건`);
+    assert.ok(recordOk > 0, `재동의 기록이 한 건도 성공하지 않았다(${ROUNDS}회)`);
+    console.log(`[ddb-local] 재동의·해제 동시 실행: ${ROUNDS}회, 재동의 기록 성공 ${recordOk}건`);
   });
 });
 
@@ -373,11 +374,13 @@ function classifyRejection(err) {
 
 // 발급(제품 경로와 같은 인자): 백링크 + Grant 쓰기 + 발급 이력을 한 트랜잭션으로 쓰고, 봉인을 확인한다.
 // 반환: {ok, reason, log}. 거부 이유는 실제 분류 값이다. 분류되지 않은 예외는 던진다.
-async function issue(client, acc, gid, expected, commands = realCommands) {
+async function issue(client, acc, gid, expected, commands = realCommands, beforeSeal = null) {
   const log = [];
   const spy = spyOn(client, log);
   const backlink = createGrantBacklink({ client: spy, commands, tableName: TABLE, accountStatusTable: ACCT, now: () => T0, syncState: () => "synced" });
-  const seal = createGrantSeal({ client: spy, commands, tableName: TABLE });
+  const sealRead = createGrantSeal({ client: spy, commands, tableName: TABLE });
+  // beforeSeal: 쓰기 뒤 봉인 확인 직전에 끼어드는 훅(시험 전용). 해제 마커가 찍히는 순서를 강제할 때만 쓴다.
+  const seal = beforeSeal ? async (args) => { await beforeSeal(); return sealRead(args); } : sealRead;
   const adapter = createDynamoAdapterFactory({ client: spy, commands, tableName: TOK, now: () => T0, grantBacklink: backlink, grantSeal: seal })("Grant");
   try {
     await grantConsentScope.run({ ...expected }, () => adapter.upsert(gid, { grantId: gid, accountId: acc, clientId: "cli" }, grantExpiresIn));
@@ -488,6 +491,26 @@ describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP 
       }
     }
     console.log(`[ddb-local] 해제·발급 동시 실행 ${ROUNDS}회(기록만): 발급 승 ${win.issuance}, 해제 승 ${win.disconnect}, 거부 사유 ${JSON.stringify(win.reasons)}`);
+  });
+
+  // 발급 쓰기(백링크 + Grant)는 끝났고 봉인 확인 전에 해제가 완료된다. 봉인이 마커를 보고 발급을 막아야 한다.
+  test("순서 강제 C (쓰기와 봉인 사이에 해제 마커): 해제는 완료되고, 발급은 봉인 폐기로 거부되며, 살아 있는 Grant가 남지 않는다", async () => {
+    const client = realClient();
+    const acc = uniq("ordC");
+    const key = `k-${acc}`;
+    const { expected } = await setupIssuance(client, acc);
+    let disc = null;
+    const iss = await issue(client, acc, "g-ordC", expected, realCommands, async () => {
+      if (disc !== null) return;
+      disc = await consumeSafe(client, acc, key);
+    });
+    assert.ok(disc !== null, "전제: 봉인 확인 직전에 해제가 실행됐다");
+    assert.equal(disc.status, "completed", JSON.stringify(disc));
+    assert.equal(iss.ok, false, "해제 마커 뒤에 발급이 성공했다");
+    assert.equal(iss.reason, "SEAL_REVOKED", `거부 이유가 봉인 폐기가 아니다: ${iss.reason}`);
+    assert.equal(lastTx(iss.log)?.ok, true, "백링크 트랜잭션이 DB에서 성공하지 않아 봉인 시험이 아니다");
+    const g = await readTok(client, GRANT_PK("g-ordC"));
+    assert.ok(g === undefined || g.revoked === true, "해제 뒤 살아 있는 Grant가 남았다");
   });
 });
 
