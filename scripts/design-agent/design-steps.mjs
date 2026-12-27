@@ -175,7 +175,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.context_gaps = context.gaps;
           if (context.required.length > 0) run.required = context.required.map(({ id, state, kind, text }) => ({ id, state, kind, text_sha256: sha256(text) }));
           run.content_contract = contractRecord(context.content);
-          run.data_check = { fields: context.data.fields.map(({ field, kind, optional, long }) => ({ field, kind, optional, long_sha256: sha256(long) })), cases: context.data.cases, states: context.data.states, not_checked: context.data.notChecked };
+          run.data_check = { fields: context.data.fields.map(({ field, kind, optional, long }) => ({ field, kind, optional, long_sha256: sha256(long) })), state: context.screen.states[0], mode: context.product.modes[0], no_slot: context.data.noSlot, cases: context.data.cases, states: context.data.states, not_checked: context.data.notChecked };
           run.colors = { light: Object.keys(colors.light).length, dark: Object.keys(colors.dark).length, alpha: colors.alpha, unresolved: colors.unresolved };
           const { repo, ref = "HEAD" } = config.designSystem;
           const dir = path.join(scratch, "tool");

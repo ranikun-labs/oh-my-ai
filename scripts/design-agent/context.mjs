@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { classOf, commonItems, commonStatus, contractBlock, dataBlock, dataPlan, readDataFields, readStateMeanings } from "./content.mjs";
+import { classOf, commonItems, commonStatus, contractBlock, dataBlock, dataPlan, hasField, readDataFields, readStateMeanings } from "./content.mjs";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -519,8 +519,10 @@ export function collectContext({ config, reader, productId, screenId, request = 
   const common = { status: commonStatus(shared, bundle.wholeTexts(["nav", "shell", "screen"])), omitted: shared.omitted };
   // required는 지금까지처럼 원문을 화면에서 찾는 항목이다. 뜻만 지킬 것과 바꿔도 되는 것은 content에만 둔다.
   const fields = readDataFields(screen), states = readStateMeanings(screen);
-  for (const [index, { field }] of fields.entries()) if (!bundle.add("required", screen.dataFields[index].source, { inject: false }).text.includes(field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states, common }, data: { fields, ...dataPlan(fields, states, screen.states) } };
+  for (const [index, { field }] of fields.entries()) if (!hasField(bundle.add("required", screen.dataFields[index].source, { inject: false }).text, field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
+  // 첫 번째 상태에 보이지 않는 칸은 넣어 볼 화면이 없다. 시안에 새로 만들게 하지 않는다.
+  const shown = fields.filter(item => item.states === null || item.states.includes(screen.states[0]));
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
