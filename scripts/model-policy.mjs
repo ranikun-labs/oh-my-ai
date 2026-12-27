@@ -4,25 +4,28 @@
 //   model-policy.mjs status
 //   model-policy.mjs validate [FILE] [--runtime-capabilities FILE]
 //   model-policy.mjs check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities FILE]
+//   model-policy.mjs default --role R --runtime RT (--risk low|medium|high | --grade G) [--at ISO]   (what to request now, RPL-142)
 //   model-policy.mjs diff CANDIDATE
 //   model-policy.mjs apply CANDIDATE
 //   model-policy.mjs rollback
 //   model-policy.mjs trust-source --repo-url URL --branch B          (TTY-confirmed; registers the trusted policy source, RPL-414)
 //   model-policy.mjs trusted-source --policy-repo DIR [--field NAME] (prints the trusted branch when origin matches, RPL-414)
-//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] (non-interactive; source = trusted source only, RPL-414; capabilities RPL-395)
+//   model-policy.mjs approved-commit --policy-repo DIR               (prints the approved SHA when the fetched trusted tip is exactly it, RPL-475)
+//   model-policy.mjs install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] (non-interactive; source = trusted source at the Owner-approved SHA only, RPL-414/RPL-475; capabilities RPL-395)
 // check without --runtime-capabilities reads the installed runtime-capabilities.json (RPL-395); absent -> RUNTIME_UNSUPPORTED.
 // Path rules (docs/contracts/model-policy.md):
 //   validate / diff / check  -> OH_MY_AI_MODEL_POLICY if set, else the default location (dry, never execution)
-//   status / apply / rollback -> execution location (default; override only if the active file sets allow_path_override)
+//   status / default / apply / rollback -> execution location (default; override only if the active file sets allow_path_override)
 // Exit: 0 ok/ALLOW/valid, 1 DENY/invalid/refused, 2 usage error.
 import fs from "node:fs";
 import path from "node:path";
 import {
   applyPolicy, describeActivePolicy, diffPolicies, readPolicyFile, resolveDryPolicy, resolveDryPolicyPath,
-  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, trustSource, readInstalledCapabilities,
+  installApprovedPolicy, resolveModelSelection, rollbackPolicy, checkTrustedSource, checkApprovedCommit, trustSource, readInstalledCapabilities,
+  describeApproval, loadExecutionPolicy, parseInstant, resolveDefaultSelection, RISK_LEVELS, REVIEW_GRADES, REVIEWER_ROLE,
 } from "./lib/model-policy.mjs";
 
-const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME]";
+const USAGE = "usage: model-policy.mjs status [--show-approver] | validate [FILE] [--runtime-capabilities F] | check --role R --model M --effort E --mode X [--provider P] [--runtime-capabilities F] | default --role R --runtime RT (--risk low|medium|high | --grade low|standard|high|gate|expert) [--at ISO] | diff CANDIDATE | apply CANDIDATE | rollback | install-approved --policy-repo DIR --file REL_PATH [--capabilities-file REL] | trust-source --repo-url URL --branch B | trusted-source --policy-repo DIR [--field NAME] | approved-commit --policy-repo DIR";
 
 const BOOLEAN_FLAGS = new Set(["show-approver"]);
 
@@ -131,6 +134,37 @@ function runCheck(flags, env) {
   return verdict.status === "ALLOW" ? 0 : 1;
 }
 
+// RPL-142: the selection to pass on before a delegation or review. Reads the execution location (like status), never
+// the dry path. --grade is reviewer-only; --at evaluates another instant and marks the output dry_run.
+function runDefault(positional, flags, env) {
+  const byGrade = flags.grade !== undefined;
+  const now = flags.at === undefined ? Date.now() : parseInstant(flags.at);
+  const usable = positional.length === 0 && onlyFlags(flags, ["role", "runtime", "risk", "grade", "at"])
+    && flags.role && flags.runtime && byGrade !== (flags.risk !== undefined) && !Number.isNaN(now)
+    && (byGrade ? flags.role === REVIEWER_ROLE && REVIEW_GRADES.includes(flags.grade) : RISK_LEVELS.includes(flags.risk));
+  if (!usable) { process.stderr.write(USAGE + "\n"); return 2; }
+  const loaded = loadExecutionPolicy(env);
+  const installed = readInstalledCapabilities(env);
+  const out = resolveDefaultSelection({
+    policy: loaded.policy, runtimeCapabilities: installed.value,
+    role: flags.role, runtime: flags.runtime, risk: flags.risk, grade: flags.grade, now,
+  });
+  if (loaded.status !== "VALID") {
+    // policy is null here, so the library says POLICY_MISSING; report the loader's own reason instead.
+    out.code = loaded.status;
+    if (loaded.errors.length > 0) out.reasons = loaded.errors;
+  } else if (installed.state === "invalid" && out.requested !== null) {
+    // An invalid file gives no runtime value, so this is already a DENY; name the real cause.
+    out.code = "RUNTIME_CAPABILITIES_INVALID";
+    out.reasons = installed.errors;
+  }
+  // Display only: a policy that is not from the approved commit still answers, but says so.
+  if (loaded.status === "VALID") Object.assign(out, describeApproval(env, loaded.path));
+  if (flags.at !== undefined) out.dry_run = true;
+  print(out);
+  return out.status === "ALLOW" ? 0 : 1;
+}
+
 function runDiff(positional, env) {
   if (!positional[0]) { process.stderr.write(USAGE + "\n"); return 2; }
   const candidatePath = path.resolve(positional[0]);
@@ -160,6 +194,7 @@ function main(argv, env = process.env) {
   }
   if (command === "validate") return runValidate(positional, flags, env);
   if (command === "check") return runCheck(flags, env);
+  if (command === "default") return runDefault(positional, flags, env);
   if (command === "diff") return runDiff(positional, env);
   if (command === "apply") {
     if (!positional[0]) { process.stderr.write(USAGE + "\n"); return 2; }
@@ -168,7 +203,7 @@ function main(argv, env = process.env) {
     return outcome.code === "APPLIED" ? 0 : 1;
   }
   if (command === "install-approved") {
-    // Non-interactive by design: no TTY gate. The approval is the committed file on the trusted branch.
+    // Non-interactive by design: no TTY gate. The approval is the Owner-approved commit SHA on the trusted branch.
     if (!flags["policy-repo"] || !flags.file || !onlyFlags(flags, ["policy-repo", "file", "capabilities-file"])) {
       process.stderr.write(USAGE + "\n");
       return 2;
@@ -192,6 +227,13 @@ function main(argv, env = process.env) {
     }
     print(outcome);
     return outcome.status === "ALLOW" ? 0 : 1;
+  }
+  if (command === "approved-commit") {
+    if (!flags["policy-repo"] || !onlyFlags(flags, ["policy-repo"])) { process.stderr.write(USAGE + "\n"); return 2; }
+    const outcome = checkApprovedCommit(env, { policyRepo: flags["policy-repo"] });
+    if (outcome.status !== "ALLOW") { print(outcome); return 1; }
+    process.stdout.write(outcome.approved_sha + "\n");
+    return 0;
   }
   if (command === "trust-source") {
     if (!flags["repo-url"] || !flags.branch || !onlyFlags(flags, ["repo-url", "branch"])) { process.stderr.write(USAGE + "\n"); return 2; }

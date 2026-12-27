@@ -36,6 +36,7 @@ const verifyAt = (base, branchPolicy, listComments = () => []) => {
   const facts = { headSha: SHA, baseRef: base, baseSha, files: ["docs/context/x.md"], prAuthor: "ai-writer" };
   return verifyMergeBoundary({
     repo: REPO, pr: PR, sha: SHA, base, baseSha, branchPolicy, facts, listComments,
+    listChecks: () => ({ total_count: 0, check_runs: [] }), // RPL-629: 체크 사실도 주입한다(기본값은 GitHub 호출)
     policy: loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "file" }),
   });
 };

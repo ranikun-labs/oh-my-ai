@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createHandoffStep2 } from "../oauth/handoff-step2.mjs";
-import { authTxKey, consentKey, clientEpochKey } from "../oauth/consent-store.mjs";
+import { authTxKey, consentKey, clientEpochKey, continuationTxId } from "../oauth/consent-store.mjs";
 import { pkFor, StorageUnavailableError, sha256Hex } from "../oauth/dynamo-adapter.mjs";
 import { bindingHash, storedBindSecretHash } from "../oauth/bind.mjs";
 import { createLoginInteractionHandler, clearBrowserSessionCookies, LOGIN_BRIDGE_PURPOSE } from "../oauth/identity-bridge.mjs";
@@ -33,7 +33,7 @@ function setup({ aConsentedAt = NOW - 100 } = {}) {
     pk: consentKey("acct-a", CLIENT), accountId: "acct-a", clientId: CLIENT, resource: RES, scope: "mcp:read",
     consentRef: "ref-a-old", consentedAt: aConsentedAt, consentVersion: "v-a-old",
   });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 
@@ -86,7 +86,7 @@ function callbackHarness({ detach } = {}) {
   const handler = createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => ({ purpose: "login", uid: CB_UID, cid: TX_B, clientId: CLIENT, resource: RES, scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 }),
-    step2: { commit: async () => { order.push("step2"); return { ok: true }; } },
+    step2: { clockReady: () => true, commit: async () => { order.push("step2"); return { ok: true }; } },
     detachBrowserSession: detach ?? (async ({ uid }) => { order.push(`detach:${uid}`); }),
     finishInteraction: async ({ accountId }) => { order.push(`finish:${accountId}`); return { statusCode: 303, headers: { location: "/resume" }, cookies: ["_session=NEW; Path=/"] }; },
     now: () => NOW,
@@ -124,7 +124,7 @@ describe("계정 전환 · 로그인 완료 콜백은 이전 브라우저 세션
 });
 
 // 사용자별 변경 표식(ms): 흐름 자신이 남긴 쓰기는 제외하고, 다른 흐름의 쓰기는 판정한다(RPL-447 2차, 가 방식).
-import { createConsentStore } from "../oauth/consent-store.mjs";
+import { changedAfterStart, createConsentStore } from "../oauth/consent-store.mjs";
 describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고, 다른 흐름의 변경은 판정한다", () => {
   const TBL = "b-pq-marker-consent";
   const BASE_MS = 1_900_000_000_000;
@@ -175,6 +175,66 @@ describe("사용자별 변경 표식 · 흐름 자신의 쓰기는 제외하고,
   });
 });
 
+describe("RPL-557 · 동의 변경 판정은 인가 시작 시각에서 10초(O-2)를 뺀 값을 경계로 한다", () => {
+  const START = NOW * 1000;
+  const TBL = "o2-consent";
+  for (const [offset, usable] of [[-10_001, true], [-10_000, false], [-9_999, false], [0, false], [1, false]]) {
+    test(`표식이 시작 ${offset}ms면 ${usable ? "허용" : "거부"}: 판정, 2단계, 고정이 같은 결과다`, async () => {
+      assert.equal(changedAfterStart({ changedAt: START + offset, changedBy: "" }, START, TX_A), !usable);
+
+      const { ddb, step2 } = setup();
+      const key = { pk: consentKey("acct-a", CLIENT) };
+      ddb.rawPut(CONS, { ...ddb.rawGet(CONS, key), changedAt: START + offset, changedBy: "" });
+      ddb.rawPut(CONS, { ...ddb.rawGet(CONS, { pk: authTxKey(TX_A) }), startedAtMs: START });
+      const before = ddb.rawGet(CONS, key);
+      if (usable) assert.equal((await step2.commit(argsFor(UID_A, TX_A, "acct-a"))).ok, true);
+      else {
+        await assert.rejects(step2.commit(argsFor(UID_A, TX_A, "acct-a")), { name: "Step2RejectedError" });
+        assert.equal(ddb.rawGet(CONS, { pk: authTxKey(TX_A) }).closedAt, undefined);
+      }
+      assert.deepEqual(ddb.rawGet(CONS, key), before, "동의 기록과 표식은 바뀌지 않는다");
+
+      const db = createFakeDynamo({ schemas: { [TBL]: Object.freeze(["pk"]) } });
+      let ms = START + offset;
+      const store = createConsentStore({ client: db.client, commands, tableName: TBL, now: () => NOW, nowMs: () => ms, syncState: () => "synced" });
+      await store.record({ accountId: "acct-a", clientId: CLIENT, resource: RES, scope: "mcp:read", consentedAt: NOW - 20, consentRef: "ref-o2" });
+      ms = START;
+      await store.markAuthorizationStart({ transactionId: TX_A, clientId: CLIENT, startedAt: NOW, expiresIn: 300 });
+      const rec = await store.get({ accountId: "acct-a", clientId: CLIENT });
+      const { pinned } = await store.pinAuthorizationBinding({ transactionId: TX_A, accountId: "acct-a", clientId: CLIENT, consentRef: rec.consentRef, consentedAt: rec.consentedAt, version: rec.consentVersion, epochAtStart: 0 });
+      assert.equal(pinned, usable);
+    });
+  }
+
+  for (const [name, uid, tx, account, aConsentedAt] of [["새 동의", UID_B, TX_B, "acct-b", undefined], ["재동의", UID_A, TX_A, "acct-a", NOW - 9 * HOUR]]) {
+    test(`앞선 읽기가 늦어져도 표식은 쓰기 직전 시각이다: ${name}`, async () => {
+      const { ddb } = setup(aConsentedAt === undefined ? {} : { aConsentedAt });
+      let ms = START;
+      let sentAt;
+      ddb.client.hook = async (command) => {
+        if (command === "GetCommand") ms += 7_000; // 저장소 읽기 한 번마다 7초가 걸린다
+        if (command === "TransactWriteCommand") sentAt = ms;
+      };
+      const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, nowMs: () => ms });
+      const r = await step2.commit(argsFor(uid, tx, account));
+      assert.ok(sentAt >= START + 21_000, "전제: 읽기가 쓰기보다 먼저 늦어졌다");
+      const row = ddb.rawGet(CONS, { pk: consentKey(account, CLIENT) });
+      assert.equal(row.consentVersion, r.consentVersion);
+      assert.equal(row.changedAt, sentAt);
+      assert.equal(ddb.rawGet(CONS, { pk: authTxKey(continuationTxId(tx)) }).startedAtMs, sentAt, "재개 트랜잭션도 같은 시각에 시작한다");
+    });
+  }
+
+  test("처음 연결과 자기 핸드오프로 기록한 동의는 막히지 않는다", async () => {
+    const { ddb, step2 } = setup();
+    ddb.rawPut(CONS, { ...ddb.rawGet(CONS, { pk: authTxKey(TX_B) }), startedAtMs: START });
+    assert.equal((await step2.commit(argsFor(UID_B, TX_B, "acct-b"))).ok, true);
+    const row = ddb.rawGet(CONS, { pk: consentKey("acct-b", CLIENT) });
+    assert.equal(row.changedBy, TX_B);
+    assert.equal(changedAfterStart(row, START, TX_B), false);
+  });
+});
+
 // 실패 안내 화면(RPL-447 2차): Origin·CSRF 판정은 그대로다. 브라우저 요청(Accept: text/html)에는 같은 상태 코드로 안내 화면을, 그 밖에는 기존 JSON을 준다.
 import { createOAuthLambdaHandler } from "../oauth/lambda-entry.mjs";
 import { RECONNECT_HTML } from "../oauth/user-guide.mjs";
@@ -198,7 +258,7 @@ describe("실패 안내 · 브라우저에는 재연결 안내 화면, 그 밖�
   test("login_denied: 쿠키가 없을 때 브라우저에는 같은 403 안내 화면, 그 밖에는 기존 JSON", async () => {
     const h = createLoginInteractionHandler({
       consumer: { consume: async () => ({ ok: false }) }, callbackPath: CB, nonceParam: "bridge",
-      loadInteraction: async () => undefined, step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+      loadInteraction: async () => undefined, step2: { clockReady: () => true, commit: async () => ({ ok: true }) }, now: () => NOW,
     });
     const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html" }, invokeNode: undefined });
     assert.equal(page.statusCode, 403);
@@ -213,7 +273,7 @@ describe("실패 안내 · 브라우저에는 재연결 안내 화면, 그 밖�
     const h = createLoginInteractionHandler({
       consumer: { consume: async () => { throw new StorageUnavailableError(new Error("throttled")); } }, callbackPath: CB, nonceParam: "bridge",
       loadInteraction: async () => ({ purpose: "login", uid: CB_UID, cid: TX_B, clientId: CLIENT, resource: RES, scope: "mcp:read", bindSecretHash: storedBindSecretHash(BIND_SECRET), expiresAt: NOW + 600 }),
-      step2: { commit: async () => ({ ok: true }) }, now: () => NOW,
+      step2: { clockReady: () => true, commit: async () => ({ ok: true }) }, now: () => NOW,
     });
     const page = await h({ path: CB, query: "?bridge=x", headers: { accept: "text/html", cookie: `_interaction=${CB_UID}; __Host-devai_bind=${BIND_SECRET}` }, invokeNode: undefined });
     assert.equal(page.statusCode, 503);

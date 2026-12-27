@@ -61,6 +61,7 @@ require_text "$SKILL" "|| true"
 require_text "$SKILL" "Issue Type Decision Required"
 require_text "$SKILL" "Source order is Accepted Decision"
 require_text "$SKILL" "Branch-name fallback"
+require_text "$SKILL" 'with `view: "full"`'
 
 backlog_boundary_line="$(grep -n -m 1 '^## Jira MCP-backed Create boundary$' "$BACKLOG" | cut -d: -f1)"
 approval_boundary_line="$(grep -n -m 1 '^## Approval Boundary$' "$BACKLOG" | cut -d: -f1)"
@@ -125,6 +126,7 @@ node scripts/test-jira-ticket-runtime-protocol.mjs
 node scripts/test-jira-ticket-create-metadata-gate.mjs
 node scripts/test-jira-ticket-standing-scope.mjs
 node scripts/test-jira-ticket-standing-scope-task.mjs
+node scripts/test-jira-ticket-bug-83x.mjs
 node scripts/test-jira-ticket-approval-config.mjs
 node scripts/test-jira-ticket-bundle.mjs
 node scripts/test-jira-ticket-g3-supervised-adapter.mjs

@@ -20,16 +20,19 @@ metadata:
 ## 명령
 
 ```bash
-ohmyai knowledge resolve --topic "결제 권한" --format text
-ohmyai knowledge resolve --topic "인증 토큰" --repos shared-ai-architecture --format text
+ohmyai knowledge resolve --topic "결제 commerce" --format text
+ohmyai knowledge resolve --topic "인증 authorization" --repos shared-ai-architecture --format text
 ohmyai knowledge resolve --topic "배포" --offline --format text   # 네트워크 없이 로컬 기준
 ```
+
+이미 받아 둔 폴더는 `resolve`·`show`가 조회할 때마다 `git fetch origin main`으로 갱신한다(DEV 채널이면 `origin/dev`도 받는다. 작업 파일은 바꾸지 않는다). 끄려면 `--offline`을 붙인다.
 
 본문 읽기(RPL-608): `ohmyai knowledge show <id> [--offset N] [--format text]`. 같은 판정을 거친 문서의 본문을 판정된 고정 커밋에서 읽는다. 모든 유형에서 찾고, 긴 본문은 `--offset`으로 이어 읽는다. 경로 인자는 받지 않는다. 보이지 않는 문서는 본문 없이 사유와 종료 코드 1을 낸다.
 
 - `--topic`: 공백·쉼표로 나눈 키워드 중 하나라도 id·경로·제목·범위(부분 일치)나 본문 소제목(H1~H3, 코드 펜스 제외)에 맞으면 올라온다(넓게 매칭, 노이즈 허용. 누락을 피하는 것이 목적이다).
   - 소제목의 영문·숫자 키워드는 단어 경계에서만 맞는다(`resolve`는 `resolver`에 맞고, `auth`는 소제목 `Authority`에 안 맞는다).
   - 질문 전체 문장 대신 핵심 키워드 1~2개나 ID로 검색한다. 무관한 문서가 섞일 수 있으므로 결과의 제목·범위를 읽고 거른다.
+  - 제목·소제목이 영어인 문서가 많다. 한국어와 영어 핵심어를 함께 넣고(`결제 commerce`), 0건이면 영어로 한 번 더 조회한다. 그래도 0건이면 아래 "규칙"의 "결과 없음 ≠ 문서 없음"을 따른다.
 - 짧은 약어(`auth` 등)보다 구체 키워드(`authentication`·`authorization`)를 쓴다. 약어는 소제목에서 놓치기 쉽다.
 - 읽는 범위(순서대로 본다. 응답 스키마는 그대로다):
   1. 키워드가 응답의 `id`·`path`·`title`·`effective_scope`에 있으면 문서 전문을 읽는다.
@@ -56,6 +59,12 @@ coverage 상태(레포별, `ok`가 정상):
 - `uncertain`: 불확실(`사유`: cycle·unparsed_relation·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다. `unparsed_relation`은 `superseded_by` 표기를 읽지 못했다는 뜻이다. 원문은 manifest 경고(`manifest_warning`)에 있다. 관계 값은 한 줄이면 따옴표로 감싼다(`superseded_by: "[[ADR-0013]]"`). 따옴표 없는 `[[ID]]`는 해석에 실패한다.
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
+
+검토 중(DEV 채널 설치본에서만 나온다. json은 `in_review`):
+
+- 문서 저장소 dev에만 있거나 dev에서 바뀐, 승인 전 문서다. dev에서 `accepted`여도 유효가 아니며 근거로 인용하지 않는다.
+- `검토 중 N개`가 나오면 답에 "바뀔 수 있음"으로만 알린다. 목록은 `--include-draft`로 본다. `show`는 main 본문만 보여 준다.
+- `검토 중 문서 확인 못 함`은 "없음"이 아니다. main 결과는 그대로 쓴다.
 
 ## 지난 검수 교훈 찾기
 
@@ -93,7 +102,7 @@ coverage 상태(레포별, `ok`가 정상):
 
 - `--root <dir>`: docs 레포 4개가 들어 있는 상위 디렉터리를 지정한다. 기본값은 oh-my-ai 레포의 부모 디렉터리다.
 - 환경 변수 `OHMYAI_DOCS_ROOT`도 같은 역할이다. `--root`가 있으면 그것을 우선한다.
-- 지정한 경로에 레포 클론이 없으면 그 레포는 `unreachable`(클론 없음)로 빠진다. 다른 레포 결과는 그대로 나온다.
+- 지정한 경로에 레포 클론이 없으면 그 레포는 `unreachable`(클론 없음)로 빠진다. 다른 레포 결과는 그대로 나온다. 출력의 받는 명령(json은 stderr)을 사용자에게 보여 주고 받을지 묻는다. 허락 없이 받지 않으며, 읽지 못한 레포를 답에 밝힌다.
 - 클론 디렉터리는 정확히 `<root>/<repo id>`여야 하고, 그 경로가 git 레포의 최상위여야 한다. 하위 디렉터리거나 이름이 다르면 `unreachable`로 빠진다(상위 레포를 잘못 읽지 않도록 하는 장치다).
 
 ## 리졸버를 쓸 수 없을 때
@@ -104,7 +113,7 @@ coverage 상태(레포별, `ok`가 정상):
 - 종료 코드 3은 임시 폴더를 만들 수 없다는 뜻이다(읽기 전용 샌드박스 등). 쓰기 가능한 `TMPDIR`이 필요하다.
 
 1. 실패 사실을 그대로 보고한다. 명령, 종료 코드, `coverage` 상태, 빠진 레포를 적는다.
-2. 각 docs 레포의 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.
+2. 클론이 있는 docs 레포는 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.
    - `drift`면 작업 트리의 `knowledge-manifest.json`도 낡았을 수 있다. 리졸버는 `origin/<branch>` 기준으로 판정하므로, `git fetch origin <branch>` 뒤 `git show origin/<branch>:knowledge-manifest.json`으로 읽는다(로컬 파일을 그대로 믿지 않는다).
 3. 직접 읽은 결과는 "리졸버 미사용, 현재 유효성 미확인"으로 표시한다. "현재 유효하다"고 쓰지 않는다.
 4. 실패를 "문서 없음"으로 결론 내리지 않는다. 계약을 바꾸는 결정 전에는 Owner에게 확인한다.

@@ -60,7 +60,7 @@ function createRequestFromSnapshot(snapshot) {
   ].join("\n");
   return {
     project: snapshot.project,
-    issue_type: snapshot.issue_type,
+    issue_type: snapshot.issue_type, issue_type_id: snapshot.create_metadata.issue_type_id,
     summary: snapshot.contract.Summary,
     description,
     assignee: snapshot.assignee,
@@ -89,7 +89,7 @@ let step = previewState();
 let approved = applyJiraPreviewApproval(step.state, { status: "approved", preview_id: step.state.preview_id });
 assert.equal(approved.required_action?.type, "jira.create_required");
 assert.deepEqual(approved.required_action.request, {
-  project: "RPL", issue_type: "Task", summary: "Runtime protocol ticket",
+  project: "RPL", issue_type: "Task", issue_type_id: "10010", summary: "Runtime protocol ticket",
   description: approved.required_action.request.description, assignee: "Park", priority: "High", labels: [],
 });
 for (const field of CONTRACT_FIELDS) assert.ok(approved.required_action.request.description.includes(`## ${field}\n`), `description missing ${field}`);
@@ -198,7 +198,10 @@ for (const [name, status, duplicate] of [["search-only-exact", "exact_duplicate"
 }
 const wrongProject = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: { ...metadata, project: "ABC" }, capabilities, runtime_evidence: runtimeEvidence });
 assert.equal(wrongProject.report.verification_status, "not_verifiable");
-assert.equal(wrongProject.report.allowed_next_step, "Project를 RPL로 수정");
+// RPL-151: 다른 회사·조직 업무를 RPL 티켓으로 바꾸게 이끌지 않는다. 멈추는 동작(검색·Create 0회)은 그대로다.
+assert.equal(wrongProject.report.allowed_next_step, "이 도구는 RPL 프로젝트 전용입니다. RPL 업무면 프로젝트를 확인하고, 다른 회사·조직 업무면 그쪽 티켓 도구를 쓰세요");
+assert.equal(wrongProject.report.search_attempted, false);
+assert.equal(wrongProject.report.create_call_count, 0);
 console.log("passed: wrong-project-is-not-capability-error");
 for (const sentinel of ["Not Verifiable", "not verifiable", "NOT VERIFIABLE", "  Not Verifiable  "]) {
   const result = beginJiraTicketCreateWorkflow({ runtime: "codex", contract, metadata: { ...metadata, assignee: sentinel }, capabilities, runtime_evidence: runtimeEvidence });

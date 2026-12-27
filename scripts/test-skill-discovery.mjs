@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
+import { TRANSITIONAL_CORE_IDS, coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
 import { captureExposureBaseline, checkExposureLinks, loadBaseline } from "./check-skill-exposure-links.mjs";
 import { DEPENDENCY_MISSING_EXIT_CODE, missingYamlDependency } from "./lib/yaml-dependency.mjs";
 
@@ -43,6 +43,7 @@ try {
   testExposureBaselineRealTree();
   testPilotGates();
   testTierPrecedence();
+  testMetadataCoreIdsAreListed();
   console.log("skill-discovery fixtures: PASS");
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
@@ -82,6 +83,15 @@ function testTierPrecedence() {
   const bad = discoverSkills(badRoot);
   assert.ok(bad.errors.some(e => /metadata\.tier "gold" must be one of core\|library/.test(e)));
   console.log("ok: tier precedence (group > metadata > manifest > default) and invalid metadata.tier");
+}
+
+// RPL-205: metadata.tier 로만 Core 인 Skill은 원본이 사라지면 필수였다는 정보도 사라진다. 목록에 없으면 누락 진단이 놓친다.
+function testMetadataCoreIdsAreListed() {
+  const metaCore = discoverSkills(repoRoot).skills.filter(s => s.tier === "core" && s.tierSource === "metadata").map(s => s.name);
+  assert.ok(metaCore.length > 0, "real tree must have flat metadata.tier core skills (fixture drift?)");
+  const unlisted = metaCore.filter(id => !TRANSITIONAL_CORE_IDS.includes(id));
+  assert.deepEqual(unlisted, [], `add these metadata.tier core skills to TRANSITIONAL_CORE_IDS: ${unlisted.join(", ")}`);
+  console.log(`ok: every flat metadata.tier core skill is listed in TRANSITIONAL_CORE_IDS (${metaCore.join(", ")})`);
 }
 
 function writeTiered(dir, name, tier) {
@@ -291,6 +301,20 @@ function testResolve() {
   const broken = spawnSync(process.execPath, [cli, "--resolve", "broken-sibling", "--root", isolated], { encoding: "utf8" });
   assert.equal(broken.status, 1, "a skill whose own directory is broken must not resolve");
   console.log("ok: --resolve returns one absolute source; missing, duplicate and self-broken fail; sibling errors only warn");
+
+  // --resolve-all 은 ID 마다 --resolve 를 부른 것과 같아야 한다(중복·깨진 Skill 은 빠진다). setup.sh 가 이 목록을 대신 쓴다.
+  for (const tree of [root, isolated, repoRoot]) {
+    const all = spawnSync(process.execPath, [cli, "--resolve-all", "--root", tree], { encoding: "utf8" });
+    assert.equal(all.status, 0, all.stderr);
+    const actual = all.stdout.split("\n").filter(Boolean);
+    const expected = [...new Set(discoverSkills(tree).skills.map(skill => skill.name))].flatMap(id => {
+      const one = spawnSync(process.execPath, [cli, "--resolve", id, "--root", tree], { encoding: "utf8" });
+      return one.status === 0 ? [`${id}\t${one.stdout.trim()}`] : [];
+    });
+    assert.ok(expected.length > 0, tree);
+    assert.deepEqual(actual, expected, tree);
+  }
+  console.log("ok: --resolve-all lists exactly what --resolve finds, id by id");
 }
 
 function exposureRoot(label) {

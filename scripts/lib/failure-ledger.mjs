@@ -29,6 +29,13 @@ const JIRA_SCOPE_PATTERN = /^[A-Z][A-Z0-9]+-[0-9]+$/;
 const JIRA_SHAPED_ANY_CASE_PATTERN = /^[a-z][a-z0-9]+-[0-9]+$/i;
 const TASK_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,127}$/;
 const INVARIANT_KEY_PATTERN = /^[a-z0-9:_-]{1,128}$/;
+// 검수 지적 번호(라운드마다 새로 붙는 이름). ':'로 나눈 조각 단위로 본다. F-번호는 뒤에 설명이 붙어도 번호로 본다.
+// 이 저장소 검수가 쓰는 M·B·N·P 번호는 조각 전체가 번호일 때만 본다(n-1-query, p-256 같은 정상 키를 막지 않는다).
+const FINDING_ID_KEY_PATTERN = /^finding:|(?:^|:)(?:finding[-_]?\d+|f[-_]\d+)(?:$|[:_-])|(?:^|:)[bmnp][-_]\d{1,2}(?:$|:)/;
+// 하이픈 없이 붙여 쓴 번호(f07, m01, b2). 조각 전체가 번호일 때만 본다(f16-overflow, b64-decode는 원인 이름이다).
+// 0으로 시작하면 어느 조각에 있어도 번호다. 그 밖에는 키 전체가 번호이거나 앞이 검수·심각도 이름뿐일 때만 번호로 본다
+// (crypto:b64, latency:p99는 앞 조각이 원인을 설명하므로 허용한다). b·m·n·p는 두 자리까지라 p256도 허용한다.
+const COMPACT_FINDING_ID_KEY_PATTERN = /(?:^|:)(?:f0\d{1,2}|[bmnp]0\d)(?:$|:)|^(?:(?:review|auto-review|blocker|major|minor|nit|note):)*(?:f\d{1,3}|[bmnp]\d{1,2})$/;
 const CLASS_PATTERN = /^[a-z][a-z_]{0,31}$/;
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/;
 const SOURCES = new Set(["writer", "review", "ci"]);
@@ -103,6 +110,18 @@ function readInvariantKey(value) {
     throw fail("invariant_key_invalid", "invariant_key must use lowercase letters, digits, ':', '-', '_' (max 128)");
   }
   return value;
+}
+
+// RPL-534: 지적 번호를 원인 키로 쓰면 같은 원인이 매번 새 원인으로 세어져 반복 정지가 작동하지 않는다.
+// 새 검수 기록에만 적용한다. 저장된 옛 기록의 읽기 검증(validateStoredEvents)은 이 함수를 부르지 않는다.
+// 예외: 출시 차단 표식은 반복 횟수와 무관하게 즉시 멈추므로 거부하지 않고 저장하며, 경고 문구만 돌려준다.
+function checkFindingIdKey(source, key, releaseBlocker) {
+  if (source !== "review") return null;
+  if (!FINDING_ID_KEY_PATTERN.test(key) && !COMPACT_FINDING_ID_KEY_PATTERN.test(key)) return null;
+  const reason = `검수 지적 번호(${key})는 라운드마다 바뀌어 원인 키로 쓸 수 없습니다.`;
+  const guide = "깨진 불변조건을 가리키는 안정적인 키를 쓰세요(예: review:major:scope-gate). 지적 번호는 strategy에 적습니다.";
+  if (releaseBlocker === true) return `${reason} 출시 차단이라 그대로 기록했습니다. 다음 기록부터 ${guide}`;
+  throw fail("invariant_key_unstable", `${reason} 이 실패는 아직 기록되지 않았습니다. 다시 기록할 때 ${guide}`);
 }
 
 function requireInvariantKey(value) {
@@ -228,7 +247,7 @@ function locate(cwd, options) {
 // scope의 마지막 clear 이후, 같은 key의 마지막 approach-change 이후 실패만 센다.
 // clear 기록은 더 이상 만들지 않는다(recordClear는 거부). 이전 형식이 남아 있을 때만 읽는다.
 function countWindow(events, scope, key) {
-  const scoped = events.filter(event => event.scope === scope);
+  const scoped = orderForDecision(events.filter(event => event.scope === scope), key);
   let clearIndex = -1;
   scoped.forEach((event, index) => {
     if (event.kind === "clear") clearIndex = index;
@@ -254,7 +273,7 @@ function historicalStrategies(events, scope, key) {
   return seen;
 }
 
-function decide(events, scope, key) {
+function decideByWindow(events, scope, key) {
   const { failures, lastChange } = countWindow(events, scope, key);
   const evidence = failures.map(event => ({
     seq: event.seq,
@@ -323,10 +342,10 @@ function unknownResult(scope, key) {
 }
 
 // guard는 같은 락 안에서 기록 직전에 실행된다. 판정과 기록 사이에 다른 프로세스가 끼어들지 못한다.
-function appendEvent(location, scope, event, guard) {
+function appendEvent(location, scope, event, guard, options) {
   return withPhysicalStateLock(location, () => {
-    const state = loadState(location);
-    if (guard) guard(state);
+    const { state, events } = loadLedgers(location, options);
+    if (guard) guard(events);
     const scopedCount = state.events.filter(item => item.scope === scope).length;
     if (scopedCount >= MAX_EVENTS_PER_SCOPE) {
       // 자동 삭제하지 않는다. 기존 기록은 그대로 보존하고 Owner 수동 복구로만 넘긴다.
@@ -335,10 +354,10 @@ function appendEvent(location, scope, event, guard) {
         `CRITICAL: scope 장부가 상한(${MAX_EVENTS_PER_SCOPE}건)에 도달해 새 기록을 막았습니다. 기존 기록은 보존됩니다(자동 삭제 없음). Owner 수동 복구 절차 필요(계약 문서 "반복 실패 장부").`,
       );
     }
-    const stored = { seq: state.events.length + 1, ...event };
+    const stored = { seq: state.events.length + 1, ...event, ts: timestampAfterLegacy(events, event) };
     state.events.push(stored);
     publishUserLocalStateAtomically(location, `${JSON.stringify(state, null, 2)}\n`);
-    return { stored, state };
+    return { stored, events: [...events, stored] };
   });
 }
 
@@ -351,6 +370,7 @@ export function recordFailure(cwd, input = {}, options = {}) {
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
   const source = readSource(input.source);
+  const warning = checkFindingIdKey(source, key, input.releaseBlocker);
   const strategy = requiredOneLine("strategy", input.strategy, 300);
   const headSha = readHeadSha(input.headSha);
   const cls = readClass(input.class);
@@ -360,7 +380,7 @@ export function recordFailure(cwd, input = {}, options = {}) {
 
   const location = locate(cwd, options);
   const at = new Date().toISOString();
-  const { state } = appendEvent(location, scope, {
+  const { events } = appendEvent(location, scope, {
     kind: "failure",
     ts: at,
     scope,
@@ -370,11 +390,12 @@ export function recordFailure(cwd, input = {}, options = {}) {
     strategy,
     head_sha: headSha,
     ...(input.releaseBlocker === true ? { release_blocker: true } : {}),
-  });
-  const result = decide(state.events, scope, key);
+  }, null, options);
+  const result = decide(events, scope, key);
   if (input.releaseBlocker === true) {
     // RPL-534 사례 5: 출시 차단 표식이 달린 기록은 판정과 무관하게 즉시 STOP(RELEASE_BLOCKER)으로 보고한다.
-    return { ...result, status: "STOP", code: "RELEASE_BLOCKER", release_blocker: true, recorded: true };
+    return { ...result, status: "STOP", code: "RELEASE_BLOCKER", release_blocker: true, recorded: true,
+      ...(warning ? { warning } : {}) };
   }
   return { ...result, recorded: true };
 }
@@ -397,7 +418,7 @@ export function checkReleaseBlocker(cwd, input = {}, options = {}) {
   const scope = normalizeScope(input.scope);
   const location = locate(cwd, options);
   return withPhysicalStateLock(location, () => {
-    const events = loadState(location).events;
+    const events = loadLedgers(location, options).events;
     return releaseBlockerOf(events, scope) ?? { status: "ALLOW", code: "NO_RELEASE_BLOCKER", scope,
       invariant_key: null, occurrences: 0, evidence: [], approach_change: null };
   });
@@ -447,7 +468,7 @@ export function evaluateScopeFailures(cwd, input = {}, options = {}) {
   const scope = normalizeScope(input.scope);
   const location = locate(cwd, options);
   return withPhysicalStateLock(location, () => {
-    const events = loadState(location).events;
+    const events = loadLedgers(location, options).events;
     const keys = [...new Set(events
       .filter(event => event.scope === scope && event.kind === "failure")
       .map(event => event.invariant_key))];
@@ -481,7 +502,7 @@ export function checkCodeRetry(cwd, input = {}, options = {}) {
   const candidateHeadSha = readHeadSha(input.candidateHeadSha);
   const location = locate(cwd, options);
   return withPhysicalStateLock(location, () => {
-    const events = loadState(location).events;
+    const events = loadLedgers(location, options).events;
     const failures = events.filter(event => event.scope === scope && event.kind === "failure"
       && event.invariant_key === key);
     if (failures.length === 0) {
@@ -515,7 +536,7 @@ export function evaluateFailure(cwd, input = {}, options = {}) {
   const key = readInvariantKey(input.invariantKey);
   if (key === null) return unknownResult(scope, key);
   const location = locate(cwd, options);
-  return withPhysicalStateLock(location, () => decide(loadState(location).events, scope, key));
+  return withPhysicalStateLock(location, () => decide(loadLedgers(location, options).events, scope, key));
 }
 
 /**
@@ -540,21 +561,21 @@ export function recordApproachChange(cwd, input = {}, options = {}) {
     reason,
     new_strategy: newStrategy,
     ref,
-  }, state => {
-    const current = decide(state.events, scope, key);
+  }, events => {
+    const current = decide(events, scope, key);
     if (current.status === "CHECKPOINT") {
       throw fail(
         "approach_change_checkpoint_active",
         "CHECKPOINT 상태입니다. 전략 변경으로 해제할 수 없습니다. Owner 수동 복구 절차 필요(계약 문서 참조).",
       );
     }
-    if (historicalStrategies(state.events, scope, key).has(normalizeStrategy(newStrategy))) {
+    if (historicalStrategies(events, scope, key).has(normalizeStrategy(newStrategy))) {
       throw fail(
         "approach_change_duplicate_strategy",
         "new_strategy가 이전에 시도하거나 승인한 전략과 같습니다. 다른 전략을 쓰세요.",
       );
     }
-  });
+  }, options);
   return { status: "RECORDED", kind: "approach_change", seq: stored.seq, scope, invariant_key: key };
 }
 
@@ -624,4 +645,147 @@ export function recordClear() {
     "clear_owner_recovery_required",
     "clear는 AI가 실행할 수 없습니다. 장부 파일 복구는 Owner 수동 복구 절차(계약 문서 \"반복 실패 장부\")로만 합니다.",
   );
+}
+
+// Writer·App Server가 오류 코드로 자동으로 만드는 키. 원인을 가리키지 않아 작업마다 같은 이름이 나오는 것이 정상이다.
+const GENERIC_WRITER_KEY_PATTERN = /^(?:writer|appserver):/;
+const MAX_WARNED_SCOPES = 3;
+const MAX_WARNED_SCOPE_LENGTH = 128;
+
+const isGenericWriterFailure = (source, key) => source === "writer" && GENERIC_WRITER_KEY_PATTERN.test(key);
+
+function printableScope(scope) {
+  const text = scope.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "?");
+  return text.length > MAX_WARNED_SCOPE_LENGTH ? `${text.slice(0, MAX_WARNED_SCOPE_LENGTH)}...` : text;
+}
+
+/**
+ * RPL-534: 같은 원인 키의 실패가 다른 scope에도 있으면 안내 문구를, 없으면 null을 돌려준다. 읽기만 한다.
+ * 횟수는 여전히 scope별로 센다. 이 안내는 판정(ALLOW·STOP·CHECKPOINT)에 쓰지 않는다.
+ */
+export function renderSameKeyScopeWarning(cwd, input = {}, options = {}) {
+  const scope = normalizeScope(input.scope);
+  const key = readInvariantKey(input.invariantKey);
+  if (key === null || isGenericWriterFailure(input.source, key)) return null;
+  const location = locate(cwd, options);
+  const events = withPhysicalStateLock(location, () => loadLedgers(location, options).events);
+  const others = [...new Set(events
+    .filter(event => event.kind === "failure" && event.invariant_key === key && event.scope !== scope
+      && !isGenericWriterFailure(event.source, key))
+    .map(event => event.scope))];
+  if (others.length === 0) return null;
+  const shown = others.slice(0, MAX_WARNED_SCOPES).map(printableScope).join(", ");
+  const rest = others.length > MAX_WARNED_SCOPES ? ` 외 ${others.length - MAX_WARNED_SCOPES}개` : "";
+  return `같은 원인 키(${key})의 실패가 다른 범위에도 있습니다: ${shown}${rest}. `
+    + "범위가 다르면 반복으로 세지 않습니다. 같은 원인이면 그 범위로 다시 기록하세요.";
+}
+
+// ---- RPL-534: 예전 worktree별 장부와 공유 장부를 합쳐 판정한다 ----
+// options.legacyCwd를 주면 그 worktree의 예전 장부를 읽기만 해서 함께 본다. 기록은 항상 공유 장부에만 한다.
+// 합친 목록에서 예전 기록의 seq는 "legacy-<번호>"다. seq는 파일마다 따로 매겨지므로 파일 사이의 순서에는 쓰지 않는다.
+const isLegacyEvent = event => typeof event.seq === "string";
+
+// 공유 장부 잠금 안에서 부른다. 예전 파일은 원자적으로 교체되므로 잠금 없이 읽어도 반쯤 쓰인 내용을 보지 않는다.
+function loadLedgers(location, options) {
+  const state = loadState(location);
+  if (!options.legacyCwd) return { state, events: [...state.events] };
+  const legacyLocation = locate(options.legacyCwd, options);
+  if (legacyLocation.filePath === location.filePath) return { state, events: [...state.events] };
+  // 저장된 필드 전체(seq와 밀리초 시각 포함)가 같을 때만 파일째 복사된 같은 기록으로 본다.
+  // 하나라도 다르면 별개의 실패로 센다(덜 세는 쪽보다 더 세는 쪽이 안전하다).
+  const identity = event => JSON.stringify(Object.entries(event).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const shared = new Set(state.events.map(identity));
+  const legacy = loadState(legacyLocation).events
+    .filter(event => !shared.has(identity(event)))
+    .map(event => ({ ...event, seq: `legacy-${event.seq}` }));
+  const timed = events => events.map(event => ({ event, time: Date.parse(event.ts) }));
+  return { state, events: mergeByTime(timed(legacy), timed(state.events)) };
+}
+
+// 각 파일 안의 순서는 지키고 파일 사이는 시각으로 정한다. 시각이 같으면 takeFirst가 정한다(기본: 예전 기록 먼저).
+function mergeByTime(first, second, takeFirst = () => true) {
+  const merged = [];
+  let i = 0;
+  let j = 0;
+  while (i < first.length || j < second.length) {
+    const useFirst = j >= second.length || (i < first.length && (first[i].time < second[j].time
+      || (first[i].time === second[j].time && takeFirst(first.slice(i), second.slice(j)))));
+    merged.push((useFirst ? first[i++] : second[j++]).event);
+  }
+  return merged;
+}
+
+// 지금 쓰는 기록은 이미 읽은 예전 기록보다 뒤의 일이다. 시계가 뒤로 갔어도 그 순서를 시각에 남긴다.
+function timestampAfterLegacy(events, event) {
+  const latest = Math.max(...events
+    .filter(item => isLegacyEvent(item) && item.scope === event.scope)
+    .map(item => Date.parse(item.ts)), -Infinity);
+  return Date.parse(event.ts) > latest ? event.ts : new Date(latest + 1).toISOString();
+}
+
+// 한 scope의 기록을 key 판정용으로 정렬한다. 한쪽 장부에만 기록이 있으면 그대로 돌려준다(기존 판정과 같다).
+// 전략 변경만 횟수를 되돌리므로, 순서가 애매하면 변경을 앞에, 실패를 뒤에 둬 실패가 빠지지 않게 한다.
+function orderForDecision(scoped, key) {
+  const relevant = scoped.filter(event => event.kind === "clear" || event.invariant_key === key);
+  if (relevant.every(isLegacyEvent) || !relevant.some(isLegacyEvent)) return relevant;
+  const sides = [isLegacyEvent, event => !isLegacyEvent(event)].map(belongs => {
+    const own = relevant.filter(belongs);
+    // clear는 자기 파일의 기록만 비운다.
+    return strictTimes(own.slice(own.findLastIndex(event => event.kind === "clear") + 1));
+  });
+  const hasChangeNow = side => side.some(item => item.time === side[0].time && item.event.kind === "approach_change");
+  const ordered = mergeByTime(...sides, (first, second) => hasChangeNow(first) || !hasChangeNow(second));
+
+  // 상대 파일을 보지 못하고 기록된 전략 변경은, 봤다면 거부됐을 경우 인정하지 않는다(recordApproachChange와 같은 조건).
+  // 같은 변경이 두 파일에 다른 시각으로 있으면 앞의 것만 남아, 그 사이의 실패도 그대로 센다.
+  const tried = new Set();
+  let window = null; // 마지막으로 인정한 전략 변경 뒤의 실패. 변경이 없었으면 null.
+  return ordered.filter(event => {
+    if (event.kind === "failure") {
+      tried.add(normalizeStrategy(event.strategy));
+      window?.push({ invariant_key: key });
+      return true;
+    }
+    const strategy = normalizeStrategy(event.new_strategy);
+    const atCheckpoint = window !== null && window.length > 0
+      && decideTwoFailureStop({ failure: window[0], previous_failures: window.slice(1) }).status === "STOP";
+    if (atCheckpoint || tried.has(strategy)) return false;
+    tried.add(strategy);
+    window = [];
+    return true;
+  });
+}
+
+const STRICTNESS = { ALLOW: 0, STOP: 1, CHECKPOINT: 2 };
+
+// 모든 판정의 입구. 합산 판정과 파일별 판정 중 가장 엄격한 것을 고른다.
+// 합치기만 하면 다른 파일의 더 이른 전략 변경이 두 실패 사이에 끼어들어, 이미 걸린 정지가 풀린다.
+function decide(events, scope, key) {
+  const merged = decideByWindow(events, scope, key);
+  const sides = [events.filter(isLegacyEvent), events.filter(event => !isLegacyEvent(event))];
+  if (sides.some(side => side.length === 0)) return merged;
+  const ordered = orderForDecision(events.filter(event => event.scope === scope), key);
+  const lastChange = ordered.findLastIndex(event => event.kind === "approach_change");
+  return sides.reduce((strictest, side) => {
+    const own = decideByWindow(side, scope, key);
+    // 한 파일의 STOP은 그 파일의 마지막 실패 뒤에 인정된 전략 변경이 있을 때만 풀린다(어느 파일에 있든).
+    const released = own.status === "STOP"
+      && lastChange > ordered.findLastIndex(event => event.kind === "failure" && side.includes(event));
+    return !released && STRICTNESS[own.status] > STRICTNESS[strictest.status] ? own : strictest;
+  }, merged);
+}
+
+// 파일 안에서 시각이 뒤집힌 경우를 파일 순서에 맞춘다. 전략 변경은 이르게, 실패는 늦게 잡는다.
+function strictTimes(events) {
+  const times = events.map(event => Date.parse(event.ts));
+  let nextChange = Infinity;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index].kind === "approach_change") nextChange = Math.min(nextChange, times[index]);
+    times[index] = Math.min(times[index], nextChange);
+  }
+  let previous = -Infinity;
+  return events.map((event, index) => {
+    previous = Math.max(previous, times[index]);
+    return { event, time: previous };
+  });
 }

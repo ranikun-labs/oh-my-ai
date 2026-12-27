@@ -7,7 +7,7 @@ import { buildPreloadBlock, clipSummary, PRELOAD_BYTE_CAP, PRELOAD_SUMMARY_CHARS
 import { coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
 import {
   assert, spawnSync, fs, os, path, repoRoot, CORE_SKILLS, root, results, test, sandbox, envFor, cli, hookRun,
-  git, copyTree, makeFixture, pushPeerCommit, snapshot, finish,
+  git, copyTree, makeFixture, snapshot, finish,
 } from "./lib/oh-my-ai-cli-test-kit.mjs";
 
 test("version: VERSION + git sha, clean then dirty", () => {
@@ -195,184 +195,6 @@ test("config: set/get/list, validation, file mode 0600, atomic", () => {
   assert.equal(fs.readFileSync(file, "utf8"), "{not json");
   fs.writeFileSync(file, JSON.stringify({ update: { policy: "CHECK", extra: 1 } }));
   assert.equal(cli(sb, ["config", "list"]).status, 1);
-});
-
-test("update: behind is reported; clean fast-forward applies", () => {
-  const sb = makeFixture("update-behind");
-  pushPeerCommit(sb, "peer-behind.txt", "x\n");
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ahead 0 · behind 1 · dirty no → behind/);
-  assert.notEqual(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/master"]));
-
-  const apply = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
-  assert.equal(apply.status, 0, `${apply.stdout}\n${apply.stderr}`);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/master"]));
-  assert.ok(fs.existsSync(path.join(sb.clone, "peer-behind.txt")));
-});
-
-test("update: dirty refuses --apply and keeps HEAD", () => {
-  const sb = makeFixture("update-dirty");
-  pushPeerCommit(sb, "peer-dirty.txt", "x\n");
-  fs.appendFileSync(path.join(sb.clone, "README.md"), "\nlocal edit\n");
-  const check = cli(sb, ["update"]);
-  assert.match(check.stdout, /dirty yes/);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const apply = cli(sb, ["update", "--apply"]);
-  assert.equal(apply.status, 1);
-  assert.match(apply.stderr, /dirty/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-});
-
-test("update: diverged refuses --apply and keeps HEAD", () => {
-  const sb = makeFixture("update-diverged");
-  pushPeerCommit(sb, "peer-div.txt", "x\n");
-  fs.writeFileSync(path.join(sb.clone, "local-div.txt"), "y\n");
-  git(sb.clone, ["add", "local-div.txt"]);
-  git(sb.clone, ["commit", "-q", "-m", "local"]);
-  const check = cli(sb, ["update"]);
-  assert.match(check.stdout, /ahead 1 · behind 1 · dirty no → diverged/);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const apply = cli(sb, ["update", "--apply"]);
-  assert.equal(apply.status, 1);
-  assert.match(apply.stderr, /diverged/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-});
-
-test("update: unreachable remote fails without changes", () => {
-  const sb = makeFixture("update-nofetch");
-  git(sb.clone, ["remote", "set-url", "origin", path.join(sb.base, "missing.git")]);
-  const r = cli(sb, ["update"]);
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /fetch failed/);
-});
-
-// RPL-612: 기본 기준 ref 는 현재 브랜치의 upstream(origin/dev|main|master)을 따른다. --ref 는 항상 우선.
-// 원격에 dev 를 만들고 로컬 dev 를 origin/dev 로 추적하게 한다.
-function devFixture(name) {
-  const sb = makeFixture(name);
-  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/dev"]);
-  git(sb.clone, ["fetch", "-q", "origin"]);
-  git(sb.clone, ["checkout", "-q", "-B", "dev", "--track", "origin/dev"]);
-  return sb;
-}
-
-function pushPeerToBranch(sb, branch, file, text) {
-  const peer = path.join(sb.base, `peer-${Math.random().toString(36).slice(2)}`);
-  spawnSync("git", ["clone", "-q", "-b", branch, sb.remote, peer], { encoding: "utf8" });
-  fs.writeFileSync(path.join(peer, file), text);
-  git(peer, ["add", file]);
-  git(peer, ["commit", "-q", "-m", `peer ${file}`]);
-  git(peer, ["push", "-q", "origin", `HEAD:${branch}`]);
-}
-
-test("RPL-612 update: dev upstream 이면 origin/dev 와 비교하고 clean fast-forward 로 dev 를 따른다", () => {
-  const sb = devFixture("update-dev-upstream");
-  pushPeerToBranch(sb, "dev", "peer-dev.txt", "x\n");
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/dev \(fetched from origin\)/);
-  assert.match(check.stdout, /basis\s+.*upstream origin\/dev/);
-  assert.match(check.stdout, /ahead 0 · behind 1 · dirty no → behind/);
-  const apply = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
-  assert.equal(apply.status, 0, `${apply.stdout}\n${apply.stderr}`);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/dev"]));
-  assert.ok(fs.existsSync(path.join(sb.clone, "peer-dev.txt")));
-});
-
-test("RPL-612 update: master upstream 은 기존처럼 origin/master 를 쓴다(근거 줄 포함)", () => {
-  const sb = makeFixture("update-master-upstream");
-  pushPeerCommit(sb, "peer-m.txt", "x\n");
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*upstream origin\/master/);
-  assert.match(check.stdout, /behind 1 · dirty no → behind/);
-});
-
-test("RPL-612 update: detached HEAD 는 origin/master 를 유지하고 이유를 한 줄 출력한다", () => {
-  const sb = makeFixture("update-detached");
-  git(sb.clone, ["checkout", "-q", "--detach"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*detached HEAD/);
-});
-
-test("RPL-612 update: upstream 없음은 origin/master 를 유지하고 이유를 출력한다", () => {
-  const sb = makeFixture("update-no-upstream");
-  git(sb.clone, ["branch", "-q", "--unset-upstream"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*upstream 없음/);
-});
-
-test("RPL-612 update: origin 이 아닌 원격 upstream 은 추측하지 않고 origin/master 를 유지한다", () => {
-  const sb = devFixture("update-other-remote");
-  git(sb.clone, ["remote", "add", "mirror", sb.remote]);
-  git(sb.clone, ["fetch", "-q", "mirror"]);
-  git(sb.clone, ["branch", "-q", "--set-upstream-to=mirror/dev", "dev"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*origin이 아닌 원격/);
-});
-
-test("RPL-612 update: 로컬 dev 가 origin/master 를 추적하면 dev 기준으로 고르지 않는다(이름 불일치)", () => {
-  const sb = devFixture("update-name-mismatch");
-  git(sb.clone, ["branch", "-q", "--set-upstream-to=origin/master", "dev"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*이름이 다름/);
-});
-
-test("RPL-612 update: --ref 는 upstream 보다 우선한다", () => {
-  const sb = devFixture("update-ref-priority");
-  const check = cli(sb, ["update", "--ref", "origin/master"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+--ref 명시값/);
-});
-
-test("RPL-612 update: 기능 브랜치 upstream 은 origin/master 로 비교하고 --apply 는 기존 가드로 거부된다", () => {
-  const sb = makeFixture("update-feature-upstream");
-  git(sb.clone, ["checkout", "-q", "-b", "feature/y"]);
-  git(sb.clone, ["push", "-q", "-u", "origin", "feature/y"]);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/master/);
-  assert.match(check.stdout, /basis\s+.*기능 브랜치/);
-  const apply = cli(sb, ["update", "--apply"]);
-  assert.equal(apply.status, 1);
-  assert.match(apply.stderr, /non-default branch "feature\/y"/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-});
-
-test("RPL-612 update --apply: dev upstream 이어도 dirty 트리는 거부하고 HEAD 를 보존한다", () => {
-  const sb = devFixture("update-dev-dirty");
-  pushPeerToBranch(sb, "dev", "peer-dev-dirty.txt", "x\n");
-  fs.appendFileSync(path.join(sb.clone, "README.md"), "\nlocal edit\n");
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const apply = cli(sb, ["update", "--apply"]);
-  assert.equal(apply.status, 1);
-  assert.match(apply.stderr, /dirty/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-});
-
-test("RPL-612 update --apply: dev upstream 과 갈라지면(비 fast-forward) 거부하고 HEAD 를 보존한다", () => {
-  const sb = devFixture("update-dev-diverged");
-  pushPeerToBranch(sb, "dev", "peer-dev-div.txt", "x\n");
-  fs.writeFileSync(path.join(sb.clone, "local-dev-div.txt"), "y\n");
-  git(sb.clone, ["add", "local-dev-div.txt"]);
-  git(sb.clone, ["commit", "-q", "-m", "local dev"]);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const apply = cli(sb, ["update", "--apply"]);
-  assert.equal(apply.status, 1);
-  assert.match(apply.stderr, /diverged/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
 });
 
 test("install: default is dry-run and changes nothing", () => {
@@ -577,6 +399,103 @@ test("status: update.policy=AUTO shown as stored, auto-run NOT IMPLEMENTED", () 
   assert.equal(j.honesty.guards.git_identity_guard, "not installed");
 });
 
+test("RPL-151 status: git-identity 가드의 실제 상태를 읽기만으로 사실대로 보여 준다", () => {
+  const sb = makeFixture("status-git-identity");
+  const repo = path.join(sb.base, "work");
+  fs.mkdirSync(repo);
+  git(repo, ["init", "-q"]);
+  const hooks = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  const outside = path.join(sb.base, "outside");
+  fs.mkdirSync(outside);
+  const guardOf = (cwd, env = {}) => {
+    const r = cli(sb, ["status", "--json"], env, { cwd });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout).honesty.guards.git_identity_guard;
+  };
+
+  // 안 됨
+  assert.equal(guardOf(repo), "not installed");
+
+  // 설치됨: marker 가 있는 두 훅 + 유효한 매핑
+  const hook = "#!/bin/sh\n# oh-my-ai git-identity guard\n";
+  for (const name of ["pre-commit", "pre-push"]) fs.writeFileSync(path.join(hooks, name), hook, { mode: 0o755 });
+  assert.match(guardOf(repo), /^inactive \(.*mapping CONFIG_MISSING\)$/);
+  const mapping = path.join(sb.cfg, "oh-my-ai", "git-identity.json");
+  fs.mkdirSync(path.dirname(mapping), { recursive: true });
+  fs.writeFileSync(mapping, JSON.stringify({
+    schema_version: 1,
+    rules: [{ match: "github.com/leak-org/*", author_email: "leak@example.invalid", author_name: "leak-name", github_user: "leak-user" }],
+  }));
+  git(repo, ["remote", "add", "origin", "https://github.com/leak-org/leak-repo.git"]);
+  const before = snapshot(sb.base);
+  assert.equal(guardOf(repo), "active (pre-commit ACTIVE, pre-push ACTIVE, mapping OK, origin 규칙 있음)");
+  const text = cli(sb, ["status"], {}, { cwd: repo });
+  assert.match(text.stdout, /git-identity {2}active \(/);
+  assert.doesNotMatch(text.stdout, /leak/, "매핑 값은 출력하지 않는다");
+  assert.deepEqual(snapshot(sb.base), before, "status 는 파일을 만들거나 지우지 않는다");
+
+  // 매핑이 깨지면 코드만 보여 주고 내용은 싣지 않는다
+  fs.writeFileSync(mapping, "{leak");
+  assert.match(guardOf(repo), /^inactive \(.*mapping CONFIG_INVALID_JSON\)$/);
+
+  // 한쪽만 다른 훅이면 "안 됨"이 아니라 부분 상태
+  fs.writeFileSync(path.join(hooks, "pre-push"), "#!/bin/sh\n");
+  assert.match(guardOf(repo), /^inactive \(pre-commit ACTIVE, pre-push FOREIGN_HOOK_NOT_GUARD/);
+
+  // 판정 불가: 저장소 밖 / 훅이 있는데 읽을 수 없음 / 가드가 풀지 못하는 ~ 경로
+  const unknown = /^확인 못 함 \(.+\).*git-identity-guard\.mjs" doctor$/;
+  assert.match(guardOf(outside), unknown);
+  for (const name of ["pre-commit", "pre-push"]) {
+    fs.rmSync(path.join(hooks, name));
+    fs.mkdirSync(path.join(hooks, name)); // root 로 돌려도 읽기가 실패한다
+  }
+  assert.match(guardOf(repo), unknown);
+  fs.mkdirSync(path.join(sb.home, "h"));
+  for (const name of ["pre-commit", "pre-push"]) fs.writeFileSync(path.join(sb.home, "h", name), hook, { mode: 0o755 });
+  git(repo, ["config", "core.hooksPath", "~/h"]);
+  assert.match(guardOf(repo), unknown);
+});
+
+test("RPL-151 status: 현재 저장소에 맞는 규칙이 없으면 git-identity 를 active 로 보이지 않는다", () => {
+  const sb = makeFixture("status-git-identity-rule");
+  const repo = path.join(sb.base, "work");
+  fs.mkdirSync(repo);
+  git(repo, ["init", "-q"]);
+  const hooks = path.join(repo, ".git", "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  for (const name of ["pre-commit", "pre-push"]) {
+    fs.writeFileSync(path.join(hooks, name), "#!/bin/sh\n# oh-my-ai git-identity guard\n", { mode: 0o755 });
+  }
+  const mapping = path.join(sb.cfg, "oh-my-ai", "git-identity.json");
+  fs.mkdirSync(path.dirname(mapping), { recursive: true });
+  const rule = { match: "github.com/leak-org/*", author_email: "leak@example.invalid", author_name: "leak-name", github_user: "leak-user" };
+  const setRules = rules => fs.writeFileSync(mapping, JSON.stringify({ schema_version: 1, rules }));
+  const setOrigin = url => {
+    spawnSync("git", ["remote", "remove", "origin"], { cwd: repo });
+    if (url) git(repo, ["remote", "add", "origin", url]);
+  };
+  const matching = "https://github.com/leak-org/leak-repo.git";
+  const cases = [
+    ["규칙 있음", [rule], matching, /^active \(.*mapping OK, origin 규칙 있음\)$/],
+    ["rules 빈 배열", [], matching, /^규칙 없음 \(.*mapping OK, origin 규칙 없음\)/],
+    ["origin 불일치", [rule], "https://github.com/leak-other/leak-repo.git", /^규칙 없음 \(.*origin 규칙 없음\)/],
+    ["origin 없음", [rule], null, /^규칙 확인 못 함 \(.*origin 규칙 확인 못 함\).* doctor$/],
+    ["해석할 수 없는 origin", [rule], "/leak/local/path", /^규칙 확인 못 함 \(/],
+  ];
+  const failures = [];
+  for (const [label, rules, origin, expected] of cases) {
+    setRules(rules);
+    setOrigin(origin);
+    const r = cli(sb, ["status", "--json"], {}, { cwd: repo });
+    assert.equal(r.status, 0, r.stderr);
+    const state = JSON.parse(r.stdout).honesty.guards.git_identity_guard;
+    if (!expected.test(state)) failures.push(`${label}: ${state}`);
+    assert.doesNotMatch(r.stdout + r.stderr, /leak/, `${label}: 규칙·원격·계정 값은 출력하지 않는다`);
+  }
+  assert.deepEqual(failures, []);
+});
+
 test("status: context.inject is effective only when the installed hook points to this source", () => {
   const sb = makeFixture("status-effective");
   assert.match(cli(sb, ["status"]).stdout, /context\.inject\s+on → not effective: hooks not installed\/other source/);
@@ -598,93 +517,6 @@ test("status: context.inject is effective only when the installed hook points to
   const theirs = cli(sb, ["status"]).stdout;
   assert.match(theirs, /context\.inject\s+on → not effective: hooks point to other source/);
   assert.doesNotMatch(theirs, /effective: hook reads config/);
-});
-
-test("update --apply: refuses on a non-default branch unless --ref names it", () => {
-  const sb = makeFixture("update-branch");
-  git(sb.clone, ["checkout", "-q", "-b", "feature/x"]);
-  git(sb.clone, ["push", "-q", "origin", "feature/x"]);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const refused = cli(sb, ["update", "--apply"]);
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /non-default branch "feature\/x"/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-  const wrongRef = cli(sb, ["update", "--apply", "--ref", "origin/master"]);
-  assert.equal(wrongRef.status, 1);
-  assert.match(wrongRef.stderr, /non-default branch/);
-  const matched = cli(sb, ["update", "--apply", "--ref", "origin/feature/x"], { CODEX_DIR: sb.codex });
-  assert.equal(matched.status, 0, `${matched.stdout}\n${matched.stderr}`);
-  assert.match(matched.stdout, /nothing to fast-forward/);
-});
-
-test("update --apply: refuses while another worktree has uncommitted changes; --force-worktrees overrides", () => {
-  const sb = makeFixture("update-worktree");
-  pushPeerCommit(sb, "peer-wt.txt", "x\n");
-  const wt = path.join(sb.base, "writer-wt");
-  git(sb.clone, ["worktree", "add", "-q", "-b", "writer", wt]);
-  fs.writeFileSync(path.join(wt, "wip.txt"), "in progress\n");
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /1 other worktree\(s\) have uncommitted changes/);
-
-  const refused = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /uncommitted changes/);
-  assert.match(refused.stderr, /writer-wt/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-
-  const forced = cli(sb, ["update", "--apply", "--force-worktrees"], { CODEX_DIR: sb.codex });
-  assert.equal(forced.status, 0, `${forced.stdout}\n${forced.stderr}`);
-  assert.match(forced.stdout, /warning: --force-worktrees set/);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), git(sb.clone, ["rev-parse", "origin/master"]));
-});
-
-test("RPL-612 update: main upstream 은 origin/main 을 따른다(근거 줄 포함)", () => {
-  const sb = makeFixture("update-main-upstream");
-  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
-  git(sb.clone, ["fetch", "-q", "origin"]);
-  git(sb.clone, ["checkout", "-q", "-B", "main", "--track", "origin/main"]);
-  pushPeerToBranch(sb, "main", "peer-main.txt", "x\n");
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.match(check.stdout, /ref\s+origin\/main \(fetched from origin\)/);
-  assert.match(check.stdout, /basis\s+.*upstream origin\/main/);
-  assert.match(check.stdout, /ahead 0 · behind 1 · dirty no → behind/);
-});
-
-// RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않는다.
-test("RPL-612 후속 update: 원격에서 기준 브랜치가 삭제되면 확인 불가로 끝내고 아무것도 옮기지 않는다", () => {
-  const sb = devFixture("update-remote-deleted");
-  git(sb.clone, ["--git-dir", sb.remote, "update-ref", "-d", "refs/heads/dev"]);
-  const head = git(sb.clone, ["rev-parse", "HEAD"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 1, `${check.stdout}\n${check.stderr}`);
-  assert.match(check.stderr, /확인 불가/);
-  assert.match(check.stderr, /브랜치 dev/);
-  assert.doesNotMatch(check.stdout, /up-to-date|최신/);
-  const apply = cli(sb, ["update", "--apply"], { CODEX_DIR: sb.codex });
-  assert.equal(apply.status, 1);
-  assert.equal(git(sb.clone, ["rev-parse", "HEAD"]), head);
-});
-
-test("RPL-612 후속 update: 기준 확인은 전체 --prune 을 쓰지 않아 다른 원격 추적 ref 를 지우지 않는다", () => {
-  const sb = devFixture("update-no-prune");
-  git(sb.clone, ["push", "-q", "origin", "HEAD:refs/heads/side"]);
-  git(sb.clone, ["fetch", "-q", "origin"]);
-  git(sb.clone, ["--git-dir", sb.remote, "update-ref", "-d", "refs/heads/side"]);
-  const check = cli(sb, ["update"]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.equal(git(sb.clone, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/side"]).length > 0, true, "옛 추적 ref 는 사용자 환경이므로 남아 있어야 한다");
-});
-
-test("RPL-612 후속 update: --ref SHA 는 원격 브랜치 존재 확인 없이 기존대로 동작한다", () => {
-  const sb = devFixture("update-ref-sha");
-  const sha = git(sb.clone, ["rev-parse", "origin/master"]);
-  const r = cli(sb, ["update", "--ref", sha]);
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`ref\\s+${sha} \\(fetched from origin\\)`));
 });
 
 // RPL-150: Windows Native에서 install·doctor·update --apply는 UNSUPPORTED로 종료 1이며(docs/harness/cli.md 플랫폼 절),

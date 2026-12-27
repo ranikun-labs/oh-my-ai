@@ -32,7 +32,9 @@ const withReview = (mode, extra = {}) => ({
   ownerApproval: extra.logins ? { repos: { [REPO]: { logins: extra.logins } } } : file.ownerApproval,
 });
 const facts = (files = DOC_FILES, over = {}) => ({ headSha: HEAD, baseRef: "dev", baseSha: BASE_SHA, files, prAuthor: AUTHOR, ...over });
-const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", ...o });
+// RPL-629: 가드가 통합 브랜치 대상에서도 체크를 읽으므로 체크 사실을 주입한다(기대값은 그대로).
+const GREEN = { total_count: 1, check_runs: [{ name: "test", status: "completed", conclusion: "success" }] };
+const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", listChecks: () => GREEN, ...o });
 const hook = (command) => ({ tool_name: "Bash", cwd: "/nonexistent", tool_input: { command } });
 const mergeCmd = ({ method = "rebase", sha = HEAD } = {}) => {
   const parts = [`gh api -X PUT repos/${REPO}/pulls/${PR}/merge`];
@@ -40,7 +42,7 @@ const mergeCmd = ({ method = "rebase", sha = HEAD } = {}) => {
   if (sha !== null) parts.push(`-f sha=${sha}`);
   return parts.join(" ");
 };
-const guard = (command, deps) => evaluateMergeBoundaryGuard(hook(command), {}, { delta: policy.delta, resolveBaseSha: () => BASE_SHA, ...deps });
+const guard = (command, deps) => evaluateMergeBoundaryGuard(hook(command), {}, { delta: policy.delta, resolveBaseSha: () => BASE_SHA, listChecks: () => GREEN, ...deps });
 const denyReason = (out) => out?.hookSpecificOutput?.permissionDecisionReason ?? "";
 const noEffortWords = (text, label) => assert.doesNotMatch(String(text), EFFORT_WORDS, `${label} 사유에 effort·강도·영수증 계열 문구가 있으면 안 된다: ${text}`);
 

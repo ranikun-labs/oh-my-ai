@@ -5,7 +5,7 @@ PROFILE ?=
 #   make install-completion-notify PYTHON=/opt/homebrew/bin/python3.11
 PYTHON  ?= python3
 
-.PHONY: install install-shared install-dev-main-flow doctor-dev-main-flow install-completion-notify completion-notify-status test-completion-notify doctor-completion-notify uninstall-completion-notify init-profile install-profile doctor doctor-strict instructions update work-start test-install-fixtures test-user-local-state-fixtures test-dev-main-flow-install-fixtures test-completion-notify-fixtures test-routing-fixtures test-work-start-fixtures test-notice-fixtures test-capability-fixtures test-result-fixtures test-truthfulness-fixtures test-jira-ticket-fixtures test-jira-work-fixtures test-git-work-preflight-fixtures test-context-checkpoint-codex-fixtures test-context-checkpoint-fixtures test-pending-handoff-core-fixtures test-pending-handoff-identity-fixtures test-pending-handoff-secret-provider-fixtures test-pending-handoff-identity-composition-fixtures test-pending-handoff-candidate-fixtures test-pending-handoff-store-fixtures test-pending-handoff-integrity-fixtures test-pending-handoff-revision-cas-fixtures test-pending-handoff-claim-lease-fixtures test-pending-handoff-delivery-consumption-fixtures test-pending-handoff-session-resolution-fixtures test-pending-handoff-manual-resume-fixtures test-pending-handoff-codex-runtime-adapter-fixtures test-pending-handoff-claude-runtime-adapter-fixtures test-pending-handoff-manual-resume-attempt-outcome-fixtures test-pending-handoff-manual-resume-attempt-outcome-store-adapter-fixtures test-pending-handoff-manual-resume-runtime-composition-fixtures test-portfolio-briefing-fixtures test-portfolio-briefing-mcp-adapter-fixtures test-v1-fixtures test-v1x-fixtures test-agent-manifest-fixtures test-git-identity-guard test-skill-discovery test-oh-my-ai-cli test-claude-session-usage test-model-policy test-one-command-install-fixtures test-session-start-auto-update-fixtures test-cloud-install-wiring test-git-rules-contract test-rules-snapshot-approval test-jira-tracking-guard test-owner-decision-queue test-design-evidence-check
+.PHONY: install install-shared install-dev-main-flow doctor-dev-main-flow install-completion-notify completion-notify-status test-completion-notify doctor-completion-notify uninstall-completion-notify init-profile install-profile doctor doctor-strict instructions update work-start test-install-fixtures test-install-fixtures-sigpipe test-user-local-state-fixtures test-dev-main-flow-install-fixtures test-completion-notify-fixtures test-routing-fixtures test-work-start-fixtures test-notice-fixtures test-capability-fixtures test-result-fixtures test-truthfulness-fixtures test-jira-ticket-fixtures test-jira-work-fixtures test-git-work-preflight-fixtures test-context-checkpoint-codex-fixtures test-context-checkpoint-fixtures test-pending-handoff-core-fixtures test-pending-handoff-identity-fixtures test-pending-handoff-secret-provider-fixtures test-pending-handoff-identity-composition-fixtures test-pending-handoff-candidate-fixtures test-pending-handoff-store-fixtures test-pending-handoff-integrity-fixtures test-pending-handoff-revision-cas-fixtures test-pending-handoff-claim-lease-fixtures test-pending-handoff-delivery-consumption-fixtures test-pending-handoff-session-resolution-fixtures test-pending-handoff-manual-resume-fixtures test-pending-handoff-codex-runtime-adapter-fixtures test-pending-handoff-claude-runtime-adapter-fixtures test-pending-handoff-manual-resume-attempt-outcome-fixtures test-pending-handoff-manual-resume-attempt-outcome-store-adapter-fixtures test-pending-handoff-manual-resume-runtime-composition-fixtures test-portfolio-briefing-fixtures test-portfolio-briefing-mcp-adapter-fixtures test-v1-fixtures test-v1x-fixtures test-agent-manifest-fixtures test-git-identity-guard test-skill-discovery test-oh-my-ai-cli test-claude-session-usage test-model-policy test-one-command-install-fixtures test-session-start-auto-update-fixtures test-cloud-install-wiring test-git-rules-contract test-rules-snapshot-approval test-jira-tracking-guard test-owner-decision-queue test-design-evidence-check
 
 instructions:
 	./scripts/render-instructions.sh
@@ -87,7 +87,14 @@ test-design-evidence-check:
 
 test-oh-my-ai-cli:
 	node ./scripts/test-oh-my-ai-cli.mjs
+	node ./scripts/test-oh-my-ai-cli-update.mjs
+	node ./scripts/test-oh-my-ai-cli-doctor.mjs
+	node ./scripts/test-oh-my-ai-cli-doctor-hook-path.mjs
+	node ./scripts/test-oh-my-ai-cli-doctor-docs.mjs
 	node ./scripts/test-oh-my-ai-cli-doctor-install.mjs
+	node ./scripts/test-oh-my-ai-cli-update-models.mjs
+	node ./scripts/test-update-channel.mjs
+	node ./scripts/test-knowledge-in-review.mjs
 
 # Skill 문서 크기·중복·사용 기록 읽기 전용 보고 (파일을 쓰지 않음, 종료 코드는 읽기 실패일 때만 1).
 #   make skill-report                         Markdown 화면 출력
@@ -151,10 +158,13 @@ test-jira-ticket-fixtures:
 	node ./scripts/test-jira-ticket-task83-path.mjs
 	node ./scripts/test-jira-ticket-epic-target-create.mjs
 	node ./scripts/test-jira-ticket-web-variant.mjs
+	node ./scripts/test-jira-ticket-create-jira-default.mjs
+	node ./scripts/test-jira-ticket-unknown-default.mjs
 
 test-jira-tracking-guard:
 	node ./scripts/test-jira-tracking-guard.mjs
 	node ./scripts/test-jira-tracking-pre-push.mjs
+	node ./scripts/test-jira-tracking-unknown-owner.mjs
 	node ./scripts/test-jira-first-development-intent.mjs
 
 test-jira-work-fixtures:
@@ -172,6 +182,9 @@ test-automation-candidate-intent-fixtures:
 test-install-fixtures:
 	./scripts/test-install-fixtures.sh
 
+test-install-fixtures-sigpipe:
+	./scripts/test-install-fixtures-sigpipe.sh
+
 test-one-command-install-fixtures:
 	./scripts/test-one-command-install-fixtures.sh
 
@@ -183,6 +196,8 @@ test-context-checkpoint-codex-fixtures:
 
 test-session-start-auto-update-fixtures:
 	node ./scripts/test-session-start-auto-update-fixtures.mjs
+	node ./scripts/test-auto-update-entry-swap.mjs
+	node ./scripts/test-auto-update-channel.mjs
 
 test-cloud-install-wiring:
 	node ./scripts/test-cloud-install-wiring.mjs

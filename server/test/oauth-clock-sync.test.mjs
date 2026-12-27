@@ -70,36 +70,68 @@ describe("벽시계 역행과 불연속은 unknown이고 프로세스 동안 잠
   });
 });
 
-describe("보조 Date 헤더 비교는 차이가 10초를 넘을 때만 unknown이다", () => {
-  test("헤더 차이가 10초 이내면 영향 없음", () => {
+describe("판독이 잠기면 고정 이벤트와 이유만 인스턴스당 한 번 남긴다", () => {
+  const recorded = (deps) => {
+    const logs = [];
+    return { logs, m: createClockMonitor({ ...deps, log: (rec) => logs.push(rec) }) };
+  };
+  const only = (reason) => [{ level: "error", event: "oauth_clock_unknown", reason }];
+
+  test("역행", () => {
     const f = fakeClock();
-    const m = createClockMonitor(f.deps);
+    const { logs, m } = recorded(f.deps);
     m.beginInvocation();
-    m.observeDateHeader(new Date(f.c.wallMs + 9_000).toUTCString());
-    assert.equal(m.state(), "synced");
+    f.advance(-1, 0);
+    m.state(); m.state(); m.beginInvocation(); m.state();
+    assert.deepEqual(logs, only("reversed"));
   });
 
-  test("헤더 차이가 10초를 넘으면 unknown", () => {
+  test("요청 사이 역행", () => {
     const f = fakeClock();
-    const m = createClockMonitor(f.deps);
+    const { logs, m } = recorded(f.deps);
     m.beginInvocation();
-    m.observeDateHeader(new Date(f.c.wallMs + 15_000).toUTCString());
+    f.advance(-1, 0);
+    m.beginInvocation(); m.beginInvocation();
+    assert.deepEqual(logs, only("reversed"));
+  });
+
+  test("불연속", () => {
+    const f = fakeClock();
+    const { logs, m } = recorded(f.deps);
+    m.beginInvocation();
+    f.advance(20_000, 0);
+    m.state(); m.state();
+    assert.deepEqual(logs, only("discontinuity"));
+  });
+
+  test("판독 오류: 던지는 동작은 그대로이고 원문은 남기지 않는다", () => {
+    const f = fakeClock();
+    let bad = false;
+    const { logs, m } = recorded({ now: () => { if (bad) throw new Error("raw detail"); return f.c.wallMs; }, hrtime: f.deps.hrtime });
+    m.beginInvocation();
+    bad = true;
+    assert.throws(() => m.state(), /raw detail/);
+    assert.throws(() => m.beginInvocation(), /raw detail/);
+    assert.deepEqual(logs, only("read_error"));
+    bad = false;
+    assert.equal(m.state(), "synced", "판독 오류는 잠그지 않는다(기존 동작)");
+  });
+
+  test("정상 구간과 기준점 없는 판독은 남기지 않는다", () => {
+    const f = fakeClock();
+    const { logs, m } = recorded(f.deps);
+    m.state();
+    m.beginInvocation();
+    f.advance(5_000);
+    m.state();
+    assert.deepEqual(logs, []);
+  });
+
+  test("기록이 실패해도 판정은 그대로다", () => {
+    const f = fakeClock();
+    const m = createClockMonitor({ ...f.deps, log: () => { throw new Error("log failed"); } });
+    m.beginInvocation();
+    f.advance(20_000, 0);
     assert.equal(m.state(), "unknown");
-  });
-
-  test("헤더가 없으면(호출하지 않으면) 판정에 영향이 없다", () => {
-    const f = fakeClock();
-    const m = createClockMonitor(f.deps);
-    m.beginInvocation();
-    f.advance(1000);
-    assert.equal(m.state(), "synced");
-  });
-
-  test("해석할 수 없는 헤더는 무시한다", () => {
-    const f = fakeClock();
-    const m = createClockMonitor(f.deps);
-    m.beginInvocation();
-    m.observeDateHeader("not a date");
-    assert.equal(m.state(), "synced");
   });
 });

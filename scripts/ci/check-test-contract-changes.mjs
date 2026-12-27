@@ -7,6 +7,7 @@
 //    항목을 경로·키 기준으로 비교한다. 고정 Base와 HEAD의 원문끼리 비교하므로 diff 파서에 기대지 않는다.
 //  - ADVISORY(안내, exit 0): 테스트 케이스 수 감소, skip/only/todo 추가, 기대값 줄만 바뀐 변경 등 휴리스틱.
 //    휴리스틱 로직은 그대로 두고 등급만 낮췄다. 테스트 실행 의미 전체를 정규식으로 분석하지 않는다.
+//    시험 파일 안에 이미 있던 기본값(제한 시간·재시도·허용치·상한)의 값 변경도 안내한다. 느슨해졌는지는 판단하지 않는다.
 // 판정 입력은 고정 Base(merge-base)와 HEAD의 실제 파일 원문이다. diff는 변경 위치만 준다.
 // 근거 줄 "테스트 계약 변경 근거: <사유>"(같은 줄에 사유)는 BLOCK만 면제한다.
 //  - 근거 줄은 PR 작성자가 쓰는 자기 선언이다. 독립 승인이 아니며 보안 경계도 아니다.
@@ -114,7 +115,62 @@ function skipViolated(content) {
   return head.some(span => touchesChange(span, content));
 }
 
-// files: [{ path, oldPath, status, added, removed, addedLines, deletionBoundaries, headText?, baseText? }] (ADVISORY 전용)
+// 시험 안 기본값 안내(IN_TEST_DEFAULT_CHANGED). 이름의 낱말이 아래에 있고 값이 숫자·불리언인 대입·옵션만 본다.
+const SETTING_WORD = /^(?:timeouts?|deadline|budget|wait|grace|retry|retries|attempts?|max|maximum|min|minimum|limits?|ceiling|threshold|tolerance|epsilon|strict|allow|ignore|tolerate|enforce)$/;
+const NUMBER = String.raw`-?\d[\d_]*(?:\.\d+)?(?:e-?\d+)?`;
+const LITERAL = String.raw`["']?(${NUMBER}(?:\s*\*\s*${NUMBER})*|true|false)["']?(?=[\s,;)}\]]|$)`;
+// 이름 = 값, 이름: 값, 이름 = Number(process.env.X ?? 값), 셸 ${이름:-값}. 비교(==, <=)와 화살표(=>)는 제외한다.
+const SETTING = new RegExp(
+  String.raw`\$\{(\w+):?[-=](${NUMBER})\}|([A-Za-z_$][\w$]*)["']?\s*(?:=(?![=>])|:(?!:))\s*(?:[^;,{}]*?(?:\?\?|\|\|)\s*)?${LITERAL}`,
+  'g',
+);
+
+function isSettingName(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).some(word => SETTING_WORD.test(word));
+}
+
+// 5_000과 5000, 60 * 1000과 60000은 같은 값이다.
+function settingValue(raw) {
+  if (raw === 'true' || raw === 'false') return raw;
+  return String(raw.replace(/_/g, '').split('*').reduce((product, part) => product * Number(part), 1));
+}
+
+// 한 줄에서 기본값을 뽑는다. 주석과 단언 줄(기대값)은 보지 않는다.
+function settingsInLine(path, line) {
+  const comment = path.endsWith('.sh') ? /(^|\s)#.*$/ : /(^|\s)\/\/.*$|\/\*.*?(?:\*\/|$)|^\s*\*.*$/g;
+  const code = line.replace(comment, ' ');
+  if (/^\s*(?:await\s+)?(?:assert|expect)\b/.test(code)) return [];
+  return [...code.matchAll(SETTING)]
+    .map(m => ({ name: m[1] ?? m[3], raw: m[2] ?? m[4] }))
+    .filter(setting => isSettingName(setting.name))
+    .map(setting => ({ ...setting, value: settingValue(setting.raw) }));
+}
+
+// 같은 hunk 안에서 이름이 같은 기본값끼리 짝지어 값이 달라진 것만 돌려준다.
+// 새로 생기거나 없어진 기본값, 이름만 바뀐 기본값은 짝이 없어 알리지 않는다.
+export function changedDefaults(file) {
+  const changes = [];
+  for (const hunk of file.hunks ?? []) {
+    const removed = hunk.removed.flatMap(line => settingsInLine(file.path, line));
+    const added = hunk.added.flatMap((line, index) => settingsInLine(file.path, line)
+      .map(setting => ({ ...setting, line: hunk.newStart + index })));
+    const unchanged = (a, b) => a.name === b.name && a.value === b.value;
+    const before = removed.filter(setting => {
+      const same = added.findIndex(candidate => unchanged(candidate, setting));
+      if (same >= 0) added.splice(same, 1);
+      return same < 0;
+    });
+    for (const setting of added) {
+      const index = before.findIndex(candidate => candidate.name === setting.name);
+      if (index < 0) continue;
+      const [previous] = before.splice(index, 1);
+      changes.push({ name: setting.name, from: previous.raw, to: setting.raw, line: setting.line });
+    }
+  }
+  return changes;
+}
+
+// files: [{ path, oldPath, status, added, removed, addedLines, deletionBoundaries, hunks?, headText?, baseText? }] (ADVISORY 전용)
 // commitMessages: string[] (PR 범위의 커밋 전체 메시지)
 // nameStatus: parseNameStatusZ 결과 (BLOCK 전용). 없으면 files의 status로 만든다(단위 테스트 입력).
 // configSnapshots: [{ path, baseText, headText }] (CONFIG_PATHS 각 경로의 Base·HEAD 원문, 없으면 null). 없으면 설정 검사를 건너뛴다.
@@ -147,6 +203,13 @@ export function analyzeTestContractChanges(files, commitMessages = [], nameStatu
         && addedLines.every(line => ASSERT_LIKE.test(line))) {
       violations.push({ path: file.path, code: 'EXPECTATION_ONLY_CHANGE', detail: '기대값 줄만 변경' });
     }
+    for (const change of changedDefaults(file)) {
+      violations.push({
+        path: file.path,
+        code: 'IN_TEST_DEFAULT_CHANGED',
+        detail: `${change.name} 값이 바뀜: ${change.from} → ${change.to} (${file.path}:${change.line})`,
+      });
+    }
   }
   const justified = commitMessages.some(message => JUSTIFICATION.test(message));
   const graded = violations.map(v => ({ ...v, severity: BLOCK_CODES.has(v.code) ? 'BLOCK' : 'ADVISORY' }));
@@ -159,6 +222,7 @@ export function analyzeTestContractChanges(files, commitMessages = [], nameStatu
 
 // `git diff -M --unified=0` 출력을 파일별로 나눈다.
 // 각 hunk의 HEAD 줄 번호를 따라가 추가된 줄(addedLines)과 삭제 위치(deletionBoundaries)를 기록한다.
+// hunks는 hunk별 삭제 줄과 추가 줄이다(기본값의 이전 값과 새 값을 짝짓는 데 쓴다).
 // 삭제 위치: 삭제가 있는 hunk에서 HEAD 기준 경계. 추가 줄이 0개면 newStart 다음 줄과의 사이, 아니면 newStart 앞.
 export function parseUnifiedDiff(text) {
   const files = [];
@@ -187,6 +251,7 @@ export function parseUnifiedDiff(text) {
         added: [],
         addedLines: [],
         deletionBoundaries: [],
+        hunks: [],
       };
       files.push(current);
       inHunk = false;
@@ -200,6 +265,7 @@ export function parseUnifiedDiff(text) {
       newLine = Number(hunk[1]);
       hunkNewCount = hunk[2] === undefined ? 1 : Number(hunk[2]);
       hunkBoundary = newLine;
+      current.hunks.push({ newStart: newLine, removed: [], added: [] });
       continue;
     }
     if (!inHunk) {
@@ -215,9 +281,11 @@ export function parseUnifiedDiff(text) {
     if (line.startsWith('+')) {
       current.added.push(line.slice(1));
       current.addedLines.push(newLine);
+      current.hunks.at(-1).added.push(line.slice(1));
       newLine += 1;
     } else if (line.startsWith('-')) {
       current.removed.push(line.slice(1));
+      current.hunks.at(-1).removed.push(line.slice(1));
       hunkHasRemoval = true;
     }
   }

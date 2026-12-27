@@ -253,7 +253,7 @@ describe("RPL-447 회귀 · 2단계가 보내는 실제 TransactWrite 입력은 
       if (cmd instanceof commands.TransactWriteCommand) sent.push(structuredClone(cmd.input));
       return send(cmd);
     };
-    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+    const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
     await step2.commit({
       cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: ACCT, clientId: CLIENT,
       consentedAt: NOW - 3, consentRef: "ref-rpl447-new", resource: RES, scope: "mcp:read", now: NOW,

@@ -8,8 +8,14 @@ import { schemaErrors } from "./json-schema-lite.mjs";
 
 export const TOOL_NAME = "harness_procedure";
 export const TOOL_SCHEMA_VERSION = 1;
+// 일상 질문용 절차. 다섯 절차 모두 steps 첫 줄이 같은 안전 확인이다(시험으로 고정). 이 도구는 질문을 받지 않으므로
+// 고위험 여부를 판단할 수 없고, 그 첫 줄이 1차 방어다. harness_route의 표현 검사는 보조다.
+export const EVERYDAY_PROCEDURES = Object.freeze([
+  "easy_explain", "polish_korean", "method_check", "fact_check", "compare_options",
+]);
 export const PROCEDURES = Object.freeze([
   "f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support",
+  ...EVERYDAY_PROCEDURES,
 ]);
 const MAX_RUNTIME_LINES = 100;
 const MAX_LINE_CHARS = 300;

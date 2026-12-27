@@ -435,6 +435,13 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
         const items = [...table(input.TableName).values()]
           .filter((rec) => rec.writtenAt <= visibleAt && rec.item[attr] === val)
           .map((rec) => clone(rec.item));
+        if (input.IndexName === "grantId-index") {
+          // 실제 색인처럼 키만 돌려주고(KEYS_ONLY), Limit·ExclusiveStartKey로 이어 읽는다.
+          const from = input.ExclusiveStartKey?.pk;
+          const keys = items.map((it) => ({ pk: it.pk, grantId: it.grantId })).sort((x, y) => (x.pk < y.pk ? -1 : 1)).filter((k) => from === undefined || k.pk > from);
+          const page = input.Limit ? keys.slice(0, input.Limit) : keys;
+          return { Items: page, ...(page.length < keys.length ? { LastEvaluatedKey: { ...page.at(-1) } } : {}) };
+        }
         return { Items: input.Limit ? items.slice(0, input.Limit) : items };
       }
       if (command instanceof TransactWriteCommand) {
@@ -520,3 +527,9 @@ export function createFakeDynamo({ gsiLagMs = 0, schemas = {}, allOldShape = "pl
 
 // 테스트 내부 검사용으로만 노출한다(조건식 평가 사례 테스트).
 export const __testing = { parseCondition, evalCondition };
+
+/** 정상 계정(ACTIVE·GRANTED) 상태 행을 넣고 계정 상태 테이블 이름을 돌려준다. Grant 발급 조건(부록 P.6)의 전제다. */
+export function activeAccount(ddb, accountId) {
+  ddb.rawPut("test-account-status", { accountId, accountStatus: "ACTIVE", devAiAccess: "GRANTED" });
+  return "test-account-status";
+}

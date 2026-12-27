@@ -1,7 +1,7 @@
 // 사용자용 명령 파사드 (ohmyai / oh-my-ai 공용). 새 설치 엔진을 만들지 않는다.
 //  - version / status / skills: 읽기 전용 조회 (skill-discovery, merge-runtime-hooks 재사용)
 //  - doctor / install: setup.sh 위임 (install 기본은 --dry-run)
-//  - update: git fetch + 기준 ref 비교, --apply는 clean fast-forward 뒤 render + doctor
+//  - update: git fetch + 기준 ref 비교, --apply는 clean fast-forward 뒤 render + shared(훅 포함) + Core 링크 + doctor
 //  - config: ${XDG_CONFIG_HOME:-~/.config}/oh-my-ai/config.json 검증/저장
 // 안전 경계: 이 파사드는 Hook/guard/권한 파일을 직접 쓰지 않는다. 쓰기는 setup.sh 또는 config.json 뿐이다.
 import fs from "node:fs";
@@ -19,6 +19,12 @@ import {
   writeConfigFile,
 } from "./oh-my-ai-config.mjs";
 import { runKnowledge } from "./knowledge.mjs";
+import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
+import { redactGitError } from "./remote-redaction.mjs";
+import { autoUpdateResultLine, moveTo } from "./session-start-auto-update.mjs";
+import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
+import { nativeGuardState } from "../git-identity-guard.mjs";
+import { loadEffectiveMapping, resolveRule } from "./git-identity-policy.mjs";
 import { DEFAULT_POLICY_PATH, loadActiveBranchPolicy } from "./merge-boundary.mjs";
 
 export const FACADE_COMMANDS = Object.freeze([
@@ -34,6 +40,7 @@ const MODEL_SUBCOMMANDS = Object.freeze({
   validate: { mutating: false, needsFile: false },
   diff: { mutating: false, needsFile: true },
   check: { mutating: false, needsFile: false },
+  default: { mutating: false, needsFile: false },
   apply: { mutating: true, needsFile: true },
   rollback: { mutating: true, needsFile: false },
 });
@@ -85,7 +92,7 @@ export function runFacade(command, args, ctx) {
       return cmdModels(repoRoot, env, args, io);
     case "knowledge":
       // RPL-295: 대상은 oh-my-ai 가 아니라 인자로 받은 docs 레포다. 로직은 knowledge.mjs 에 있다.
-      return runKnowledge(args, io);
+      return runKnowledge(args, { ...io, env, repoRoot });
     case "help":
     case "--help":
     case "-h":
@@ -100,7 +107,7 @@ export function runFacade(command, args, ctx) {
 
 function git(repoRoot, args) {
   const r = spawnSync("git", ["-C", repoRoot, ...args], { encoding: "utf8" });
-  return { ok: r.status === 0, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
+  return { ok: r.status === 0, status: r.status, out: (r.stdout || "").trim(), err: (r.stderr || r.error?.message || "").trim() };
 }
 
 function readVersion(repoRoot) {
@@ -547,6 +554,55 @@ function bootstrapHint(localBin) {
   ].join("\n");
 }
 
+// guard doctor 와 같은 판정(nativeGuardState + 매핑 로드)을 현재 폴더의 저장소에 적용한다. 읽기 전용.
+// 매핑은 상태 코드만 싣는다. 경로·계정·이메일·규칙 값은 출력하지 않는다.
+function gitIdentityGuardState(repoRoot, env) {
+  const doctorHint = `→ 확인할 저장소 안에서: node "${path.join(repoRoot, "scripts", "git-identity-guard.mjs")}" doctor`;
+  const unknown = reason => `확인 못 함 (${reason}) ${doctorHint}`;
+  try {
+    const native = nativeGuardState(process.cwd());
+    if (!native.repo) return unknown("현재 폴더에서 git 저장소를 읽지 못함");
+    const states = { "pre-commit": native.preCommit, "pre-push": native.prePush };
+    // guard 는 읽기 실패도 MISSING 으로 보고한다. git 이 보는 위치에 훅이 있으면 "없음"으로 단정하지 않는다.
+    for (const [name, state] of Object.entries(states)) {
+      if (state === "MISSING" && !hookAbsent(native.repo, name)) return unknown(`${name} 훅을 읽지 못함`);
+    }
+    if (Object.values(states).every(state => state === "MISSING")) return "not installed";
+    const mapping = loadEffectiveMapping(env);
+    if (mapping.code === "CONFIG_UNREADABLE") return unknown("매핑 파일을 읽지 못함");
+    const hooks = `pre-commit ${native.preCommit}, pre-push ${native.prePush}`;
+    if (!mapping.ok) return `inactive (${hooks}, mapping ${mapping.code})`;
+    const rule = originRuleState(native.repo, mapping.config);
+    const detail = `(${hooks}, mapping OK, origin ${rule})`;
+    if (!native.active) return `inactive ${detail}`;
+    // 맞는 규칙이 없으면 guard 는 커밋을 경고만 하고 통과시키므로 active 로 표시하지 않는다.
+    if (rule === "규칙 없음") return `${rule} ${detail} → 커밋 계정은 검사하지 않음(경고만), push 는 차단`;
+    return rule === "규칙 있음" ? `active ${detail}` : `${rule} ${detail} ${doctorHint}`;
+  } catch {
+    return unknown("상태를 읽는 중 오류");
+  }
+}
+
+// guard 의 resolveRule 로 origin 에 맞는 규칙 유무만 읽는다. 원격 주소와 규칙 값은 돌려주지 않는다.
+function originRuleState(repo, config) {
+  const url = git(repo, ["remote", "get-url", "origin"]);
+  if (!url.ok) return "규칙 확인 못 함";
+  const { rule, reason } = resolveRule(url.out, config);
+  if (rule) return "규칙 있음";
+  return reason === "NO_RULE" ? "규칙 없음" : "규칙 확인 못 함";
+}
+
+function hookAbsent(repo, name) {
+  const located = git(repo, ["rev-parse", "--git-path", `hooks/${name}`]);
+  if (!located.ok) return false;
+  try {
+    fs.statSync(path.resolve(repo, located.out));
+    return false;
+  } catch (error) {
+    return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+  }
+}
+
 function collectStatus(repoRoot, env) {
   const dirs = dirsFor(env);
   const git = gitState(repoRoot);
@@ -682,8 +738,7 @@ function collectStatus(repoRoot, env) {
     },
     guards: {
       hooks_registered: hooks,
-      // 이 소스에는 git-identity guard가 없다. guard가 생기면 그 자체 doctor로만 ACTIVE를 판정한다.
-      git_identity_guard: "not installed",
+      git_identity_guard: gitIdentityGuardState(repoRoot, env),
     },
   };
 
@@ -776,7 +831,7 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  skill files   ${h.discovery.core_skill_files_in_source} Core present in this source`,
     `  discovery     ${h.discovery.native_discovery}`,
     `  hook entries  claude configured=${h.guards.hooks_registered.claude.configured} enabled=${h.guards.hooks_registered.claude.enabled} · codex configured=${h.guards.hooks_registered.codex.configured} enabled=${h.guards.hooks_registered.codex.enabled} (registration is not protection)`,
-    `  git-identity  ${h.guards.git_identity_guard}`,
+    `  git-identity  ${h.guards.git_identity_guard} [현재 폴더의 저장소 기준]`,
     `  checks        OK ${s.summary.OK} · WARN ${s.summary.WARN} · FAIL ${s.summary.FAIL}`,
     `  next          ${BIN} doctor  (details and fix hints)`,
   ];
@@ -800,6 +855,7 @@ export function branchPolicyView() {
   const bp = loadActiveBranchPolicy(DEFAULT_POLICY_PATH);
   return {
     integration: { default: [...bp.integration.default], repos: structuredClone(bp.integration.repos), source: bp.sources.integration },
+    epics: { open: bp.epics.open, repos: structuredClone(bp.epics.repos) },
     merge_method: { value: bp.mergeMethod, source: bp.sources.mergeMethod },
     policy_path: bp.path,
     trust: bp.trust,
@@ -808,10 +864,15 @@ export function branchPolicyView() {
 }
 
 function branchPolicyLines(view) {
-  const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",")}`);
+  const repos = Object.entries(view.integration.repos).map(([repo, list]) => `${repo}: ${list.join(",") || "닫힘"}`);
   const integration = [`default: ${view.integration.default.join(",")}`, ...repos].join(" · ");
+  const epics = Object.entries(view.epics?.repos ?? {}).map(([repo, spec]) => {
+    const confirm = Object.keys(spec.overrides);
+    return `${repo}${confirm.length > 0 ? ` (통합 브랜치 병합에 Owner 확인: ${confirm.join(",")})` : ""}`;
+  });
   return [
     `  integration   ${integration} (${view.integration.source})`,
+    `  epic          ${view.epics?.open ? epics.join(" · ") || "등록 없음" : "닫힘(정책 없음 또는 오류)"}`,
     `  merge method  ${view.merge_method.value} (${view.merge_method.source})`,
     `  review policy ${view.policy_path} (기준: ${view.trust})`,
     ...view.warnings.map(w => `  WARN          ${w}`),
@@ -922,6 +983,79 @@ function safeHookLines(g) {
   return lines;
 }
 
+// doctor 는 바로 끝나야 하는 점검이라 resolve(120초)보다 짧게 기다린다.
+const DOCS_GIT_TIMEOUT_MS = 5000;
+
+// 받아 둔 폴더 하나가 resolve 가 읽을 수 있는 상태인지 로컬 git 으로만 본다. 순서와 주소 비교는 resolve(processRepo)와 같다.
+// 네트워크 명령은 부르지 않는다. 일부만 받은(partial) 클론이 조회 중 몰래 받지 않도록 lazy fetch 도 끈다.
+function docsRepoState(repo, root) {
+  const dir = path.join(root, repo.id);
+  if (!fs.existsSync(dir)) return { state: "missing" };
+  if (!fs.existsSync(path.join(dir, ".git"))) return { state: "notClone" };
+  const run = args => docsGit(dir, args, { GIT_NO_LAZY_FETCH: "1" }, DOCS_GIT_TIMEOUT_MS);
+  const unknown = r => r.error?.code === "ETIMEDOUT"
+    ? { state: "unknown", timedOut: true, reason: `git 이 ${DOCS_GIT_TIMEOUT_MS / 1000}초 안에 끝나지 않음` }
+    : ({ state: "unknown", reason: redactText(r.error?.message || r.stderr).split("\n").find(Boolean) || `git 종료 코드 ${r.status}` });
+  const top = run(["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0) return unknown(top);
+  if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(dir)) return { state: "notClone" };
+  const origin = run(["remote", "get-url", "origin"]);
+  if (origin.status === null) return unknown(origin);
+  const actual = origin.status === 0 ? origin.stdout.trim() : "";
+  if (!actual || normalizeRemote(actual) !== normalizeRemote(repo.remote)) return { state: "other", actual: actual ? sanitizeUrl(actual) : "없음" };
+  const ref = run(["rev-parse", "--verify", "--quiet", `origin/${repo.branch}^{commit}`]);
+  if (ref.status === null) return unknown(ref);
+  return { state: ref.status === 0 ? "connected" : "partial" };
+}
+
+// RPL-608: 설치가 정상이어도 docs 클론이 없으면 knowledge 조회는 0건이다.
+// 알리기만 한다. 받거나 지우지 않고, 문서 연결은 선택이라 종료 코드에도 넣지 않는다.
+function docsRootLines(env) {
+  try {
+    const { root, guide } = docsRootReport(env);
+    const config = env.OHMYAI_KNOWLEDGE_REPO_CONFIG;
+    const repos = loadRepoConfig(config ? path.resolve(config) : undefined).map(r => ({ ...r }));
+    // git 이 한 번 멈추면 나머지도 멈출 가능성이 커서 더 부르지 않는다(저장소 수만큼 기다리지 않게).
+    let hung = false;
+    for (const r of repos) {
+      Object.assign(r, hung ? { state: "unknown", reason: "앞 저장소에서 git 이 멈춰 확인하지 않음" } : docsRepoState(r, root));
+      hung ||= Boolean(r.timedOut);
+    }
+    const of = state => repos.filter(r => r.state === state);
+    const found = of("connected").length;
+    const state = found === 0 ? "연결 안 됨" : found < repos.length ? "일부만 연결됨" : "모두 연결됨";
+    const counts = [["연결됨", "connected"], ["다른 저장소", "other"], ["받다가 끊김", "partial"], ["없음", "missing"]].map(([label, key]) => `${label} ${of(key).length}`);
+    for (const [label, key] of [["git 클론 아님", "notClone"], ["확인 못 함", "unknown"]]) if (of(key).length) counts.push(`${label} ${of(key).length}`);
+    const lines = [
+      `  문서 저장소    ${state} (${found}/${repos.length}, 로컬만 확인. 최신 여부는 knowledge resolve 로 확인)`,
+      `  상태별         ${counts.join(" · ")}`,
+      `  찾는 위치      ${root}`,
+    ];
+    if (of("notClone").length) lines.push(`  WARN           폴더는 있으나 git 클론이 아님: ${of("notClone").map(r => r.id).join(", ")}`);
+    for (const r of of("unknown")) lines.push(`  WARN           확인 못 함: ${r.id} (${r.reason})`);
+    for (const r of of("other")) lines.push(`  WARN           다른 저장소: ${r.id} (기대: ${sanitizeUrl(r.remote)} / 실제: ${r.actual})`);
+    if (of("other").length) {
+      lines.push(
+        "    이 폴더의 문서는 조회에서 빠진다. 폴더에 필요한 자료가 있는지 먼저 직접 확인한다.",
+        "    주소만 잘못 적힌 것이면 origin 주소를 기대 주소로 고친다. 정말 다른 저장소면 폴더를 다른 곳으로 옮긴 뒤 doctor 를 다시 실행하면 받는 명령이 나온다.",
+        "    맞는 저장소가 다른 곳에 있으면 그 상위 디렉터리를 환경 변수 OHMYAI_DOCS_ROOT 로 지정한다.",
+      );
+    }
+    for (const r of of("partial")) lines.push(`  WARN           받다가 끊김: ${r.id} (origin/${r.branch} 없음)`);
+    if (of("partial").length) {
+      lines.push(
+        "    같은 위치에 다시 clone 하면 already exists 로 실패한다. 네트워크가 되는 곳에서 ohmyai knowledge resolve 를 --offline 없이 실행하면 이 폴더에 이어서 받는다.",
+        "    그래도 남으면 폴더에 필요한 자료가 있는지 직접 확인하고 다른 곳으로 옮긴 뒤 doctor 를 다시 실행한다.",
+      );
+    }
+    // doctor 는 --root 를 받지 않으므로 resolve 와 함께 쓰는 안내에서 그 부분만 뺀다.
+    if (guide) lines.push(...guide.replace("--root <dir> 또는 ", "").split("\n").map(l => `  ${l}`));
+    return lines;
+  } catch (e) {
+    return [`  WARN           확인하지 못했다: ${redactText(e.message)}`];
+  }
+}
+
 function cmdDoctor(repoRoot, env, args, { out, err }) {
   const strict = args.includes("--strict");
   if (args.some(a => a !== "--strict")) {
@@ -958,10 +1092,18 @@ function cmdDoctor(repoRoot, env, args, { out, err }) {
   // RPL-511: status와 같은 config.json 키 3개 줄을 재사용한다(새 형식 없음).
   const cfg = safeConfig(env);
   for (const line of configKeyLines({ config: cfg.error ? { error: cfg.error } : cfg.values, config_sources: cfg.sources ?? {} })) out(line);
+  out("");
+  out("=== 업데이트 채널 (로컬에 받아 둔 ref 기준, 최신 여부는 확인 안 함) ===");
+  const channel = resolveUpdateChannel({ repoRoot, env });
+  for (const line of updateChannelLines(channel)) out(line);
+  out(autoUpdateResultLine({ env, headSha: channel.headSha }));
   const guarantee = safeHookGuarantee(repoRoot, env);
   out("");
   out("=== 안전 훅 보장 (등록 ≠ 보장) ===");
   for (const line of safeHookLines(guarantee)) out(line);
+  out("");
+  out("=== 지식 문서 연결 (설치됨 ≠ 문서에 닿음) ===");
+  for (const line of docsRootLines(env)) out(line);
   // strict: CLI가 ready가 아니면(absent·dangling·conflict·not-executable) 훅 래퍼가 무음 no-op 이므로 실패.
   // codex 가드 부재는 경고만(기존 정책 유지).
   const cliNotReady = !guarantee.cli.ready;
@@ -1071,6 +1213,33 @@ function reportPartial(err, steps) {
   }
 }
 
+// 필수(Core)인데 이 체크아웃에 원본이 없는 ID. 확인하지 못하면 null.
+// update 는 빨리 감기 뒤에도 갱신 전 코드로 돌므로, setup.sh 처럼 새 프로세스로 지금 트리의 목록을 읽는다(판정은 coreIdsOf 하나).
+function missingCoreIds(repoRoot) {
+  const r = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "lib", "skill-discovery.mjs"), "--missing-core", "--root", repoRoot], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout.split("\n").filter(Boolean) : null;
+}
+
+// install·update 의 마지막 줄과 종료 코드(판정표: docs/harness/cli.md). 이름 충돌은 core-links 단계 실패라 PARTIAL 이다.
+// 원본 누락은 설치로 풀 수 없어 WARN 이고, 종료 코드는 setup.sh --install-shared 와 같이 0 을 유지한다.
+function finishApply(repoRoot, { out, err }, name, detail, steps) {
+  if (steps.some(s => !s.ok)) {
+    reportPartial(err, steps);
+    return 1;
+  }
+  const missing = missingCoreIds(repoRoot);
+  if (missing === null) {
+    out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill 원본이 모두 있는지 확인하지 못함. 다음: ${BIN} doctor)`);
+  } else if (missing.length > 0) {
+    out(`${name}: WARN (설치 단계는 끝났지만 필수 Skill ${missing.length}개는 이 체크아웃에 원본이 없어 연결되지 않음: ${missing.join(", ")}. 다음: skills/ 폴더를 되돌리거나 체크아웃을 최신화한 뒤 ${BIN} install --apply)`);
+  } else if (steps.some(s => /^Git pre-commit hook: incomplete/m.test(s.stdout ?? ""))) {
+    out(`${name}: WARN (설치 단계는 끝났지만 커밋 전 훅이 연결되지 않음. 이유는 위의 warn: 줄. 다음: ${BIN} doctor --strict)`);
+  } else {
+    out(`${name}: OK (${detail})`);
+  }
+  return 0;
+}
+
 // install (shared 기본): install-shared 뒤 Core 링크 + --with 링크. 둘 다 끝까지 실행하고 결과를 합친다.
 function cmdInstallShared(repoRoot, env, opts, { out, err }) {
   const index = discoveryIndex(repoRoot);
@@ -1092,17 +1261,16 @@ function cmdInstallShared(repoRoot, env, opts, { out, err }) {
   for (const step of steps) printStep(out, err, step);
   const notInTree = coreIdsOf(index.discovery).filter(e => !e.present).map(e => e.id);
   if (notInTree.length > 0) out(`note: Core ids with no source in this tree (not linked): ${notInTree.join(", ")}`);
-  if (steps.some(s => !s.ok)) {
-    reportPartial(err, steps);
-    return 1;
-  }
   if (!opts.apply) {
+    if (steps.some(s => !s.ok)) {
+      reportPartial(err, steps);
+      return 1;
+    }
     out(`${BIN} install: dry-run complete. planned links are listed above; nothing changed.`);
     return 0;
   }
   const extra = opts.withIds.length ? ` + --with ${opts.withIds.join(", ")}` : "";
-  out(`${BIN} install: OK (shared + Core links${extra})`);
-  return 0;
+  return finishApply(repoRoot, { out, err }, `${BIN} install`, `shared + Core links${extra}`, steps);
 }
 
 // ---------- update ----------
@@ -1180,9 +1348,12 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   const config = safeConfig(env);
   const policy = config.values?.["update.policy"] ?? "CHECK";
   const remote = ref.includes("/") ? ref.split("/")[0] : "origin";
+  // git 오류에는 주소가 섞여 나온다. 실행에 쓴 주소를 먼저 보고 원문을 낼지 정한다(RPL-608, 문서 조회와 같은 규칙).
+  const remoteUrl = git(repoRoot, ["remote", "get-url", remote]);
+  const reason = r => redactGitError(r.err, remoteUrl.ok ? remoteUrl.out : "", r.status) || "unknown error";
   const fetched = git(repoRoot, ["fetch", "--quiet", remote]);
   if (!fetched.ok) {
-    err(`fetch failed for remote "${remote}": ${fetched.err || "unknown error"} (no changes made)`);
+    err(`fetch failed for remote "${remote}": ${reason(fetched)} (no changes made)`);
     return 1;
   }
   // RPL-612 후속: 원격에서 기준 브랜치가 삭제돼도 로컬 추적 ref(옛 기록)는 남는다. 그것으로 "최신"이라 말하지 않도록
@@ -1192,7 +1363,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     const branch = ref.slice(remote.length + 1);
     const listed = git(repoRoot, ["ls-remote", "--heads", remote, `refs/heads/${branch}`]);
     if (!listed.ok) {
-      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${listed.err || "unknown error"} (no changes made)`);
+      err(`확인 불가: 원격 ${remote}의 브랜치 ${branch}를 확인하지 못했습니다: ${reason(listed)} (no changes made)`);
       return 1;
     }
     const present = listed.out.split("\n").some(line => line.trim().endsWith(`\trefs/heads/${branch}`));
@@ -1259,17 +1430,19 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     return 1;
   }
   if (state === "behind") {
-    const ff = git(repoRoot, ["merge", "--ff-only", ref]);
+    // git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
+    const ff = moveTo(repoRoot, ref, () => git(repoRoot, ["merge", "--ff-only", "--no-overwrite-ignore", ref]), process.env);
     if (!ff.ok) {
-      err(`fast-forward failed: ${ff.err} (nothing applied)`);
+      err(`fast-forward failed: ${reason(ff)} (nothing applied)`);
       return 1;
     }
     out(`fast-forwarded to ${ref}`);
   } else {
-    out(`nothing to fast-forward (state: ${state}); refreshing render and Core links`);
+    out(`nothing to fast-forward (state: ${state}); refreshing render, shared install and Core links`);
   }
 
-  // 단계별 결과를 모두 모은 뒤 판정한다: render → Core 링크(새 Core Skill 포함) → doctor.
+  // 단계별 결과를 모두 모은 뒤 판정한다: render → shared → Core 링크(새 Core Skill 포함) → doctor.
+  // shared 를 빼면 새 관리 훅이 기존 설정에 병합되지 않은 채 OK 가 나온다(RPL-150). 순서는 cmdInstallShared 와 같다.
   const render = spawnSync("sh", [path.join(repoRoot, "scripts", "render-instructions.sh")], { cwd: repoRoot, encoding: "utf8" });
   const renderStep = {
     label: "render",
@@ -1277,17 +1450,14 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
     reasons: render.status === 0 ? [] : [`render failed (run make instructions manually): ${(render.stderr || "").trim()}`],
   };
   if (renderStep.ok) out("instructions re-rendered");
+  const shared = runStep("shared", repoRoot, env, ["--install-shared"]);
+  printStep(out, err, shared);
   const core = runStep("core-links", repoRoot, env, ["--install-core"]);
   printStep(out, err, core);
   const doctor = runStep("doctor", repoRoot, env, ["--doctor"]);
   printStep(out, err, doctor);
-  const steps = [renderStep, core, doctor];
-  if (steps.some(s => !s.ok)) {
-    reportPartial(err, steps);
-    return 1;
-  }
-  out(`update --apply: OK (${state === "behind" ? "fast-forwarded" : "no fast-forward needed"}, render, Core links, doctor)`);
-  return 0;
+  const moved = state === "behind" ? "fast-forwarded" : "no fast-forward needed";
+  return finishApply(repoRoot, { out, err }, "update --apply", `${moved}, render, shared, Core links, doctor`, [renderStep, shared, core, doctor]);
 }
 
 // ---------- config ----------
@@ -1330,7 +1500,7 @@ function cmdConfig(env, args, { out, err }) {
       err(`unknown config key: ${key}`);
       return usage();
     }
-    out(JSON.stringify(eff[key].value));
+    out(JSON.stringify(eff[key]?.value ?? null));
     return 0;
   }
   if (sub === "set" && key && rest.length === 1) {
@@ -1534,10 +1704,10 @@ function cmdHelp({ out }) {
   out("  doctor [--strict]            setup.sh --doctor / --doctor-dev-main-flow 위임 + 수정 안내");
   out("  install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--with <id>]... [--apply]");
   out("                               기본 dry-run. --apply: shared + Core 링크(claude/codex). Library는 --with <id>로만 추가. 기존 파일 보존, 실패는 PARTIAL + exit 1");
-  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → Core 링크 → doctor");
+  out("  update [--ref REF] [--apply] [--force-worktrees]  fetch 후 비교 (기본: 현재 브랜치 upstream이 dev/main/master면 그 ref, 아니면 origin/master). --apply: clean fast-forward → render → shared(훅 포함) → Core 링크 → doctor");
   out("  config list|get|set         ~/.config/oh-my-ai/config.json (update.policy, context.inject, context.preload)");
   out("  skills [--core|--library|--all] [--json]   Skill 목록, 출처, explicit-only, 노출 상태");
-  out("  models status|validate|diff|check|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
+  out("  models status|validate|diff|check|default|apply|rollback   model policy (scripts/model-policy.mjs 위임, 없으면 not available). apply/rollback은 --apply 필요. status --show-approver: 승인자 전체 표시(passthrough)");
   out("  knowledge init|manifest|check <docs-repo> [--apply]   docs 레포 지식 구조(4칸·머리말·knowledge-manifest.json). init/manifest 기본 dry-run");
   out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--include-draft] [--no-partial] [--types ...] [--offline] [--root <dir>] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)");

@@ -23,7 +23,7 @@ function setup({ consent } = {}) {
   ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
   if (consent) ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, ...consent });
   // 시험 시계는 fixture의 NOW와 같은 축을 쓴다(기본 Date.now를 쓰면 1.7e9초 기준과 어긋나 전부 거부된다).
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 const args = (over = {}) => ({ cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: ACC, clientId: CLIENT,
@@ -90,7 +90,7 @@ describe("G1 2단계 · 동의 저장 조건(f1·f2·f3·S6·TTL)", () => {
     // 판정은 요청의 now(NOW)로 한다: consentedAt = NOW−69 는 통과한다.
     // 쓰기 직전 재검사는 주입 시계를 읽는다. 그 시점에 시계가 NOW+1(=70초 경과)이면 거부해야 한다.
     const clock = () => { calls++; return NOW + 1; };
-    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock });
+    const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock });
     await assert.rejects(step2.commit(args({ consentedAt: NOW - 69 })), Step2RejectedError);
     assert.equal(calls, 1, "쓰기 직전에 주입 시계를 한 번 다시 읽는다");
     assert.equal(ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }), undefined, "재검사에서 거부되면 동의 행을 만들지 않는다");
@@ -122,7 +122,7 @@ describe("RPL-447 m2 · 해제 마커가 있는 재동의: 확인기 결과와 �
     ddb.rawPut(STATE, { pk: pkFor("Interaction", UID), scope: "mcp:read" });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, ...consent });
-    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, familyComplete });
+    const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW, familyComplete });
     return { ddb, step2, before: { consent: ddb.rawGet(CONS, { pk: consentKey(ACC, CLIENT) }) } };
   }
 
@@ -172,7 +172,7 @@ describe("RPL-447 m2 · 조립(loginDepsFromEnv)이 2단계에 familyComplete와
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
     // 해제 마커가 있는 동의 행. backlinkTracked와 grantIds 부재는 "증명된 빈 Family"다(Grant 없음 → 확인 완료).
     ddb.rawPut(CONS, { pk: consentKey(ACC, CLIENT), accountId: ACC, clientId: CLIENT, consentRef: "ref-old", consentedAt: NOW - 100, consentVersion: "v-old", disconnectedAt: NOW - 200, backlinkTracked: true });
-    const deps = loginDepsFromEnv(env, { client: ddb.client, commands, now: () => NOW });
+    const deps = loginDepsFromEnv(env, { client: ddb.client, commands, now: () => NOW, syncState: () => "synced" });
     assert.equal(typeof deps.loginStep2?.commit, "function", "조립이 2단계를 만든다");
     await deps.loginStep2.commit({
       cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: ACC, clientId: CLIENT,

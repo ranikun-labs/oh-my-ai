@@ -47,6 +47,18 @@ for a in "$@"; do
       if [ -f "$f" ] && grep -q '"Variables"' "$f"; then cp "$f" "$S/last-env.json"; fi ;;
   esac
 done
+# 다른 사람이 배포 중에 함수 설정을 바꾸는 일을 흉내 낸다. 바뀔 때마다 RevisionId도 바뀐다.
+bump() { echo x >> "$S/rev"; }
+revision() { echo "rev-$(cat "$S/rev" 2>/dev/null | wc -l | tr -d ' ')"; }
+change() {
+  if [ -n "$FAKE_CHANGE_AT" ] && [ ! -f "$S/changed" ] && printf '%s' "$1" | grep -q -- "$FAKE_CHANGE_AT"; then
+    touch "$S/changed"; printf '%s' "$FAKE_CHANGE" | sed 's/^[^=]*=//' > "$S/over-$(printf '%s' "$FAKE_CHANGE" | sed 's/=.*//')"; bump
+  fi
+}
+change "$*"
+want=""; prev=""
+for a in "$@"; do if [ "$prev" = "--revision-id" ]; then want="$a"; fi; prev="$a"; done
+if [ -n "$want" ] && [ "$want" != "$(revision)" ]; then echo "PreconditionFailedException: revision" >&2; exit 254; fi
 REG=""
 while [ "$1" = "--profile" ] || [ "$1" = "--region" ]; do
   if [ "$1" = "--region" ]; then REG="$2"; fi
@@ -64,15 +76,22 @@ store_desc() {
     prev="$a"
   done
 }
+if [ "$SVC" = build-running ]; then exit 0; fi
 if [ "$SVC" = sts ]; then echo "$FAKE_ACCOUNT"; exit 0; fi
 case "$SVC:$SUB" in
   lambda:get-function-configuration)
     if ! fn_exists; then fail; fi
     case "$*" in
+      *"keys(Environment.Variables"*)
+        for f in "$S"/over-*; do if [ -s "$f" ]; then printf '%s\n' "$f" | sed 's/.*over-//'; fi; done
+        if [ -f "$S/fn-env.json" ]; then grep -o '"[A-Z_]*":"' "$S/fn-env.json" | tr -d '":'; else printenv | sed -n 's/^FAKE_VAR_\([A-Z_]*\)=.*/\1/p'; fi ;;
       *Environment.Variables.*)
         key="$(printf '%s' "$*" | sed -n 's/.*Environment\.Variables\.\([A-Z_]*\).*/\1/p')"
-        v="$(printenv "FAKE_VAR_$key" || true)"
+        if [ -f "$S/over-$key" ]; then v="$(cat "$S/over-$key")"
+        elif [ -f "$S/fn-env.json" ]; then v="$(sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p" "$S/fn-env.json")"
+        else v="$(printenv "FAKE_VAR_$key" || true)"; fi
         if [ -n "$v" ]; then printf '%s' "$v"; else echo None; fi ;;
+      *RevisionId*) revision ;;
       *FunctionArn*) echo "arn:aws:lambda:$REG:$FAKE_ACCOUNT:function:$FAKE_FN_NAME" ;;
       *Description*) if [ -f "$S/desc" ]; then cat "$S/desc"; else printf '%s' "$FAKE_DESC"; fi ;;
       *) echo Active ;;
@@ -83,11 +102,11 @@ case "$SVC:$SUB" in
     if ! url_exists; then fail; fi
     echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
   lambda:create-function)
-    touch "$S/fn"; store_desc "$@"; echo '{}' ;;
+    touch "$S/fn"; cp "$S/last-env.json" "$S/fn-env.json"; bump; store_desc "$@"; echo '{}' ;;
   lambda:update-function-code)
-    echo '{}' ;;
+    bump; echo '{}' ;;
   lambda:update-function-configuration)
-    store_desc "$@"; echo '{}' ;;
+    cp "$S/last-env.json" "$S/fn-env.json"; bump; store_desc "$@"; echo '{}' ;;
   lambda:wait)
     : ;;
   lambda:create-function-url-config)
@@ -126,6 +145,7 @@ exit 0
 
 const FAKE_NPM = `#!/usr/bin/env bash
 echo "NPM $*" >> "$FAKE_LOG"
+aws build-running
 mkdir -p node_modules
 `;
 
@@ -238,6 +258,191 @@ test("ON 재배포: OAuth 입력이 없어도 함수에 있던 OAuth 값과 토�
   assert.equal(r.written.OAUTH_ACCOUNT_STATUS_TABLE, TABLE_ACCOUNT);
   assert.doesNotMatch(r.calls, /CALL .* create-function /, "기존 함수는 update 경로를 써야 한다");
   assert.doesNotMatch(r.calls, IAM_WRITE);
+});
+
+const ISSUER = "https://oauth.example.invalid";
+
+test("OAUTH_ISSUER(RPL-547): 주면 환경에 들어가고, 재배포 때 유지되며, 없으면 키를 넣지 않는다", () => {
+  const given = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_ISSUER: ISSUER } });
+  assert.equal(given.status, 0, given.out);
+  assert.equal(given.written.OAUTH_ISSUER, ISSUER);
+  assert.equal(given.out.includes(ISSUER), false, "값은 출력하지 않는다");
+
+  const kept = run(setup(), DEPLOY, { fnExists: 1, url: 1, extraEnv: { ...ONE, FAKE_VAR_OAUTH_ISSUER: ISSUER } });
+  assert.equal(kept.status, 0, kept.out);
+  assert.equal(kept.written.OAUTH_ISSUER, ISSUER, "재배포로 발급자 값이 사라지면 안 된다");
+
+  const none = run(setup(), DEPLOY, { extraEnv: ONE });
+  assert.equal(none.status, 0, none.out);
+  assert.equal("OAUTH_ISSUER" in none.written, false);
+});
+
+test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값을 출력하지 않는다", () => {
+  for (const bad of ["http://oauth.example.invalid", "https://oauth.example.invalid/", "https://oauth.example.invalid?x=1", "https://u@oauth.example.invalid"]) {
+    const r = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_ISSUER: bad } });
+    assert.notEqual(r.status, 0, bad);
+    assert.doesNotMatch(r.calls, WRITE, bad);
+    assert.equal(r.written, null, bad);
+    assert.equal(r.out.includes(bad), false);
+  }
+});
+
+// 문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐)
+const HUB_FN = "example-document-hub";
+const SINCE = "1700000000";
+const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN };
+const onFunction = vars => Object.fromEntries(Object.entries(vars).map(([k, v]) => [`FAKE_VAR_${k}`, v]));
+const hubKeys = written => Object.fromEntries(Object.entries(written).filter(([k]) => /DOCUMENT/.test(k)));
+const EXISTING = { fnExists: 1, url: 1 };
+
+test("문서 허브: 설정이 없으면 새 배포와 재배포 모두 키를 넣지 않는다", () => {
+  for (const [opts, extraEnv] of [[{}, ONE], [EXISTING, onFunction(ONE)], [EXISTING, {}]]) {
+    const r = run(setup(), DEPLOY, { ...opts, extraEnv });
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(hubKeys(r.written), {});
+  }
+});
+
+test("문서 허브: 준 값이 들어가고, 재배포는 입력이 없어도 유지하며, 값을 출력하지 않는다", () => {
+  const given = run(setup(), DEPLOY, { extraEnv: { ...ONE, ...HUB } });
+  assert.equal(given.status, 0, given.out);
+  assert.deepEqual(hubKeys(given.written), HUB);
+  assert.equal(given.out.includes(HUB_FN) || given.out.includes(SINCE), false);
+
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.status, 0, kept.out);
+  assert.deepEqual(hubKeys(kept.written), HUB);
+  assert.equal(kept.out.includes(HUB_FN) || kept.out.includes(SINCE), false);
+
+  const later = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" } });
+  assert.deepEqual(hubKeys(later.written), { ...HUB, OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" });
+
+  const scopesOnly = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE } });
+  assert.deepEqual(hubKeys(scopesOnly.written), { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE });
+});
+
+test("문서 허브: off를 직접 주면 끄고 함수 이름은 남긴다. OAuth를 끌 때도 둘 다 직접 꺼야 한다", () => {
+  const off = { OAUTH_DOCUMENT_SCOPES: "off", OHMYAI_DOCUMENT_HUB_TOOLS: "off" };
+  for (const oauth of [{}, { OAUTH_MCP_AUTH: "off" }]) {
+    const r = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), ...off, ...oauth } });
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(hubKeys(r.written), { OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN });
+  }
+});
+
+test("문서 허브: 빠지거나 틀린 설정은 쓰기 전에 중단하고 값을 출력하지 않는다", () => {
+  const { OAUTH_DOCUMENT_SCOPES: _s, OAUTH_DOCUMENT_SCOPES_SINCE: _t, ...noScopes } = HUB;
+  const { OAUTH_DOCUMENT_SCOPES_SINCE: _u, ...noSince } = HUB;
+  const { OHMYAI_DOCUMENT_HUB_FUNCTION: _f, ...noFunction } = HUB;
+  const live = onFunction({ ...ONE, ...HUB });
+  const cases = [
+    ["함수 이름 없음", { ...ONE, ...noFunction }],
+    ["권한 스위치 없음", { ...ONE, ...noScopes }],
+    ["권한 스위치만 끔", { ...live, OAUTH_DOCUMENT_SCOPES: "off" }, EXISTING],
+    ["OAuth 꺼짐", HUB],
+    ["꺼짐에서 켜는데 기준 시각 없음", { ...ONE, ...noSince }],
+    ["꺼진 함수에 남은 기준 시각은 다시 쓰지 않음", { ...onFunction({ ...ONE, OAUTH_DOCUMENT_SCOPES_SINCE: SINCE }), ...noSince }, EXISTING],
+    ["켜진 함수에 기준 시각 없음", onFunction({ ...ONE, ...noSince }), EXISTING],
+    ["기준 시각만 줌", { ...ONE, OAUTH_DOCUMENT_SCOPES_SINCE: SINCE }],
+    ["기준 시각을 되돌림", { ...live, OAUTH_DOCUMENT_SCOPES_SINCE: "1699999999" }, EXISTING],
+    ...["9999999999", "1700000000000", "170000000", "0700000000", " 1700000000", "secret-value"]
+      .map(v => [`기준 시각 ${v}`, { ...ONE, ...HUB, OAUTH_DOCUMENT_SCOPES_SINCE: v }]),
+    ["켜 둔 채 OAuth만 끔", { ...live, OAUTH_MCP_AUTH: "off" }, EXISTING],
+    ["모르는 설정이 함수에 있음", { ...live, FAKE_VAR_OAUTH_DOCUMENT_EXAMPLE: "secret-value" }, EXISTING],
+    ["모르는 설정을 입력함", { ...ONE, OHMYAI_DOCUMENT_HUB_EXAMPLE: "secret-value" }],
+    ...["ON", "true", "1", " on", "on\"secret-value"].flatMap(v => [
+      [`도구 ${v}`, { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_TOOLS: v }],
+      [`권한 ${v}`, { ...ONE, ...HUB, OAUTH_DOCUMENT_SCOPES: v }],
+    ]),
+    ...["secret-value:web", "secret-value:$LATEST", "arn:aws:lambda:x:111122223333:function:secret-value", "a".repeat(65), 'x","secret-value":"y']
+      .map(v => [`이름 ${v}`, { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_FUNCTION: v }]),
+  ];
+  for (const command of ["deploy", "check-config"]) {
+    for (const [label, extraEnv, opts = {}] of cases) {
+      const r = run(setup(), [command, ...DEPLOY.slice(1)], { ...opts, extraEnv });
+      assert.notEqual(r.status, 0, `${command} ${label}`);
+      assert.match(r.out, /중단: .*DOCUMENT/, `${command} ${label}`);
+      assert.doesNotMatch(r.calls, WRITE, label);
+      assert.equal(r.written, null, label);
+      assert.equal(r.out.includes("secret-value") || r.out.includes(HUB_FN) || r.out.includes(SINCE), false, label);
+    }
+  }
+});
+
+test("문서 허브: 배포하는 동안 끄거나 바꾼 설정을 옛 값으로 덮지 않고 멈춘다", () => {
+  const live = onFunction({ ...ONE, ...HUB });
+  const changes = {
+    "도구를 끔": "OHMYAI_DOCUMENT_HUB_TOOLS=",
+    "권한을 끔": "OAUTH_DOCUMENT_SCOPES=",
+    "기준 시각을 올림": "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001",
+    "함수 이름을 바꿈": "OHMYAI_DOCUMENT_HUB_FUNCTION=other-hub",
+    "모르는 설정이 생김": "OAUTH_DOCUMENT_EXAMPLE=x",
+  };
+  for (const [label, change] of Object.entries(changes)) {
+    // 패키지를 만드는 동안: 아무것도 쓰지 않는다.
+    const build = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, FAKE_CHANGE_AT: "build-running", FAKE_CHANGE: change } });
+    assert.notEqual(build.status, 0, label);
+    assert.match(build.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/, label);
+    assert.doesNotMatch(build.calls, /update-function-/, label);
+    // 코드를 올린 뒤 설정을 쓰기 전: 설정은 쓰지 않는다.
+    const between = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, FAKE_CHANGE_AT: "wait function-updated", FAKE_CHANGE: change } });
+    assert.notEqual(between.status, 0, label);
+    assert.match(between.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/, label);
+    assert.doesNotMatch(between.calls, /update-function-configuration/, label);
+    for (const r of [build, between]) assert.equal(/1700000001|other-hub/.test(r.out), false, label);
+  }
+  // 직접 준 값으로 배포해도 같다.
+  const input = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...live, ...HUB, FAKE_CHANGE_AT: "build-running", FAKE_CHANGE: "OHMYAI_DOCUMENT_HUB_TOOLS=" } });
+  assert.doesNotMatch(input.calls, /update-function-/);
+});
+
+test("문서 허브: 마지막 확인과 쓰기 사이에 바뀌면 AWS가 쓰기를 거부하고 배포가 멈춘다", () => {
+  for (const at of ["lambda update-function-code", "lambda update-function-configuration"]) {
+    const ctx = setup();
+    const r = run(ctx, DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), FAKE_CHANGE_AT: at, FAKE_CHANGE: "OHMYAI_DOCUMENT_HUB_TOOLS=" } });
+    assert.notEqual(r.status, 0, at);
+    assert.match(r.out, /중단: .*그 사이 바뀌었/, at);
+    assert.equal(fs.existsSync(path.join(ctx.state, "fn-env.json")), false, `${at}: 설정을 덮었다`);
+  }
+});
+
+test("문서 허브: 허용 호스트를 맞추는 두 번째 쓰기도 바뀐 설정을 덮지 않는다", () => {
+  for (const [opts, extraEnv] of [[{}, { ...ONE, ...HUB }], [EXISTING, onFunction({ ...ONE, ...HUB })]]) {
+    // 바뀌지 않으면 끝까지 간다.
+    const fine = run(setup(), DEPLOY, { ...opts, extraEnv });
+    assert.equal(fine.status, 0, fine.out);
+    assert.deepEqual(hubKeys(fine.written), HUB);
+    const ctx = setup();
+    const r = run(ctx, DEPLOY, { ...opts, extraEnv: { ...extraEnv, FAKE_CHANGE_AT: "lambda add-permission", FAKE_CHANGE: "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001" } });
+    assert.notEqual(r.status, 0);
+    assert.match(r.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/);
+    const writes = r.calls.split("\n").filter(c => /--environment/.test(c));
+    assert.equal(writes.length, 1, "두 번째 설정 쓰기가 없어야 한다");
+  }
+});
+
+test("문서 허브: README의 비교 명령은 값을 출력하지 않고 같음, 다름, 없음, 읽지 못함을 구분한다", () => {
+  const readme = fs.readFileSync(path.join(ROOT, "server", "deploy", "README.md"), "utf8");
+  const snippet = /```bash\n([^`]*doc_var\(\)[^`]*)```/.exec(readme)[1];
+  const compare = (oauth, mcp) => {
+    const { dir, bin } = setup();
+    fs.writeFileSync(path.join(bin, "aws"), `#!/usr/bin/env bash
+key="$4_\${6##*.}"
+v="$(printenv "$key")" || { echo None; exit 0; }
+[ "$v" != fail ] || exit 1
+echo "$v"
+`, { mode: 0o755 });
+    const vars = (fn, values) => Object.fromEntries(Object.entries(values).map(([k, v]) => [`${fn}_${k}`, v]));
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir, OAUTH_FUNCTION: "o", MCP_FUNCTION: "m", ...vars("o", oauth), ...vars("m", mcp) };
+    return spawnSync("bash", ["-c", snippet], { env, encoding: "utf8" }).stdout;
+  };
+  const on = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE };
+  const lines = (a, b) => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\n`;
+  assert.equal(compare(on, on), lines("같음", "같음"));
+  assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" }), lines("같음", "다름"));
+  assert.equal(compare(on, {}), lines("다름", "다름"));
+  assert.equal(compare({}, {}), lines("없음", "없음"));
+  assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "fail" }), lines("같음", "읽지 못함"));
 });
 
 test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 중단한다 (플래그 누락은 꺼짐이다)", () => {

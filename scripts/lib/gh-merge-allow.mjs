@@ -12,7 +12,7 @@
 
 import { execFileSync } from "node:child_process";
 import { tokenizeShellWords } from "./gh-api-read-allow.mjs";
-import { DEFAULT_POLICY_PATH, budgetTimeout, isOwnerConfirmPath, isPromotionBranchName, loadActiveBranchPolicy, loadDeltaPolicy } from "./merge-boundary.mjs";
+import { DEFAULT_POLICY_PATH, budgetTimeout, isIntegrationBase, isOwnerConfirmPath, loadActiveBranchPolicy, loadDeltaPolicy } from "./merge-boundary.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
 const FETCH_TIMEOUT_MS = 4000;
@@ -73,7 +73,7 @@ export function rebaseAutoBases({ loader = loadActiveBranchPolicy } = {}) {
   }
   if (!bp || (bp.warnings ?? []).length > 0) return ["dev"];
   const list = Object.hasOwn(bp.integration.repos, REPO) ? bp.integration.repos[REPO] : bp.integration.default;
-  return list.filter((b) => b === "master" || !isPromotionBranchName(b));
+  return list.filter((b) => isIntegrationBase(REPO, b, bp)); // 병합 가드와 같은 판정 함수를 쓴다(RPL-629).
 }
 // 허용이면 { pr, sha }, 아니면 null. fetchPull은 테스트에서 주입한다.
 export function decideRebaseMerge(command, { fetchPull = fetchPullWithGh, integrationBases, fetchFiles = fetchFilesWithGh, loadPolicy = () => loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref" }) } = {}) {

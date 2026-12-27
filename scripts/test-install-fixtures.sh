@@ -33,13 +33,13 @@ require_file() {
 require_fixed() {
   local text="$1"
   local value="$2"
-  printf '%s\n' "$value" | grep -q -F -- "$text" || fail "missing text '$text'"
+  grep -q -F -- "$text" <<<"$value" || fail "missing text '$text'"
 }
 
 require_not_fixed() {
   local text="$1"
   local value="$2"
-  if printf '%s\n' "$value" | grep -q -F -- "$text"; then fail "unexpected text '$text'"; fi
+  if grep -q -F -- "$text" <<<"$value"; then fail "unexpected text '$text'"; fi
 }
 
 clone_fixture_repo() {
@@ -270,7 +270,7 @@ assert_post_execution_hook_not_suppressed() {
   local output="$1"
   local runtime="$2"
 
-  printf '%s\n' "$output" | grep -q -F -- 'Suggested by oh-my-ai: Work-start' \
+  grep -q -F -- 'Suggested by oh-my-ai: Work-start' <<<"$output" \
     || fail "$runtime hook was incorrectly suppressed: $output"
 }
 
@@ -319,7 +319,7 @@ check_fresh_install() {
   run_setup "$clone" "$home_dir" --install-shared >/dev/null
   assert_shared_install "$clone" "$home_dir"
   doctor_output="$(run_setup "$clone" "$home_dir" --doctor --strict)"
-  if printf '%s\n' "$doctor_output" | grep -q -E '^dangling:'; then
+  if grep -q -E '^dangling:' <<<"$doctor_output"; then
     fail "healthy fresh install reported a dangling symlink"
   fi
 
@@ -366,7 +366,7 @@ check_healthy_doctor() {
   output="$(run_setup "$clone" "$home_dir" --doctor --strict)"
 
   require_fixed "=== oh-my-ai doctor (read-only) ===" "$output"
-  if printf '%s\n' "$output" | grep -q -E '^dangling:'; then
+  if grep -q -E '^dangling:' <<<"$output"; then
     fail "healthy doctor reported a dangling symlink"
   fi
 
@@ -453,7 +453,7 @@ check_dangling_link_recovery() {
   require_fixed "dangling: $link_path" "$output"
   require_fixed "source $clone/claude/agents is also missing" "$output"
   require_fixed "to clear it: rm '$link_path'" "$output"
-  if printf '%s\n' "$output" | grep -q -E "source exists; run: make install-shared to relink"; then
+  if grep -q -E "source exists; run: make install-shared to relink" <<<"$output"; then
     fail "case B: doctor recommended install-shared although the source is missing"
   fi
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "1" ] || fail "case B: strict doctor did not fail on dangling link"
@@ -901,7 +901,7 @@ check_installed_work_start_e2e() {
   # Claude Code) so it cannot outrank the Codex runtime this call simulates.
   output="$(cd "$target" && unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION && HOME="$home_dir" OH_MY_AI_WORK_START_INVOCATION_LOG="$invocation_log" OH_MY_AI_WORK_START_SESSION_ID=codex-installed-e2e "$clone/scripts/codex-work-start-entry.sh" "$task")"
   assert_work_start_artifact "$target" "$clone" "$output" "$invocation_log"
-  if printf '%s\n' "$output" | grep -q -F -- '$work-start quoted'; then
+  if grep -q -F -- '$work-start quoted' <<<"$output"; then
     fail "Codex entry leaked the explicit invocation token into its artifact"
   fi
   grep -r -q -F -- 'quoted task: preserve "spaces" $ dollar ; semicolon * star 한글 work-start' "$target/.oh-my-ai/work-start" \
@@ -958,7 +958,7 @@ JSON
       NOTICE_MANIFEST_URL="file://$manifest" \
       "$home_dir/.local/bin/oh-my-ai" work-start -- "first notice run"
   )"
-  printf '%s\n' "$output" | grep -q -F -- "oh-my-ai notice:" \
+  grep -q -F -- "oh-my-ai notice:" <<<"$output" \
     && fail "external repository first Work-start displayed a newly refreshed Notice"
   first_artifact="$(printf '%s\n' "$output" | sed -n 's/^work-start artifact created: //p' | tail -1)"
   [ -n "$first_artifact" ] || fail "external repository first Work-start did not report an artifact"
@@ -984,11 +984,11 @@ JSON
       NOTICE_MANIFEST_URL="file://$manifest" \
       "$home_dir/.local/bin/oh-my-ai" work-start -- "second notice run"
   )"
-  printf '%s\n' "$output" | grep -q -F -- "oh-my-ai notice:" \
+  grep -q -F -- "oh-my-ai notice:" <<<"$output" \
     || fail "external repository second Work-start did not display the cached Notice"
-  printf '%s\n' "$output" | grep -q -F -- "fixture: v1.1.0 update available." \
+  grep -q -F -- "fixture: v1.1.0 update available." <<<"$output" \
     || fail "external repository second Work-start omitted the Notice message"
-  printf '%s\n' "$output" | grep -q -F -- "https://github.com/aixion1506/oh-my-ai/releases/tag/v1.1.0" \
+  grep -q -F -- "https://github.com/aixion1506/oh-my-ai/releases/tag/v1.1.0" <<<"$output" \
     || fail "external repository second Work-start omitted the Notice action URL"
   [ "$(printf '%s\n' "$output" | tail -4 | sed -n '1p')" = "oh-my-ai notice:" ] \
     || fail "external repository Notice was not emitted at the Work-start output tail"
@@ -1069,7 +1069,7 @@ check_work_start_post_execution_boundary() {
   rm -f -- "$state_a_sugg"
 
   continuation_output="$(run_installed_prompt_hook "$target_a" "$home_dir/.local/bin/oh-my-ai" claude 'Gather Context로 진행해줘.' "$session_a")"
-  if printf '%s\n' "$continuation_output" | grep -q -F -- 'Suggested by oh-my-ai: Work-start'; then
+  if grep -q -F -- 'Suggested by oh-my-ai: Work-start' <<<"$continuation_output"; then
     fail "explicit continuation prompt was re-routed to Work-start"
   fi
   [ "$(engine_invocation_count "$invocation_log")" = "2" ] || fail "continuation prompt invoked the Engine"
@@ -1116,7 +1116,7 @@ NODE
   printf '%s\n' '{ malformed state' >"$legacy_b_exec"
   output="$(run_installed_prompt_hook "$target_b" "$home_dir/.local/bin/oh-my-ai" claude "$other_task" "$session_a")"
   assert_post_execution_hook_not_suppressed "$output" "Claude malformed state"
-  printf '%s\n' "$output" | grep -q -F -- 'state_error_code=state_legacy_corrupt' \
+  grep -q -F -- 'state_error_code=state_legacy_corrupt' <<<"$output" \
     || fail "malformed legacy state did not produce a sanitized warning"
   rm -f -- "$state_b_sugg"
   output="$(run_installed_work_start "$target_b" "$home_dir/.local/bin/oh-my-ai" "$other_task" "$invocation_log" claude "$session_a" 2>"$engine_state_error_log")"
@@ -1296,7 +1296,7 @@ check_work_start_consent_boundary() {
   after="$(artifact_directory_count "$target/.oh-my-ai/work-start")"
   [ "$before" = "$after" ] || fail "natural-language suggestion crossed the Work-start consent boundary"
   [ "$(engine_invocation_count "$invocation_log")" = "0" ] || fail "natural-language suggestion invoked the Engine"
-  printf '%s\n' "$output" | grep -q -F -- "Suggested by oh-my-ai: Work-start" \
+  grep -q -F -- "Suggested by oh-my-ai: Work-start" <<<"$output" \
     || fail "natural-language prompt did not produce a Work-start suggestion"
   echo "passed: FX-WS-E2E-006 consent boundary"
 }
@@ -1391,9 +1391,9 @@ check_dev_main_flow_codex_installer() {
   [ ! -e "$agents_dir/skills/work-record-sync" ] || fail "optional record Skill installed without opt-in"
   [ ! -e "$home_dir/.claude" ] && [ ! -e "$home_dir/.codex" ] && [ ! -e "$home_dir/.local/bin" ] \
     || fail "dev-main-flow target performed shared Runtime or CLI installation"
-  printf '%s\n' "$output" | grep -q -F -- "render-instructions.sh" \
+  grep -q -F -- "render-instructions.sh" <<<"$output" \
     && fail "dev-main-flow Make target invoked instruction generation"
-  printf '%s\n' "$output" | grep -q -F -- "install-shared" \
+  grep -q -F -- "install-shared" <<<"$output" \
     && fail "dev-main-flow Make target invoked the shared installer"
 
   output="$(env HOME="$home_dir" AGENT_DIR="$agents_dir" make --no-print-directory -C "$REPO" install-dev-main-flow 2>&1)" \
@@ -1527,7 +1527,7 @@ check_skill_doctor_per_skill() {
   require_fixed "Codex skill links ($home_dir/.agents/skills):" "$output"
   require_fixed "  work-start: ready" "$output"
   require_fixed "not installed:" "$output"
-  if printf '%s\n' "$output" | grep -q -F "legacy-dir-link"; then
+  if grep -q -F "legacy-dir-link" <<<"$output"; then
     fail "per-skill install reported a legacy directory link"
   fi
   [ "$(doctor_strict_status "$clone" "$home_dir")" = "0" ] || fail "healthy per-skill install failed strict doctor"
@@ -1569,7 +1569,7 @@ check_legacy_dir_link_warning() {
   require_fixed "legacy-dir-link: $home_dir/.claude/skills -> $clone/skills" "$output"
   require_fixed "legacy-dir-link: $home_dir/.agents/skills -> $clone/skills" "$output"
   require_fixed "grouped dirs core/ and library/ would be exposed as bogus skills" "$output"
-  if printf '%s\n' "$output" | grep -q -F "installed:"; then
+  if grep -q -F "installed:" <<<"$output"; then
     fail "doctor listed per-skill statuses under a legacy directory link"
   fi
   [ "$(readlink "$home_dir/.claude/skills")" = "$clone/skills" ] || fail "doctor changed the Claude legacy directory link"
@@ -1710,8 +1710,8 @@ check_default_core_install_includes_work_assignment() {
   echo "passed: default Core install links work-assignment for Claude and Codex"
 }
 
-check_shared_install_exposes_core_skills_to_claude() {
-  local clone home_dir output id core_ids user_dir status
+check_shared_install_exposes_core_skills_to_both() {
+  local clone home_dir output id core_ids user_dir codex_user_dir codex_other status manifest
 
   clone="$(clone_fixture_repo shared-core-exposure)"
   home_dir="$TEMP_ROOT/shared-core-exposure/home"
@@ -1720,6 +1720,12 @@ check_shared_install_exposes_core_skills_to_claude() {
   user_dir="$home_dir/.claude/skills/f1"
   mkdir -p "$user_dir"
   printf 'user skill\n' >"$user_dir/SKILL.md"
+  # Codex 쪽도 같은 이름의 사용자 Skill과 무관한 사용자 Skill을 보존해야 한다.
+  codex_user_dir="$home_dir/.agents/skills/senior"
+  codex_other="$home_dir/.agents/skills/my-own-skill"
+  mkdir -p "$codex_user_dir" "$codex_other"
+  printf 'user codex skill\n' >"$codex_user_dir/SKILL.md"
+  printf 'user other skill\n' >"$codex_other/SKILL.md"
 
   status=0
   output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
@@ -1731,21 +1737,153 @@ check_shared_install_exposes_core_skills_to_claude() {
   done
   [ ! -L "$user_dir" ] && grep -q 'user skill' "$user_dir/SKILL.md" || fail "existing user f1 skill was not preserved"
   require_fixed "warn: Claude f1" "$output"
-  # 범위: Claude 쪽만 링크한다. Codex(~/.agents/skills)에는 install-shared 가 새 Core 링크를 만들지 않는다.
-  for id in f1 senior dev-main-flow batch-report project-context handoff-prompt; do
-    [ ! -e "$home_dir/.agents/skills/$id" ] && [ ! -L "$home_dir/.agents/skills/$id" ] || fail "install-shared linked $id into ~/.agents/skills"
+  # RPL-481: 신규 설치만으로 Codex(~/.agents/skills)에도 Core 전부가 연결돼야 한다. 사용자 Skill은 덮어쓰지 않는다.
+  for id in $core_ids; do
+    [ "$id" = "senior" ] && continue
+    assert_link "$home_dir/.agents/skills/$id" "$clone/skills/$id"
   done
+  [ ! -L "$codex_user_dir" ] && [ "$(cat "$codex_user_dir/SKILL.md")" = "user codex skill" ] || fail "existing user Codex senior skill was not preserved"
+  [ ! -L "$codex_other" ] && [ "$(cat "$codex_other/SKILL.md")" = "user other skill" ] || fail "unrelated user Codex skill was not preserved"
+  require_fixed "warn: Codex senior" "$output"
+  # 연결하지 못한 필수 Skill이 있으면 요약이 전부 성공한 것처럼 보이면 안 된다.
+  require_fixed "Core skills: incomplete" "$output"
+  require_not_fixed "=== done:" "$output"
+  manifest="$(link_manifest "$home_dir")"
 
   # 멱등: 두 번째 실행에서 새로 링크하거나 기존 링크를 바꾸지 않는다.
   status=0
   output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
   [ "$status" -eq 0 ] || fail "second install-shared exited $status"
-  if printf '%s\n' "$output" | grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)'; then
+  if grep -q '^linked: Claude \(dev-main-flow\|senior\|batch-report\)' <<<"$output"; then
     fail "second install-shared relinked Core skills (not idempotent)"
   fi
   [ ! -L "$user_dir" ] || fail "user f1 skill replaced on re-run"
+  [ "$(cat "$codex_user_dir/SKILL.md")" = "user codex skill" ] || fail "user Codex senior skill changed on re-run"
+  if grep -q '^linked:' <<<"$output"; then fail "second install-shared created new links (not idempotent)"; fi
+  [ "$(link_manifest "$home_dir")" = "$manifest" ] || fail "second install-shared changed the link set"
 
-  echo "passed: install-shared links Core skills into ~/.claude/skills, preserves user skill, idempotent"
+  echo "passed: install-shared links Core skills for Claude and Codex, preserves user skills, idempotent"
+}
+
+check_shared_reinstall_links_new_core_skill() {
+  local clone home_dir output root
+
+  clone="$(clone_fixture_repo shared-core-new-skill)"
+  home_dir="$TEMP_ROOT/shared-core-new-skill/home"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared failed on a clean home"
+  # 설치 뒤 저장소에 새 Core Skill이 추가된 상황. doctor 가 누락을 잡고, 같은 명령을 다시 실행하면 양쪽에 연결돼야 한다.
+  mkdir -p "$clone/skills/brand-new-core"
+  printf '%s\n' '---' 'name: brand-new-core' 'description: fixture core skill' 'metadata:' '  source: born-here' '  summary: fixture' '  tier: core' '---' 'body' \
+    >"$clone/skills/brand-new-core/SKILL.md"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "re-install after a new Core skill failed"
+  for root in "$home_dir/.claude/skills" "$home_dir/.agents/skills"; do
+    assert_link "$root/brand-new-core" "$clone/skills/brand-new-core"
+  done
+  [ "$(doctor_strict_status "$clone" "$home_dir")" = "0" ] || fail "strict doctor failed after linking the new Core skill"
+  require_fixed "Core skills: linked for Claude and Codex" "$output"
+
+  echo "passed: re-running install-shared links a newly added Core skill for Claude and Codex"
+}
+
+check_doctor_codex_core_exposure() {
+  local clone home_dir output status
+
+  clone="$(clone_fixture_repo doctor-codex-core)"
+  home_dir="$TEMP_ROOT/doctor-codex-core/home"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed in Codex doctor fixture"
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || fail "doctor --strict failed on a healthy install: $output"
+
+  # Codex 쪽만 빠져도 --strict 는 실패해야 한다.
+  rm -f -- "$home_dir/.agents/skills/knowledge-resolve"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although Codex misses a Core skill"
+  require_fixed "missing: Codex Core skills not reachable from new sessions: knowledge-resolve" "$output"
+  require_fixed "core: all required Core skills linked for Claude" "$output"
+  require_not_fixed "linked for Codex" "$output"
+  require_fixed "runtime discovery is not checked here (verify: codex debug prompt-input)" "$output"
+
+  # 충돌·끊어진 링크가 있으면 "전부 연결됨"이라고 쓰지 않는다.
+  ln -s "$clone/skills/no-such-skill" "$home_dir/.agents/skills/knowledge-resolve"
+  rm -f -- "$home_dir/.claude/skills/f1"
+  mkdir -p "$home_dir/.claude/skills/f1"
+  printf 'user skill\n' >"$home_dir/.claude/skills/f1/SKILL.md"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed with conflicting and dangling Core skills"
+  require_not_fixed "all required Core skills linked" "$output"
+  require_fixed "not linked to this repo: Claude Core skills (see their state above; resolve those paths yourself): f1" "$output"
+  require_fixed "not linked to this repo: Codex Core skills (see their state above; resolve those paths yourself): knowledge-resolve" "$output"
+
+  echo "passed: doctor --strict fails when only Codex misses a Core skill and never reports blocked skills as linked"
+}
+
+check_codex_policy_gap_is_not_missing() {
+  local clone home_dir output
+
+  clone="$(clone_fixture_repo codex-policy-gap)"
+  home_dir="$TEMP_ROOT/codex-policy-gap/home"
+  # 명시 전용 Core 중 하나(adaptive-goal-closure)의 정책 파일을 없애 공백을 만든다.
+  rm -f -- "$clone/skills/adaptive-goal-closure/agents/openai.yaml"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared failed with a policy gap: $output"
+  require_fixed "skip: Codex adaptive-goal-closure not linked" "$output"
+  require_fixed "Core skills: linked for Claude and Codex" "$output"
+  [ ! -L "$home_dir/.agents/skills/adaptive-goal-closure" ] || fail "policy-gap skill was linked for Codex"
+  assert_link "$home_dir/.claude/skills/adaptive-goal-closure" "$clone/skills/adaptive-goal-closure"
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || fail "policy-gap skip failed doctor --strict: $output"
+  require_fixed "skipped: Codex Core skills left out on purpose (no explicit-only policy file): adaptive-goal-closure" "$output"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "session notice reported a policy-gap skill: $output"
+
+  echo "passed: a Codex policy-gap skip is shown but is not a doctor failure"
+}
+
+# SessionStart 안내 문구. $2 = 이 실행의 HOME, $3 = 호출자가 넘기는 claudeDir (scripts/oh-my-ai.mjs 와 같은 호출 형태).
+core_skill_notice() {
+  env -u CLAUDE_DIR -u CODEX_DIR -u AGENT_DIR HOME="$2" node -e '
+    import(process.argv[1]).then((m) => { process.stdout.write(m.coreSkillNotice({ repoRoot: process.argv[2], claudeDir: process.argv[3] })); });
+  ' "$1/scripts/lib/core-skill-exposure.mjs" "$1" "$3"
+}
+
+check_core_skill_notice_runtimes() {
+  local clone home_dir other_home output
+
+  clone="$(clone_fixture_repo core-notice)"
+  home_dir="$TEMP_ROOT/core-notice/home"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed in notice fixture"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "notice shown on a healthy install: $output"
+
+  # Codex만 빠져도 알리고, 안내한 명령을 실행하면 사라진다.
+  rm -f -- "$home_dir/.agents/skills/knowledge-resolve"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Codex ~/.agents/skills 1개(knowledge-resolve)" "$output"
+  require_not_fixed "Claude ~/.claude/skills" "$output"
+  require_fixed "setup.sh --install-shared" "$output"
+
+  # 격리: 다른 claudeDir 만 넘기면 이 HOME 의 Codex 누락을 읽지 않는다.
+  other_home="$TEMP_ROOT/core-notice/other-home"
+  mkdir -p "$other_home"
+  cp -R "$home_dir/.claude" "$other_home/.claude"
+  output="$(core_skill_notice "$clone" "$home_dir" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice read Codex state outside the given claudeDir: $output"
+  # Codex를 쓰지 않는 환경(~/.codex 와 ~/.agents/skills 없음)에는 Codex 안내를 내지 않는다.
+  output="$(core_skill_notice "$clone" "$other_home" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice mentioned Codex on a home that does not use it: $output"
+
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed while following the notice"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "notice remained after running the advised command: $output"
+
+  # 설치로 풀리지 않는 끊어진 링크에는 설치 명령을 안내하지 않는다.
+  rm -f -- "$home_dir/.agents/skills/senior"
+  ln -s "$clone/skills/no-such-skill" "$home_dir/.agents/skills/senior"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Codex ~/.agents/skills 1개(senior)" "$output"
+  require_fixed "setup.sh --doctor" "$output"
+  require_not_fixed "setup.sh --install-shared" "$output"
+
+  echo "passed: session notice covers Codex, stays isolated, and clears after the advised command"
 }
 
 check_doctor_flags_missing_core_skill() {
@@ -1771,6 +1909,127 @@ check_doctor_flags_missing_core_skill() {
   require_fixed "senior" "$output"
 
   echo "passed: doctor reports a missing Core skill as failure and session notice names it"
+}
+
+# RPL-205: 필수 Skill의 원본이 체크아웃에서 사라지면 요약·점검·세션 안내가 "모두 연결됨"이라고 하면 안 된다.
+check_missing_core_source_is_reported() {
+  local clone home_dir output status
+
+  clone="$(clone_fixture_repo missing-core-source)"
+  home_dir="$TEMP_ROOT/missing-core-source/home"
+  mv "$clone/skills/senior" "$TEMP_ROOT/missing-core-source/senior-moved"
+
+  # 신규 설치: 세션 시작을 막지 않도록 exit 0 이지만, 요약은 incomplete 와 빠진 이름을 보여 준다.
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || status=$?
+  [ "$status" -eq 0 ] || fail "install-shared exited $status with a missing Core source: $output"
+  require_fixed "Core skills: incomplete" "$output"
+  require_fixed "Core skills with no source in this checkout: senior" "$output"
+  require_fixed "git -C \"$clone\" status -- skills" "$output"
+  require_not_fixed "Core skills: linked for Claude and Codex" "$output"
+  require_not_fixed "=== done:" "$output"
+  [ ! -e "$clone/skills/senior" ] || fail "installer restored a source the user moved"
+  assert_link "$home_dir/.claude/skills/f1" "$clone/skills/f1"
+
+  # 점검: 알리기만 하면 exit 0, --strict 는 실패.
+  output="$(run_setup "$clone" "$home_dir" --doctor 2>&1)" || fail "non-strict doctor must stay exit 0"
+  require_fixed "missing source: Core skills not in this checkout: senior" "$output"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although a Core skill source is missing"
+  require_not_fixed "all required Core skills linked" "$output"
+  require_fixed "git -C \"$clone\" status -- skills" "$output"
+  [ ! -e "$clone/skills/senior" ] || fail "doctor restored a source the user moved"
+
+  # 세션 시작 안내: 설치로는 풀리지 않으므로 설치 명령을 권하지 않는다.
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Core Skill 원본이 없습니다: 1개(senior)" "$output"
+  require_not_fixed "setup.sh --install-shared" "$output"
+
+  # 원본을 되돌리고 다시 설치하면 모두 정상으로 돌아온다.
+  mv "$TEMP_ROOT/missing-core-source/senior-moved" "$clone/skills/senior"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared failed after restoring the source"
+  require_fixed "Core skills: linked for Claude and Codex" "$output"
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || fail "doctor --strict failed after restoring the source: $output"
+  require_not_fixed "missing source:" "$output"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "session notice remained after restoring the source: $output"
+
+  # 설치 뒤에 원본이 사라져 링크가 끊어진 경우도 같다.
+  mv "$clone/skills/senior" "$TEMP_ROOT/missing-core-source/senior-moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although an installed Core skill lost its source"
+  require_fixed "missing source: Core skills not in this checkout: senior" "$output"
+
+  mv "$TEMP_ROOT/missing-core-source/senior-moved" "$clone/skills/senior"
+
+  # SKILL.md 의 metadata.tier 로만 Core 인 Skill도 원본이 통째로 사라지면 잡아야 한다.
+  mv "$clone/skills/knowledge-resolve" "$TEMP_ROOT/missing-core-source/moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although knowledge-resolve lost its source"
+  require_fixed "missing source: Core skills not in this checkout: knowledge-resolve" "$output"
+  output="$(run_setup "$clone" "$home_dir" --install-shared 2>&1)" || fail "install-shared must stay exit 0 when knowledge-resolve has no source"
+  require_fixed "Core skills: incomplete" "$output"
+  require_fixed "Core skills with no source in this checkout: knowledge-resolve" "$output"
+  mv "$TEMP_ROOT/missing-core-source/moved" "$clone/skills/knowledge-resolve"
+  mv "$clone/skills/work-assignment" "$TEMP_ROOT/missing-core-source/moved"
+  status=0
+  output="$(run_setup "$clone" "$home_dir" --doctor --strict 2>&1)" || status=$?
+  [ "$status" -ne 0 ] || fail "doctor --strict passed although work-assignment lost its source"
+  require_fixed "missing source: Core skills not in this checkout: work-assignment" "$output"
+
+  echo "passed: a Core skill without a source is reported by install summary, doctor and session notice"
+}
+
+# RPL-205: 같은 이름의 사용자 Skill에 SKILL.md 가 있어도 세션 안내가 doctor 와 같은 기준으로 충돌을 알려야 한다.
+check_session_notice_reports_name_conflict() {
+  local clone home_dir other_home output manifest
+
+  clone="$(clone_fixture_repo notice-conflict)"
+  home_dir="$TEMP_ROOT/notice-conflict/home"
+  mkdir -p "$home_dir/.claude/skills/f1" "$home_dir/.agents/skills/senior"
+  printf 'user skill\n' >"$home_dir/.claude/skills/f1/SKILL.md"
+  printf 'user codex skill\n' >"$home_dir/.agents/skills/senior/SKILL.md"
+  run_setup "$clone" "$home_dir" --install-shared >/dev/null 2>&1 || fail "install-shared failed in notice conflict fixture"
+  manifest="$(link_manifest "$home_dir")"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "Claude ~/.claude/skills 1개(f1)" "$output"
+  require_fixed "Codex ~/.agents/skills 1개(senior)" "$output"
+  require_fixed "setup.sh --doctor" "$output"
+  require_not_fixed "setup.sh --install-shared" "$output"
+  [ "$(cat "$home_dir/.claude/skills/f1/SKILL.md")" = "user skill" ] || fail "session notice changed the user skill"
+  [ "$(cat "$home_dir/.agents/skills/senior/SKILL.md")" = "user codex skill" ] || fail "session notice changed the user Codex skill"
+  [ "$(link_manifest "$home_dir")" = "$manifest" ] || fail "session notice changed links"
+
+  # 같은 원본을 가리키는 상대 링크는 충돌이 아니다.
+  rm -r -- "$home_dir/.claude/skills/f1" "$home_dir/.agents/skills/senior"
+  ln -s "../../../repo/skills/f1" "$home_dir/.claude/skills/f1"
+  ln -s "$clone/skills/senior" "$home_dir/.agents/skills/senior"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  [ -z "$output" ] || fail "notice reported a relative link to the same source: $output"
+
+  # 다른 체크아웃을 가리키는 링크는 doctor 와 같이 이 저장소 원본이 아닌 것으로 본다.
+  mkdir -p "$TEMP_ROOT/notice-conflict/other-repo/skills"
+  cp -R "$clone/skills/f1" "$TEMP_ROOT/notice-conflict/other-repo/skills/f1"
+  rm -f -- "$home_dir/.claude/skills/f1"
+  ln -s "$TEMP_ROOT/notice-conflict/other-repo/skills/f1" "$home_dir/.claude/skills/f1"
+  require_fixed "f1: conflict" "$(run_setup "$clone" "$home_dir" --doctor 2>&1)"
+  output="$(core_skill_notice "$clone" "$home_dir" "$home_dir/.claude")"
+  require_fixed "이 저장소 원본이 아닌 같은 이름의 항목이 있습니다: Claude ~/.claude/skills 1개(f1)" "$output"
+
+  # 루트 전체가 저장소 skills 를 가리키는 옛 설치와 Codex 를 쓰지 않는 환경에는 충돌 안내를 내지 않는다.
+  other_home="$TEMP_ROOT/notice-conflict/legacy-home"
+  mkdir -p "$other_home/.claude" "$other_home/.agents"
+  ln -s "$clone/skills" "$other_home/.claude/skills"
+  output="$(core_skill_notice "$clone" "$other_home" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice shown for a legacy directory link without Codex: $output"
+  ln -s "$clone/skills" "$other_home/.agents/skills"
+  output="$(core_skill_notice "$clone" "$other_home" "$other_home/.claude")"
+  [ -z "$output" ] || fail "notice shown for a legacy Codex directory link: $output"
+
+  echo "passed: session notice reports same-name conflicts like doctor and keeps user files"
 }
 
 check_install_core_links_knowledge_resolve() {
@@ -1821,8 +2080,14 @@ run_isolated_check check_discovery_blocked_guidance
 run_isolated_check check_conflict_guidance
 run_isolated_check check_default_core_install_includes_work_assignment
 run_isolated_check check_default_shared_install_links_work_assignment
-run_isolated_check check_shared_install_exposes_core_skills_to_claude
+run_isolated_check check_shared_install_exposes_core_skills_to_both
+run_isolated_check check_shared_reinstall_links_new_core_skill
+run_isolated_check check_doctor_codex_core_exposure
+run_isolated_check check_codex_policy_gap_is_not_missing
+run_isolated_check check_core_skill_notice_runtimes
 run_isolated_check check_doctor_flags_missing_core_skill
+run_isolated_check check_missing_core_source_is_reported
+run_isolated_check check_session_notice_reports_name_conflict
 run_isolated_check check_install_core_links_knowledge_resolve
 run_isolated_check check_install_core_adds_only_missing_knowledge_resolve
 

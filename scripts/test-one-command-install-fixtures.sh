@@ -242,6 +242,22 @@ check_hook_precheck_stops_before_write "repro-invalid-sessionend" set_invalid_se
 [ "$(cat "$TEMP_ROOT/repro-invalid-sessionend-home/.claude/settings.json")" = '{"hooks":{"SessionEnd":[{"hooks":"not-an-array"}]}}' ] || fail "user settings.json was modified"
 echo "ok: invalid SessionEnd entry is reported before any HOME write"
 
+echo "== C5. git pre-commit hook result reaches the last line"
+[ -e "$clone/.git/hooks/pre-commit" ] || fail "fresh ./install did not link the git pre-commit hook"
+clone_g="$(make_clone git-hook)"
+home_g="$TEMP_ROOT/git-hook-home"
+mkdir -p "$home_g" "$clone_g/.git/hooks"
+printf '#!/bin/sh\n# user hook\n' > "$clone_g/.git/hooks/pre-commit"
+run_isolated "$home_g" "" "$clone_g/install" > "$TEMP_ROOT/git-hook-user.out" 2>&1 \
+  || { cat "$TEMP_ROOT/git-hook-user.out" >&2; fail "a user git hook stopped ./install"; }
+grep -q '# user hook' "$clone_g/.git/hooks/pre-commit" || fail "user git hook was replaced"
+rm -f -- "$clone_g/.git/hooks/pre-commit" "$clone_g/hooks/pre-commit"
+run_isolated "$home_g" "" "$NODE_BIN" "$clone_g/scripts/oh-my-ai.mjs" install --apply > "$TEMP_ROOT/git-hook-missing.out" 2>&1 \
+  || { cat "$TEMP_ROOT/git-hook-missing.out" >&2; fail "a missing hook source made install --apply fail"; }
+assert_contains "ohmyai install: WARN (" "$TEMP_ROOT/git-hook-missing.out"
+assert_not_contains "ohmyai install: OK" "$TEMP_ROOT/git-hook-missing.out"
+echo "ok: user git hook does not stop ./install, and an unlinked hook is not reported as OK"
+
 echo "== D. oh-my-ai update --apply refuses a dirty tree"
 # update의 안전 규칙은 scripts/lib/oh-my-ai-facade.mjs(master)가 정본이다. 여기서는 그 규칙이 설치 경로와 함께 유지되는지만 확인한다.
 clone_u="$(make_clone update)"

@@ -12,7 +12,7 @@
     "properties": {
       "procedure": {
         "type": "string",
-        "enum": ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support"]
+        "enum": ["f1_report", "korean_writing", "dev_main_flow", "senior_preflight", "f4_goal_closure_basic", "runtime_support", "easy_explain", "polish_korean", "method_check", "fact_check", "compare_options"]
       }
     }
   },

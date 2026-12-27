@@ -133,7 +133,7 @@ describe("E행 (D1 경쟁): 회수와 재부여가 모두 소비 전에 일어�
     const T1 = 1_000;
     const row = { accountId: "a", accountStatus: "ACTIVE", devAiAccess: DEV_AI_GRANTED, mcpRevokedAfter: 1_500 };
     const out = await judgeAfterConsume({ accountStore: accountStore(row), accountId: "a", consentedAt: T1 });
-    assert.equal(out.stateOnly.ok, true, "소비 자체는 상태만 본다");
+    assert.equal(out.stateOnly.ok, true, "상태만 보는 판정은 통과한다");
     assert.equal(out.judged.ok, false);
     assert.equal(out.allowed, false);
   });
@@ -141,6 +141,15 @@ describe("E행 (D1 경쟁): 회수와 재부여가 모두 소비 전에 일어�
     const row = { accountId: "a", accountStatus: "ACTIVE", devAiAccess: DEV_AI_GRANTED, mcpRevokedAfter: 1_500 };
     const out = await judgeAfterConsume({ accountStore: accountStore(row), accountId: "a", consentedAt: 1_600 });
     assert.equal(out.allowed, true);
+  });
+  test("같은 시각은 거부하고, 정수 초가 아닌 동의 시각은 차단 시각이 없어도 거부한다", async () => {
+    const row = { accountId: "a", accountStatus: "ACTIVE", devAiAccess: DEV_AI_GRANTED };
+    const judge = (r, consentedAt) => judgeAfterConsume({ accountStore: accountStore(r), accountId: "a", consentedAt });
+    assert.equal((await judge({ ...row, mcpRevokedAfter: 1_500 }, 1_500)).allowed, false);
+    assert.equal((await judge({ ...row, mcpRevokedAfter: 1_500 }, 1_501)).allowed, true);
+    for (const bad of [undefined, null, "1600", 1_600.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal((await judge(row, bad)).allowed, false, String(bad));
+    }
   });
   test("탈퇴 계정은 상태 검사에서 거부된다", async () => {
     const row = { accountId: "a", accountStatus: "WITHDRAWN", devAiAccess: DEV_AI_GRANTED };

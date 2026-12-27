@@ -22,9 +22,12 @@ const OPEN_ATTEMPT_STATES = new Set(["STARTING", "DISPATCHED", "UNKNOWN"]);
 // Owner records a different approval revision, never because the source observation changed.
 const OWNER_APPROVAL_CODES = new Set(["OWNER_APPROVAL_REQUIRED", "OWNER_APPROVAL_STALE", "OWNER_APPROVAL_MISMATCH",
   "OWNER_APPROVAL_INVALID"]);
+// Refusals from the dependsOn check. A task refused before its Attempt exists is only skipped, not blocked.
+const DEPENDENCY_CODES = new Set(["DEPENDENCY_UNKNOWN", "DEPENDS_ON_UNFINISHED"]);
 // RPL-168: a block stops only its own task. The chain may move on to a task that is explicitly independent of it, but
 // never re-runs the blocked task (RESULT_UNKNOWN included). Other stops (ledger, recovery, order) still stop the chain.
-const BLOCK_CODES = new Set(["WRITER_CONFLICT", "RUNNER_BLOCKED", "RESULT_UNKNOWN", "RUNNER_FAILED", ...OWNER_APPROVAL_CODES]);
+const BLOCK_CODES = new Set(["WRITER_CONFLICT", "RUNNER_BLOCKED", "RESULT_UNKNOWN", "RUNNER_FAILED", ...OWNER_APPROVAL_CODES,
+  ...DEPENDENCY_CODES]);
 const BLOCKING_STATES = new Set(["BLOCKED", "UNKNOWN", "FAILED", "STARTING"]);
 const approvalFields = approval => ({ taskId: approval.taskId, worktreePath: approval.worktreePath,
   revision: approval.revision, scope: approval.scope });
@@ -103,11 +106,29 @@ export function createF4AutoContinue(deps) {
   const objectiveId = approvedScope.objectiveId;
   const writer = deps.writer || "codex-writer";
   const maxSteps = approvedScope.items.length;
-  // RPL-168: dependsOn is read only here. A missing or malformed value is null, which means "dependency unknown":
-  // such a task is never treated as independent. The Checkpoint projection receives the scope without it.
-  const dependsById = new Map(approvedScope.items.map(item => [item.id,
-    Array.isArray(item.dependsOn) && item.dependsOn.every(dep => nonEmpty(dep)) ? item.dependsOn : null]));
+  // RPL-168: dependsOn is read only here, once, into a copy. A missing or malformed value is null, which means
+  // "dependency unknown": such a task is never started. The Checkpoint projection receives the scope without it.
+  const dependsById = new Map(approvedScope.items.map(item => {
+    const deps = Array.isArray(item.dependsOn) ? [...item.dependsOn] : null;
+    return [item.id, deps?.every(dep => nonEmpty(dep)) ? deps : null];
+  }));
   const projectionScope = { ...approvedScope, items: approvedScope.items.map(({ dependsOn, ...item }) => item) };
+
+  // RPL-168: the one dependency rule, used by every path that can start a task. Returns null when dependsOn is declared
+  // and every listed task is an approved row that is DONE in `checkpoint`; otherwise a STOPPED result.
+  function dependencyBlock(taskId, checkpoint) {
+    const deps = dependsById.get(taskId) ?? null;
+    if (deps === null) return { status: "STOPPED", code: "DEPENDENCY_UNKNOWN", taskId };
+    const unmet = deps.filter(dep => !checkpoint?.inventory?.some(row => row.scopeMember && row.id === dep && row.status === "DONE"));
+    return unmet.length > 0 ? { status: "STOPPED", code: "DEPENDS_ON_UNFINISHED", taskId, dependsOn: unmet } : null;
+  }
+
+  // The same rule on the Checkpoint as it is STORED now. An unreadable Checkpoint fails closed.
+  async function storedDependencyBlock(taskId) {
+    const stored = await readStored();
+    if (!stored.ok || !stored.value) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE", taskId };
+    return dependencyBlock(taskId, stored.value);
+  }
 
   // Owner approval gate. The Owner-recorded approval is the only source of truth; the request must carry exactly
   // it, and its revision must still be the worktree HEAD. Any reader error fails closed as REQUIRED.
@@ -189,9 +210,10 @@ export function createF4AutoContinue(deps) {
 
   // `allowRedispatch` is false on the automatic chain: a settled Attempt (FAILED, BLOCKED) is then an Owner/operator
   // decision and is never overridden by a new observation. Only an explicit dispatch may retry it.
-  // `guard` (explicit dispatch only) is an async check that returns a STOPPED result or null. It runs before an Attempt
-  // is created and again right before a settled Attempt is replaced, because the approval wait in between can let the
-  // stored order change (S2). The automatic chain passes no guard: its order is set by the stored Checkpoint's next READY.
+  // `guard` (explicit dispatch only) checks the order rule on a stored Checkpoint and returns a STOPPED result or null.
+  // It runs before an Attempt is created and again right before a settled Attempt is replaced, because the approval wait
+  // in between can let the stored order change (S2). The automatic chain passes no guard: its order is set by the stored
+  // Checkpoint's next READY. The dependsOn rule (RPL-168) applies to both, on the same read.
   async function dispatch(taskId, checkpoint, link = null, { allowRedispatch = true, guard = null } = {}) {
     return locked(taskId, () => dispatchLocked(taskId, checkpoint, link, allowRedispatch, guard));
   }
@@ -202,13 +224,23 @@ export function createF4AutoContinue(deps) {
     const row = checkpoint.inventory.find(item => item.id === taskId && item.scopeMember);
     if (!row || row.status !== "READY") return { status: "STOPPED", code: "NOT_APPROVED_READY", taskId };
     const attemptId = newAttemptId();
+    // Order rule (explicit only) and dependsOn rule on one read of the STORED Checkpoint. Nothing awaits between this
+    // read and the Attempt write that follows it.
+    const startBlock = async ({ dependencies }) => {
+      const stored = await readStored();
+      if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE", taskId };
+      return guard?.(stored.value) ?? (dependencies ? dependencyBlock(taskId, stored.value) : null);
+    };
     // STARTING is written before the runner. A crash from here on leaves STARTING, which is never re-run.
     const record = { taskId, attemptId, sourceRevision: row.sourceRevision, state: "STARTING" };
     const settle = (state, extra = {}) => ledger.updateAttempt(taskId, record, { ...record, state, ...extra });
     // A task's own STARTING Attempt is never re-run and never reaches the runner, so it is reported as
     // RECOVERY_REQUIRED without the order check. Every other path re-checks the order before writing an Attempt.
-    if (guard && ledger.readAttempt(taskId)?.state !== "STARTING") {
-      const block = await guard();
+    // dependsOn is checked here only for a first Attempt; an existing one keeps its own answer below and is checked
+    // again before it is replaced.
+    const existing = ledger.readAttempt(taskId);
+    if (existing === null || (guard && existing.state !== "STARTING")) {
+      const block = await startBlock({ dependencies: existing === null });
       if (block) return block;
     }
     if (!ledger.createAttempt(taskId, record)) {
@@ -232,17 +264,15 @@ export function createF4AutoContinue(deps) {
       const ledgerStop = await failureStop(taskId, prior);
       if (ledgerStop) return ledgerStop;
       // The approval read above is an await: the order may have changed while this call waited for the task lock
-      // and the approval reader. Re-check it against the stored Checkpoint before replacing the settled Attempt.
-      if (guard) {
-        const block = await guard();
-        if (block) return block;
-      }
+      // and the approval reader. Re-check it, and dependsOn, against the stored Checkpoint before replacing the Attempt.
+      const block = await startBlock({ dependencies: true });
+      if (block) return block;
       if (!ledger.updateAttempt(taskId, prior, record)) {
         return { status: "STOPPED", code: "ALREADY_DISPATCHED", taskId, attemptId: prior.attemptId ?? null };
       }
     }
     if (link && !link({ taskId, attemptId })) return { status: "STOPPED", code: "EVENT_LINK_FAILED", taskId, attemptId };
-    let result, built = null;
+    let result, built = null, lateBlock = null;
     try {
       built = buildRequest({ taskId, attemptId, sourceRevision: row.sourceRevision, checkpoint });
       const gate = await ownerApprovalGate(taskId, built);
@@ -251,8 +281,18 @@ export function createF4AutoContinue(deps) {
         settle("BLOCKED", { code: gate.code, approvalRevision: gate.revision });
         return { status: "STOPPED", code: gate.code, taskId, attemptId };
       }
-      // The runner re-runs this same check right before the Writer child starts (after its locks).
-      const request = { ...built, preStartCheck: async () => (await checkOwnerApproval(taskId, built)).code === null };
+      // RPL-168: the approval reads above are awaits, so a predecessor may have left DONE since the Attempt was created.
+      lateBlock = await storedDependencyBlock(taskId);
+      if (lateBlock) {
+        settle("BLOCKED", { code: lateBlock.code });
+        return { ...lateBlock, attemptId };
+      }
+      // The runner re-runs both checks right before the Writer child starts (after its locks). It reports any refusal as
+      // OWNER_APPROVAL_CHANGED, so lateBlock keeps the real reason.
+      const request = { ...built, preStartCheck: async () => {
+        lateBlock = await storedDependencyBlock(taskId);
+        return lateBlock === null && (await checkOwnerApproval(taskId, built)).code === null;
+      } };
       result = await runner(request);
     } catch { result = null; }
     if (!result || result.status === "INDETERMINATE") {
@@ -267,6 +307,10 @@ export function createF4AutoContinue(deps) {
         ...(result.failureLedger ? { ledgerCode: result.failureLedger.code ?? null } : {}) };
     }
     if (result.status === "BLOCKED") {
+      if (result.code === "OWNER_APPROVAL_CHANGED" && lateBlock) {
+        settle("BLOCKED", { code: lateBlock.code });
+        return { ...lateBlock, attemptId };
+      }
       // The runner's last check failed before the Writer started: approval or HEAD changed after the engine's checks.
       const approvalCode = result.code === "OWNER_APPROVAL_CHANGED" ? "OWNER_APPROVAL_MISMATCH" : result.code;
       if (OWNER_APPROVAL_CODES.has(approvalCode)) {
@@ -377,12 +421,15 @@ export function createF4AutoContinue(deps) {
     return { taskId, code: attempt.code ?? attempt.state, attemptId: attempt.attemptId ?? null };
   }
 
-  // RPL-168: the next READY task that may run while the `blocked` tasks are unfinished, or null.
+  function skipOf({ taskId, code, dependsOn }) {
+    return { taskId, reason: code, ...(dependsOn ? { dependsOn } : {}) };
+  }
+
+  // RPL-168: the next READY task that may run while the blocked or skipped tasks are unfinished, or null.
   // A READY task with no Attempt runs only if its dependsOn is declared and every listed task is DONE in the stored
   // Checkpoint. Anything else is skipped with a reason. A READY task whose Attempt is blocked is recorded in `blocked`
   // and never dispatched again. Any other open Attempt ends the scan (null), so the chain never runs ahead of it.
   function nextIndependentReady(checkpoint, observed, visited, blocked, skipped) {
-    const statusOf = id => checkpoint.inventory.find(row => row.scopeMember && row.id === id)?.status ?? null;
     for (const row of checkpoint.inventory) {
       if (!row.scopeMember || row.status !== "READY" || visited.has(row.id)) continue;
       visited.add(row.id);
@@ -396,14 +443,9 @@ export function createF4AutoContinue(deps) {
         skipped.push({ taskId: row.id, reason: "NOT_READY_IN_SOURCE" });
         continue;
       }
-      const deps = dependsById.get(row.id);
-      if (deps === null || deps === undefined) {
-        skipped.push({ taskId: row.id, reason: "DEPENDENCY_UNKNOWN" });
-        continue;
-      }
-      const unmet = deps.filter(dep => statusOf(dep) !== "DONE");
-      if (unmet.length > 0) {
-        skipped.push({ taskId: row.id, reason: "DEPENDS_ON_UNFINISHED", dependsOn: unmet });
+      const unmet = dependencyBlock(row.id, checkpoint);
+      if (unmet) {
+        skipped.push(skipOf(unmet));
         continue;
       }
       return row.id;
@@ -446,12 +488,15 @@ export function createF4AutoContinue(deps) {
           result = dispatched;
           break;
         }
-        blocked.push({ taskId: candidate, code: dispatched.code, attemptId: dispatched.attemptId ?? null });
+        // Refused by dependsOn before an Attempt existed: nothing ran and nothing is blocked. The task stays open and
+        // runs later in the chain once its predecessors are DONE.
+        if (DEPENDENCY_CODES.has(dispatched.code) && !dispatched.attemptId) skipped.push(skipOf(dispatched));
+        else blocked.push({ taskId: candidate, code: dispatched.code, attemptId: dispatched.attemptId ?? null });
         firstBlock ??= dispatched;
       }
       candidate = nextIndependentReady(checkpoint, observed, visited, blocked, skipped);
     }
-    const extra = blocked.length > 0 ? { blocked, skipped } : {};
+    const extra = blocked.length + skipped.length > 0 ? { blocked, skipped } : {};
     if (result !== null) {
       return { status: "CONTINUED", taskId: event.taskId, checkpointRevision: checkpoint.checkpointRevision,
         dispatched: result, ...extra };
@@ -640,16 +685,13 @@ export function createF4AutoContinue(deps) {
     // re-dispatch ("new READY observation"). The caller's row label is ignored, so a forged revision cannot re-run a
     // settled Attempt (V1). A stored row changes only through the observer-backed save path.
     // The guard is re-run by dispatch after any wait, right before an Attempt is created or replaced (S2).
-    return dispatch(taskId, stored.value, null, { guard: () => explicitOrderBlock(taskId) });
+    return dispatch(taskId, stored.value, null, { guard: current => explicitOrderBlock(taskId, current) });
   }
 
-  // The explicit-dispatch ordering rule, decided from the STORED Checkpoint at the moment it is called. Returns a
+  // The explicit-dispatch ordering rule, decided from the STORED Checkpoint that dispatchLocked has just read. Returns a
   // STOPPED result to refuse, or null to proceed. A task's own STARTING Attempt never reaches this check: dispatchLocked
   // returns RECOVERY_REQUIRED for it first, and it never reaches the runner.
-  async function explicitOrderBlock(taskId) {
-    const stored = await readStored();
-    if (!stored.ok) return { status: "STOPPED", code: "CHECKPOINT_UNAVAILABLE", taskId };
-    const current = stored.value;
+  function explicitOrderBlock(taskId, current) {
     const nextReadyId = current?.nextReadyId ?? null;
     if (nextReadyId !== taskId) {
       return { status: "STOPPED", code: "NOT_AFTER_COMPLETION", taskId, blockingTaskId: nextReadyId };
@@ -662,7 +704,100 @@ export function createF4AutoContinue(deps) {
     return null;
   }
 
-  return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect });
+  // RPL-240: operator entry point that stores a fresh trusted observation for one FAILED/BLOCKED task, so that a later
+  // explicit dispatch can see a new READY observation. It never dispatches, never changes an Attempt, and grants no
+  // approval: dispatch still applies the order rule, the Owner approval gate and the repeated-failure ledger.
+  // The only input is taskId. The automatic chain never calls this.
+  async function reobserve(taskId) {
+    // Checked before the locks too: an explicit dispatch holds the scope lock while its runner runs, and a call made
+    // during that run must be refused now, not applied to whatever the run ends with.
+    const early = reobserveBlock(taskId);
+    if (early) return early;
+    return locked(`scope:${objectiveId}`, () => locked(taskId, () => reobserveLocked(taskId)));
+  }
+
+  function reobserveBlock(taskId) {
+    const stop = (code, extra = {}) => ({ status: "STOPPED", code, taskId, saved: false, ...extra });
+    if (!approvedScope.items.some(item => item.id === taskId)) return stop("NOT_IN_APPROVED_SCOPE");
+    const attempt = ledger.readAttempt(taskId);
+    if (attempt === null) return stop("NO_SETTLED_ATTEMPT");
+    // STARTING, UNKNOWN and unproven results need a human to confirm what the runner did; an observation cannot.
+    if (needsRecovery(attempt)) return stop("RECOVERY_REQUIRED", { attemptId: attempt.attemptId });
+    if (attempt.state === "COMPLETED") return stop("ALREADY_COMPLETED", { attemptId: attempt.attemptId });
+    if (!RETRYABLE.has(attempt.state)) return stop("ALREADY_DISPATCHED", { attemptId: attempt.attemptId });
+    // Saving here moves the Checkpoint revision. Another task that is still open, or whose completion has not been
+    // saved yet, would then lose its own revision-checked save, so it goes first.
+    for (const { id } of approvedScope.items) {
+      if (id === taskId) continue;
+      const other = ledger.readAttempt(id);
+      if (OPEN_ATTEMPT_STATES.has(other?.state)) return stop("NOT_AFTER_COMPLETION", { blockingTaskId: id });
+      if (other?.state === "COMPLETED" && nonEmpty(other.completedBy)
+        && ["RECEIVED", "SAVING"].includes(ledger.readEvent(other.completedBy)?.state)) {
+        return stop("COMPLETION_SAVE_PENDING", { blockingTaskId: id });
+      }
+    }
+    return null;
+  }
+
+  async function reobserveLocked(taskId) {
+    const stop = (code, extra = {}) => ({ status: "STOPPED", code, taskId, saved: false, ...extra });
+    const before = reobserveBlock(taskId);
+    if (before) return before;
+    const attempt = ledger.readAttempt(taskId);
+    // A cause that already reached the repeated-failure limit gets no new observation either.
+    const ledgerStop = await failureStop(taskId, attempt);
+    if (ledgerStop) return { ...ledgerStop, saved: false };
+    // The Checkpoint is read before the source, so its revision CAS also covers the time spent observing.
+    const stored = await readStored();
+    if (!stored.ok || !stored.value) return stop("CHECKPOINT_UNAVAILABLE");
+    const current = stored.value;
+    const row = current.inventory.find(item => item.id === taskId && item.scopeMember);
+    if (!row) return stop("NOT_IN_APPROVED_SCOPE");
+    if (row.status === "DONE") return stop("ALREADY_COMPLETED");
+    let observed;
+    try { observed = await observeSource({ taskId }); } catch { return stop("SOURCE_UNAVAILABLE"); }
+    // Only a complete read may be stored: a partial one would erase the source revision every other row relies on.
+    if (observed?.coverage !== "COMPLETE" || observed.refreshScope !== "FULL_SOURCE") return stop("PARTIAL_DISCOVERY");
+    const seen = (observed.observations ?? []).filter(item => item.id === taskId);
+    if (seen.length !== 1) return stop("TASK_NOT_OBSERVED");
+    if (observed.sourceRevision === row.sourceRevision || observed.sourceRevision === attempt.sourceRevision) {
+      return stop("NO_NEW_OBSERVATION", { observedStatus: seen[0].status });
+    }
+    // nextReadyId stays with the projection: naming a task here must not move it ahead of an earlier READY task.
+    const projected = createF4ScopePreservingCheckpoint({ approvedScope: projectionScope, currentCheckpoint: current,
+      expectedCheckpointRevision: current.checkpointRevision, refresh: rebaseOnStored(observed, current),
+      recentExecution: null, nextReadyId: null, stopReason: null });
+    if (!projected.ok) return stop(projected.reason ?? "CHECKPOINT_REJECTED");
+    // The projection files an observation from a source outside the approved scope as unverified and leaves the row as it
+    // was. Only a row that really carries this observation may be saved and reported.
+    const applied = projected.checkpoint.inventory.find(item => item.id === taskId);
+    if (applied?.sourceRevision !== observed.sourceRevision || applied.status !== seen[0].status) {
+      return stop("OBSERVATION_NOT_APPLIED");
+    }
+    // The awaits above may have let another task start or complete.
+    const changed = reobserveBlock(taskId);
+    if (changed) return changed;
+    if (!isDeepStrictEqual(ledger.readAttempt(taskId), attempt)) return stop("ATTEMPT_STATE_CHANGED");
+    let landed = false;
+    try {
+      landed = (await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: current.checkpointRevision,
+        checkpoint: projected.checkpoint }))?.ok === true;
+    } catch { landed = false; }
+    if (!landed) {
+      // The response may have been lost after the write. Only a re-read with exactly this content proves the save.
+      const reread = await readStored();
+      if (!reread.ok) return stop("CHECKPOINT_SAVE_UNCONFIRMED", { saved: null });
+      const plain = value => JSON.parse(JSON.stringify(value));
+      if (!isDeepStrictEqual(plain(reread.value), plain(projected.checkpoint))) return stop("CHECKPOINT_CONFLICT");
+    }
+    const result = { taskId, saved: true, observedStatus: seen[0].status, sourceRevision: observed.sourceRevision,
+      checkpointRevision: projected.checkpoint.checkpointRevision, nextReadyId: projected.checkpoint.nextReadyId };
+    // A non-READY observation is stored as well, so an older stored READY cannot be dispatched after the source changed.
+    return seen[0].status === "READY" ? { status: "REOBSERVED", code: null, ...result }
+      : { status: "STOPPED", code: "OBSERVED_NOT_READY", ...result };
+  }
+
+  return Object.freeze({ dispatch: explicitDispatch, onCompletion, resume, inspect, reobserve });
 }
 
 // A SAVING retry projects onto the stored Checkpoint, whose revision advance() has just checked. An in-memory source

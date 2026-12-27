@@ -13,9 +13,12 @@
 import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { readCookie, INTERACTION_COOKIE } from "./identity-bridge.mjs";
 import { changedAfterStart, continuationTxId, isValidConsent } from "./consent-store.mjs";
+import { normalizeScope } from "./scope-normalize.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSnapshotScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
+// 재개 트랜잭션에는 정규화된 scope가 있고 요청에는 앱이 보낸 순서 그대로 있다. 같은 집합이면 같은 요청이다.
+const sameScope = (a, b) => a === b || (normalizeScope(a) !== null && normalizeScope(a) === normalizeScope(b));
 const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const NO_STORE = { "content-type": "application/json", "cache-control": "no-store" };
 const json = (statusCode, payload) => ({ statusCode, headers: NO_STORE, body: JSON.stringify(payload) });
@@ -30,9 +33,10 @@ const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-aft
  * @param {(accountId: string) => Promise<object|undefined|null>} deps.accountStatusOf 계정 상태 읽기(ConsistentRead)
  * @param {() => number} deps.now OAuth 시계(초)
  * @param {string|null} [deps.reconsentUrl] Identity 재동의 경로(https). 없으면 재동의 필요 시 access_denied로 끝낸다.
+ * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐)
  * @param {Function} [deps.loginStart] 로그인 시작(login-start.mjs). 없으면 로그인 프롬프트는 503이다.
  */
-export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null }) {
+export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopesSince = null }) {
   if (!provider || typeof base !== "string" || !base.startsWith("/") || base.endsWith("/")) throw new Error("동의 경로 설정이 없다");
   if (!consentStore || typeof consentStore.get !== "function") throw new Error("동의 저장소가 없다");
   if (typeof accountStatusOf !== "function") throw new Error("계정 상태 읽기 주입이 없다");
@@ -105,8 +109,15 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     // 재개 트랜잭션은 옛 트랜잭션이 남긴 동의 표식(parentCid)을 자기 쓰기로 본다.
     const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, tx?.parentCid ?? transactionId);
     // 재개 트랜잭션은 재인증된 계정·클라이언트·resource·scope에 묶인다. 다른 계정 세션이나 다른 요청 값으로는 열리지 않는다.
-    const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && tx.scope === scope);
-    const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true });
+    const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && sameScope(tx.scope, scope));
+    const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true, documentScopesSince });
+    // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
+    const accessDenied = async () => {
+      const r = await invokeNode((req, res) => provider.interactionFinished(
+        req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
+      ));
+      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
+    };
     const deny = async () => {
       // 발급 불가 상태를 원자적으로 닫는다(D7). 이미 닫혔으면(동시 요청 또는 재접근) 재동의 안내 없이 access_denied로 끝낸다.
       // 만료 판정 시각은 쓰기 직전에 새로 읽는다(R6-M02). 핸들러 시작 때의 at을 다시 쓰지 않는다.
@@ -120,11 +131,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (justClosed && reconsentUrl && accountOk && tx !== undefined) {
         return { statusCode: 303, headers: { location: reconsentUrl, "cache-control": "no-store" }, cookies: [], body: "" };
       }
-      // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
-      const r = await invokeNode((req, res) => provider.interactionFinished(
-        req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
-      ));
-      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
+      return accessDenied();
     };
     if (!consentOk) return deny();
 
@@ -161,10 +168,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     // O472-R15-M01: 발급 쓰기가 같은 고정 버전·에폭을 확인하도록 고정 값을 요청 스냅샷에 남긴다(AuthTx 고정과 같은 값).
     if (isNumber(tx.epochAtStart)) issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: pinned.bound.version, epoch: tx.epochAtStart });
     if (!claimed.issued) {
-      const r = await invokeNode((req, res) => provider.interactionFinished(
-        req, res, { error: "access_denied", error_description: "동의를 다시 받아야 한다" }, { mergeWithLastSubmission: false },
-      ));
-      return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
+      return accessDenied();
     }
 
     // 6) 요청된 scope·resource만 담은 grant. 라이브러리 동의 분기와 같은 방식으로 누락분(details)만 더한다.
@@ -195,6 +199,9 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies, body: "" };
     } catch (err) {
       if (err instanceof StorageUnavailableError) return UNAVAILABLE();
+      // 계정 상태나 차단 시각 때문에 거부됐다. 다시 시도해도 풀리지 않으므로 장애로 알리지 않는다.
+      // 트랜잭션은 이미 발급 예약돼 닫을 수 없으므로 재동의 303 대신 access_denied로 끝낸다. 새 /authorize에서 다시 동의한다.
+      if (err?.code === "ACCOUNT_STATUS_REJECTED") return accessDenied();
       return json(503, { error: "ConsentUnavailable", error_description: "grant를 만들지 못했다. 잠시 후 다시 시도한다." });
     }
   };

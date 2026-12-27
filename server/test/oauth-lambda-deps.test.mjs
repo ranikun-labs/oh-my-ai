@@ -44,6 +44,7 @@ const fullEnv = () => ({
   [OAUTH_OPTIONAL_ENV_NAMES.handoffTable]: HANDOFF,
   [OAUTH_OPTIONAL_ENV_NAMES.origin]: ISSUER,
   [OAUTH_DISCONNECT_ENV_NAME]: "true",
+  OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES: sha256Hex(`devai-disconnect-allow-v1:${ACCOUNT}`),
 });
 
 function makeFake() {

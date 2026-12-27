@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isAmbiguousRemote } from "./remote-redaction.mjs";
 
 export const SCHEMA_VERSION = 1;
 export const CONFIG_ENV = "OH_MY_AI_GIT_IDENTITY_CONFIG";
@@ -209,11 +210,12 @@ export function loadConfig(configPath) {
 
 // Accepts https, http, ssh://, scp-like ([user@]host:path) and returns
 // { host, owner, repo, via } with host/owner/repo lowercased and credentials, ports and
-// .git removed. Returns null for anything else (local paths, file://, unknown schemes).
+// .git removed. Returns null for anything else (local paths, file://, unknown schemes), and
+// for ambiguous credentials (raw @ / ? # in a password): the parts could be secret pieces.
 export function normalizeRemote(input) {
   if (typeof input !== "string") return null;
   const raw = input.trim();
-  if (raw === "") return null;
+  if (raw === "" || isAmbiguousRemote(raw)) return null;
 
   let host;
   let pathname;
@@ -257,10 +259,13 @@ export function normalizeRemote(input) {
 //    candidates, and the canonical host is the rule's host (viaAlias = true).
 // 2. Otherwise the remote host must equal a rule's host.
 // Among candidates, an exact host/owner/repo rule beats host/owner/* rule.
+// REMOTE_AMBIGUOUS is not "no rule": the remote may be a mapped one, so callers that let an
+// unmapped remote pass (pre-commit, runtime adapter) must block on it.
 export function resolveRule(remoteUrl, config) {
   const remote = normalizeRemote(remoteUrl);
   if (!remote) {
-    return { status: "UNMAPPED", reason: "REMOTE_UNPARSEABLE", remote: null, rule: null, canonicalHost: null, viaAlias: false };
+    const reason = isAmbiguousRemote(remoteUrl) ? "REMOTE_AMBIGUOUS" : "REMOTE_UNPARSEABLE";
+    return { status: "UNMAPPED", reason, remote: null, rule: null, canonicalHost: null, viaAlias: false };
   }
 
   const aliasRules = remote.via === "ssh" ? config.rules.filter((rule) => rule.ssh_host_alias === remote.host) : [];

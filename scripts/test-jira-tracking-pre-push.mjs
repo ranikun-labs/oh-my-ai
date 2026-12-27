@@ -312,6 +312,71 @@ test("RPL-392 strictClaude only warns an existing remote claude/* branch", () =>
   runCase({ label: "pre-push judges the URL git passes, not the origin (external URL, Ranikun origin)", cwdOrigin: RANIKUN, remoteUrl: ACME, tipMessage: "keyless tip", cloud: true, expectStatus: 0 });
 }
 
+// ---------- credentials in the remote URL (RPL-608) ----------
+// Synthetic secrets start with "SYNTH_". The verdict must stay the same; only the printed address changes.
+const SYNTH_CLEAR = "https://user:SYNTH_a@example.invalid/acme/x";
+const SYNTH_AMBIGUOUS = [
+  "https://user:SYNTH_a@SYNTH_b@example.invalid/acme/x",
+  "https://user:SYNTH_a/SYNTH_b@example.invalid/acme/x",
+  "https://user:SYNTH_a SYNTH_b@example.invalid/acme/x",
+  "user:SYNTH_a@example.invalid:acme/x",
+];
+const noSynth = (text, label) => assert.doesNotMatch(text, /synth_/i, label);
+
+test("RPL-608 a blocked push hides credentials in the remote name and keeps the verdict", () => {
+  const dir = newRepo("pp-608-block");
+  const sha = commit(dir, "work without key");
+  const line = `refs/heads/main ${sha} refs/heads/main ${Z}\n`;
+  for (const url of [SYNTH_CLEAR, ...SYNTH_AMBIGUOUS]) {
+    const r = runPrePushCli([url, url], line, { cwd: dir });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /refs\/heads\/main: RPL 키 없는 커밋 1개/);
+    noSynth(r.stderr, "blocked");
+  }
+  assert.match(runPrePushCli([SYNTH_CLEAR, SYNTH_CLEAR], line, { cwd: dir }).stderr, /원격 https:\/\/example\.invalid\/acme\/x\)/);
+  assert.match(runPrePushCli(["origin", MAPPED_REMOTE], line, { cwd: dir }).stderr, /원격 origin\)/);
+  assert.match(runPrePushCli(["", MAPPED_REMOTE], line, { cwd: dir }).stderr, /원격 \(이름 없음\)\)/);
+});
+
+test("RPL-608 a keyed commit is still allowed whatever the address looks like", () => {
+  const dir = newRepo("pp-608-allow");
+  const sha = commit(dir, "RPL-9 keyed");
+  for (const url of [SYNTH_CLEAR, ...SYNTH_AMBIGUOUS]) {
+    const r = runPrePushCli([url, url], `refs/heads/main ${sha} refs/heads/main ${Z}\n`, { cwd: dir });
+    assert.deepEqual(r, { status: 0, stderr: "" });
+  }
+});
+
+test("RPL-608 a git error hides credentials, also when the address crosses the length limit", () => {
+  const dir = newRepo("pp-608-error");
+  const line = `refs/heads/main ${S1} refs/heads/main ${Z}\n`;
+  for (const url of [SYNTH_CLEAR, ...SYNTH_AMBIGUOUS]) {
+    for (let pad = 230; pad <= 320; pad += 5) {
+      const run = () => { throw new Error(`${"x".repeat(pad)} '${url}': failed`); };
+      for (const name of [url, "origin"]) {
+        const r = runPrePushCli([name, url], line, { cwd: dir, run });
+        assert.equal(r.status, 1);
+        noSynth(r.stderr, `${name === url ? "url" : "origin"} pad ${pad}`);
+      }
+    }
+  }
+  // The real git error stays readable for a normal remote.
+  const real = runPrePushCli(["origin", MAPPED_REMOTE], line, { cwd: dir });
+  assert.equal(real.status, 1);
+  assert.match(real.stderr, /fail-closed\): git rev-list failed: fatal: bad object 1{40}/);
+});
+
+test("RPL-608 git push <url> through the real hook does not print the password", () => {
+  const dir = newRepo("pp-608-real");
+  commit(dir, "work without key");
+  // git passes the typed address as the remote name and the rewritten one as the URL, so the push reaches the fake host.
+  const typed = "https://user:SYNTH_a@github.com/acme-work/repo";
+  gitOk(dir, ["config", `url.${MAPPED_REMOTE}.insteadOf`, typed]);
+  const r = expectBlocked(dir, [typed, "main"], "refs/heads/main", "push <url>");
+  assert.match(r.stderr, /원격 https:\/\/github\.com\/acme-work\/repo\)/);
+  noSynth(r.stderr.split("\n").filter(text => !text.startsWith("error: ")).join("\n"), "hook output"); // "error:" lines are git's own
+});
+
 // RPL-392 review (MINOR-02): every test is registered above and runs here, after all registrations. Before this, the loop ran
 // early, so later registrations were counted but never executed.
 const failures = [];

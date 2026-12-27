@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { showHint } from "./lib/knowledge-resolve.mjs";
 import { readBlob, runKnowledgeShow, shellQuote } from "./lib/knowledge-show.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -270,6 +271,177 @@ test("다음 명령의 --root 는 공백·; 가 든 경로를 한 인자로 남�
   assert.ok(next.includes(`--root ${shellQuote(weird)}`), next);
   const echo = spawnSync("sh", ["-c", `printf %s ${shellQuote(weird)}`], { encoding: "utf8" });
   assert.equal(echo.stdout, weird, "셸 인용이 경로를 깨뜨렸다");
+});
+
+test("클론 없음 안내: 문서를 못 찾으면 text 는 stdout, json 은 stderr 로 받기 명령을 내고 종료 1을 유지한다", () => {
+  const r2 = path.join(base, "root-missing");
+  fs.mkdirSync(r2);
+  writeConfig(r2, [["docs-missing", "https://user:s3cret@example.com/o/docs-missing"]]);
+  const cmd = `git clone -- 'https://example.com/o/docs-missing' '${r2}/docs-missing'`;
+  const t = show(r2, ["ADR-0001", "--format", "text", "--offline"]);
+  assert.equal(t.code, 1);
+  assert.ok(t.out.includes(cmd), t.out);
+  assert.match(t.out, /OHMYAI_DOCS_ROOT/);
+  assert.match(t.out, /결과 없음이 아니다/);
+  const j = showJson(r2, ["ADR-0001"]);
+  assert.equal(j.code, 1);
+  assert.deepEqual(j.doc.failed_repos, ["docs-missing: unreachable"]);
+  assert.equal(JSON.stringify(j.doc).includes("git clone"), false);
+  assert.ok(j.err.includes(cmd), j.err);
+  assert.doesNotMatch(t.out + t.err + j.err, /s3cret/);
+});
+
+// --- resolve 의 본문 읽기 안내 ---
+function resolve(rootDir, args, env = {}) {
+  const r = spawnSync(process.execPath, [CLI, "knowledge", "resolve", "--offline", ...args], {
+    encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(rootDir), OHMYAI_DOCS_ROOT: "", ...env },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+const hintCommand = err => /^ {2}(ohmyai knowledge show .*)$/m.exec(err)?.[1];
+// 안내에 나온 글자를 그대로 셸에 넣는다. ohmyai 만 이 저장소의 CLI 로 잇는다.
+function runHint(rootDir, command) {
+  assert.ok(command, "안내 명령이 없다");
+  const r = spawnSync("sh", ["-c", `ohmyai() { "$NODE_BIN" "$CLI" "$@"; }\n${command}`], {
+    encoding: "utf8", cwd: base,
+    env: { ...process.env, NODE_BIN: process.execPath, CLI, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(rootDir), OHMYAI_DOCS_ROOT: "" },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+test("resolve 안내: 모든 형식에서 결과의 본문을 여는 명령을 stderr 로만 내고, 그 명령이 실제로 본문을 연다", () => {
+  for (const format of ["json", "text"]) {
+    const r = resolve(root, ["--topic", "ADR-0030", "--format", format, "--root", root]);
+    assert.equal(r.code, 0, r.err);
+    assert.doesNotMatch(r.out, /본문을 읽어야|knowledge show/);
+    assert.match(r.err, /본문을 읽어야 근거로 쓸 수 있다/);
+    const command = hintCommand(r.err);
+    // 같은 id 가 docs-a·docs-c 에 있어도 저장소를 지정하므로 하나로 열린다.
+    assert.equal(command, `ohmyai knowledge show ADR-0030 --repos docs-a --offline --root '${root}' --format text`);
+    const opened = runHint(root, command);
+    assert.equal(opened.code, 0, opened.out + opened.err);
+    assert.match(opened.out, /# ADR-0030 A쪽/);
+  }
+});
+
+test("resolve 안내: 공백·따옴표·셸 특수문자가 든 위치와 환경 변수 위치, 초안도 그대로 열린다", () => {
+  const odd = path.join(base, "ro ot'; touch HINT_PWNED; $(touch HINT_PWNED) #");
+  makeRepo(odd, "docs-odd", { "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "draft" }, "ADR-0001 초안 본문") });
+  const r = resolve(odd, ["--include-draft"], { OHMYAI_DOCS_ROOT: odd });
+  const opened = runHint(odd, hintCommand(r.err));
+  assert.equal(opened.code, 0, opened.out + opened.err);
+  assert.match(opened.out, /# ADR-0001 초안 본문/);
+  assert.equal(fs.existsSync(path.join(base, "HINT_PWNED")), false);
+});
+
+test("resolve 안내: 결과가 0건이거나 저장소에 접근하지 못하면 내지 않는다", () => {
+  const none = resolve(root, ["--topic", "없는주제어", "--root", root]);
+  assert.equal(none.code, 0);
+  assert.equal(none.err, "");
+  const gone = path.join(base, "root-hint-gone");
+  fs.mkdirSync(gone);
+  writeConfig(gone, [["docs-gone", "https://user:s3cret@example.com/o/docs-gone?token=t0k"]]);
+  for (const format of ["json", "text"]) {
+    const r = resolve(gone, ["--root", gone, "--format", format]);
+    assert.equal(r.code, 0);
+    assert.doesNotMatch(r.err, /knowledge show/);
+    assert.doesNotMatch(r.out + r.err, /s3cret|t0k/);
+  }
+});
+
+test("resolve 안내: 기본 위치를 --root 로 직접 줘도 붙여서, 환경 변수가 다른 곳이어도 같은 문서가 열린다", () => {
+  // 기본 위치 = CLI 저장소의 부모. CLI 를 임시 폴더에 복사해 기본 위치에 문서 저장소가 있는 상태를 만든다.
+  const home = path.join(base, "default-root");
+  const elsewhere = path.join(base, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  for (const d of ["scripts", "config"]) fs.cpSync(path.join(repoRoot, d), path.join(home, "oh-my-ai", d), { recursive: true });
+  makeRepo(home, "docs-def", { "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "accepted" }, "ADR-0001 기본 위치") });
+  const cli = path.join(home, "oh-my-ai", "scripts", "oh-my-ai.mjs");
+  const env = { ...process.env, NODE_BIN: process.execPath, CLI: cli, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(home), OHMYAI_DOCS_ROOT: elsewhere };
+  const sh = command => spawnSync("sh", ["-c", `ohmyai() { "$NODE_BIN" "$CLI" "$@"; }\n${command}`], { encoding: "utf8", cwd: base, env });
+  const r = sh(`ohmyai knowledge resolve --offline --root ${shellQuote(home)}`);
+  assert.equal(r.status, 0, r.stderr);
+  const command = hintCommand(r.stderr);
+  assert.ok(command, r.stderr);
+  const opened = sh(command);
+  assert.equal(opened.status, 0, `${command}\n${opened.stdout}${opened.stderr}`);
+  assert.match(opened.stdout, /# ADR-0001 기본 위치/);
+  // 위치를 정하지 않았으면 붙이지 않는다.
+  delete env.OHMYAI_DOCS_ROOT;
+  assert.equal(hintCommand(sh("ohmyai knowledge resolve --offline").stderr), "ohmyai knowledge show ADR-0001 --repos docs-def --offline --format text");
+});
+
+test("resolve 안내: 유효 판정 문서를 먼저 고르고, 없으면 판정을 밝힌다. 열 수 없는 id·제어 문자 위치면 내지 않는다", () => {
+  const of = (...es) => es.map((eligibility, i) => ({ id: `ADR-${i + 1}`, repo: "x", eligibility }));
+  for (const format of ["json", "text"]) {
+    const hint = (...es) => showHint(of(...es), { format }, "/r", false);
+    assert.match(hint("uncertain", "partial", "effective"), /유효 판정 첫 문서의 본문 읽기:\n.*show ADR-3 /);
+    assert.match(hint("uncertain", "partial"), /첫 후보\(일부 범위만 유효\)의 본문 읽기:\n.*show ADR-2 /);
+    assert.match(hint("draft", "uncertain"), /첫 후보\(효력 불확실\)의 본문 읽기:\n.*show ADR-2 /);
+    assert.match(hint("draft"), /첫 후보\(초안\)의 본문 읽기:\n.*show ADR-1 /);
+  }
+  for (const id of ["a b", "$(x)", "a;b", "-x", "a/b", "x.md", "한글"]) assert.equal(showHint([{ id, repo: "x", eligibility: "effective" }], {}, "/r", true), null, id);
+  assert.equal(showHint(of("effective"), {}, "/r\nx", true), null);
+});
+
+// --- 기본 조회에서 빠진 유형(history)의 문서 안내(RPL-635) ---
+const lesson = (id, title, status = "accepted") => [`history/${id}.md`, doc({ id, type: "history", status }, title, `${id} 교훈 본문`)];
+const typeHints = err => err.split("\n").filter(l => l.includes("기본 조회 유형이 아니라"));
+const lessonRoot = path.join(base, "root'lesson");
+makeRepo(lessonRoot, "docs-l", {
+  "adr/ADR-0001-x.md": doc({ id: "ADR-0001", type: "adr", status: "accepted" }, "공통어 결정"),
+  ...Object.fromEntries([
+    lesson("HIST-1", "공통어 하나"), lesson("HIST-2", "공통어 둘 단독어"), lesson("HIST-3", "공통어 셋"),
+    lesson("HIST-OLD", "공통어 폐기어", "deprecated"),
+  ]),
+});
+
+test("빠진 유형 안내: 정확히 한 줄이고, 명령을 그대로 실행하면 교훈 본문이 열린다", () => {
+  for (const format of ["json", "text"]) {
+    const r = resolve(lessonRoot, ["--topic", "단독어", "--format", format, "--root", lessonRoot]);
+    assert.equal(r.code, 0, r.err);
+    // 기본 유형 결과가 0건이라 stderr 전체가 이 한 줄이다.
+    assert.equal(r.err.trimEnd().split("\n").length, 1, r.err);
+    assert.equal(typeHints(r.err).length, 1, r.err);
+    assert.match(r.err, /1건.*참고 기록이며 확정 규칙이 아니다.*: HIST-2\. /);
+    assert.doesNotMatch(r.err, /교훈 본문/);
+    const opened = runHint(lessonRoot, /ohmyai knowledge show .*$/m.exec(r.err)?.[0]);
+    assert.equal(opened.code, 0, opened.out + opened.err);
+    assert.match(opened.out, /HIST-2 교훈 본문/);
+  }
+});
+
+test("빠진 유형 안내: 3건 이상이면 id 2개와 나머지 건수만 내고, 많이 맞은 문서가 먼저이며 폐기 문서는 세지 않는다", () => {
+  const [line] = typeHints(resolve(lessonRoot, ["--topic", "공통어 단독어", "--root", lessonRoot]).err);
+  assert.match(line ?? "", /3건.*: HIST-2, HIST-1 외 1건\. .*knowledge show HIST-2 --repos docs-l /);
+});
+
+test("빠진 유형 안내: 맞는 문서 0건·폐기 문서뿐·topic 없음·--types 지정·판정 실패 저장소면 내지 않는다", () => {
+  for (const args of [["--topic", "없는주제어"], ["--topic", "폐기어"], [], ["--topic", "공통어", "--types", "spec,adr,decision"], ["--topic", "공통어", "--types", "history"]]) {
+    const r = resolve(lessonRoot, [...args, "--root", lessonRoot]);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(typeHints(r.err), [], args.join(" "));
+  }
+  const drift = path.join(base, "root-lesson-drift");
+  const { work, clone } = makeRepo(drift, "docs-d", Object.fromEntries([lesson("HIST-1", "공통어")]));
+  fs.appendFileSync(path.join(work, "knowledge-manifest.json"), "\n");
+  git(work, ["commit", "-qam", "drift"]);
+  git(work, ["push", "-q", "origin", "main"]);
+  git(clone, ["fetch", "-q", "origin"]);
+  const r = resolve(drift, ["--topic", "공통어", "--root", drift]);
+  assert.equal(JSON.parse(r.out).coverage["docs-d"].state, "drift");
+  assert.deepEqual(typeHints(r.err), []);
+});
+
+test("빠진 유형 안내: stdout 과 종료 코드는 안내가 나지 않는 같은 조회와 바이트 단위로 같다", () => {
+  for (const format of ["json", "text"]) {
+    const args = ["--topic", "공통어 폐기어", "--format", format, "--root", lessonRoot];
+    const on = resolve(lessonRoot, args);
+    const off = resolve(lessonRoot, [...args, "--types", "spec,adr,decision"]);
+    assert.deepEqual([typeHints(on.err).length, typeHints(off.err).length], [1, 0]);
+    assert.deepEqual([on.code, on.out], [off.code, off.out]);
+    assert.doesNotMatch(on.out, /HIST-/);
+  }
 });
 
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {

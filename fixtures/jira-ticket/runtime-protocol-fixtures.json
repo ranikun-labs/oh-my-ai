@@ -9,6 +9,7 @@
     "expected": {
       "project": "RPL",
       "issue_type": "Task",
+      "issue_type_id": "10010",
       "summary": "Runtime protocol ticket",
       "description": "Product: Dev Harness\nPrimary Repository: aixion1506/oh-my-ai\nArea: Jira Workflow\nAssignee: Park\nPriority: High\nBranch: feat/RPL-21\nPR: #75\nCurrent HEAD: 4a6f967\n\n## Summary\nRuntime protocol ticket\n## Context\nVerified Context\n## Goal\nVerified Goal\n## Source of Truth\nVerified Source of Truth\n## In Scope\nVerified In Scope\n## Out of Scope\nVerified Out of Scope\n## Acceptance Criteria\nVerified Acceptance Criteria\n## Repository\nVerified Repository\n## Base Branch\nVerified Base Branch\n## Expected Branch Name\nVerified Expected Branch Name\n## Dependencies\nVerified Dependencies\n## Verification\nVerified Verification\n## Do Not Touch\nVerified Do Not Touch\n## Definition of Done\nVerified Definition of Done",
       "assignee": "Park",

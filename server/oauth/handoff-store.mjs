@@ -84,6 +84,6 @@ export function createHandoffStore({ client, commands, tableName }) {
 export async function judgeAfterConsume({ accountStore, accountId, consentedAt }) {
   const status = await accountStore.getAccountStatus(accountId);
   const stateOnly = judgeAccount(status, { stateOnly: true });
-  const judged = typeof consentedAt === "number" ? judgeAccount(status, { at: consentedAt }) : { ok: false, reason: "no_consent_time" };
+  const judged = Number.isSafeInteger(consentedAt) ? judgeAccount(status, { at: consentedAt }) : { ok: false, reason: "no_consent_time" };
   return { stateOnly, judged, allowed: stateOnly.ok && judged.ok };
 }

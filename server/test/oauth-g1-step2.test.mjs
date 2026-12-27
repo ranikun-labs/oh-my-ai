@@ -25,7 +25,7 @@ function setup({ interactionAcct, pinned, consentPresent = false, consentVersion
   });
   if (epoch > 0) ddb.rawPut(CONS, { pk: clientEpochKey(CLIENT), epoch });
   if (consentPresent) ddb.rawPut(CONS, { pk: consentKey("acct-1", CLIENT), accountId: "acct-1", clientId: CLIENT, consentRef: "ref-1", consentedAt: NOW - 100, consentVersion });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 

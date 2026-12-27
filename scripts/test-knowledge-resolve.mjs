@@ -334,6 +334,68 @@ test("클론 경로가 레포 최상위가 아니면(상위 레포의 하위 디
   assert.ok(r.warnings.some(w => w.code === "unreachable" && /최상위가 아님/.test(w.message)));
 });
 
+// RPL-608: 클론이 없는 새 환경에서 무엇을 어디에 받을지 안내한다. 스스로 받지 않고, JSON stdout·종료 코드는 그대로 둔다.
+test("클론 없음 안내: text 는 stdout 에 받기 명령·위치·변경 방법을 내고 자동으로 받지 않는다", () => {
+  const root = path.join(base, "root guide");
+  makeRepo(root, ID, { "docs/adr/ADR-0001-a.md": doc({ id: "ADR-0001", status: "accepted" }, "Here") });
+  writeConfig(root, [...readConfig(root), ["docs-missing", "https://user:s3cret@example.com/o/docs-missing?token=t0k"]]);
+  const r = cli(["resolve", "--offline", "--format", "text", "--root", root]);
+  assert.equal(r.code, 0);
+  assert.ok(r.out.includes(`git clone -- 'https://example.com/o/docs-missing' '${root}/docs-missing'`), r.out);
+  assert.match(r.out, /문서 저장소 클론 없음 \(1\/2\): docs-missing/);
+  assert.match(r.out, /'문서 없음'이 아니다/);
+  assert.match(r.out, /OHMYAI_DOCS_ROOT/);
+  assert.match(r.out, /--root/);
+  assert.match(r.out, /docs-missing: unreachable/);
+  assert.match(r.out, /ADR-0001/, "다른 레포 결과는 그대로 나온다");
+  assert.doesNotMatch(r.out + r.err, /s3cret|t0k/);
+  assert.doesNotMatch(r.err, /git clone|문서 저장소 클론 없음/, "text 의 받기 안내는 stdout 에만 나온다");
+  assert.equal(fs.existsSync(path.join(root, "docs-missing")), false, "CLI 가 스스로 받으면 안 된다");
+});
+
+test("저장소 설명: 등록된 저장소는 모두 한 줄 설명이 있고, 안내에서 받는 명령 바로 위에 나온다", () => {
+  const real = JSON.parse(fs.readFileSync(path.join(repoRoot, "config", "knowledge-repos.json"), "utf8")).repos;
+  assert.deepEqual(real.filter(r => typeof r.about !== "string" || !r.about.trim() || /[\r\n]/.test(r.about)).map(r => r.id), []);
+  const root = path.join(base, "root-guide-about");
+  fs.mkdirSync(root);
+  const file = path.join(root, "repos.json");
+  const run = about => {
+    fs.writeFileSync(file, JSON.stringify({ repos: [{ id: "docs-missing", about, remote: "https://example.com/o/docs-missing", branch: "main" }] }));
+    return spawnSync(process.execPath, [CLI, "knowledge", "resolve", "--offline", "--format", "text", "--root", root], { encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_REPO_CONFIG: file } });
+  };
+  const lines = run("메시징 ADR").stdout.split("\n");
+  const at = lines.findIndex(l => l.trim() === "# docs-missing — 메시징 ADR");
+  assert.ok(at >= 0, lines.join("\n"));
+  assert.match(lines[at + 1], /^ +git clone -- 'https:\/\/example\.com\/o\/docs-missing'/);
+  // 줄바꿈이 들어가면 주석을 벗어나 명령처럼 보일 수 있어 거부한다.
+  assert.equal(run("설명\n다음 줄").status, 1);
+});
+
+test("클론 없음 안내: json 은 stdout 계약을 그대로 두고 stderr 로만 안내한다", () => {
+  const root = path.join(base, "root-guide-json");
+  fs.mkdirSync(root);
+  writeConfig(root, [["docs-missing", "https://example.com/o/docs-missing"]]);
+  const r = cli(["resolve", "--offline", "--format", "json", "--root", root]);
+  assert.equal(r.code, 0);
+  const j = JSON.parse(r.out);
+  assert.deepEqual(Object.keys(j), ["schema_version", "query", "coverage", "results", "excluded", "warnings", "note"]);
+  assert.deepEqual(j.coverage, { "docs-missing": { state: "unreachable", manifest_sha: null, fetched: false } });
+  assert.deepEqual(j.warnings, [{ repo: "docs-missing", code: "unreachable", message: `클론 없음: ${root}/docs-missing` }]);
+  assert.match(r.err, /git clone -- 'https:\/\/example\.com\/o\/docs-missing'/);
+});
+
+test("클론 없음 안내: 클론이 다 있거나 다른 이유로 unreachable 이면 받기 안내를 내지 않는다", () => {
+  const root = path.join(base, "root-guide-none");
+  makeRepo(root, ID, { "docs/adr/ADR-0001-a.md": doc({ id: "ADR-0001", status: "accepted" }, "Here") });
+  const full = cli(["resolve", "--offline", "--format", "json", "--root", root]);
+  assert.doesNotMatch(full.err, /git clone|문서 저장소 클론 없음/);
+  fs.mkdirSync(path.join(root, "not-git"));
+  writeConfig(root, [...readConfig(root), ["not-git", "https://example.com/o/not-git"]]);
+  const r = cli(["resolve", "--offline", "--format", "text", "--root", root]);
+  assert.match(r.out, /not-git: unreachable/);
+  assert.doesNotMatch(r.out + r.err, /git clone/);
+});
+
 test("fetch 실패 stderr 의 자격 정보가 경고에 남지 않는다 (redactText 단위 + 실제 fetch 실패 경로)", () => {
   const sample = "fatal: unable to access 'https://x-token:SECRET@github.com/o/r.git/?token=SECRET2': Failed\nerror: https://u:PW@h/x";
   const red = redactText(sample);

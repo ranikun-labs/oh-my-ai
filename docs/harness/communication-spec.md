@@ -107,7 +107,7 @@ Owner가 정해야 하는 일은 문단 속에 묻지 않고 질문 박스로 �
 | 티켓 요청 표 | 1.3의 표 | 권한 없이 티켓이 필요할 때 |
 
 - 링크에 번호만 쓰지 않는다(`RPL-206`만으로는 무엇인지 모른다). 설명만 쓰지도 않는다(찾아갈 수 없다).
-- 설명 없이 번호만 쓴 참조는 Stop 단계 advisory(`scripts/lib/bare-reference-stop-advisory.mjs`)가 경고한다. 답변을 막지 않는다(RPL-351). 연결은 별도 PR.
+- 설명 없이 번호만 쓴 참조는 Claude Code 훅(`scripts/lib/bare-reference-stop-advisory.mjs`)이 두 번 알린다(RPL-351). 답변이 끝날 때(Stop) 사람 화면에 경고하고, 다음 사용자 입력 때(UserPromptSubmit) AI에게 참조 번호를 안내한다. 둘 다 답변이나 입력을 막지 않는다. 끄기: `HARNESS_BARE_REF_ADVISORY=off`.
 - 근거(SHA·CI 링크)는 상태 표 칸 안에 짧게 둔다.
 
 ## 3. 세션 만들기 규칙

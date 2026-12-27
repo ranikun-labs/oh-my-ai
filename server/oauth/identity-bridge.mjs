@@ -65,18 +65,18 @@ export function createLoginBridgeConsumer({ client, commands, tableName, now = (
         throw new StorageUnavailableError(err); // 스로틀·읽기·쓰기 장애는 503
       }
       const item = out?.Attributes;
-      if (!item || typeof item.accountId !== "string" || item.accountId === "" || typeof item.consentedAt !== "number") {
+      if (!item || typeof item.accountId !== "string" || item.accountId === "" || !Number.isSafeInteger(item.consentedAt)) {
         return GENERIC_DENIED;
       }
-      // 계약 §10.2 4단계: 소비 뒤 account_status와 devAiAccess를 다시 확인한다. 실패하면 세션을 만들지 않는다.
+      // 계약 §10.2 4단계: 소비 뒤 account_status, devAiAccess, consentedAt > mcpRevokedAfter를 같은 읽기로 다시 확인한다(부록 P.6).
+      // 하나라도 실패하면 동의 기록과 세션을 만들지 않는다. 기준은 현재 시각이 아니라 핸드오프의 consentedAt(epoch 초)이고, 같은 시각은 거부한다.
       // 계정 상태 읽기 실패는 503으로 던진다(없음으로 보지 않는다).
-      {
-        let status;
-        try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
-        if (!judgeAccount(status, { at, stateOnly: true }).ok) return GENERIC_DENIED;
-      }
+      let status;
+      try { status = await accountStatusOf(item.accountId); } catch (err) { throw new StorageUnavailableError(err); }
+      if (!judgeAccount(status, { at: item.consentedAt }).ok) return GENERIC_DENIED;
       // scope는 Identity가 G2에서 핸드오프에 쓴 G5 정규화 값이다(계약 §10.2 #116 §17.2.b, 미발효). 비교는 호출자(콜백)가 interaction 값과 한다.
-      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid, scope: typeof item.scope === "string" ? item.scope : undefined };
+      return { ok: true, accountId: item.accountId, clientId: item.clientId, consentedAt: item.consentedAt, interactionUid: item.interactionUid, scope: typeof item.scope === "string" ? item.scope : undefined,
+        ...(typeof status.mcpRevokedAfter === "number" ? { mcpRevokedAfter: status.mcpRevokedAfter } : {}) };
     },
   };
 }
@@ -200,7 +200,7 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
   if (finishInteraction !== undefined && typeof finishInteraction !== "function") throw new Error("finishInteraction은 함수여야 한다");
   if (typeof loadInteraction !== "function") throw new Error("서버 interaction 읽기 주입이 없다");
   // 세션 완료 전에는 2단계(동의 세대·interaction 원자 쓰기)가 반드시 있어야 한다. 없이 세션을 만들면 계약 G1을 건너뛴다(fail-closed).
-  if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function")) {
+  if (finishInteraction !== undefined && (step2 === null || typeof step2 !== "object" || typeof step2.commit !== "function" || typeof step2.clockReady !== "function")) {
     throw new Error("2단계(step2) 주입 없이 세션 완료를 연결할 수 없다");
   }
   // failureHtml: 브라우저 요청이면 재연결 안내 화면으로 바꾸는 표식이다. 바깥 경계(loginInteraction 래퍼)가 떼고 바꾼다.
@@ -233,6 +233,8 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
     const claimed = params.get("bindingHash");
     if (claimed !== null && claimed !== serverBinding) return denied();
     const nonce = params.get(nonceParam) ?? undefined;
+    // 핸드오프는 1회용이다. 시계 판독이 synced가 아니면 소비하지 않고 503으로 닫아, 같은 요청을 다시 쓸 수 있게 한다.
+    if (typeof finishInteraction === "function" && step2.clockReady() !== true) return storageUnavailableResponse();
     let result;
     try {
       result = await consumer.consume({ nonce, bindingHash: serverBinding, clientId: rec.clientId });
@@ -257,7 +259,7 @@ export function createLoginInteractionHandler({ consumer, callbackPath, noncePar
       await step2.commit({
         cookieUid, interactionUid: cookieUid, transactionId: rec.cid, accountId: result.accountId,
         clientId: result.clientId, consentedAt: result.consentedAt, consentRef: sha256Hex(nonce),
-        resource: rec.resource, scope: rec.scope, now: now(),
+        resource: rec.resource, scope: rec.scope, mcpRevokedAfter: result.mcpRevokedAfter, now: now(),
       });
     } catch (err) {
       if (err?.name === "Step2RejectedError") return restartDenied();

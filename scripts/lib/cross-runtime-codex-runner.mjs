@@ -336,15 +336,80 @@ const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const PUSH_DENIED_BASE = "oh-my-ai-writer-push-denied://";
 
 // Raw stdout: callers trim single-value output themselves; -z lists must not be trimmed.
+// Trace2 is switched off by environment, which wins over trace2.* settings. Git opens the trace file named there before
+// it does anything else, so no check of the settings could come first.
 function defaultGit(cwd, args) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    timeout: 60000, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0",
+      GIT_TRACE2: "0", GIT_TRACE2_PERF: "0", GIT_TRACE2_EVENT: "0" } });
 }
 
 // Advertised refs of every configured remote. Read-only. A remote that cannot be read throws.
 function remoteState(git, cwd) {
   return git(cwd, ["remote"]).split(/\r?\n/).filter(Boolean).sort()
     .map(name => `${name}\n${git(cwd, ["ls-remote", "--refs", name])}`).join("\0");
+}
+
+// The only settings accepted from a file that a Writer can edit. None of them changes what the calls here list, commit
+// or read from a remote. Everything else is refused, so a setting this list does not know cannot slip through.
+// Aliases and filters are not harmless: the user's own commands and the refusal to commit a filtered file rely on them.
+const harmlessSettings = [/^color\./, /^core\.quotepath$/];
+
+// The root directory below which `file` can be changed, or undefined. The path is followed one step at a time, as the
+// system does, because a link anywhere on the way can sit inside a root while both ends are outside.
+function rootOnTheWay(fs, roots, file) {
+  const parts = text => text.split(path.sep === "\\" ? /[\\/]/ : "/").filter(part => part !== "" && part !== ".");
+  const idOf = stat => `${stat.dev}:${stat.ino}`;
+  let at = path.parse(file).root, links = 0;
+  const rest = parts(file.slice(at.length));
+  while (rest.length > 0) {
+    const part = rest.shift();
+    if (part === "..") { at = path.dirname(at); continue; }
+    const root = roots.get(idOf(fs.lstatSync(at, { bigint: true })));
+    if (root !== undefined) return root;
+    const next = path.join(at, part);
+    if (!fs.lstatSync(next).isSymbolicLink()) { at = next; continue; }
+    if (++links > 40) throw new Error("too many symbolic links");
+    const target = fs.readlinkSync(next);
+    if (path.isAbsolute(target)) at = path.parse(target).root;
+    rest.unshift(...parts(path.isAbsolute(target) ? target.slice(at.length) : target));
+  }
+  return undefined;
+}
+
+// Settings that are not on the list above and come from a file inside a linked worktree of this repository, where a
+// Writer can edit: git config can include a file from there. Settings from anywhere else (.git/config, user, system)
+// are the user's own. A file in a worktree may include another one only without a condition and only inside the same
+// worktree, because only that one is judged too. Returns names with the middle part masked: it can hold an address with a token, or a path.
+function untrustedSettings(git, fs, cwd) {
+  const linked = git(cwd, ["worktree", "list", "--porcelain"]).split("\n").filter(line => line.startsWith("worktree "))
+    .slice(1).map(line => line.slice("worktree ".length));
+  const roots = new Map();
+  for (const dir of [cwd, ...linked]) {
+    let real;
+    try { real = fs.realpathSync.native(dir); } catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+    const stat = fs.statSync(real, { bigint: true });
+    roots.set(`${stat.dev}:${stat.ino}`, real);
+  }
+  const inside = (root, file) => { const rel = path.relative(root, file); return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
+  const fields = git(cwd, ["config", "--list", "--show-origin", "--includes", "-z"]).split("\0");
+  if (fields.length % 2 !== 1) throw new Error("unexpected config listing");
+  const origins = new Map(), found = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const origin = fields[i], entry = fields[i + 1], cut = entry.indexOf("\n");
+    const key = cut < 0 ? entry : entry.slice(0, cut), value = cut < 0 ? "" : entry.slice(cut + 1);
+    if (origin === "command line:" || harmlessSettings.some(pattern => pattern.test(key))) continue;
+    // Any origin that cannot be placed is refused, never taken for the user's own.
+    const name = origin.startsWith("file:") && !inexact(origin) ? origin.slice("file:".length) : null;
+    const file = name === null || path.isAbsolute(name) ? name : `${cwd}${path.sep}${name}`; // not joined: ".." must stay
+    if (file !== null && !origins.has(file)) origins.set(file, rootOnTheWay(fs, roots, file));
+    const root = file === null ? null : origins.get(file);
+    if (root === undefined) continue;
+    if (key === "include.path" && root !== null && !value.startsWith("~") &&
+        !value.startsWith("%(") && inside(root, path.resolve(fs.realpathSync.native(path.dirname(file)), value))) continue;
+    found.push(key.replace(/\.[^]*\./, ".*."));
+  }
+  return [...new Set(found)];
 }
 
 function canonical(value) {
@@ -370,6 +435,13 @@ function validScope(scope) {
 
 const inScope = (file, scope) => scope.some(entry => entry.endsWith("/") ? file.startsWith(entry) : file === entry);
 const splitZ = text => text.split("\0").filter(Boolean);
+// Git output is decoded as UTF-8, and bytes that are not valid become U+FFFD. Such a name matches nothing on disk, so
+// a check would take the file for missing. Names used for a safety decision go through here and throw instead.
+const inexact = text => text.includes("\ufffd");
+export function exactPaths(names) {
+  if (names.some(inexact)) throw new Error("git returned a name that is not valid UTF-8");
+  return names;
+}
 
 // `pre` holds leading git options (e.g. -c flags) so the Writer commit path can isolate hooks and fsmonitor.
 // The index is listed on its own: `git diff HEAD` cannot see a path that was staged and then reverted in the
@@ -380,11 +452,157 @@ const cachedPaths = (git, cwd, pre = []) =>
 const worktreePaths = (git, cwd, pre = []) =>
   [...splitZ(git(cwd, [...pre, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", "HEAD"])),
     ...splitZ(git(cwd, [...pre, "ls-files", "-z", "--others", "--exclude-standard"]))];
-// Index and worktree together: everything `git status` reports as changed relative to HEAD.
-const dirtyPaths = (git, cwd, pre = []) => [...cachedPaths(git, cwd, pre), ...worktreePaths(git, cwd, pre)];
 
 const commitPaths = (git, cwd, from, to) =>
   splitZ(git(cwd, ["diff", "--no-ext-diff", "-z", "--name-only", "--no-renames", from, to]));
+
+// Filter drivers (RPL-238). `git add` runs filter.<name>.clean or .process as Main, and so do reads that compare a
+// worktree file with the index (`git diff`, the index refresh in `git commit`). Returns the names of the drivers
+// that can run a command on add, or that are marked required and therefore must not be skipped.
+// "" as a value switches a command off, so a later empty value wins over an earlier command, as in git itself.
+function filterDrivers(git, cwd) {
+  const drivers = new Map();
+  for (const entry of splitZ(git(cwd, ["config", "-z", "--list"]))) {
+    const cut = entry.indexOf("\n"), key = cut < 0 ? entry : entry.slice(0, cut);
+    const match = /^filter\.([^]*)\.(clean|process|required)$/.exec(key);
+    if (!match) continue;
+    const value = cut < 0 ? (match[2] === "required" ? "true" : "") : entry.slice(cut + 1);
+    drivers.set(match[1], { ...drivers.get(match[1]), [match[2]]: value });
+  }
+  return [...drivers].filter(([, driver]) => driver.clean || driver.process ||
+    (driver.required && !/^(false|no|off|0+)$/i.test(driver.required))).map(([name]) => name);
+}
+
+// Flags that keep every driver from running. They are never a way to commit a filtered file: that file is refused
+// (see filteredFiles). A name that contains "=" or is not valid UTF-8 cannot be written as a -c flag, so it throws and
+// the caller refuses.
+function filterOffFlags(drivers) {
+  exactPaths(drivers);
+  if (drivers.some(name => name.includes("="))) throw new Error("filter driver name cannot be overridden");
+  return drivers.flatMap(name => ["-c", `filter.${name}.clean=`, "-c", `filter.${name}.process=`,
+    "-c", `filter.${name}.required=false`]);
+}
+
+// Files whose content `git add` would pass to one of the drivers. check-attr applies every attribute source (each
+// directory, info/attributes, the user file) and runs no filter. Deleted files and symlinks are never filtered.
+function filteredFiles(git, fs, cwd, files, drivers) {
+  const regular = files.filter(file => {
+    try { return fs.lstatSync(path.join(cwd, file)).isFile(); }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false; throw error; }
+  });
+  if (regular.length === 0 || drivers.length === 0) return [];
+  const hits = [];
+  for (let start = 0; start < regular.length; start += 500) { // a fresh git-lfs worktree can list thousands of files
+    const part = regular.slice(start, start + 500);
+    const fields = git(cwd, ["check-attr", "-z", "filter", "--", ...part]).split("\0");
+    if (fields.length !== part.length * 3 + 1) throw new Error("unexpected check-attr output");
+    part.forEach((file, i) => { if (drivers.includes(fields[i * 3 + 2])) hits.push({ file, driver: fields[i * 3 + 2] }); });
+  }
+  return hits;
+}
+
+// .gitattributes files that can decide the attributes of `files` but are not exactly what `revision` holds. An ignore rule
+// can hide such a file from every listing, so each parent directory is read directly. The name is matched without
+// case because git reads it through the file system. CRLF is accepted for a checkout that converts line ends.
+function untrustedAttributes(git, fs, cwd, files, revision) {
+  const dirs = new Set([""]);
+  for (const file of files) {
+    for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) dirs.add(dir);
+  }
+  const found = [];
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(path.join(cwd, dir)); }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue; throw error; }
+    for (const name of names) if (name.toLowerCase() === ".gitattributes") found.push(path.posix.join(dir, name));
+  }
+  if (found.length === 0) return [];
+  const trusted = new Map(splitZ(git(cwd, ["ls-tree", "-z", revision, "--", ...found])).map(entry => {
+    const tab = entry.indexOf("\t");
+    return [entry.slice(tab + 1), entry.slice(0, tab).split(" ")[2]];
+  }));
+  return found.filter(file => {
+    const oid = trusted.get(file), full = path.join(cwd, file);
+    if (!oid || !fs.lstatSync(full).isFile()) return true;
+    const bytes = fs.readFileSync(full);
+    const blobId = data => createHash(oid.length === 64 ? "sha256" : "sha1")
+      .update(`blob ${data.length}\0`).update(data).digest("hex");
+    return blobId(bytes) !== oid && blobId(Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1")) !== oid;
+  }).sort();
+}
+
+// Paths recorded as a nested repository (mode 160000) in `git ls-files -s -z` output.
+export const gitlinksIn = entries => exactPaths(splitZ(entries).filter(entry => entry.startsWith("160000 "))
+  .map(entry => entry.slice(entry.indexOf("\t") + 1)));
+
+// Nested repositories (gitlinks) with anything in their directory. Git never runs inside: their config can name
+// commands. Files without a .git count too, because git does not report them either. One that is not initialized is an
+// empty or missing directory. Any other error is thrown, so the caller refuses.
+function populatedGitlinks(git, fs, cwd) {
+  return [...new Set(gitlinksIn(git(cwd, ["ls-files", "-s", "-z"])))].filter(dir => {
+    try { return fs.readdirSync(path.join(cwd, dir)).length > 0; }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false; throw error; }
+  });
+}
+
+// Identity of a file on disk. ctime is included because a process cannot set it back after a write.
+const stampOf = stat => [stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+function fileStamp(fs, file) {
+  try { return stampOf(fs.lstatSync(file, { bigint: true })); } catch { return null; }
+}
+
+// Tracked files that the index marks as "do not look" (assume-unchanged or skip-worktree), with their state on disk.
+// `git diff` never reports a change to one, whatever the settings are. A sparse checkout has many, all missing.
+function unwatchedFiles(git, fs, cwd) {
+  const stateOf = file => {
+    try { return stampOf(fs.lstatSync(path.join(cwd, file), { bigint: true })); }
+    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "missing"; throw error; }
+  };
+  return new Map(exactPaths(splitZ(git(cwd, ["ls-files", "-v", "-z"])).filter(entry => /^[a-zS] /.test(entry))
+    .map(entry => entry.slice(2))).map(file => [file, stateOf(file)]));
+}
+
+// What the index recorded about each file when git last wrote or verified it, down to the nanosecond. Git keeps the
+// low 32 bits of each number. A listing in another format yields no entry, so the file then counts as changed.
+function indexStats(git, cwd) {
+  const stats = new Map();
+  const entry = /([^\0]+)\0  ctime: (\d+):(\d+)\n  mtime: (\d+):(\d+)\n  dev: \d+\tino: (\d+)\n  uid: \d+\tgid: \d+\n  size: (\d+)\tflags: [0-9a-f]+\n/gy;
+  for (const [, file, ...numbers] of git(cwd, ["ls-files", "-z", "--debug"]).matchAll(entry)) {
+    stats.set(file, numbers.map(BigInt));
+  }
+  return stats;
+}
+function untouchedSinceIndex(recorded, stat) {
+  if (!recorded) return false;
+  const low = value => BigInt.asUintN(32, value), second = 1000000000n;
+  const [ctime, ctimeNs, mtime, mtimeNs, ino, size] = recorded;
+  // Size 0 is git's own mark for "compare the content next time". The times and the inode still have to match.
+  return low(stat.ctimeNs / second) === ctime && stat.ctimeNs % second === ctimeNs &&
+    low(stat.mtimeNs / second) === mtime && stat.mtimeNs % second === mtimeNs &&
+    low(stat.ino) === ino && (size === 0n || low(stat.size) === size);
+}
+
+// State of a clean worktree before a run, or null when it is dirty. No filter runs: an earlier run may have left
+// content, attributes, a driver script or an included config file that decide what a filter command does. With filters
+// off, an untouched git-lfs file can be listed too, because its stored form differs. Only such a file may stay, and
+// only while it is exactly the file the index recorded. One that was merely touched counts as dirty until `git status`
+// refreshes the index. Returns the stamps of the files that stay.
+function cleanStart(git, fs, cwd) {
+  if (cachedPaths(git, cwd).length > 0) return null;
+  const drivers = filterDrivers(git, cwd);
+  const listed = [...new Set(worktreePaths(git, cwd, filterOffFlags(drivers)))];
+  const stamps = new Map();
+  if (listed.length === 0) return stamps;
+  const filtered = new Set(filteredFiles(git, fs, cwd, listed, drivers).map(({ file }) => file));
+  if (listed.some(file => inexact(file) || !filtered.has(file))) return null;
+  const recorded = indexStats(git, cwd);
+  for (const file of listed) {
+    const stat = fs.lstatSync(path.join(cwd, file), { bigint: true });
+    if (!untouchedSinceIndex(recorded.get(file), stat)) return null;
+    stamps.set(file, stampOf(stat));
+  }
+  return stamps;
+}
 
 // Push guard for the Codex child env, a best-effort layer. pushInsteadOf "" rewrites every push URL to a helper
 // that does not exist, so `git push` fails even with an explicit URL or --no-verify. core.hooksPath adds a
@@ -468,9 +686,28 @@ async function runCodexWriterCore(input, deps = {}) {
   try { request = snapshotRequest(input); } catch { return blocked("REQUEST_INVALID"); }
   // Function callbacks are captured once at entry, not re-read from the caller.
   const preStartCheck = request && typeof request === "object" ? request.preStartCheck : undefined;
-  const fs = deps.fs || fsDefault, git = deps.git || defaultGit, env = deps.env || process.env;
+  const preCommitCheck = request && typeof request === "object" ? request.preCommitCheck : undefined;
+  const fs = deps.fs || fsDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const paths = platform === "win32" ? path.win32 : path.posix;
+  const stateRoot = deps.stateRoot || paths.join(env.XDG_STATE_HOME || paths.join(os.homedir(), ".local", "state"),
+    "oh-my-ai");
+  // Every git call of the Writer path goes through this function, so none can miss the isolation. The empty hooks dir
+  // stops post-index-change and post-commit (--no-verify does not skip post-commit); core.fsmonitor=false stops the
+  // fsmonitor command, which git runs whenever it reads the index. `git diff` must
+  // not look inside nested repositories, whose config the Writer can edit. That has to be the command line option:
+  // .gitmodules wins over a -c setting. A run never starts with one in place (see populatedGitlinks).
+  // The stat settings are forced to git's defaults: with a relaxed one git takes a file whose size and mtime were kept
+  // for unchanged, and only ctime gives the edit away. ignoreStat would hide every file that git stages or refreshes.
+  const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
+  const git = (cwd, args) => {
+    let at = 0;
+    while (args[at] === "-c") at += 2;
+    at = args[at] === "diff" ? at + 1 : 0;
+    return (deps.git || defaultGit)(cwd, ["-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false",
+      "-c", "core.trustctime=true", "-c", "core.checkStat=default", "-c", "core.ignoreStat=false",
+      ...args.slice(0, at), ...(at > 0 ? ["--ignore-submodules=dirty"] : []), ...args.slice(at)]);
+  };
   const lease = request?.writerLease;
   if (!lease || typeof lease !== "object" || !nonEmpty(lease.attemptId) || !nonEmpty(lease.ownerApprovalRef) ||
       typeof lease.taskId !== "string" || !taskIdPattern.test(lease.taskId)) {
@@ -507,8 +744,6 @@ async function runCodexWriterCore(input, deps = {}) {
 
   // Two O_EXCL records, neither with an expiry: one per task (binds task to its worktree) and one per
   // worktree (binds the worktree to its task). A record leaves only through release() below.
-  const stateRoot = deps.stateRoot || paths.join(env.XDG_STATE_HOME || paths.join(os.homedir(), ".local", "state"),
-    "oh-my-ai");
   const lockDir = paths.join(stateRoot, "writer-locks");
   const taskLock = paths.join(lockDir, `task-${taskId}.lock`);
   const worktreeLock = paths.join(lockDir, `worktree-${createHash("sha256").update(worktree).digest("hex")}.lock`);
@@ -562,51 +797,105 @@ async function runCodexWriterCore(input, deps = {}) {
     }
   } };
   const head = () => git(worktree, ["rev-parse", "HEAD"]).trim();
-  // Every git call that can run after Codex (index refresh, add, commit) gets these flags. The empty hooks dir
-  // stops post-index-change and post-commit (--no-verify does not skip post-commit); core.fsmonitor=false stops the
-  // fsmonitor command, which git runs on index refresh. Writer content is untrusted, so no repo hook or fsmonitor
-  // runs under the Main identity.
-  const noHooks = paths.join(stateRoot, "writer-git-guard", "no-hooks");
-  const iso = ["-c", `core.hooksPath=${noHooks}`, "-c", "core.fsmonitor=false"];
+  // With filters off, an untouched file whose stored form differs from its worktree form (git-lfs) can be listed as
+  // changed. Those files are recorded while the tree is known to be clean, and stay excluded while untouched.
+  let convertedAtStart = new Map();
+  const touchedSinceStart = file => {
+    const stamp = convertedAtStart.get(file);
+    return !stamp || stamp !== fileStamp(fs, path.join(worktree, file));
+  };
+  // Files git does not watch are compared with their state at the start. One marked during the run counts as changed.
+  let unwatchedAtStart = new Map();
+  const unwatchedChanges = () => {
+    const current = unwatchedFiles(git, fs, worktree);
+    return [...current].filter(([file, state]) => unwatchedAtStart.get(file) !== state).map(([file]) => file);
+  };
+  // No gitlink had content at the start, so one that has some now was filled during the run and counts as changed.
+  const changedPaths = pre => [...worktreePaths(git, worktree, pre).filter(touchedSinceStart),
+    ...unwatchedChanges(), ...populatedGitlinks(git, fs, worktree)];
+  // Puts the index back after a refusal that follows our own `git add`. Only called once the index was verified to
+  // hold nothing but our own staging. It takes git's index.lock and acts only while that is still what is there.
+  const restoreIndex = ({ file, before, stagedEntries }) => {
+    const lock = `${file}.lock`;
+    let held = false;
+    try {
+      fs.writeFileSync(lock, before, { flag: "wx", mode: fs.statSync(file).mode & 0o777 });
+      held = true;
+      // Two different names can decode to the same text, so an equal listing proves nothing when one is inexact.
+      if (inexact(stagedEntries) || git(worktree, ["ls-files", "-s", "-z"]) !== stagedEntries) return;
+      fs.renameSync(lock, file);
+      held = false;
+    } catch {} finally { if (held) { try { fs.unlinkSync(lock); } catch {} } }
+  };
   // Writer commit (RPL-228, opt-in, runs only after every verification pass). Main commits the verified in-scope
   // changes; the sandboxed child cannot write the common git dir, so it never commits them itself.
   // Every check that can refuse runs BEFORE `git add`/`commit`. After the commit, the result is re-verified, and a
   // failure there is INDETERMINATE: a half-done commit is never reported as success.
   const commitVerified = (outcome, scope) => {
-    const failed = () => {
+    let staging = null;
+    const failed = (extra = {}) => {
       let current = null;
       try { current = head(); } catch {}
-      return { ...outcome, status: "INDETERMINATE", code: "WRITER_COMMIT_FAILED", retryAllowed: false,
+      if (staging && current === outcome.writer.postHead) restoreIndex(staging);
+      return { ...outcome, ...extra, status: "INDETERMINATE", code: "WRITER_COMMIT_FAILED", retryAllowed: false,
         writer: { ...outcome.writer, postHead: current ?? outcome.writer.postHead } };
     };
     try {
       if (head() !== outcome.writer.postHead) return failed();
       // The index must equal HEAD before Main stages anything. A pre-staged or hidden change would otherwise be
       // committed by `git commit` even though the verification never looked at it.
-      if (cachedPaths(git, worktree, iso).length > 0) return failed();
-      const pending = [...new Set(worktreePaths(git, worktree, iso))].sort();
+      if (cachedPaths(git, worktree).length > 0) return failed();
+      const drivers = filterDrivers(git, worktree);
+      const safe = filterOffFlags(drivers);
+      const pending = exactPaths([...new Set(changedPaths(safe))].sort());
       if (pending.length === 0) return outcome;
       if (pending.some(file => !inScope(file, scope))) return failed();
-      // A committed .gitattributes can name a clean filter; the driver comes from Main's config and would run on
-      // `git add`. A Writer-authored one is refused. Filters are a residual risk for attributes already in HEAD.
-      if (pending.some(file => path.posix.basename(file) === ".gitattributes")) return failed();
+      // Git would leave out a change to a file it does not watch, so the commit could not match what was verified.
+      if (unwatchedChanges().length > 0) return failed();
+      // Attributes can name a filter whose command comes from Main's config and would run as Main. A Writer-authored
+      // .gitattributes is refused, and so is any file that attributes already in place send to such a filter.
+      if (pending.some(file => path.posix.basename(file).toLowerCase() === ".gitattributes")) return failed();
+      // A nested repository (an untracked one is listed as "dir/", a tracked one has mode 160000) is never committed.
+      const isDirectory = file => {
+        try { return fs.lstatSync(path.join(worktree, file)).isDirectory(); }
+        catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false; throw error; }
+      };
+      const refuseUnsafe = names => {
+        const links = new Set(gitlinksIn(git(worktree, ["ls-files", "-s", "-z"])));
+        if (pending.some(file => links.has(file) || isDirectory(file))) return failed();
+        const attributes = untrustedAttributes(git, fs, worktree, pending, outcome.writer.preHead);
+        if (attributes.length > 0) return failed({ attributesBlocked: attributes.slice(0, 50) });
+        const hits = filteredFiles(git, fs, worktree, pending, names);
+        return hits.length > 0 ? failed({ filterBlocked: hits.slice(0, 50) }) : null;
+      };
+      const refused = refuseUnsafe(drivers);
+      if (refused) return refused;
       const configValue = key => git(worktree, ["config", "--get", key]).trim();
       if (!configValue("user.name") || !configValue("user.email")) return failed();
-      git(worktree, [...iso, "add", "--", ...pending]);
+      const index = git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).replace(/\r?\n$/, "");
+      const before = fs.readFileSync(index);
+      git(worktree, [...safe, "add", "--", ...pending]);
+      const stagedEntries = git(worktree, ["ls-files", "-s", "-z"]);
       // After staging: the index must hold exactly the pending paths, and must match the worktree for each of them.
-      const staged = [...new Set(cachedPaths(git, worktree, iso))].sort();
+      const staged = [...new Set(cachedPaths(git, worktree))].sort();
       if (staged.join("\0") !== pending.join("\0")) return failed();
-      if (splitZ(git(worktree, [...iso, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames"])).length > 0) {
-        return failed();
-      }
-      if (splitZ(git(worktree, [...iso, "ls-files", "-z", "--others", "--exclude-standard"])).length > 0) return failed();
-      git(worktree, [...iso, "commit", "--no-verify", "-q", "-m", commitMessage]);
+      if (splitZ(git(worktree, [...safe, "diff", "--no-ext-diff", "-z", "--name-only", "--no-renames"]))
+        .some(touchedSinceStart)) return failed();
+      // Only now is it known that the index holds our staging and nobody else's. An earlier refusal leaves the index
+      // alone, because putting it back could drop a change that someone else staged meanwhile.
+      staging = { file: index, before, stagedEntries };
+      if (splitZ(git(worktree, ["ls-files", "-z", "--others", "--exclude-standard"])).length > 0) return failed();
+      // Attributes or drivers may have changed since the check above. Filters were off during `git add`, so a file
+      // that is filtered now was staged unconverted and must not be committed.
+      const refusedLate = refuseUnsafe(filterDrivers(git, worktree));
+      if (refusedLate) return refusedLate;
+      git(worktree, [...safe, "commit", "--no-verify", "-q", "-m", commitMessage]);
       const newHead = head();
       const postHead = outcome.writer.postHead;
       if (newHead === postHead || git(worktree, ["rev-parse", "HEAD^"]).trim() !== postHead) return failed();
       const committed = [...new Set(commitPaths(git, worktree, postHead, newHead))].sort();
       if (committed.join("\0") !== pending.join("\0") || committed.some(file => !inScope(file, scope))) return failed();
-      if (dirtyPaths(git, worktree, iso).length > 0) return failed();
+      if (cachedPaths(git, worktree).length > 0 || changedPaths(safe).length > 0) return failed();
       return { ...outcome, writer: { ...outcome.writer, commit: newHead, postHead: newHead } };
     } catch {
       return failed();
@@ -618,7 +907,28 @@ async function runCodexWriterCore(input, deps = {}) {
     try { preHead = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
     if (preHead !== ownerApproval.revision) return blocked("REVISION_MISMATCH");
     try { fs.mkdirSync(noHooks, { recursive: true }); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
-    if (dirtyPaths(git, worktree, iso).length > 0) return blocked("WRITER_WORKTREE_DIRTY");
+    // `git diff` does not look inside nested repositories here, so uncommitted work in one could not be seen and Codex
+    // could overwrite it. The run is refused before anything starts; deeper nesting sits inside one of these.
+    const nestedRefusal = () => {
+      let nested;
+      try { nested = populatedGitlinks(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+      return nested.length > 0
+        ? { ...blocked("WRITER_NESTED_REPOSITORY"), nestedRepositories: nested.slice(0, 50) } : null;
+    };
+    // Before the first read of file content: in a partial clone that read can already contact a remote. Only masked
+    // setting names are reported, a value can hold a secret.
+    let untrustedConfig;
+    try { untrustedConfig = untrustedSettings(git, fs, worktree); } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    if (untrustedConfig.length > 0) {
+      return { ...blocked("WRITER_CONFIG_UNTRUSTED"), configBlocked: untrustedConfig.slice(0, 50) };
+    }
+    const nestedAtEntry = nestedRefusal();
+    if (nestedAtEntry) return nestedAtEntry;
+    try {
+      convertedAtStart = cleanStart(git, fs, worktree);
+      unwatchedAtStart = unwatchedFiles(git, fs, worktree);
+    } catch { return blocked("WRITER_GUARD_UNAVAILABLE"); }
+    if (convertedAtStart === null) return blocked("WRITER_WORKTREE_DIRTY");
     let remoteBefore;
     try { remoteBefore = remoteState(git, worktree); } catch { return blocked("WRITER_REMOTE_UNVERIFIED"); }
     let guardEnv;
@@ -659,6 +969,8 @@ async function runCodexWriterCore(input, deps = {}) {
     };
     // Synchronous HEAD gate run by runCodex immediately before the exec spawn (see runCodex).
     const beforeExecSync = () => {
+      const nested = nestedRefusal();
+      if (nested) return nested;
       let current;
       try { current = head(); } catch { return blocked("WRITER_WORKTREE_INVALID"); }
       return current === ownerApproval.revision ? null : blocked("REVISION_MISMATCH");
@@ -669,6 +981,14 @@ async function runCodexWriterCore(input, deps = {}) {
     try { postHead = head(); } catch {}
     const outcome = { ...result, writer: { taskId, attemptId, worktreePath, preHead, postHead } };
     if (report.processTreeUnconfirmed) return outcome;
+
+    // Codex may have edited a config file that git includes. Nothing below may run with a setting from there.
+    try { untrustedConfig = untrustedSettings(git, fs, worktree); } catch { untrustedConfig = null; }
+    if (untrustedConfig === null || untrustedConfig.length > 0) {
+      return { ...outcome, status: "INDETERMINATE", priorCode: outcome.code ?? null, retryAllowed: false,
+        ...(untrustedConfig ? { code: "WRITER_CONFIG_UNTRUSTED", configBlocked: untrustedConfig.slice(0, 50) }
+          : { code: "WRITER_REMOTE_UNVERIFIED" }) };
+    }
 
     // Main verifies that no ref moved on any remote. This catches pushes that bypassed the env guard.
     let remoteAfter = null;
@@ -683,7 +1003,10 @@ async function runCodexWriterCore(input, deps = {}) {
     let changed = null;
     if (postHead !== null) {
       try {
-        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...dirtyPaths(git, worktree, iso)])];
+        // Listed with filters off: this read must not run one on Writer content.
+        const uncommitted = [...cachedPaths(git, worktree),
+          ...changedPaths(filterOffFlags(filterDrivers(git, worktree)))];
+        changed = [...new Set([...commitPaths(git, worktree, preHead, postHead), ...uncommitted])];
       } catch { changed = null; }
     }
     if (changed === null) return { ...outcome, status: "INDETERMINATE", code: "WRITER_SCOPE_UNVERIFIED", retryAllowed: false };
@@ -693,6 +1016,13 @@ async function runCodexWriterCore(input, deps = {}) {
         retryAllowed: false, outOfScope: outOfScope.slice(0, 50), changedCount: changed.length };
     }
     if (request.writerCommit === true && outcome.status === "SUCCEEDED") {
+      // RPL-229: the caller's last word before the commit, e.g. an approval revoked during the run. Only `true` passes.
+      // A refusal leaves the changes uncommitted for a human and is never retried by itself.
+      if (preCommitCheck !== undefined) {
+        let approved = false;
+        try { approved = (await preCommitCheck.call(request, Object.freeze([...changed]))) === true; } catch {}
+        if (!approved) return { ...outcome, status: "INDETERMINATE", code: "WRITER_COMMIT_REFUSED", retryAllowed: false };
+      }
       return commitVerified(outcome, ownerApproval.scope);
     }
     return outcome;

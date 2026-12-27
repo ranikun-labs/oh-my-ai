@@ -38,11 +38,11 @@ HANDLER="server/src/lambda.handler"
 PERMISSION_SID="pilot-public-url"          # lambda:InvokeFunctionUrl (FunctionUrlAuthType NONE)
 PERMISSION_SID_INVOKE="pilot-invoke-via-url" # lambda:InvokeFunction (--invoked-via-function-url)
 BUDGET_REGION="us-east-1"  # Budgets API 호출 리전 (실행 전 확인 필요: UNKNOWN)
-PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
+PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json server/package-lock.json scripts/lib \
   scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
   contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
-  contracts/harness-procedures.v1.json \
+  contracts/harness-procedures.v1.json contracts/document-hub-tools.schema.json \
   skills/skill-index.json capabilities/runtime-capabilities.json \
   config/knowledge-repos.json)
 
@@ -75,6 +75,9 @@ KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_AL
 # OAuth MCP 인증 설정 (RPL-545). 기본은 꺼짐이며, 꺼진 배포는 환경변수 줄을 기존과 같게 쓴다.
 OAUTH_ON=0              # 1이면 이번 배포가 OAuth 모드를 켠다 (OAUTH_MCP_AUTH가 on·true·1)
 OAUTH_EXTRA=""          # 환경변수 JSON 조각(앞쪽 쉼표 포함). 꺼짐이면 빈 문자열
+DOCUMENT_EXTRA=""       # 문서 허브 환경변수 JSON 조각(앞쪽 쉼표 포함). 설정이 없으면 빈 문자열 (RPL-633)
+DOCUMENT_SEEN="||||"     # 이 배포가 마지막으로 확인한 문서 허브 설정(document_state 형식). 값이라 출력하지 않는다
+FUNCTION_REVISION=""    # 쓰기 직전에 읽은 함수 RevisionId. 그 뒤 함수가 바뀌었으면 AWS가 쓰기를 거부한다
 NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줬다 (OAuth 모드는 기본값을 허용하지 않는다)
 [ -n "${LAMBDA_PILOT_NAME:-}" ] && NAME_EXPLICIT=1
 EXTERNAL_ROLE_ARN=""    # --role-arn: 이미 있는 실행 역할 ARN. 지정하면 역할을 만들거나 정책을 쓰지 않는다 (U-10 역할 등)
@@ -128,7 +131,16 @@ OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력
   OAUTH_RESOURCE_METADATA_URL=https://...  Protected Resource Metadata 주소
   OAUTH_TOKEN_TABLE=<테이블>               토큰·grant 테이블 이름
   OAUTH_ACCOUNT_STATUS_TABLE=<테이블>      계정 상태 테이블 이름
-  켜진 상태에서 위 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
+  OAUTH_ISSUER=https://<호스트>            (선택) 발급자 주소. 있으면 MCP 주소에서도 Protected Resource Metadata 문서를 낸다.
+  켜진 상태에서 앞의 5개 중 하나라도 없거나 형식이 틀리면, 또는 --role-arn이나 --name이 없으면 AWS 쓰기 전에 중단한다.
+  OAUTH_ISSUER는 없어도 되지만, 있는데 형식이 틀리면 똑같이 중단한다.
+
+문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐). 환경변수로 준다. 없으면 함수에 있던 값을 유지한다. 값은 출력하지 않는다.
+  OAUTH_DOCUMENT_SCOPES=on|off             MCP 함수가 토큰의 문서 권한을 인정할지
+  OAUTH_DOCUMENT_SCOPES_SINCE=<epoch 초>   이 시각 뒤의 동의만 인정한다. 꺼짐에서 켤 때 필수이며 OAuth 함수와 같은 값을 준다.
+  OHMYAI_DOCUMENT_HUB_TOOLS=on|off         문서 도구 6개를 보일지. on이면 위 권한과 아래 이름이 모두 있어야 한다.
+  OHMYAI_DOCUMENT_HUB_FUNCTION=<이름>      허브 함수 이름 (ARN과 별칭 없이)
+  OAuth가 꺼진 채 on이 남거나, 값이 빠지거나 틀리거나, 이 스크립트가 모르는 문서 허브 설정이 있으면 AWS 쓰기 전에 중단한다.
 EOF
 }
 
@@ -339,8 +351,8 @@ write_env_file() {
   if [ -n "$BETA_MODE_VALUE" ]; then extra="$extra,\"OH_MY_AI_BETA_MODE\":\"$BETA_MODE_VALUE\""; fi
   (
     umask 077
-    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s%s}}' \
-      "$TOKEN" "$hosts" "$extra" "$OAUTH_EXTRA" > "$ENV_FILE"
+    printf '{"Variables":{"REMOTE_HARNESS_PILOT_TOKEN":"%s","REMOTE_HARNESS_ALLOWED_HOSTS":"%s"%s%s%s}}' \
+      "$TOKEN" "$hosts" "$extra" "$OAUTH_EXTRA" "$DOCUMENT_EXTRA" > "$ENV_FILE"
   )
 }
 
@@ -401,10 +413,11 @@ resolve_knowledge_env() {
 #   - 실행 역할을 --role-arn으로 지정해야 한다 (생성되는 기본 역할에는 토큰 검증용 DynamoDB 읽기 권한이 없다)
 #   - 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줘야 한다 (기본값 없음)
 #   - OAUTH_MCP_AUTH·OAUTH_RESOURCE_ID·OAUTH_RESOURCE_METADATA_URL·OAUTH_TOKEN_TABLE·OAUTH_ACCOUNT_STATUS_TABLE
+#   - OAUTH_ISSUER는 선택이다(RPL-547). 없으면 MCP 주소의 well-known 경로는 404로 남는다. 있는데 형식이 틀리면 중단한다.
 # 값은 출력하지 않는다. 형식 검사로 안전한 문자만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
 # $1: 함수가 이미 있으면 1.
 resolve_oauth_env() {
-  local exists="$1" flag_in flag rid meta tok acct
+  local exists="$1" flag_in flag rid meta tok acct issuer
   flag_in="${OAUTH_MCP_AUTH:-}"
   if [ -z "$flag_in" ] && [ "$exists" = "1" ]; then flag_in="$(existing_var OAUTH_MCP_AUTH)"; fi
   flag="$(printf '%s' "$flag_in" | tr '[:upper:]' '[:lower:]')"
@@ -423,11 +436,13 @@ resolve_oauth_env() {
 
   rid="${OAUTH_RESOURCE_ID:-}"; meta="${OAUTH_RESOURCE_METADATA_URL:-}"
   tok="${OAUTH_TOKEN_TABLE:-}"; acct="${OAUTH_ACCOUNT_STATUS_TABLE:-}"
+  issuer="${OAUTH_ISSUER:-}"
   if [ "$exists" = "1" ]; then
     [ -n "$rid" ] || rid="$(existing_var OAUTH_RESOURCE_ID)"
     [ -n "$meta" ] || meta="$(existing_var OAUTH_RESOURCE_METADATA_URL)"
     [ -n "$tok" ] || tok="$(existing_var OAUTH_TOKEN_TABLE)"
     [ -n "$acct" ] || acct="$(existing_var OAUTH_ACCOUNT_STATUS_TABLE)"
+    [ -n "$issuer" ] || issuer="$(existing_var OAUTH_ISSUER)"
   fi
   [[ "$rid" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] \
     || die "OAUTH_RESOURCE_ID가 없거나 https 주소 형식이 아닙니다 (query·fragment 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
@@ -439,7 +454,122 @@ resolve_oauth_env() {
     || die "OAUTH_ACCOUNT_STATUS_TABLE이 없거나 테이블 이름 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
 
   OAUTH_EXTRA=",\"OAUTH_MCP_AUTH\":\"on\",\"OAUTH_RESOURCE_ID\":\"$rid\",\"OAUTH_RESOURCE_METADATA_URL\":\"$meta\",\"OAUTH_TOKEN_TABLE\":\"$tok\",\"OAUTH_ACCOUNT_STATUS_TABLE\":\"$acct\""
+  # 발급자 형식은 OAuth 함수 배포 스크립트와 같다(https origin).
+  if [ -n "$issuer" ]; then
+    [[ "$issuer" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] \
+      || die "OAUTH_ISSUER가 https origin 형식이 아닙니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    OAUTH_EXTRA="$OAUTH_EXTRA,\"OAUTH_ISSUER\":\"$issuer\""
+    log "OAUTH_ISSUER: 설정함 (MCP 주소에서 Protected Resource Metadata 문서를 낸다, 값은 출력하지 않는다)"
+  else
+    log "OAUTH_ISSUER: 없음 (MCP 주소의 Protected Resource Metadata 문서는 404다)"
+  fi
   log "OAuth MCP 설정: 켬 (값 5개 확인, 값은 출력하지 않는다)"
+}
+
+# 문서 허브 설정 (RPL-633, 발효 전). 기본은 꺼짐이다. 우선순위: 실행 환경 값 > 함수에 이미 있는 값 > 없음.
+# 배포는 함수 환경을 통째로 새로 쓴다. 그래서 여기서 옮기지 못하는 설정이 있으면 지우지 않고 중단한다.
+# 새 설정이 생기면 DOCUMENT_ENV_NAMES와 아래 검사에 함께 넣는다. 그 전까지 그 설정이 있는 함수는 배포가 멈춘다.
+# 값은 출력하지 않는다. on·off와 함수 이름 형식만 통과하므로 JSON 조각에 그대로 넣어도 깨지지 않는다.
+# resolve_oauth_env 뒤에 부른다(OAUTH_ON을 본다). $1: 함수가 이미 있으면 1.
+DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
+# 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (로그인 서버 배포 스크립트와 같은 규칙).
+document_since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
+
+# 함수에 있는 문서 허브 설정을 읽는다: 이름 전체(모르는 이름 포함)와 아는 값 네 개.
+# 부모 셸에서 부른다(결과를 변수에 두고, 조회가 실패하면 배포가 멈춘다).
+read_document_state() {
+  local names
+  names="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query 'keys(Environment.Variables || `{}`)' --output text)" || die_safe "함수 환경변수 이름을 읽지 못했습니다."
+  CUR_DOC_NAMES="$(printf '%s' "$names" | tr '[:space:]' '\n' | sed -n -E '/^(OAUTH|OHMYAI)_DOCUMENT_/p' | sort | tr '\n' ' ')"
+  CUR_DOC_SCOPES="$(existing_var OAUTH_DOCUMENT_SCOPES)"
+  CUR_DOC_SINCE="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+  CUR_DOC_TOOLS="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
+  CUR_DOC_FUNCTION="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
+}
+CUR_DOC_NAMES=""; CUR_DOC_SCOPES=""; CUR_DOC_SINCE=""; CUR_DOC_TOOLS=""; CUR_DOC_FUNCTION=""
+document_state() { printf '%s|%s|%s|%s|%s' "$CUR_DOC_NAMES" "$CUR_DOC_SCOPES" "$CUR_DOC_SINCE" "$CUR_DOC_TOOLS" "$CUR_DOC_FUNCTION"; }
+
+# 함수 코드나 설정을 쓰기 직전에 부른다. 배포하는 동안 누가 스위치를 끄거나 기준 시각을 올렸으면 옛 값으로 덮지 않고 멈춘다.
+# RevisionId를 먼저 읽고 값을 확인한다. 쓰기에 이 RevisionId를 조건으로 붙이므로, 확인한 뒤 바뀐 것은 AWS가 거부한다.
+guard_document_env() {
+  FUNCTION_REVISION="$(aws_probe aws_cli lambda get-function-configuration --function-name "$NAME" \
+    --query RevisionId --output text)" || die_safe "함수 RevisionId를 읽지 못했습니다."
+  case "$FUNCTION_REVISION" in ""|None) die_safe "함수 RevisionId가 비어 있습니다." ;; esac
+  read_document_state
+  [ "$(document_state)" = "$DOCUMENT_SEEN" ] \
+    || die_safe "문서 허브 설정이 배포하는 동안 바뀌었습니다. 바뀐 값을 지키려고 덮어쓰지 않았습니다 (값은 출력하지 않음). 확인하고 다시 배포하세요."
+}
+
+# 이 배포가 설정을 쓴 뒤 부른다. 다음 확인은 방금 쓴 값과 비교한다.
+remember_document_env() { DOCUMENT_SEEN="$DOCUMENT_WRITTEN"; }
+DOCUMENT_WRITTEN="||||"
+
+resolve_document_env() {
+  local exists="$1" names n scopes tools fn since
+  names="$(compgen -e)"
+  if [ "$exists" = "1" ]; then
+    read_document_state
+    DOCUMENT_SEEN="$(document_state)"
+    names="$names $CUR_DOC_NAMES"
+  fi
+  for n in $names; do
+    case "$n" in
+      OAUTH_DOCUMENT_*|OHMYAI_DOCUMENT_*)
+        case " $DOCUMENT_ENV_NAMES " in
+          *" $n "*) ;;
+          *) die "이 스크립트가 모르는 문서 허브 설정이 있습니다 ($n). 배포하면 지워지므로 중단합니다. 아무것도 바꾸지 않았습니다." ;;
+        esac ;;
+    esac
+  done
+
+  scopes="${OAUTH_DOCUMENT_SCOPES:-}"; tools="${OHMYAI_DOCUMENT_HUB_TOOLS:-}"; fn="${OHMYAI_DOCUMENT_HUB_FUNCTION:-}"
+  since="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"
+  [ -n "$scopes" ] || scopes="$CUR_DOC_SCOPES"
+  [ -n "$tools" ] || tools="$CUR_DOC_TOOLS"
+  [ -n "$fn" ] || fn="$CUR_DOC_FUNCTION"
+  case "$scopes" in ""|on|off) ;; *) die "OAUTH_DOCUMENT_SCOPES 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
+  case "$tools" in ""|on|off) ;; *) die "OHMYAI_DOCUMENT_HUB_TOOLS 값이 올바르지 않습니다 (on 또는 off). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다." ;; esac
+  if [ -n "$fn" ]; then
+    [[ "$fn" =~ ^[A-Za-z0-9_-]{1,64}$ ]] \
+      || die "OHMYAI_DOCUMENT_HUB_FUNCTION이 함수 이름 형식이 아닙니다 (ARN과 별칭 없이). 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+  fi
+  # 기준 시각 규칙은 OAuth 함수 배포와 같다. 껐다 켤 때 옛 동의가 되살아나지 않게 새 값을 받고, 켜진 동안 앞으로 되돌리지 않는다.
+  if [ "$scopes" != "on" ]; then
+    [ -z "$since" ] || die "OAUTH_DOCUMENT_SCOPES_SINCE는 OAUTH_DOCUMENT_SCOPES=on과 함께 줘야 합니다. 아무것도 바꾸지 않았습니다."
+  elif [ -n "$since" ]; then
+    document_since_ok "$since" || die "OAUTH_DOCUMENT_SCOPES_SINCE는 지금이거나 지난 시각의 epoch 초(숫자 10자리)여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    if [ "$CUR_DOC_SCOPES" = "on" ] && document_since_ok "$CUR_DOC_SINCE" && [ "$since" -lt "$CUR_DOC_SINCE" ]; then
+      die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
+    fi
+  else
+    [ "$CUR_DOC_SCOPES" = "on" ] || die "OAUTH_DOCUMENT_SCOPES를 켜려면 OAUTH_DOCUMENT_SCOPES_SINCE가 필요합니다. OAuth 함수에 준 값과 같은 값을 주세요. 아무것도 바꾸지 않았습니다."
+    document_since_ok "$CUR_DOC_SINCE" || die "함수에 있는 OAUTH_DOCUMENT_SCOPES_SINCE가 없거나 형식이 틀립니다. 올바른 값을 주거나 끄세요. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    since="$CUR_DOC_SINCE"
+  fi
+  if [ "$OAUTH_ON" -ne 1 ] && { [ "$scopes" = "on" ] || [ "$tools" = "on" ]; }; then
+    die "OAuth 모드가 꺼져 있는데 문서 허브 설정이 켜져 있습니다. 함께 끄려면 OAUTH_DOCUMENT_SCOPES=off와 OHMYAI_DOCUMENT_HUB_TOOLS=off를 직접 주세요. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ "$tools" = "on" ]; then
+    [ "$scopes" = "on" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OAUTH_DOCUMENT_SCOPES도 on이어야 합니다 (없으면 모든 문서 도구가 다시 연결하라고 답한다). 아무것도 바꾸지 않았습니다."
+    [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
+  fi
+
+  # 넣을 값과, 쓴 뒤 함수에서 읽힐 모습(이름은 정렬 순서)을 함께 만든다.
+  DOCUMENT_EXTRA=""
+  names=""
+  [ "$scopes" = "on" ] || scopes=""
+  [ "$tools" = "on" ] || tools=""
+  if [ "$scopes" = "on" ]; then
+    names="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE "
+    log "문서 허브: 기준 시각은 OAuth 함수의 값과 같아야 한다. 값을 출력하지 않고 비교하는 방법은 server/deploy/README.md에 있다"
+    DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OAUTH_DOCUMENT_SCOPES\":\"on\",\"OAUTH_DOCUMENT_SCOPES_SINCE\":\"$since\""
+  fi
+  if [ "$tools" = "on" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_TOOLS\":\"on\""; fi
+  if [ -n "$fn" ]; then DOCUMENT_EXTRA="$DOCUMENT_EXTRA,\"OHMYAI_DOCUMENT_HUB_FUNCTION\":\"$fn\""; names="${names}OHMYAI_DOCUMENT_HUB_FUNCTION "; fi
+  if [ "$tools" = "on" ]; then names="${names}OHMYAI_DOCUMENT_HUB_TOOLS "; fi
+  DOCUMENT_WRITTEN="$names|$scopes|$since|$tools|$fn"
+  log "문서 허브: 권한 $([ "$scopes" = "on" ] && echo 켬 || echo 끔), 도구 $([ "$tools" = "on" ] && echo 켬 || echo 끔) (함수 이름과 기준 시각은 출력하지 않는다)"
 }
 
 # 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다 (패키지는 HEAD 기준).
@@ -512,6 +642,15 @@ const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
   params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
 const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
   && callOff.body.includes('"isError":true') && callOff.body.includes("알 수 없는 도구: knowledge_resolve");
+// 토큰 검증기: 핸들러가 늦게 읽으므로 위 점검으로는 읽기 실패가 드러나지 않는다. 가짜 설정으로 만들기만 한다(AWS 호출 없음).
+const { createRuntimeVerifier } = await import(new URL("../oauth/runtime-verifier.mjs", process.env.SMOKE_LAMBDA_URL));
+const verifier = await createRuntimeVerifier({
+  OAUTH_TOKEN_TABLE: "smoke-token", OAUTH_ACCOUNT_STATUS_TABLE: "smoke-status", OAUTH_RESOURCE_ID: "https://smoke.example.invalid/mcp",
+});
+if (typeof verifier !== "function") {
+  console.error("smoke failed: token verifier");
+  process.exit(1);
+}
 if (!ok || !offOk) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
     + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));
@@ -521,7 +660,7 @@ SMOKE_JS
   if ! ( cd "$stage" && SMOKE_TOKEN="$smoke_token" SMOKE_LAMBDA_URL="file://$stage/server/src/lambda.mjs" node "$smoke_file" >&2 ); then
     die "패키지 실행 점검 실패. 모듈이나 계약 파일이 빠졌을 수 있어 배포를 중단했습니다."
   fi
-  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy)"
+  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy, 토큰 검증기 읽기)"
 }
 
 # 배포 전 소유 확인. 기존 리소스가 하나라도 남의 것이면 아무것도 만들거나 바꾸지 않는다.
@@ -601,12 +740,15 @@ ensure_log_group() {
 
 # 함수 설정(환경변수 포함)을 맞춘다. ENV_FILE을 먼저 써 둬야 한다.
 apply_config() {
+  guard_document_env
   aws_cli lambda update-function-configuration --function-name "$NAME" \
     --role "$ROLE_ARN" --runtime "$RUNTIME" --handler "$HANDLER" \
     --memory-size "$FUNCTION_MEMORY" --timeout "$FUNCTION_TIMEOUT" \
     --description "src=$DEPLOY_SHA" \
-    --environment "file://$ENV_FILE" >/dev/null
+    --revision-id "$FUNCTION_REVISION" --environment "file://$ENV_FILE" >/dev/null \
+    || die_safe "함수 설정을 쓰지 못했습니다. 함수가 그 사이 바뀌었으면(PreconditionFailed) 확인하고 다시 배포하세요."
   aws_cli lambda wait function-updated --function-name "$NAME"
+  remember_document_env
 }
 
 create_function() {
@@ -627,10 +769,14 @@ create_function() {
   done
   record "Lambda 함수 $NAME"
   aws_cli lambda wait function-active --function-name "$NAME"
+  remember_document_env
 }
 
 update_function() {
-  aws_cli lambda update-function-code --function-name "$NAME" --zip-file "fileb://$PKG_ZIP" >/dev/null
+  guard_document_env
+  aws_cli lambda update-function-code --function-name "$NAME" --zip-file "fileb://$PKG_ZIP" \
+    --revision-id "$FUNCTION_REVISION" >/dev/null \
+    || die_safe "함수 코드를 올리지 못했습니다. 함수가 그 사이 바뀌었으면(PreconditionFailed) 확인하고 다시 배포하세요."
   aws_cli lambda wait function-updated --function-name "$NAME"
   apply_config
 }
@@ -839,6 +985,7 @@ cmd_deploy() {
   local oauth_exists=0
   if function_exists; then oauth_exists=1; fi
   resolve_oauth_env "$oauth_exists"
+  resolve_document_env "$oauth_exists"
   preflight_deploy_ownership
   preflight_url_mode
   if function_exists; then guard_not_stopped; fi
@@ -913,6 +1060,7 @@ cmd_check_config() {
   local exists=0
   if function_exists; then exists=1; fi
   resolve_oauth_env "$exists"
+  resolve_document_env "$exists"
   preflight_deploy_ownership
   preflight_url_mode
   if [ "$OAUTH_ON" -eq 1 ]; then

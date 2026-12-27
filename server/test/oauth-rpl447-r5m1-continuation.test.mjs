@@ -39,7 +39,7 @@ function setup({ aConsentedAt = NOW - 9 * HOUR } = {}) {
     consentRef: "ref-b-old", consentedAt: NOW - 100, consentVersion: "v-b-old",
   });
   ddb.rawPut(CONS, { pk: pkFor("Grant", "grant-b-1"), accountId: "acct-b", clientId: CLIENT, revoked: false });
-  const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
+  const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, clock: () => NOW });
   return { ddb, step2 };
 }
 

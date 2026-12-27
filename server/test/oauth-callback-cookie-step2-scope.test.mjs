@@ -69,7 +69,7 @@ describe("MINOR-B1: 2단계는 interaction 행의 scope가 같을 때만 쓴다"
     const ddb = createFakeDynamo({ schemas: { [STATE]: Object.freeze(["pk"]), [CONS]: Object.freeze(["pk"]) } });
     ddb.rawPut(STATE, { pk: `LoginInteraction#${UID}`, ...(rowScope === undefined ? {} : { scope: rowScope }) });
     ddb.rawPut(CONS, { pk: authTxKey(TX), startedAt: NOW - 5, expiresAt: NOW + 300, epochAtStart: 0 });
-    const step2 = createHandoffStep2({ client: ddb.client, commands, stateTable: STATE, consentTable: CONS, interactionKey: (u) => `LoginInteraction#${u}`, clock: () => NOW });
+    const step2 = createHandoffStep2({ syncState: () => "synced", client: ddb.client, commands, stateTable: STATE, consentTable: CONS, interactionKey: (u) => `LoginInteraction#${u}`, clock: () => NOW });
     return { ddb, step2 };
   };
   const args = { cookieUid: UID, interactionUid: UID, transactionId: TX, accountId: "acct-1", clientId: "cl-1", consentedAt: NOW - 3, consentRef: "ref-b1", resource: "https://mcp.example.test/mcp", scope: "mcp:read", now: NOW };

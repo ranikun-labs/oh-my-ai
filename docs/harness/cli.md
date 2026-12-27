@@ -40,10 +40,10 @@ ohmyai status                             # 설치 결과 확인 (또는 node sc
 | `ohmyai status [--json]` | 한 화면 요약 (읽기 전용). OK/WARN/FAIL 집계 후 `doctor` 안내 | skill-discovery, merge-runtime-hooks, render-instructions(임시 복사본) |
 | `ohmyai doctor [--strict]` | 점검 결과 + 상태별 수정 안내 + 안전 훅 보장 절(RPL-214). `--strict`에서는 `oh-my-ai` CLI가 실행 가능한 ready 상태가 아니면(absent·dangling·conflict·not-executable) 실패로 본다 | `setup.sh --doctor`, `setup.sh --doctor-dev-main-flow` |
 | `ohmyai install [--profile N] [--dev-main-flow [--with-handoff] [--with-record-sync] [--with-spec]] [--apply]` | 기본은 dry-run. `--apply` 해야 변경 | `setup.sh --install-shared` / `--install-profile` / `--install-dev-main-flow` |
-| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref와 비교. 기준은 `--ref`, 없으면 현재 브랜치 upstream(`origin/dev`·`origin/main`·`origin/master`, 이름이 같을 때만), 그 밖엔 `origin/master` | git; `--apply` 시 render + doctor |
+| `ohmyai update [--ref REF] [--apply]` | `git fetch` 후 기준 ref와 비교. 기준은 `--ref`, 없으면 현재 브랜치 upstream(`origin/dev`·`origin/main`·`origin/master`, 이름이 같을 때만), 그 밖엔 `origin/master` | git; `--apply` 시 render + shared + Core 링크 + doctor |
 | `ohmyai config list|get|set` | 사용자 설정 조회·저장 | 직접 (`config.json`) |
 | `ohmyai skills [--core\|--library\|--all] [--json]` | Skill 목록, 출처, explicit-only, 노출 상태 | skill-discovery |
-| `ohmyai models status [--show-approver]\|validate\|diff\|check\|apply\|rollback` | model policy 위임. `apply`·`rollback`은 `--apply` 필요(파사드 게이트, 스크립트로는 넘기지 않음). `status --show-approver`는 승인자 전체 표시를 스크립트에 그대로 넘긴다(기본은 스크립트가 마스킹). 상태 줄(`ohmyai status`)은 `policy_status`(ACTIVE/DRAFT_*)를 그대로 읽고, 필드가 없는 구버전 #227에서만 `status`로 추론하며 `(inferred)`로 표시한다. 승인자는 스크립트가 준 값만 보여준다. 종료 코드는 스크립트 그대로. `scripts/model-policy.mjs`(#227)가 없으면 status는 "not available" 안내 후 0, 변경 명령은 2 | `scripts/model-policy.mjs` (정책 로직 없음) |
+| `ohmyai models status [--show-approver]\|validate\|diff\|check\|default\|apply\|rollback` | model policy 위임. `apply`·`rollback`은 `--apply` 필요(파사드 게이트, 스크립트로는 넘기지 않음). `status --show-approver`는 승인자 전체 표시를 스크립트에 그대로 넘긴다(기본은 스크립트가 마스킹). `default --role R --runtime RT --risk low\|medium\|high`(검수는 `--role reviewer --grade G`)는 지금 요청할 모델·강도를 출력하고, DENY면 1로 끝난다. 상태 줄(`ohmyai status`)은 `policy_status`(ACTIVE/DRAFT_*)를 그대로 읽고, 필드가 없는 구버전 #227에서만 `status`로 추론하며 `(inferred)`로 표시한다. 승인자는 스크립트가 준 값만 보여준다. 종료 코드는 스크립트 그대로. `scripts/model-policy.mjs`(#227)가 없으면 status는 "not available" 안내 후 0, 변경 명령은 2 | `scripts/model-policy.mjs` (정책 로직 없음) |
 | `ohmyai knowledge init\|manifest\|check <docs-repo> [--apply]` | docs 레포에 AI 지식 구조(ADR-0008 §3.2 4칸, 머리말 템플릿, `knowledge-manifest.json`)를 갖춘다. `init`은 기본 계획만, `--apply`일 때 없는 파일만 생성(덮어쓰기 없음). `manifest`는 기본 stdout, `--apply`일 때 목록 파일 쓰기. `check`는 구조 오류·목록 drift면 exit 1. CI 예시: `templates/knowledge/knowledge-check.yml` | `scripts/lib/knowledge.mjs` |
 | `ohmyai knowledge show <문서 id> [--offset N] [--format json\|text]` | 판정된 문서의 본문을 판정된 고정 커밋에서 읽는다. 모든 유형에서 찾는다. 긴 본문은 `--offset`으로 이어 읽고, 잘림 때 다음 명령을 출력한다. 경로 인자는 받지 않는다. | `scripts/lib/knowledge-show.mjs` |
 | `ohmyai help` / `--help` / `-h` | 사용법 | 직접 |
@@ -91,7 +91,7 @@ ohmyai status
   skill files   14/14 Core present in this source
   discovery     NOT_VERIFIED (requires runtime E2E)
   hook entries  claude configured=incomplete enabled=enabled · codex configured=incomplete enabled=enabled (registration is not protection)
-  git-identity  not installed
+  git-identity  not installed [현재 폴더의 저장소 기준]
   checks        OK 6 · WARN 37 · FAIL 0
   next          ohmyai doctor  (details and fix hints)
 ```
@@ -104,8 +104,13 @@ ohmyai status
 - **설치 vs 이 소스**: 진입점과 Core 링크 대상이 이 체크아웃인지(`this`), 다른 체크아웃인지(`other`, 그 HEAD 포함) 보여 준다.
 - **native discovery**: Skill 파일이 소스에 있어도 런타임이 실제로 발견·호출하는지는 확인하지 않는다.
   항상 `NOT_VERIFIED (requires runtime E2E)` 로 출력한다.
-- **guard**: 훅 등록은 보호가 켜졌다는 뜻이 아니다. 이 소스에는 git-identity guard가 없으므로 `not installed` 로 출력한다.
-  guard가 생기면 그 guard 자체의 doctor로만 `ACTIVE` 를 판정한다.
+- **guard**: 훅 등록은 보호가 켜졌다는 뜻이 아니다. `git-identity` 는 현재 폴더의 저장소를 guard doctor와 같은 기준으로 읽는다(쓰기·네트워크 없음, 매핑 값 미출력).
+  - `active`: 두 훅(pre-commit·pre-push)이 guard이고 매핑이 유효하며 `origin`에 맞는 규칙이 있다. 인증된 계정의 증명은 아니다.
+  - `규칙 없음`: 훅과 매핑은 갖춰졌지만 `origin`에 맞는 규칙이 없다. 커밋은 경고만 하고 통과하며 push는 막힌다.
+  - `규칙 확인 못 함`: 훅과 매핑은 갖춰졌지만 `origin`이 없거나 주소를 해석할 수 없다.
+  - `inactive`: 일부만 갖춰졌거나 다른 도구의 훅이다. 괄호에 훅별 상태와 매핑 상태 코드를 적는다.
+  - `not installed`: 두 훅이 모두 없다.
+  - `확인 못 함`: 저장소 밖이거나 훅·매핑을 읽지 못했다. 함께 나오는 doctor 명령으로 확인한다.
 - `status --json` 에는 같은 내용이 `honesty` 객체로 들어 있다.
 
 - instruction drift: 원본 레포를 쓰지 않는다. 임시 디렉터리에 복사한 뒤 `render-instructions.sh`를 돌리고
@@ -125,6 +130,43 @@ ohmyai status
 | missing | 아직 설치되지 않음 | `ohmyai install --apply` (프로필은 `make init-profile PROFILE=<name>`) |
 | incomplete | 구성 요소 미완성 | `ohmyai install --apply` 재실행 |
 
+### 성공·경고·실패 판정 (RPL-205)
+
+| 명령 | 상태 | 끝에 나오는 내용 | 종료 코드 |
+|------|------|------------------|-----------|
+| `install --apply`, `update --apply` | 필수 Skill 모두 연결 (정책상 일부러 뺀 Codex Skill은 `skip:`) | `OK (...)` | 0 |
+| `install --apply`, `update --apply` | 단계는 끝났지만 필수 Skill 원본이 체크아웃에 없음 (또는 확인 불가) | `WARN (...)` 에 빠진 이름과 다음 행동 | 0 |
+| `install --apply`, `update --apply` | 단계 실패. 같은 이름의 사용자 파일이 있어 연결하지 못한 경우와 `work-start`·`work-assignment`·`ci-watch` 원본 누락 포함 | stderr 에 `PARTIAL` 과 실패 사유 목록 | 1 |
+| `install --apply`, `update --apply` | 단계는 끝났지만 커밋 전 훅(`.git/hooks/pre-commit`)을 연결하지 못함 (원본 없음, 훅 폴더에 쓸 수 없음) | `WARN (...)` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | 위와 같이 커밋 전 훅을 연결하지 못함 | `Git pre-commit hook: incomplete`, `done with warnings` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | 커밋 전 훅 원본은 있는데 훅 자리에 깨진 링크가 있음 (보존하고 `FAIL:` 로 보고) | `=== incomplete: ...` | 1 |
+| `setup.sh --install-shared` (`make install-shared`) | 필수 Skill 일부만 연결 (아래 줄의 세 Skill 을 뺀 나머지의 원본 누락·이름 충돌) | `Core skills: incomplete`, `done with warnings` | 0 |
+| `setup.sh --install-shared` (`make install-shared`) | `work-start`·`work-assignment`·`ci-watch` 중 하나라도 원본 누락·이름 충돌 | `=== incomplete: ...` | 1 |
+| `install`, `doctor --strict` | 커밋 전 훅을 일부러 걸지 않음: 사용자 훅 보존, 연결된 worktree, git 저장소 아님, `core.hooksPath` 등 체크아웃 밖의 훅 폴더 | 안내 줄 | 훅 때문에 실패하지 않음 |
+| `doctor` | 누락·충돌이 있어도 보고만 함 | `doctor exit: ...` 와 위쪽의 상태별 안내 | 0. 단 Codex 쪽 `dev-main-flow`·`adaptive-goal-closure`·`engineering-communication-ko` 가 연결되지 않았으면 1 |
+| `doctor --strict` | 누락·충돌·CLI 미준비·커밋 전 훅 미연결 | `doctor exit: ... (strict)` | 1 |
+
+- `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
+- 고정(detached) 설치본의 자동 갱신은 켜 두었을 때(`OH_MY_AI_AUTO_UPDATE=1`) 새로 시작한 세션(훅 입력의 `source` 가 `startup`)에서만 한다. 재개·정리·압축·분기와 알 수 없는 시작 종류에서는 바꾸지 않는다.
+- 이 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
+  종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
+  `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.
+- 마지막 자동 갱신이 실제로 무엇을 했는지는 `doctor` 의 `자동 갱신 결과` 한 줄로 확인한다. 원본은 상태 파일 `auto-update-state.json` 의 `last_update_result`(`result`, `at`, `from_sha`, `to_sha`, `channel`, `reinstalled`, `reason`)다.
+
+  | `result` | 뜻 | `doctor` |
+  |---|---|---|
+  | `updated` | 버전이 실제로 바뀜(`from_sha` → `to_sha`) | 정상 |
+  | `already_latest` | 원격을 확인했고 이미 최신. 같은 버전을 다시 설치했으면 `reinstalled: true` | 정상 |
+  | `channel_blocked` | 채널·브랜치·이력이 맞지 않거나 채널 기준을 확인하지 못해 옮기지 않음 | `WARN` |
+  | `remote_unknown` | 원격에서 받지 못해 최신인지 모름 | `WARN` |
+  | `failed` | 시험·전환·설치 실패, 또는 설치가 덜 됨(`warn`)·멈춤(`halted`) | `WARN` |
+
+  - `channel_blocked`·`remote_unknown` 이어도 지금 버전을 다시 설치했을 수 있다(`reinstalled: true`). `install_status` 의 `succeeded` 는 설치가 끝났다는 뜻일 뿐 갱신됐다는 뜻이 아니다.
+  - 진행 중·미룸·미판정은 결과로 적지 않는다. 6시간 안에 다시 열어 확인하지 않은 세션은 앞선 결과와 그 시각을 그대로 둔다.
+  - `updated`·`already_latest` 여도 설치가 확정되지 않았거나 그 뒤 설치본이 바뀌었으면 `WARN` 이다.
+  - 표시용 값이다. 갱신·재시도 판단과 `doctor` 종료 코드에는 쓰지 않는다. 기록하지 못해도 세션은 그대로 시작한다.
+  - 브랜치 설치본처럼 관리 기록이 없으면 이 필드만 든 파일이 생긴다. `checkout_sha` 가 없으므로 자동 갱신의 관리 대상이 되지 않는다.
+
 ## update 동작
 
 - CHECK(기본): fetch 후 `ahead / behind / dirty` 를 보고한다. 아무것도 바꾸지 않는다.
@@ -135,7 +177,12 @@ ohmyai status
     (다른 Writer가 작업 중일 수 있다). 현재 worktree는 제외한다.
   - 로컬과 ref가 분기(diverged)되지 않음
   - 실패하면 변경 없이 종료
-  - 성공 후 `render-instructions.sh` 와 `setup.sh --doctor` 를 실행한다.
+  - 성공 후 `render-instructions.sh` → `setup.sh --install-shared` → `--install-core` → `--doctor` 를 실행한다.
+    새로 가져온 커밋이 없어도 실행한다. 한 단계가 실패해도 나머지를 실행하고 `PARTIAL` 과 exit 1 로 끝난다.
+  - `--install-shared` 는 신규 설치와 같은 단계다. 빠진 CLI·지침 링크와 관리 훅을 채우고 사용자 훅·설정은 보존한다.
+    직접 지운 관리 훅은 다시 생긴다. Claude 훅을 `disableAllHooks` 로 껐다면 그 값은 보존되고, 결과는 신규 설치처럼 `PARTIAL` 이다.
+    `~/.local/bin/oh-my-ai` 자리에 사용자 파일이 있어도 그 파일은 보존되고 결과는 `PARTIAL` 이다.
+  - 갱신을 실행한 프로세스는 갱신 전 코드다. 이 단계가 없던 버전에서 올릴 때는 `update --apply` 를 한 번 더 실행해야 훅이 병합된다.
 - `--force-worktrees`: 위 worktree 거부를 무시한다. **사람 전용 override다.** 에이전트나 자동화는 이 플래그를 붙이지 않는다.
   사용하면 경고를 출력하고 진행한다.
 - merge·rebase·stash는 자동으로 하지 않는다.
@@ -164,10 +211,51 @@ ohmyai status
 | 키 | 값 | 기본 |
 |----|----|------|
 | `update.policy` | `OFF` \| `CHECK` \| `AUTO` | `CHECK` |
+| `update.channel` | `dev` \| `prod` | 미설정 (`get` 은 `null`, `list` 에는 나오지 않음) |
 | `context.inject` | `on` \| `off` | `on` |
 | `context.preload` | Core skill id 목록 (`set`은 쉼표 구분, 빈 문자열은 빈 목록) | `[]` |
 
 - 알 수 없는 키나 섹션, 잘못된 값은 거부한다. 깨진 파일은 읽기 단계에서 보고하며 덮어쓰지 않는다.
+
+### 설치 채널 `update.channel` (RPL-481)
+
+설치본이 DEV인지 PROD인지 정하고 확인한다. 정하기: `ohmyai config set update.channel dev`. 확인: `ohmyai doctor` 의 `=== 업데이트 채널 ... ===` 절.
+
+고정(detached) 설치본의 자동 갱신은 이 값으로 기준 브랜치를 정한다. 브랜치를 체크아웃한 설치본은 그 브랜치가 채널의 브랜치와 같을 때만 자동 갱신한다. **수동 명령 `ohmyai update` 는 이 값을 아직 따르지 않는다.** 문서 유효 판정(`knowledge resolve`)과 모델 정책도 채널과 무관하다.
+
+**문서 조회에서 `dev`일 때 달라지는 것은 "검토 중" 표시 하나다(RPL-608).** 문서 저장소 `dev`에만 있거나 `dev`에서 바뀐 문서의 개수를 `knowledge resolve` 끝에 한 줄로 알리고, 목록은 `--include-draft`일 때 보여 준다. `knowledge show`는 main 본문만 보여 주고 `dev` 변경은 있다고만 알린다. json에는 `in_review` 필드가 더해진다. `dev`를 읽지 못하면 "확인 못 함"으로 쓰고 main 결과는 그대로다. 채널이 미설정·`prod`이거나 `doctor`에서 `확인 못 함`이면 출력이 바뀌지 않는다.
+
+| 상황 | `doctor` 표시 |
+|---|---|
+| 미설정 | `채널 미설정` 과 설치 SHA. 브랜치 이름으로 채널을 추측하지 않는다 |
+| `dev` | 기준은 `origin/dev` |
+| `prod`, `origin/main` 에 채널 기능이 있음 | 기준은 `origin/main` |
+| `prod`, `origin/main` 에 채널 기능이 없음 | `WARN` PROD는 아직 준비되지 않음 |
+| 기준 ref 가 로컬에 없거나 읽지 못함 | `WARN` 확인 못 함. 준비됨으로 보지 않는다 |
+| 설치 커밋이 기준 브랜치 이력에 없음 | `WARN` 과 두 SHA. 로컬에서 만든 커밋이나 작업 브랜치도 여기에 든다 |
+| 설정 파일이 깨짐(직접 적은 잘못된 채널 값 포함) | 미설정과 같게 보고 `WARN` |
+
+고정 설치본의 자동 갱신(`OH_MY_AI_AUTO_UPDATE=1`)은 새 버전을 받은 뒤 다시 판정해 다음과 같이 동작한다.
+
+| 상황 | 자동 갱신 |
+|---|---|
+| `dev`, 설치본이 `origin/dev` 의 이전 버전 | `origin/dev` 로 갱신 |
+| `prod`, 준비됨, 설치본이 `origin/main` 의 이전 버전 | `origin/main` 으로 갱신 |
+| 미설정 | 기존 기준 `origin/master`. 설치본이 그 이력에 없으면 옮기지 않고 채널을 정하는 방법을 알린다 |
+| PROD 미준비, 기준 확인 못 함, 설치본이 기준 이력에 없음, 설정 파일이 깨짐 | 체크아웃·설치·설정을 바꾸지 않고 이유를 한 줄 알린다 |
+| 옮길 버전이나 지금 버전이 `update.channel` 을 아는지 확인되지 않음 | 위와 같음(모르는 버전은 설정 파일 전체를 무시한다) |
+| 시험하는 동안 채널 설정이 바뀜 | 미루고 다음 새 세션에 다시 본다 |
+
+- 브랜치를 체크아웃한 설치본에서 채널을 정했는데 브랜치가 다르면(예: `prod` 인데 `dev` 브랜치) 갱신하지 않고 이유를 알린다. 브랜치를 자동으로 바꾸지 않는다. PROD 미준비·확인 못 함·이력 불일치·깨진 설정도 위 표와 같다. 미설정이면 지금 브랜치를 그대로 따라간다.
+- 채널을 바꿔도 되돌아가지 않는다. `dev` 에서 `prod` 로 바꾸면 `origin/main` 이 지금 설치본을 포함할 때까지 그대로 있다.
+- 한계: 승격이 merge commit 이면 `prod` 에서 `dev` 로 바꿀 때도 막힌다. 그 승격 커밋이 `origin/dev` 에 없기 때문이며, `main` 을 `dev` 로 동기화하면 풀린다.
+  바로 풀려면 채널을 되돌리거나, 설치 저장소에서 `git fetch origin dev` → `git checkout --detach origin/dev` → `make install-shared` 를 실행한다. `make install-shared` 가 끝에 새 버전을 자동 갱신 대상으로 기록한다(`record-managed-head`).
+- 한계: 승격이 merge commit 이면 승격 전 중간 `dev` 커밋도 `origin/main` 의 이력이다. 그 커밋의 설치본은 `prod` 에서 불일치가 아니라 이전 버전으로 보이고, 다음 갱신 때 `origin/main` 으로 옮겨진다.
+- 이력을 일부만 받은(얕은) 클론에서 이력 관계를 확인하지 못하면 옮기지 않는다.
+- PROD 준비 여부는 `origin/main` 에 `scripts/lib/update-channel.mjs` 가 있는지로 판단한다.
+- 로컬에 이미 받아 둔 ref 만 본다. `doctor` 가 새로 받지 않으므로 기준 SHA 는 최신이 아닐 수 있다.
+- 채널 `WARN` 은 `doctor` 와 `doctor --strict` 의 종료 코드를 바꾸지 않는다.
+- 이 키를 모르는 옛 버전은 키가 든 설정 파일 전체를 거부하고 기본값으로 동작한다. 옛 버전으로 되돌릴 때는 `config.json` 에서 `update.channel` 항목을 먼저 지운다. 미설정으로 되돌리는 방법도 같다.
 
 ### 런타임 동작 (Hook 경로)
 
@@ -198,8 +286,8 @@ Tier 는 `scripts/lib/skill-discovery.mjs` 가 Skill마다 계산한다. 우선�
 `ohmyai install --apply` 는 shared 설치 뒤 Core 를 claude/codex skill 디렉터리에 심볼릭 링크한다.
 예외: 명시 전용(`disable-model-invocation: true`) Skill 은 `agents/openai.yaml` 에 `allow_implicit_invocation: false` 가 있을 때만 Codex 루트에 링크한다. 없으면 `skip:` 사유를 출력하고 링크하지 않는다 (Codex 암묵 호출 방지). 정책 파일을 추가한 뒤 다시 install 하면 링크된다.
 이미 있는 사용자 파일·디렉터리·옛 링크는 덮어쓰지 않고 `FAIL` 로 보고하며 `PARTIAL` 요약과 exit 1 이 된다. Skill 루트가 옛 디렉터리 링크이거나 디렉터리가 아니면 그 런타임 전체가 `FAIL` 이다.
-Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. `ohmyai update --apply` 는 fast-forward 뒤 render → Core 링크 → doctor 를 같은 방식으로 판정한다.
-`batch-report` 처럼 소스가 없는 Core id 는 `missing-source` 로 표시되고 링크되지 않는다.
+Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. `ohmyai update --apply` 는 fast-forward 뒤 render → shared → Core 링크 → doctor 를 같은 방식으로 판정한다.
+`batch-report` 처럼 소스가 없는 Core id 는 `missing-source` 로 표시되고 링크되지 않는다. 이때 install·update 의 마지막 줄은 `WARN` 이다.
 
 ## 안전 경계
 
@@ -220,7 +308,7 @@ Library 는 기본으로 링크하지 않고 `--with <id>` 로만 추가한다. 
 ## 테스트
 
 ```bash
-make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli*.mjs 2개 (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음; doctor·install·update 케이스는 파일을 나눠 러너 300초 제한에 여유를 둠)
+make test-oh-my-ai-cli      # scripts/test-oh-my-ai-cli*.mjs (임시 HOME/XDG, 로컬 bare 원격, 네트워크 없음; doctor·install·update 케이스는 파일을 나눠 러너 300초 제한에 여유를 둠)
 make test-skill-discovery
 make test-routing-fixtures
 make test-work-start-fixtures

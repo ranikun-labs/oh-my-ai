@@ -18,7 +18,7 @@ import {
 import { rememberWorkStartExecution } from "./lib/work-start-execution-state.mjs";
 import { evaluateKoreanReportGuard } from "./lib/korean-report-guard.mjs";
 import { evaluateOwnerHandoffAdvisory } from "./lib/owner-handoff-stop-advisory.mjs";
-import { evaluateBareReferenceAdvisory } from "./lib/bare-reference-stop-advisory.mjs";
+import { bareReferenceNextTurnNotice, evaluateBareReferenceAdvisory } from "./lib/bare-reference-stop-advisory.mjs";
 import { appendHookFailure } from "./lib/hook-failure-state.mjs";
 import { evaluateJiraCreateGuard } from "./lib/jira-create-field-guard.mjs";
 import { handleJiraTicketRuntimeInput } from "./lib/jira-ticket-runtime-entry.mjs";
@@ -29,16 +29,18 @@ import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
-import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
-import { enableHookBudget } from "./lib/merge-boundary.mjs";
+import { evaluateMergeBoundaryGuard, mergeTargets } from "./lib/merge-boundary-guard.mjs";
+import { ownerConfirmPostToolUse } from "./lib/merge-boundary-owner-confirm-audit.mjs";
+import { budgetTimeout, enableHookBudget } from "./lib/merge-boundary.mjs";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
-import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload } from "./lib/jira-tracking-guard.mjs";
+import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload, limitJudgingBy } from "./lib/jira-tracking-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
 import { runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
+import { startSessionModelPolicyInstall } from "./lib/session-start-model-policy.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -241,6 +243,7 @@ function runHook(args) {
     // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
     try {
       enableHookBudget(); // RPL-533 Delta N-1: 시간 예산은 훅 진입점에서만 켠다.
+      limitJudgingBy(budgetTimeout); // RPL-392: push·Jira 가드의 판정 시간도 같은 예산 안으로 자른다.
       const mergeDeny = evaluateMergeBoundaryGuard(parseHookEvent(input), process.env);
       if (mergeDeny) {
         process.stdout.write(`${JSON.stringify(mergeDeny)}\n`);
@@ -313,7 +316,8 @@ function runHook(args) {
     // RPL-261: 위임 프롬프트 advisory는 PostToolUse에서만 덧붙인다. 차단하지 않는다.
     if (eventName === "PostToolUse") output = mergePromptPreflightAdvisory(output, input);
     if (eventName === "SessionStart") applySessionStartContext("claude", output);
-    if (eventName === "SessionStart") appendAutoUpdateNote(output);
+    if (eventName === "SessionStart") appendAutoUpdateNote(output, input);
+    if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName === "SessionStart") appendCoreSkillNotice(output);
     if (eventName === "PostToolUse") {
       // RPL-389: AskUserQuestion 답 기록과 결정 로그 커밋 감지로 대기 큐를 갱신한다. 실패해도 도구 결과를 막지 않는다.
@@ -324,10 +328,17 @@ function runHook(args) {
       }
       // Jira tracking is advisory and fail-open: a guard error never blocks the tool result, but is shown to the user.
       const tracking = jiraPostToolUseFields(parseHookEvent(input), { onFailure: () => logJiraGuardFailure(runtime, eventName) });
+      // RPL-650: 확인 창을 거쳐 실행된 병합이면 감사 기록(merged 또는 ended)을 남기고 보고 안내를 덧붙인다. 실패해도 도구 결과를 막지 않는다.
+      let ownerConfirmNote = null;
+      try {
+        ownerConfirmNote = ownerConfirmPostToolUse(parseHookEvent(input), { mergeTargetsOf: (command, cwd) => mergeTargets(command, cwd) });
+      } catch {
+        // fail-open
+      }
       const systemMessage = [output.systemMessage, tracking.systemMessage].filter(Boolean).join("\n");
       writeClaudeHookOutput(eventName, {
         systemMessage: systemMessage || undefined,
-        additionalContext: [output.additionalContext, tracking.additionalContext, safeCiWatchNotice(parseHookEvent(input))].filter(Boolean).join("\n\n"),
+        additionalContext: [output.additionalContext, tracking.additionalContext, ownerConfirmNote, safeCiWatchNotice(parseHookEvent(input))].filter(Boolean).join("\n\n"),
       });
     } else {
       writeClaudeHookOutput(eventName, output);
@@ -366,7 +377,8 @@ function runHook(args) {
     codexCheckpointOutput = handleCodexCheckpointHook(eventName, input, { env: process.env });
     // RPL-261: Codex apply_patch 결과의 위임 프롬프트 advisory. 차단하지 않는다.
     if (eventName === "PostToolUse") codexCheckpointOutput = mergePromptPreflightAdvisory(codexCheckpointOutput, input);
-    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput);
+    if (eventName === "SessionStart") appendAutoUpdateNote(codexCheckpointOutput, input);
+    if (eventName === "SessionStart") startSessionModelPolicyInstall();
     if (eventName !== "UserPromptSubmit") {
       if (eventName === "SessionStart") applySessionStartContext("codex", codexCheckpointOutput);
       writeHookOutput(eventName, codexCheckpointOutput);
@@ -407,7 +419,9 @@ function runHook(args) {
     writeMergedCodexPromptOutput(codexCheckpointOutput, result.stdout);
   } else {
     // RPL-389: Claude는 훅 응답 JSON이 하나여야 하므로 routing 출력에 알림을 합친다.
-    process.stdout.write(mergeClaudeDecisionNotice(result.stdout, decisionNoticeFor(input)));
+    // RPL-351: 직전 답변의 설명 없는 참조도 같은 JSON으로 AI에게 알린다(advisory, 막지 않음).
+    const notice = [decisionNoticeFor(input), bareReferenceNextTurnNotice(input, process.env)].filter(Boolean).join("\n\n");
+    process.stdout.write(mergeClaudePromptNotice(result.stdout, notice));
   }
   if (result.status !== 0 || result.error) {
     logHookFailure({
@@ -450,9 +464,10 @@ function applySessionStartContext(runtime, output) {
 
 // 자동 최신화는 opt-in(OH_MY_AI_AUTO_UPDATE=1)이며, 실패해도 세션 시작을 막지 않는다.
 // 적용된 경우에만 안내 한 줄을 systemMessage에 붙인다.
-function appendAutoUpdateNote(output) {
+// 시작 종류(source)는 훅 입력에 있는 값만 그대로 넘긴다. 없거나 모르는 값이면 고정 설치본은 상태만 알리고 바뀌지 않는다.
+function appendAutoUpdateNote(output, input) {
   try {
-    const { message } = runSessionStartAutoUpdate({ env: process.env });
+    const { message } = runSessionStartAutoUpdate({ env: process.env, source: parseHookEvent(input).source });
     // 갱신 결과와 설치 상태(진행 중·실패·불명확)를 모두 보여 준다. 빈 메시지면 아무것도 붙이지 않는다.
     if (message) {
       output.systemMessage = [output.systemMessage, message].filter(Boolean).join("\n");
@@ -494,7 +509,7 @@ function decisionNoticeFor(input) {
   }
 }
 
-function mergeClaudeDecisionNotice(stdout, notice) {
+function mergeClaudePromptNotice(stdout, notice) {
   if (!notice) return stdout || "";
   let parsed = {};
   if (stdout && stdout.trim()) {

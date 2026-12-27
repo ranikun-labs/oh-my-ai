@@ -26,14 +26,28 @@ export function disconnectOpKey(accountId, clientId, disconnectKey) {
 /**
  * Family 폐기(범위: consentedAt <= disconnectedAt).
  * @param {object} deps
- * @param {(args: {accountId: string, clientId: string}) => Promise<{complete: boolean, grants?: Array<{grantId: string, consentedAt?: number}>, reason?: string}>} deps.enumerate
+ * @param {(args: {accountId: string, clientId: string}) => Promise<{complete: boolean, grants?: Array<{grantId: string, consentedAt?: number, absent?: boolean, undated?: boolean}>, reason?: string}>} deps.enumerate
  *   강한 일관성 열거. complete=true는 "이 계정·클라이언트의 grant를 빠짐없이 나열했다"는 증명이다. 증명할 수 없으면 complete=false다.
- * @param {(grantId: string, scope: {accountId: string, clientId: string, disconnectedAt: number}) => Promise<unknown>} deps.revokeGrant 논리 폐기(주입)
+ *   undated=true는 동의 시각이 없는 옛 Grant다. 해제 대상으로 보고, 그 Grant에만 시각 없는 폐기 조건(includeUndated)을 쓴다(계약 §17.2.c).
+ * @param {(grantId: string, scope: {accountId: string, clientId: string, disconnectedAt: number, includeUndated?: boolean}) => Promise<unknown>} deps.revokeGrant 논리 폐기(주입)
  * @param {(grantId: string) => Promise<boolean>} deps.confirmRevoked 폐기 표식 재확인(주입, ConsistentRead)
+ * @param {(args: {accountId: string, clientId: string}) => Promise<string[]>} [deps.listLostGrants] 동의 기록이 사라진 해제의 폐기 대상(createLostConsentGrantLister). 완료 근거가 아니다.
  */
-export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
+export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked, listLostGrants }) {
   if (typeof enumerate !== "function" || typeof revokeGrant !== "function" || typeof confirmRevoked !== "function") {
     throw new Error("Family 폐기 주입이 불완전하다");
+  }
+  // 이력에는 동의 시각이 없으므로 시각 없는 옛 Grant도 폐기하는 조건을 쓴다(includeUndated). 하나가 범위 밖이거나 실패해도 나머지를 계속한다. 저장 실패의 재시도 표식(RevokeRetry)은 revokeGrant가 남긴다.
+  async function revokeLost({ accountId, clientId, ...scope }) {
+    let ids;
+    try {
+      ids = await listLostGrants({ accountId, clientId });
+    } catch {
+      return; // 일부만 추려 폐기하지 않는다
+    }
+    for (const grantId of ids) {
+      try { await revokeGrant(grantId, { accountId, clientId, ...scope, includeUndated: true }); } catch { /* 결과는 어차피 미완료다 */ }
+    }
   }
   // verifyOnly=true면 범위 안 grant를 폐기하지 않고 폐기 확인(confirmRevoked)만 한다. 이미 completed인 해제를 다시 검사할 때 쓴다.
   return async function familyRevoke({ accountId, clientId, disconnectedAt, disconnectId, disconnectKey, verifyOnly = false }) {
@@ -47,14 +61,21 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
       } catch {
         return failed("enumerate_failed");
       }
-      if (!e || e.complete !== true || !Array.isArray(e.grants)) return failed(e?.reason ?? "enumeration_unproven");
+      if (!e || e.complete !== true || !Array.isArray(e.grants)) {
+        // 동의 기록이 사라진 계정(RPL-619): 이력에 남은 이전 Grant를 같은 조건부 폐기(계정·클라이언트·consentedAt <= :d)로 처리한다.
+        // 모두 폐기해도 결과는 항상 미완료다. 호출자는 해제 표시 저장을 확인한 뒤에만 여기에 온다.
+        if (!verifyOnly && listLostGrants) await revokeLost({ accountId, clientId, disconnectedAt, disconnectId, disconnectKey });
+        return failed(e?.reason ?? "enumeration_unproven");
+      }
       const absentIds = [];
       const targets = [];
+      const undated = new Set();
       const newer = []; // 이 해제 범위 밖(:d 이후 재동의)의 grant. 폐기하지 않는다. 살아 있는지만 본다(MINOR-A).
       for (const g of e.grants) {
         if (typeof g?.grantId !== "string" || g.grantId === "" || done.has(g.grantId)) continue;
         if (g.absent === true) { absentIds.push(g.grantId); continue; } // 부재 후보: 폐기하지 않고 재확인만 한다
         if (isNumber(g.consentedAt) && g.consentedAt > disconnectedAt) { newer.push(g.grantId); continue; } // 해제 이후 재동의로 생긴 Family는 보존
+        if (g.undated === true) undated.add(g.grantId);
         targets.push(g.grantId);
       }
       // 부재 확인(ConsistentRead). 항목이 있으면 revoked여야 하고, 조회 오류는 실패다(부재를 추정하지 않는다).
@@ -93,7 +114,7 @@ export function createFamilyRevoke({ enumerate, revokeGrant, confirmRevoked }) {
         try {
           // 폐기 범위를 함께 넘긴다. 직접 폐기와 재시도 표식이 같은 범위 조건을 쓴다(O472-02).
           // 식별자(disconnectId·disconnectKey)를 함께 넘겨 재시도 표식이 해제 요청을 특정하게 한다(O472-02).
-          await revokeGrant(grantId, { accountId, clientId, disconnectedAt, disconnectId, disconnectKey });
+          await revokeGrant(grantId, { accountId, clientId, disconnectedAt, disconnectId, disconnectKey, ...(undated.has(grantId) ? { includeUndated: true } : {}) });
         } catch {
           return failed("revoke_failed");
         }

@@ -6,18 +6,27 @@
 // approval was recorded against another HEAD.
 //
 // Default is a dry run: it prints the plan and the gate verdict for the first task, and calls no runner and
-// writes no file. --execute needs an injected checkpoint store, observer and runner; from the CLI they are not
-// wired, so --execute returns BLOCKED (EXECUTE_WIRING_REQUIRED) and nothing is run.
+// writes no file. From the CLI, --execute needs the input's `execution` block and runs at most one task per call
+// (RPL-168, lib/f4-execute-wiring.mjs); without that block it returns BLOCKED (EXECUTE_WIRING_REQUIRED) and nothing is
+// run. `runF4E2e` with injected deps is the multi-step form that the fixtures use.
 //
-// Exit code (CLI only): 0 = PLANNED or a run that did not stop; 2 = BLOCKED or STOPPED, including RELEASE_BLOCKER.
+// Exit code (CLI only): 0 = PLANNED, TASK_FINISHED, EXECUTION_VERIFIED, GOAL_DONE or CONTINUED; 2 = everything else
+// (BLOCKED, STOPPED including RELEASE_BLOCKER, REJECTED and any status this list does not know).
 // 2 is the existing stop/CRITICAL_REPORT code of failure-ledger.mjs (STOP·CHECKPOINT) and of
 // cross-runtime-codex-run.mjs (FAILED with STOP), and this driver already used 2 for BLOCKED, so no caller changes.
 // 3 is reserved for the runner's pre-spawn refusal and is not used here. A stop must never exit 0 (RPL-534 false success).
 //
-// Input JSON: { objective, approvals, requestedTaskIds?, stateRoot, runDir }.
+// With `goalApproval` in the input (RPL-229), --execute runs the independent tasks of that goal one after another. The Host
+// must verify the Owner (deps.verifyOwnerApproval). The CLI has no such Host, so it always stops there.
+//
+// Input JSON: { objective, approvals | goalApproval, requestedTaskIds?, stateRoot, runDir, execution? }.
 //   objective: the approved scope in the RPL-120 approvedScope shape (objectiveId, scopeRevision, source,
-//              requiredSources, items[{id, primaryJira?, owner?}]).
+//              requiredSources, items[{id, primaryJira?, owner?, dependsOn?}]). dependsOn (task ids) is
+//              checked by the engine before every start, automatic or explicit; it is never stored in the
+//              Checkpoint (RPL-168).
 //   approvals: Owner-recorded approvals [{taskId, worktreePath, revision, scope}].
+//   execution: see docs/contracts/f4-auto-continue.md, "--execute 1단계".
+// --retry <taskId> (with --execute): run that one FAILED or BLOCKED task again. Nothing is retried without it.
 // Evidence is written to <runDir>/f4-e2e-evidence.json and holds ids, states and codes only (no request
 // bodies, prompts or tokens).
 import { spawnSync } from "node:child_process";
@@ -28,6 +37,7 @@ import { pathToFileURL } from "node:url";
 import { createContinuationLedger, createF4AutoContinue } from "./lib/f4-auto-continue.mjs";
 import { createF4ScopePreservingCheckpoint } from "./lib/f4-scope-preservation-checkpoint.mjs";
 import { ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
+import { checkpointScope, runF4ExecuteOnce, runF4GoalExecute } from "./lib/f4-execute-wiring.mjs";
 import { renderCriticalReport } from "./lib/failure-ledger.mjs";
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -173,7 +183,7 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
   if (stored?.ok !== true) return { status: "BLOCKED", code: "CHECKPOINT_UNAVAILABLE", mode: "EXECUTE", runnerCalls: 0 };
   if (stored.value === null) {
     const observed = await deps.observeSource({ taskId: ids[0] });
-    const seed = createF4ScopePreservingCheckpoint({ approvedScope: objective, currentCheckpoint: null,
+    const seed = createF4ScopePreservingCheckpoint({ approvedScope: checkpointScope(objective), currentCheckpoint: null,
       expectedCheckpointRevision: null, refresh: observed, recentExecution: null, nextReadyId: null, stopReason: null });
     if (!seed.ok) return { status: "STOPPED", code: "CHECKPOINT_SEED_REJECTED", mode: "EXECUTE", runnerCalls: 0 };
     const saved = await checkpointStore.compareAndSetCheckpoint({ objectiveId, expectedRevision: null,
@@ -256,10 +266,11 @@ export async function runF4E2e({ objective, approvals = [], requestedTaskIds = [
 }
 
 function parseArgs(argv) {
-  const out = { input: null, execute: false };
+  const out = { input: null, execute: false, retry: null };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--execute") out.execute = true;
     else if (argv[i] === "--input") { out.input = argv[i + 1] ?? null; i += 1; }
+    else if (argv[i] === "--retry") { out.retry = argv[i + 1] ?? ""; i += 1; }
   }
   return out;
 }
@@ -267,16 +278,35 @@ function parseArgs(argv) {
 export async function main(argv, deps = {}) {
   const args = parseArgs(argv);
   if (!args.input) return { status: "BLOCKED", code: "INPUT_REQUIRED" };
+  const readFile = () => JSON.parse(fs.readFileSync(args.input, "utf8"));
   let input;
-  try { input = JSON.parse(fs.readFileSync(args.input, "utf8")); } catch { return { status: "BLOCKED", code: "INPUT_INVALID" }; }
-  return runF4E2e({ objective: input.objective, approvals: input.approvals ?? [],
-    requestedTaskIds: input.requestedTaskIds ?? [], stateRoot: input.stateRoot, runDir: input.runDir,
-    execute: args.execute, deps });
+  try { input = readFile(); } catch { return { status: "BLOCKED", code: "INPUT_INVALID" }; }
+  const { objective, stateRoot, runDir, execution } = input;
+  if (args.execute && execution !== undefined) {
+    const plan = await planF4E2e({ objective, approvals: input.approvals, requestedTaskIds: input.requestedTaskIds ?? [] });
+    if (plan.status !== "PLANNED") return { ...plan, mode: "EXECUTE" };
+    // The file is read again on every use, so an approval the Owner removes meanwhile stops the start.
+    const readInput = () => {
+      const now = readFile();
+      return { approvals: now.approvals, goalApproval: now.goalApproval, stateBinding: now.execution?.stateBinding };
+    };
+    const goalMode = input.goalApproval !== undefined;
+    if (goalMode && (input.approvals !== undefined || args.retry !== null)) {
+      return { mode: "EXECUTE", status: "BLOCKED", code: "GOAL_AND_TASK_APPROVAL_MIXED", runnerCalls: 0 };
+    }
+    return (goalMode ? runF4GoalExecute : runF4ExecuteOnce)({ objective, execution, readInput, stateRoot, runDir, inputPath: path.resolve(args.input),
+      retryTaskId: args.retry, ...(deps.env ? { env: deps.env } : {}), deps });
+  }
+  return runF4E2e({ objective, approvals: input.approvals ?? [],
+    requestedTaskIds: input.requestedTaskIds ?? [], stateRoot, runDir, execute: args.execute, deps });
 }
+
+const SUCCESS = new Set(["PLANNED", "TASK_FINISHED", "EXECUTION_VERIFIED", "GOAL_DONE", "CONTINUED"]);
+export const exitCodeOf = result => SUCCESS.has(result.status) ? 0 : 2;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const result = await main(process.argv.slice(2));
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  // STOPPED(출시 차단 포함)도 2다. 예전엔 STOPPED가 0으로 끝나 멈춤이 성공처럼 보였다.
-  process.exitCode = result.status === "BLOCKED" || result.status === "STOPPED" ? 2 : 0;
+  // 멈춤은 성공(0)으로 끝나지 않는다. 모르는 상태도 2다(RPL-534 거짓 성공 방지).
+  process.exitCode = exitCodeOf(result);
 }

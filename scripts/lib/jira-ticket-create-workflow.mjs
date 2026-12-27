@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -58,11 +58,66 @@ function hasValidContract(contract) {
   return isValidJiraTicketContract(contract);
 }
 
+// RPL-569: 실제 Create Metadata 필드 목록에 priority 키가 없으면 Priority는 Create 화면에 없다(필수로 요구하지 않고 payload에 넣지 않는다).
+// 필드 목록 자체가 없으면 판정할 근거가 없으므로 기존대로 '있음'으로 본다(다른 게이트가 차단한다).
+// 활성 경로가 실제로 쓰는 메타데이터만 본다: §8.3은 task_83.create_metadata, Legacy는 create_metadata.
+// G3 Target은 기존 계약(Priority 필수)을 유지하며 상위 create_metadata의 영향을 받지 않는다.
+function priorityOnCreateScreen(metadata) {
+  if (metadata?.target_create != null) return true;
+  const live = metadata?.task_83 != null ? metadata.task_83.create_metadata : metadata?.create_metadata;
+  const fields = live?.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return true;
+  return Object.hasOwn(fields, "priority");
+}
+
+// RPL-569: §8.3·Legacy(묶음 포함)는 실제 Create 화면에 있는 공통 필드만 보낸다. 없는 필드는 Preview에 드러내고 요청에서 뺀다.
+// G3 Target은 자체 계약을 쓰므로 해당 없다.
+const SCREEN_DEPENDENT_FIELDS = ["assignee", "labels", "priority"];
+function offScreenFields(metadata) {
+  if (metadata?.target_create != null) return [];
+  const live = metadata?.task_83 != null ? metadata.task_83.create_metadata : metadata?.create_metadata;
+  if (!live?.fields) return [];
+  return SCREEN_DEPENDENT_FIELDS.filter(id => !Object.hasOwn(live.fields, id));
+}
+
+/** 사용자가 값을 넣었지만 화면에 없어 Jira로 보내지 않는 필드. 최종 결과에 알린다. */
+function unsentInputFields(metadata) {
+  return offScreenFields(metadata).filter(id => id === "labels"
+    ? canonicalLabels(metadata.labels).length > 0 : normalizedText(metadata[id]) !== "");
+}
+
+// RPL-569: hasDefaultValue=true인데 defaultValue 키가 비어 있으면 증거가 모순이다. 키가 없으면(실제 reporter 형태) 모순이 아니다.
+function emptyDeclaredDefault(field) {
+  if (field?.hasDefaultValue !== true || !Object.hasOwn(field, "defaultValue")) return false;
+  const value = field.defaultValue;
+  return value == null || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
+}
+
+// RPL-569: 실제 Atlassian 조회 응답에는 기본값 키가 아예 없을 수 있다. 그때만 "unknown"이고, true·false로 바꿔 읽지 않는다.
+// 값이 이상하거나(문자열·null) 두 키가 서로 어긋나면 "conflict"로 두고 부르는 쪽이 막는다.
+function defaultState(field) {
+  const value = field?.defaultValue;
+  const empty = value == null || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
+  if (field?.hasDefaultValue === true) return emptyDeclaredDefault(field) ? "conflict" : "yes";
+  if (field?.hasDefaultValue === false) return empty ? "no" : "conflict";
+  return field && field.hasDefaultValue === undefined && value === undefined ? "unknown" : "conflict";
+}
+
+// RPL-569: 필수이고 기본값이 true인 필드는 Jira가 Create 때 채운다. 이 경로가 값을 보내지 않는 것만 모아 Preview·승인 해시에 드러낸다.
+// hasDefaultValue가 boolean이 아닌 필드는 여기서 세지 않는다(호출 전 게이트가 차단한다).
+function jiraFilledRequiredFields(liveFields, covered) {
+  if (!liveFields || typeof liveFields !== "object" || Array.isArray(liveFields)) return [];
+  return Object.entries(liveFields)
+    .filter(([id, field]) => field?.required === true && field.hasDefaultValue === true && !covered.has(id))
+    .map(([id]) => id).sort();
+}
+
 function missingCreateMetadata(contract, metadata) {
   // Area는 최소 Create 입력이 아니다(Governance v1.4 Foundation 기준). 값이 있으면 Description에 기록하고 없으면 Not Verifiable로 둔다.
   const required = [
     ["Project", metadata?.project], ["Issue Type", metadata?.issue_type], ["Summary", contract?.Summary],
-    ["Assignee", metadata?.assignee], ["Priority", metadata?.priority], ["Product", metadata?.product],
+    ["Assignee", metadata?.assignee], ...(priorityOnCreateScreen(metadata) ? [["Priority", metadata?.priority]] : []),
+    ["Product", metadata?.product],
     ["Primary Repository", metadata?.repository],
   ];
   // RPL-198: 10초 카드는 선택이다. 주면 4줄이 모두 유효해야 하고, 일부만 있으면 Create 전에 멈춘다.
@@ -76,7 +131,20 @@ function missingCreateMetadata(contract, metadata) {
 const LEGACY_METADATA_MAX_AGE_MS = 60 * 60 * 1000;
 // 이 경로가 실제 값을 실어 보내는 Create 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
 const LEGACY_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels"]);
+// RPL-569: Product·Component는 재조회·등록 계약이 있는 경로만 보낸다. Legacy·묶음은 값을 받지 않고 맞는 경로를 안내한다.
+const TARGET_ONLY_REQUIRED = new Set(["customfield_10108", "customfield_10109"]);
+function targetRouteGuide(issueType) {
+  const typeId = TARGET_ISSUE_TYPES.get(issueType);
+  if (typeId === "10010") return "Task는 §8.3 경로(metadata.task_83)로 만든다";
+  if (typeId === "10012") return "Bug는 발효된 §8.3-X 경로(metadata.task_83·bug_report)로 만든다. 이 경로에는 유형별 활성화 필요(Owner 결정)";
+  return "유형별 활성화 필요(Owner 결정)";
+}
+
 export function liveCreateMetadataError(metadata, now = Date.now()) {
+  // Epic은 E.1 Target 전용이다. 묶음도 이 검사를 거친다.
+  if (isEpicIssueType(metadata?.issue_type)) return "Epic은 E.1 Target 경로로만 만든다 — Legacy·묶음 Create 차단";
+  if (metadata?.create_fields != null)
+    return `create_fields 입력은 Legacy·묶음에서 지원하지 않는다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
   const live = metadata?.create_metadata;
   if (!live || typeof live !== "object" || Array.isArray(live)) return "실제 Jira Create Metadata 증거 없음 — Search·Create 전 차단";
   if (live.source !== "live_jira_create_metadata") return "Create Metadata 출처가 실제 Jira 조회(live_jira_create_metadata)가 아님";
@@ -94,16 +162,30 @@ export function liveCreateMetadataError(metadata, now = Date.now()) {
   for (const id of ["summary", "project", "issuetype"]) {
     if (fields[id]?.required !== true) return `Create 필드(${id})가 실제 Metadata에 필수로 없다 — 증거 불충분`;
   }
-  for (const [id, field] of Object.entries(fields)) {
-    if (field?.required === true && !LEGACY_COVERED_REQUIRED.has(id))
-      return `필수 필드(${id})를 이 경로가 채우지 않는다 — 추측하지 않고 차단`;
+  // 유형 자체를 이 경로로 만들 수 없으면 기본값 문제보다 그 이유를 먼저 알린다.
+  for (const id of TARGET_ONLY_REQUIRED) {
+    if (fields[id]?.required === true && fields[id].hasDefaultValue !== true)
+      return `필수 필드(${id})는 Legacy·묶음으로 보낼 수 없다 — ${targetRouteGuide(metadata.issue_type)}, 차단`;
   }
-  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. 목록이 없으면 확인할 수 없으므로 차단한다.
-  const priority = fields.priority;
-  if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
-    return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
-  if (!priority.allowedValues.some(option => option?.name === metadata.priority))
-    return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
+  for (const [id, field] of Object.entries(fields)) {
+    if (field?.required !== true || LEGACY_COVERED_REQUIRED.has(id)) continue;
+    if (typeof field.hasDefaultValue !== "boolean")
+      return `필수 필드(${id})의 기본값 정보(hasDefaultValue)가 없거나 boolean이 아니다 — 추측하지 않고 차단`;
+    // hasDefaultValue===false(기본값 없음)는 이 경로가 값을 채울 수 없으므로 차단하고 필드명을 알린다.
+    if (field.hasDefaultValue === false)
+      return `필수 필드(${id})는 기본값이 없어 이 경로가 값을 채울 수 없다 — 미지원, 차단`;
+    if (emptyDeclaredDefault(field))
+      return `필수 필드(${id})는 기본값이 있다고 하지만 defaultValue가 비어 있다 — 증거 모순, 차단`;
+    // hasDefaultValue===true는 Jira가 Create 때 채운다. 어떤 필드인지는 Preview·승인 해시(jira_filled_fields)에 드러난다.
+  }
+  // 보내는 Priority는 실제 허용 옵션 목록(allowedValues)에 있어야 한다. Create 화면에 없으면 검사하지 않는다.
+  if (priorityOnCreateScreen(metadata)) {
+    const priority = fields.priority;
+    if (!Array.isArray(priority?.allowedValues) || priority.allowedValues.length === 0)
+      return "Priority 허용 옵션 증거 없음 — Preview 전 차단";
+    if (!priority.allowedValues.some(option => option?.name === metadata.priority))
+      return "Priority 값이 실제 허용 옵션과 불일치 — Preview 전 차단";
+  }
   return null;
 }
 
@@ -174,10 +256,62 @@ const TASK83_FIELD_IDS = { product: "customfield_10108", component: "customfield
 // 이 경로가 값을 채우는 필수 필드만 적는다. 그 밖의 필수 필드가 있으면 추측하지 않고 차단한다.
 const TASK83_COVERED_REQUIRED = new Set(["summary", "project", "issuetype", "description", "assignee", "priority", "labels",
   TASK83_FIELD_IDS.product, TASK83_FIELD_IDS.component]);
+// RPL-569: 담당자 필드는 입력받은 계정 id(task_83.assignee_account_id)만 보낸다. 이름에서 id를 만들지 않는다.
+const TASK83_ASSIGNEE_FIELD = "customfield_10045";
+const JIRA_ACCOUNT_ID = /^[A-Za-z0-9:_-]{16,128}$/;
 const TASK83_LEGACY_FIELDS = ["customfield_10042", "customfield_10043", "customfield_10044"];
+
+// RPL-225 §8.3-X: 이 경로가 만드는 유형과 유형 ID. 하위 작업은 정본 미발효라 넣지 않는다.
+const TASK83_TYPE_IDS = { Task: "10010", Bug: "10012" };
+const BUG_START_DATE = "customfield_10015";
+const BUG_COVERED_REQUIRED = new Set([...TASK83_COVERED_REQUIRED].filter(id => id !== "assignee").concat(BUG_START_DATE));
+const BUG_REPORT_KEYS = ["current_behavior", "expected_behavior", "reproduction"];
+const BUG_REPORT_LABELS = { current_behavior: "현재 동작", expected_behavior: "기대 동작", reproduction: "재현 조건" };
+// 칸만 채운 값은 빈 값으로 본다.
+const BUG_REPORT_PLACEHOLDERS = new Set(["없음", "모름", "미정", "미확인", "확인 필요", "unknown", "tbd", "todo", "n/a", "na", "none", "-"]);
+const START_DATE_BASIS_LABELS = { user_specified: "사용자 지정", request_date: "등록 요청일" };
+const DOCS_TAXONOMY_PATH = "docs/governance/jira-field-taxonomy.md";
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+function isBug83(metadata) {
+  return metadata?.issue_type === "Bug" && metadata?.task_83 != null;
+}
+function task83CoveredRequired(metadata) {
+  return metadata?.issue_type === "Bug" ? BUG_COVERED_REQUIRED : TASK83_COVERED_REQUIRED;
+}
+
+/**
+ * §8.3-X 버그 확장의 발효 확인. Task의 effective와 모양이 달라 서로 대신할 수 없다.
+ * 문서의 발효 시각과 기록 PR의 main 병합 시각을 모두 지나야 발효로 본다(둘 사이에 만든 버그에 소급하지 않는다).
+ * 확인하지 못하면 미발효다. 정지(suspended)를 놓치지 않도록 조회한 지 60분이 지난 근거도 받지 않는다.
+ */
+export function bugEffectiveError(effective, now = Date.now()) {
+  if (!effective || typeof effective !== "object" || Array.isArray(effective) || effective.issue_type !== "Bug")
+    return "§8.3 발효 근거는 RPL 일반 Task 한정 — Bug는 §8.3-X 확장의 발효 근거(effective.issue_type=Bug)가 따로 필요하다, 차단";
+  if (effective.status !== "effective") return `§8.3-X 버그 확장 미발효(extension_status: ${String(effective.status ?? "null")}) — 차단`;
+  if (!Array.isArray(effective.extension_types) || !effective.extension_types.includes("Bug")) return "extension_types에 Bug가 없음 — 차단";
+  const time = value => typeof value === "string" ? Date.parse(value) : Number.NaN;
+  const from = time(effective.effective_from);
+  if (!Number.isFinite(from) || from > now) return "§8.3-X extension_effective_from 없음 또는 미래 — 차단";
+  const record = effective.record_pr;
+  if (!record || typeof record !== "object" || !Number.isInteger(record.number) || record.number < 1
+    || record.number !== effective.activation_record_pr || record.merged !== true || record.base !== "main"
+    || !FULL_SHA.test(record.merge_commit_sha ?? "")) return "§8.3-X 발효 기록 PR의 main 병합 근거 없음 — 미발효로 보고 차단";
+  const recorded = time(record.merged_at);
+  if (!Number.isFinite(recorded) || recorded > now) return "§8.3-X 발효 기록 PR 병합 시각 없음 또는 미래 — 차단";
+  const ref = effective.source_ref;
+  if (!ref || typeof ref !== "object" || !FULL_SHA.test(ref.docs_main_sha ?? "") || ref.path !== DOCS_TAXONOMY_PATH)
+    return "§8.3-X 발효 source_ref(docs main 전체 SHA·파일 경로) 없음 — 차단";
+  const observed = time(effective.observed_at);
+  if (!Number.isFinite(observed) || observed > now || now - observed > TASK83_METADATA_MAX_AGE_MS)
+    return "§8.3-X 발효 근거를 조회한 시각이 없거나 오래됨 — docs main을 다시 조회";
+  return null;
+}
 
 export function task83EffectiveError(effective, now = Date.now()) {
   if (!effective || typeof effective !== "object" || Array.isArray(effective)) return "§8.3 발효 상태 없음 — 차단";
+  if (effective.extension_types !== undefined || (effective.issue_type !== undefined && effective.issue_type !== "Task"))
+    return "다른 유형의 확장 발효 근거로는 Task를 만들 수 없다 — 차단";
   if (effective.status !== "EFFECTIVE") return `§8.3 미발효(status: ${String(effective.status ?? "null")}) — 차단, 기존 §8.0·§8.1 동작 유지`;
   const from = typeof effective.effective_from === "string" ? Date.parse(effective.effective_from) : Number.NaN;
   if (!Number.isFinite(from) || from > now) return "§8.3 effective_from 없음 또는 미래 — 차단";
@@ -194,21 +328,86 @@ function task83OptionPicked(meta, option) {
     && meta.allowedValues.some(a => a.id === option.id && a.value === option.value);
 }
 
-function task83HasDefault(field) {
-  return field.defaultValue != null && !(Array.isArray(field.defaultValue) && field.defaultValue.length === 0);
+// 담당자 필드 문제. 계정 id가 있으면 도구가 보내므로 기본값을 몰라도 된다. 없으면 기본값이 확인된 때만 Jira에 맡긴다.
+function task83AssigneeError(field, accountId) {
+  const id = TASK83_ASSIGNEE_FIELD;
+  if (accountId !== undefined) {
+    if (typeof accountId !== "string" || !JIRA_ACCOUNT_ID.test(accountId))
+      return "task_83.assignee_account_id가 Jira 계정 id 형식이 아니다 — 이름을 넣지 말고 조회한 계정 id를 넣는다";
+    if (!field) return `담당자 필드(${id})가 Create 화면에 없어 계정 id를 보낼 수 없다 — 차단`;
+    if (field.schema?.type !== "array" || field.schema.items !== "user") return `담당자 필드(${id}) 타입이 사용자 목록이 아니다 — 차단`;
+    return defaultState(field) === "conflict" ? `담당자 필드(${id})의 기본값 정보가 서로 어긋난다 — 차단` : null;
+  }
+  if (field?.required !== true || defaultState(field) === "yes") return null;
+  return `담당자 필드(${id})는 필수인데 Jira가 채운다는 근거가 없다 — task_83.assignee_account_id에 조회한 Jira 계정 id를 넣는다. 추측하지 않고 차단`;
+}
+
+// reporter의 기본값을 모르면 조회한 로그인 계정 id(task_83.reporter_account_id)로 기대값을 확정한다.
+// Create에는 보내지 않는다(보고자 변경 권한이 따로 필요할 수 있다). 저장된 계정이 같은지는 재조회로 확인한다.
+const REPORTER_NOTE = "보고자: 로그인 계정으로 Jira가 채움, 생성 뒤 같은 계정인지 확인";
+function reporterUnknown(id, field) {
+  return id === "reporter" && field?.schema?.type === "user" && defaultState(field) === "unknown";
+}
+function task83ReporterError(field, accountId) {
+  if (accountId !== undefined) return typeof accountId === "string" && JIRA_ACCOUNT_ID.test(accountId) ? null
+    : "task_83.reporter_account_id가 Jira 계정 id 형식이 아니다 — 이름을 넣지 말고 조회한 로그인 계정 id를 넣는다";
+  return field?.required === true && reporterUnknown("reporter", field)
+    ? "보고자(reporter)의 기본값을 알 수 없다 — task_83.reporter_account_id에 조회한 로그인 계정 id를 넣는다. 추측하지 않고 차단" : null;
+}
+
+/** 기본값을 모르는 필드와 처리 방법. Preview·승인 해시·실행 기록에 같은 목록을 쓴다. */
+function task83UnknownDefaults(t) {
+  return Object.entries(t?.create_metadata?.fields ?? {})
+    .filter(([id, field]) => (field?.required === true || id === TASK83_FIELD_IDS.concern) && defaultState(field) === "unknown")
+    .map(([id]) => ({ field: id, ...(id === "reporter" ? { note: REPORTER_NOTE } : {}),
+      handling: id === "reporter" ? "jira_fills_login_account_read_back_must_match" : id === TASK83_FIELD_IDS.concern && !t.selection?.concerns?.length ? "not_sent_read_back_must_be_empty" : "sent_explicitly" }))
+    .sort((a, b) => (a.field < b.field ? -1 : 1));
+}
+
+// 버그에만 더 확인하는 값: 본문 3항목, 시작일, 담당자, 보고자. 기본값이 있어도 Jira에 맡기지 않는다.
+function bugInputError(metadata, now) {
+  const t = metadata.task_83, fields = t.create_metadata.fields;
+  if (isSubIssue(metadata)) return "하위 작업 확장은 정본 미발효 — 하위 작업 버그는 이 경로로 만들지 않는다, 차단";
+  const missing = BUG_REPORT_KEYS.filter(key => !isValidJiraTicketWorkflowText(metadata.bug_report?.[key])
+    || BUG_REPORT_PLACEHOLDERS.has(normalizedText(metadata.bug_report[key]).toLowerCase()));
+  if (missing.length) return `버그 본문 필수 항목 없음: ${missing.map(key => BUG_REPORT_LABELS[key]).join(", ")} — 사용자에게 묻는다. 승인으로 면제하지 않는다`;
+  if (t.assignee_account_id === undefined)
+    return "담당자 미지정 — 사용자가 지정한 사람의 조회된 계정 id(task_83.assignee_account_id)가 필요하다. 로그인 계정·보고자·최근 담당자로 채우지 않고 차단";
+  // 정본에 담당자를 한 사람으로 정하는 정책이 없으므로 지금은 사용자 지정만 근거로 받는다.
+  if (t.assignee_basis !== "user_specified") return "담당자 근거(task_83.assignee_basis=user_specified) 없음 — Owner에게 묻는다, 차단";
+  const lookup = t.assignee_lookup;
+  if (lookup?.source !== "live_jira_user_lookup" || !Array.isArray(lookup.account_ids) || lookup.account_ids.length !== 1
+    || lookup.account_ids[0] !== t.assignee_account_id)
+    return "담당자 계정을 Jira 조회로 하나로 확정한 근거(task_83.assignee_lookup)가 없다 — 차단";
+  if (t.reporter_account_id === undefined)
+    return "로그인 계정 id(task_83.reporter_account_id)를 조회하지 못했다 — 보고자를 대조할 수 없어 차단";
+  const dateField = fields[BUG_START_DATE];
+  if (!dateField || dateField.schema?.type !== "date" || defaultState(dateField) === "conflict")
+    return `시작일 필드(${BUG_START_DATE})가 Create 화면에 없거나 정보가 어긋난다 — 차단`;
+  const start = t.start_date;
+  if (!start || !Object.hasOwn(START_DATE_BASIS_LABELS, start.basis ?? "") || !validSupplementalValue(BUG_START_DATE, start.value))
+    return "시작일 값(YYYY-MM-DD) 또는 근거(user_specified·request_date) 없음 — 차단";
+  if (start.basis === "request_date") {
+    const recorded = recordedRequestDate(t.request_id, now);
+    if (!recorded) return "등록 요청일을 요청 기록에서 확인할 수 없다 — 추측하지 않고 차단";
+    if (recorded !== start.value) return "시작일이 요청 기록의 등록 요청일과 다르다 — 차단";
+  }
+  return null;
 }
 
 export function task83MetadataError(metadata, now = Date.now()) {
   const t = metadata?.task_83;
   if (!t || typeof t !== "object" || Array.isArray(t)) return "§8.3 설정 없음";
-  if (metadata.project !== "RPL" || metadata.issue_type !== "Task") return "§8.3 경로는 RPL 일반 Task 한정 — 다른 유형은 기존 계약";
-  const effective = task83EffectiveError(t.effective, now);
+  if (metadata.project !== "RPL" || !Object.hasOwn(TASK83_TYPE_IDS, metadata.issue_type ?? ""))
+    return "§8.3 경로는 RPL 일반 Task 한정(발효된 §8.3-X Bug 포함) — 다른 유형은 기존 계약";
+  const bug = metadata.issue_type === "Bug", typeId = TASK83_TYPE_IDS[metadata.issue_type];
+  const effective = bug ? bugEffectiveError(t.effective, now) : task83EffectiveError(t.effective, now);
   if (effective) return effective;
   if (!TASK83_AUTHORITY_KINDS.has(t.authority_kind) || !normalizedText(t.authority_ref)) return "등록 요청 또는 승인된 상시 범위 근거 없음";
   if (!TASK83_REQUEST_ID.test(t.request_id ?? "")) return "요청 ID 형식 불량 — 예약할 수 없어 차단";
   const live = t.create_metadata;
-  if (!live || live.source !== "live_jira_create_metadata" || live.project !== "RPL" || live.issue_type !== "Task"
-    || live.issue_type_id !== "10010") return "실제 Create Metadata(RPL Task 10010) 증거 없음";
+  if (!live || live.source !== "live_jira_create_metadata" || live.project !== "RPL" || live.issue_type !== metadata.issue_type
+    || live.issue_type_id !== typeId) return `실제 Create Metadata(RPL ${metadata.issue_type} ${typeId}) 증거 없음`;
   const observed = Date.parse(live.observed_at);
   if (!Number.isFinite(observed) || observed > now || now - observed > TASK83_METADATA_MAX_AGE_MS)
     return "Create Metadata 시각이 없거나 오래됨 — 다시 조회";
@@ -216,23 +415,39 @@ export function task83MetadataError(metadata, now = Date.now()) {
   const fields = live.fields;
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "Create Metadata 필드 목록 없음";
   // Legacy 분류 필드(Product/Component/custom Labels)는 필수가 아니고 기본값도 없어야 한다.
-  if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || fields[id].hasDefaultValue === true
-    || task83HasDefault(fields[id])))) return "Legacy 분류 필드가 필수이거나 기본값이 있음 — §8.3과 충돌";
+  if (TASK83_LEGACY_FIELDS.some(id => fields[id] && (fields[id].required === true || defaultState(fields[id]) !== "no")))
+    return "Legacy 분류 필드가 필수이거나 기본값이 있거나 기본값 여부를 알 수 없음 — §8.3과 충돌";
+  // 직접 보내는 필드라도 기본값 정보가 어긋나면 조회 결과 자체를 믿을 수 없으므로 막는다. "모름"은 여기 걸리지 않는다.
+  for (const [id, field] of Object.entries(fields)) {
+    if (field?.required === true && defaultState(field) === "conflict")
+      return `필수 필드(${id})의 기본값 정보가 잘못됐거나 서로 어긋난다(hasDefaultValue·defaultValue) — 다시 조회, 추측하지 않고 차단`;
+  }
   const product = fields[TASK83_FIELD_IDS.product], component = fields[TASK83_FIELD_IDS.component];
   const concern = fields[TASK83_FIELD_IDS.concern];
-  const optionField = f => Boolean(f) && f.hasDefaultValue === false && f.defaultValue == null && f.schema?.type === "option";
+  const optionField = f => Boolean(f) && ["no", "unknown"].includes(defaultState(f)) && f.schema?.type === "option";
   if (product?.required !== true || !optionField(product)) return "Product(10108) 필수 옵션 필드 증거 부족";
   if (component?.required !== true || !optionField(component)) return "Component(10109) 필수 옵션 필드 증거 부족";
-  if (concern && (concern.required === true || concern.hasDefaultValue !== false || concern.defaultValue != null))
+  if (concern && (concern.required === true || !["no", "unknown"].includes(defaultState(concern))))
     return "Concern(10110)은 선택 필드이고 기본값이 없어야 한다";
+  const bugProblem = bug ? bugInputError(metadata, now) : null;
+  if (bugProblem) return bugProblem;
+  const assigneeProblem = task83AssigneeError(fields[TASK83_ASSIGNEE_FIELD], t.assignee_account_id);
+  if (assigneeProblem) return assigneeProblem;
+  const reporterProblem = task83ReporterError(fields.reporter, t.reporter_account_id);
+  if (reporterProblem) return reporterProblem;
   for (const [id, field] of Object.entries(fields)) {
-    if (field?.required === true && !TASK83_COVERED_REQUIRED.has(id))
+    // RPL-569: 기본값이 true인 필수 필드는 Jira가 채운다. 기본값을 모르거나 없거나 어긋나면 추측하지 않고 차단한다(모르는 reporter는 위에서 계정 id로 확정했다).
+    if (field?.required === true && !task83CoveredRequired(metadata).has(id) && id !== TASK83_ASSIGNEE_FIELD
+      && defaultState(field) !== "yes" && !reporterUnknown(id, field))
       return `§8.3이 값을 채우지 않는 필수 필드(${id}) — 추측하지 않고 차단`;
   }
   const s = t.selection;
   if (!s || typeof s !== "object") return "Product·Component 선택 없음";
   if (!task83OptionPicked(product, s.product) || !task83OptionPicked(component, s.component))
     return "Product·Component 옵션 ID/값이 실제 Metadata와 불일치";
+  // 설명란·중복 검색에 쓰는 Product와 저장될 옵션이 다르면 다른 제품으로 읽힌다. 대소문자·공백·-·_ 차이만 허용한다.
+  const productKey = v => normalizedText(v).toLowerCase().replace(/[\s_-]+/g, "");
+  if (productKey(metadata.product) !== productKey(s.product.value)) return "표시용 Product와 선택한 Product 옵션이 다르다 — 차단";
   const concerns = Array.isArray(s.concerns) ? s.concerns : null;
   if (!concerns || concerns.length > 3) return "Concern은 0~3개 배열이어야 한다";
   if (concerns.length && (!concern || !concerns.every(v => task83OptionPicked(concern, v))))
@@ -244,6 +459,46 @@ export function task83MetadataError(metadata, now = Date.now()) {
 function task83LedgerDir() {
   if (process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR) return process.env.OH_MY_AI_JIRA_TASK83_LEDGER_DIR;
   return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "oh-my-ai", "jira-task83-requests");
+}
+
+function requestConfirmedFile(requestId) {
+  return join(task83LedgerDir(), createHash("sha256").update(requestId).digest("hex") + ".confirmed.json");
+}
+
+/** 요청 ID를 처음 확정한 날짜(Asia/Seoul)를 기록에서 읽는다. 기록이 없거나 이상하면 null이다. */
+function recordedRequestDate(requestId, now = Date.now()) {
+  try {
+    const record = JSON.parse(readFileSync(requestConfirmedFile(requestId), "utf8"));
+    const at = Date.parse(record.confirmed_at);
+    if (record.request_id !== requestId || !Number.isFinite(at) || at > now) return null;
+    return new Date(at + 9 * 60 * 60 * 1000).toISOString().slice(0, 10); // 한국은 서머타임이 없어 +09:00 고정이다.
+  } catch {
+    return null;
+  }
+}
+
+/** 요청 ID의 확정 시각을 처음 한 번만 남긴다. 이미 있으면 그대로 두어 자정을 넘긴 재시도도 같은 날짜를 쓴다. */
+function confirmBugRequest(requestId, now = Date.now()) {
+  let temp = null;
+  try {
+    const dir = task83LedgerDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    temp = join(dir, `.${randomUUID()}.tmp`);
+    writeFileSync(temp, JSON.stringify({ request_id: requestId, confirmed_at: new Date(now).toISOString() }) + "\n", { flag: "wx", mode: 0o600 });
+    linkSync(temp, requestConfirmedFile(requestId)); // 내용이 다 쓰인 파일만 보이고, 이미 있으면 EEXIST로 남는다.
+  } catch { /* 기록을 못 남겼으면 recordedRequestDate가 null이 되어 차단된다. */ } finally {
+    if (temp) try { unlinkSync(temp); } catch { /* 임시 파일이 없으면 할 일이 없다. */ }
+  }
+}
+
+/** 요청 날짜를 남기고, 사용자가 시작일을 주지 않았으면 등록 요청일로 채운다. 입력 객체는 바꾸지 않는다. */
+function withBugStartDate(metadata) {
+  const t = metadata.task_83;
+  if (typeof t !== "object" || Array.isArray(t) || !TASK83_REQUEST_ID.test(t.request_id ?? "")) return metadata;
+  confirmBugRequest(t.request_id);
+  if (t.start_date !== undefined) return metadata;
+  const value = recordedRequestDate(t.request_id);
+  return value ? { ...metadata, task_83: { ...t, start_date: { value, basis: "request_date" } } } : metadata;
 }
 
 /** 요청 ID를 시도와 무관하게 한 번만 예약한다. 이미 있으면(EEXIST) Create를 다시 허가하지 않는다. */
@@ -278,14 +533,14 @@ const STANDING_REQUIRED = ["requester", "scope", "revocation"];
 export function writeRestrictionSet(...values) {
   return values.some((v) => v !== undefined && v !== null && v !== false);
 }
-export function standingAuthorityError(authority, task83 = {}) {
+export function standingAuthorityError(authority, task83 = {}, issueType = "Task") {
   if (!authority || typeof authority !== "object" || Array.isArray(authority)) return "standing_scope 근거 없음";
   if (authority.kind !== "standing_scope") return "근거 kind가 standing_scope가 아님";
   for (const key of STANDING_REQUIRED) {
     if (typeof authority[key] !== "string" || authority[key].trim() === "") return `근거 필수 항목 없음: ${key}`;
   }
-  if (authority.project !== "RPL" || authority.issue_type !== "Task" || authority.action !== "create") {
-    return "근거 범위는 RPL·Task·create만 허용";
+  if (authority.project !== "RPL" || authority.issue_type !== issueType || authority.action !== "create") {
+    return `근거 범위는 RPL·${issueType}·create만 허용`;
   }
   if (typeof authority.authority_ref !== "string" || !STANDING_REF.test(authority.authority_ref)) {
     return "근거 authority_ref 형식 불량(DEC 번호 또는 Jira 코멘트 ID)";
@@ -309,17 +564,15 @@ export function standingScopeDecision({
 } = {}) {
   const no = (reason) => ({ eligible: false, reason });
   if (targetMode) return no("G3 Target 모드에는 standing scope를 적용하지 않는다 — 건별 승인");
-  if (issueType !== "Task") {
-    // Bug: 정본 확장의 발효 증거를 받을 입력 수단이 없어 항상 거부한다. Sub-task·Epic 등은 스키마 미구현이다.
-    if (issueType === "Bug") return no("Bug는 정본 확장 발효 증거가 없어 standing scope 대상이 아니다 — 건별 승인");
-    return no("Task 외 유형은 standing scope 스키마 미구현 — 건별 승인");
-  }
+  // Task와 발효된 §8.3-X Bug만 대상이다. 발효·근거는 유형별로 따로 본다. Sub-task·Epic 등은 스키마 미구현이다.
+  const bug = issueType === "Bug";
+  if (issueType !== "Task" && !bug) return no("Task·Bug 외 유형은 standing scope 스키마 미구현 — 건별 승인");
   if (subIssue === true) return no("하위 작업(sub_issue) 스키마는 정본 미발효 — 건별 승인");
-  if (issueTypeId !== "10010") return no("Task 유형 ID(10010) 불일치 — 건별 승인");
+  if (issueTypeId !== TASK83_TYPE_IDS[issueType]) return no(`${issueType} 유형 ID(${TASK83_TYPE_IDS[issueType]}) 불일치 — 건별 승인`);
   if (!APPROVAL_LEVELS.has(approvalLevel) || approvalLevel === "careful") return no("승인 레벨이 careful이거나 알 수 없음 — 건별 승인");
-  const effectiveProblem = task83EffectiveError(effective, now);
+  const effectiveProblem = bug ? bugEffectiveError(effective, now) : task83EffectiveError(effective, now);
   if (effectiveProblem) return no(effectiveProblem + " — 건별 승인");
-  const authorityProblem = standingAuthorityError(authority, { authority_kind: task83AuthorityKind, authority_ref: task83AuthorityRef });
+  const authorityProblem = standingAuthorityError(authority, { authority_kind: task83AuthorityKind, authority_ref: task83AuthorityRef }, issueType);
   if (authorityProblem) return no(authorityProblem + " — 건별 승인");
   if (writeRestricted === true) return no("현재 요청의 쓰기 제한(READ-ONLY 등)이 상시 범위보다 우선 — 건별 승인");
   if (duplicateVerdict !== "none") return no(`중복 판정 ${String(duplicateVerdict)} — Create 0, 사람이 결정`);
@@ -327,7 +580,7 @@ export function standingScopeDecision({
   if (requestIdAvailable !== true) return no("요청 ID 사용 불가(이미 예약·사용) — 건별 승인");
   if (searchFlow !== "fresh") return no("시작 성공 뒤 첫 검색 결과가 아니다(재검색·이미 판정된 state) — 건별 승인");
   if (revalidationProblem) return no(`시작 단계 재검증 실패(${revalidationProblem}) — 건별 승인`);
-  return { eligible: true, reason: "Task·§8.3 발효 확인·구조화된 standing_scope 근거·중복 없음·메타데이터·시작 단계 재검증 통과" };
+  return { eligible: true, reason: (bug ? "Bug·§8.3-X" : "Task·§8.3") + " 발효 확인·구조화된 standing_scope 근거·중복 없음·메타데이터·시작 단계 재검증 통과" };
 }
 
 // 승인 직전 시작 단계 전체 검증. 시작 성공 표지는 state 안에 있어 변조를 못 막으므로 자동 승인 전에 다시 본다.
@@ -353,12 +606,14 @@ function task83RequestIdAvailable(requestId) {
   }
 }
 
-function task83CreateFields(t) {
+function task83CreateFields(t, bug = false) {
   const s = t.selection;
   return {
     [TASK83_FIELD_IDS.product]: { id: s.product.id },
     [TASK83_FIELD_IDS.component]: { id: s.component.id },
     ...(s.concerns.length ? { [TASK83_FIELD_IDS.concern]: s.concerns.map(v => ({ id: v.id })) } : {}),
+    ...(t.assignee_account_id !== undefined ? { [TASK83_ASSIGNEE_FIELD]: [{ id: t.assignee_account_id }] } : {}),
+    ...(bug ? { [BUG_START_DATE]: t.start_date.value } : {}),
   };
 }
 
@@ -494,7 +749,11 @@ function previewPayload(state, search) {
     project: state.metadata.project,
     issue_type: state.metadata.issue_type,
     assignee: state.metadata.assignee,
-    priority: state.metadata.priority,
+    // Create 화면에 없는 Priority는 Preview에서 null로 두고 '없음'을 표시한다(payload에도 넣지 않는다).
+    priority: priorityOnCreateScreen(state.metadata) ? state.metadata.priority : null,
+    ...(priorityOnCreateScreen(state.metadata) ? {} : { priority_on_create_screen: false }),
+    // RPL-569: Jira가 Create 때 채우는 필수 필드(기본값 있음)를 Preview·승인 해시에 드러낸다. 없으면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(jiraFilledFieldIds(state).length ? { jira_filled_fields: jiraFilledFieldIds(state) } : {}),
     labels: canonicalLabels(state.metadata.labels),
     product: state.metadata.product,
     primary_repository: state.metadata.repository,
@@ -509,6 +768,12 @@ function previewPayload(state, search) {
     ...(state.target_mode ? { target_create: state.metadata.target_create } : {}),
     // §8.3 설정도 Preview에 넣어야 승인 뒤 Metadata·옵션·요청 ID가 바뀌지 않는다. 일반 경로면 키를 만들지 않아 기존 해시가 그대로다.
     ...(state.task83_mode ? { task_83: state.metadata.task_83 } : {}),
+    // 버그 본문 3항목도 승인한 내용 그대로 보내도록 해시에 묶는다. Task면 키를 만들지 않는다.
+    ...(isBug83(state.metadata) ? { bug_report: Object.fromEntries(BUG_REPORT_KEYS.map(key => [key, state.metadata.bug_report?.[key]])) } : {}),
+    // RPL-569: 기본값 여부를 모르는 필드를 승인자에게 보인다. 없으면 키를 만들지 않아 기존 해시가 그대로다.
+    ...(state.task83_mode && task83UnknownDefaults(state.metadata.task_83).length
+      ? { default_unknown_fields: task83UnknownDefaults(state.metadata.task_83) } : {}),
+    ...(offScreenFields(state.metadata).length ? { fields_not_on_create_screen: offScreenFields(state.metadata) } : {}),
     // RPL-569: Legacy Preview에 실제 Create Metadata(유형 ID·필수 필드·허용 옵션)를 넣어 사람이 보고 승인하게 하고, 승인 뒤 바뀌면 preview_id가 달라진다.
     ...(state.metadata.create_metadata != null && !state.target_mode && !state.task83_mode ? { create_metadata: state.metadata.create_metadata } : {}),
     duplicate_search: search,
@@ -522,6 +787,18 @@ function previewPayload(state, search) {
     ...(state.approval_level !== undefined ? { approval_level: state.approval_level } : {}),
     ...(state.authority !== undefined ? { authority: state.authority } : {}),
   });
+}
+
+function jiraFilledFieldIds(state) {
+  if (state.target_mode) return [];
+  if (state.task83_mode) {
+    const t = state.metadata.task_83;
+    // 계정 id를 직접 보내는 담당자 필드는 Jira가 채우는 필드가 아니다.
+    const covered = task83CoveredRequired(state.metadata);
+    return jiraFilledRequiredFields(t?.create_metadata?.fields, t?.assignee_account_id === undefined
+      ? covered : new Set([...covered, TASK83_ASSIGNEE_FIELD]));
+  }
+  return jiraFilledRequiredFields(state.metadata.create_metadata?.fields, LEGACY_COVERED_REQUIRED);
 }
 
 function previewId(payload) {
@@ -559,17 +836,20 @@ function createDescription(snapshot) {
   const header = [
     `Product: ${snapshot.product}`, `Primary Repository: ${snapshot.primary_repository}`,
     `Area: ${normalizedArea(snapshot.area)}`,
-    `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority}`,
+    `Assignee: ${snapshot.assignee}`, `Priority: ${snapshot.priority ?? "Not on Create screen"}`,
     `Branch: ${normalizedText(snapshot.branch) || "Not Verifiable"}`,
     `PR: ${snapshot.pr ?? "Not created"}`, `Current HEAD: ${snapshot.current_head ?? "Not Verifiable"}`,
   ];
   // E.1 Target 요청 ID는 머리말에 기록한다(Canary RPL-129와 같은 형식). Legacy 분류 필드가 아니며, 중복 방지를 원자적으로 보장하지 않는다(예약은 Intent 원장이 한다).
   if (normalizedText(snapshot.target_create?.request_id)) header.push(`Request ID: ${snapshot.target_create.request_id}`);
   const fields = CONTRACT_FIELDS.map((field) => `## ${field}\n${snapshot.contract[field]}`);
-  if (snapshot.card == null) return [...header, "", ...fields].join("\n");
+  const bug = isBug83(snapshot) && snapshot.bug_report ? BUG_REPORT_KEYS.flatMap(key => [`### ${BUG_REPORT_LABELS[key]}`, snapshot.bug_report[key], ""]) : [];
+  if (bug.length) header.push(`Start Date: ${snapshot.task_83.start_date.value} (${START_DATE_BASIS_LABELS[snapshot.task_83.start_date.basis]})`);
+  if (snapshot.card == null) return [...header, "", ...bug, ...fields].join("\n");
   const card = CARD_KEYS.map((key) => `> **${CARD_LABELS[key]}** · ${snapshot.card[key]}`);
   const bullets = (text) => String(text).split("\n").map((line) => line.replace(/^\s*(?:[-*]|\d+[.)])\s+/, "").trim()).filter(Boolean);
   const body = [
+    ...bug,
     "### 왜 하나", snapshot.contract.Context, "",
     "### 무엇을 하나", snapshot.contract.Goal, "", snapshot.contract["In Scope"], "",
     "### 끝났다고 보는 기준", ...bullets(snapshot.contract["Acceptance Criteria"]).map((line) => `- [ ] ${line}`), "",
@@ -639,7 +919,13 @@ export function buildJiraTicketCreateRequest(snapshot) {
   const metadata = snapshot.target_create?.create_metadata;
   const usesTaskMetadata = snapshot.project === "RPL" && snapshot.issue_type === "Task"
     && metadata?.issue_type_id === "10010" && metadata.fields != null;
+  const approvedTypeId = snapshot.target_create ? null : (snapshot.task_83 ?? snapshot).create_metadata?.issue_type_id;
+  const offScreen = snapshot.fields_not_on_create_screen ?? [];
   const wrappers = Object.fromEntries(["assignee", "priority", "labels"]
+    .filter(field => !(field === "priority" && snapshot.priority_on_create_screen === false))
+    .filter(field => !offScreen.includes(field))
+    // 버그 담당자는 조회한 계정 id 필드로만 보낸다. 이름은 Description에만 남긴다.
+    .filter(field => !(field === "assignee" && isBug83(snapshot)))
     .filter(field => !usesTaskMetadata || Object.hasOwn(metadata.fields, field))
     .map(field => [field, snapshot[field]]));
   return {
@@ -649,7 +935,9 @@ export function buildJiraTicketCreateRequest(snapshot) {
     // 하위 작업은 상위 이슈 키를 실어야 상위 밑에 생긴다(work-assignment: 기존 상위 이슈 밑에 만든다).
     ...(snapshot.parent != null ? { parent: snapshot.parent } : {}),
     ...(snapshot.target_create ? { fields: targetCreateFields(snapshot) } : {}),
-    ...(snapshot.task_83 ? { fields: task83CreateFields(snapshot.task_83) } : {}),
+    ...(snapshot.task_83 ? { fields: task83CreateFields(snapshot.task_83, isBug83(snapshot)) } : {}),
+    // RPL-569: 승인된 메타데이터의 유형 ID를 함께 보내 이름만으로 유형을 찾지 않게 한다. G3 Target은 어댑터가 자체 binding을 쓴다.
+    ...(approvedTypeId ? { issue_type_id: approvedTypeId } : {}),
   };
 }
 
@@ -714,6 +1002,7 @@ export function beginJiraTicketCreateWorkflow(input) {
   // §8.3 일반 Task 경로: task_83 설정이 있을 때만 켜진다. 발효 전·Metadata 불일치는 검색·Create 전에 차단한다.
   if (state.metadata?.task_83 != null) {
     state.task83_mode = true;
+    if (isBug83(state.metadata) && !state.target_mode) state.metadata = withBugStartDate(state.metadata);
     if (state.target_mode) return terminal(state, {
       approval_status: "blocked", target_create_status: "blocked", allowed_next_step: "§8.3 경로와 G3 Target 경로는 동시에 쓸 수 없다",
     });
@@ -727,6 +1016,9 @@ export function beginJiraTicketCreateWorkflow(input) {
       });
     }
   }
+  if (state.metadata?.create_fields != null && (state.target_mode || state.task83_mode)) return terminal(state, {
+    approval_status: "blocked", allowed_next_step: "create_fields 입력은 지원하지 않는다. G3 Target·§8.3은 각자의 selection을 쓴다",
+  });
   const missing = missingCreateMetadata(state.contract, state.metadata);
   if (missing.length) return terminal(state, {
     missing_metadata: missing, approval_status: "blocked", verification_status: "NOT_VERIFIABLE", allowed_next_step: "누락 Metadata 보완",
@@ -735,7 +1027,7 @@ export function beginJiraTicketCreateWorkflow(input) {
     approval_status: "blocked", allowed_next_step: "Resolve the Ticket Contract validation failures",
   });
   if (state.metadata.project !== "RPL") return terminal(state, {
-    verification_status: "not_verifiable", allowed_next_step: "Project를 RPL로 수정",
+    verification_status: "not_verifiable", allowed_next_step: "이 도구는 RPL 프로젝트 전용입니다. RPL 업무면 프로젝트를 확인하고, 다른 회사·조직 업무면 그쪽 티켓 도구를 쓰세요",
   });
   if (state.metadata.parent != null && !(typeof state.metadata.parent === "string" && /^RPL-[0-9]+$/.test(state.metadata.parent))) {
     return terminal(state, {
@@ -810,6 +1102,9 @@ export function applyJiraSearchResult(state, search) {
   state.preview = previewPayload(state, search);
   state.preview_id = previewId(state.preview);
   state.report.preview_id = state.preview_id;
+  // 상시 범위로 건별 승인을 건너뛰어도 실행 기록에는 남긴다.
+  if (state.preview.default_unknown_fields) state.report.preview_evidence.push(
+    `Default unknown: ${state.preview.default_unknown_fields.map(f => `${f.field}=${f.handling}`).join(", ")}`);
   // 레거시 Preview 상태: published(사용자에게 보임) → consumed(Create 1회 허가에 사용됨). 재사용 금지.
   if (!state.target_mode) state.preview_status = "published";
   if (!hasCapability(state, "jira.create")) return terminal(state, {
@@ -926,7 +1221,17 @@ function approvePreview(state, approval) {
   // The Create request and later result verification share this exact snapshot;
   // neither rereads mutable state.preview, state.contract, or state.metadata.
   state.approved_snapshot = JSON.parse(JSON.stringify(currentSnapshot));
+  const unsent = unsentInputFields(state.metadata);
+  if (unsent.length) state.report.fields_not_sent = unsent;
   if (state.task83_mode) state.stage = "task83_await_create";
+  if (isBug83(state.metadata)) {
+    const { start_date: start, assignee_account_id: assignee, reporter_account_id: reporter } = state.approved_snapshot.task_83;
+    state.report.bug_fields = {
+      start_date: { value: start.value, basis: START_DATE_BASIS_LABELS[start.basis] },
+      assignee: { account_id: assignee, basis: "사용자 지정" },
+      reporter: { expected_account_id: reporter, note: REPORTER_NOTE },
+    };
+  }
   if (state.target_mode) {
     state.stage = "await_intent";
     const target = state.approved_snapshot.target_create;
@@ -943,10 +1248,23 @@ function approvePreview(state, approval) {
   return { state, report: state.report, required_action: { type: "jira.create_required", request: buildJiraTicketCreateRequest(state.approved_snapshot), preview_id: state.preview_id } };
 }
 
+/** RPL-569: Create 400의 원인을 필드별로 분류한다. 진단용이며 변경 0의 증거로 쓰지 않는다. 응답 원문은 남기지 않는다. */
+function classifyCreateFailure(created) {
+  if (created?.http_status !== 400 || created.key) return null;
+  const errors = created.field_errors && typeof created.field_errors === "object" && !Array.isArray(created.field_errors)
+    ? Object.entries(created.field_errors).filter(([id]) => /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(id)) : [];
+  const fields = Object.fromEntries(errors.map(([id, message]) => [id,
+    /cannot be set|appropriate screen|설정할 수 없/i.test(message) ? "field_not_on_screen"
+      : /required|필수/i.test(message) ? "required_field_missing" : "invalid_field_value"]));
+  return { http_status: 400, categories: errors.length ? [...new Set(Object.values(fields))].sort() : ["unclassified"], fields };
+}
+
 /** Only an explicit pre-call rejection (no Jira tool invoked) may record zero writes; any other throw stays ambiguous. */
 function createCallFailure(error) {
   if (error?.tool_call_count === 0 && error?.mutation_status === "not_started")
     return { kind: "rejected_before_call", tool_call_count: 0, mutation_status: "not_started" };
+  if (error?.http_status === 400)
+    return { kind: "http_error", http_status: 400, field_errors: error.field_errors, tool_call_count: 1 };
   return { kind: "timeout", tool_call_count: 1 };
 }
 
@@ -995,6 +1313,12 @@ export function applyJiraCreateResult(state, rawCreated) {
       allowed_next_step: "Jira Create was not called; obtain a fresh approved Preview before any retry",
     });
   }
+  const failure = classifyCreateFailure(created);
+  if (failure) {
+    created.tool_call_count ??= 1; // 400은 호출이 있었다는 뜻이므로 0회로 적지 않는다.
+    state.report.create_failure = failure;
+    state.report.write_evidence.push(`Create rejected by Jira (400): ${failure.categories.join(", ")}`);
+  }
   // A Jira Create result may already represent a real mutation. Until both GET
   // and durable Origin registration pass it is never safe to report 0 writes.
   commitReport(state, {
@@ -1021,7 +1345,7 @@ export function applyJiraCreateResult(state, rawCreated) {
     state.created_issue = { key: created.key, url: created.url };
     state.stage = "task83_await_read";
     return { state, report: state.report, required_action: {
-      type: "jira.read_required", request: { key: created.key, fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS)] },
+      type: "jira.read_required", request: { key: created.key, view: "full", fields: ["issuetype", ...Object.values(TASK83_FIELD_IDS), ...task83ExtraReadFields(state.approved_snapshot)] },
     } };
   }
   if (state.target_mode) {
@@ -1064,6 +1388,15 @@ function task83Quarantine(state, reason) {
   });
 }
 
+/** 승인된 계정 id와 저장값을 비교할 사용자 필드. */
+function task83ExtraReadFields(snapshot) {
+  return [
+    ...(snapshot.task_83.assignee_account_id !== undefined ? [TASK83_ASSIGNEE_FIELD] : []),
+    ...(snapshot.task_83.reporter_account_id !== undefined ? ["reporter"] : []),
+    ...(isBug83(snapshot) ? [BUG_START_DATE] : []),
+  ];
+}
+
 /** §8.3: Create 뒤 반환 키로 재조회해 실제 저장된 Product·Component·Concern 옵션 ID를 확인한다. */
 export function applyTask83ReadResult(state, result) {
   if (!state.task83_mode || state.stage !== "task83_await_read" || !state.created_issue?.key || task83SnapshotError(state))
@@ -1075,11 +1408,18 @@ export function applyTask83ReadResult(state, result) {
   const concernShape = concern === null || (Array.isArray(concern)
     && concern.every(v => typeof v?.id === "string" && /^\d+$/.test(v.id)));
   const actualConcern = Array.isArray(concern) ? concern.map(v => v.id).sort() : [];
+  const extra = task83ExtraReadFields(state.approved_snapshot);
+  const savedAssignee = f?.[TASK83_ASSIGNEE_FIELD];
+  const assigneeGood = !extra.includes(TASK83_ASSIGNEE_FIELD)
+    || (Array.isArray(savedAssignee) && savedAssignee.length === 1 && savedAssignee[0]?.accountId === t.assignee_account_id);
+  const reporterGood = !extra.includes("reporter") || f?.reporter?.accountId === t.reporter_account_id;
   const good = result?.tool_call_count === 1 && result?.key === state.created_issue.key
-    && result?.issue_type_id === "10010" && concernPresent && concernShape
+    && assigneeGood && reporterGood
+    && (!extra.includes(BUG_START_DATE) || f?.[BUG_START_DATE] === t.start_date.value)
+    && result?.issue_type_id === TASK83_TYPE_IDS[state.approved_snapshot.issue_type] && concernPresent && concernShape
     && f?.[TASK83_FIELD_IDS.product]?.id === s.product.id && f?.[TASK83_FIELD_IDS.component]?.id === s.component.id
     && JSON.stringify(expectedConcern) === JSON.stringify(actualConcern);
-  if (!good) return task83Quarantine(state, "§8.3 재조회 Issue·옵션 ID 불일치 또는 응답 없음");
+  if (!good) return task83Quarantine(state, "§8.3 재조회 Issue·옵션 ID·담당자·보고자(버그는 시작일 포함) 불일치 또는 응답 없음");
   state.stage = "task83_completed";
   return terminal(state, {
     mutation_status: "applied", verification_status: "verified", automatic_retry: false,
@@ -1211,4 +1551,4 @@ export async function runJiraTicketCreateWorkflow({ adapter, contract, metadata,
   return step.report;
 }
 
-export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, claimLegacyConsumption, createDescription, hasCapability, hasValidContract, isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, validSiteOrigin };
+export { BLOCKING_SENTINELS, CONTRACT_FIELDS, canonicalLabels, claimLegacyConsumption, createDescription, hasCapability, hasValidContract, isSubIssue, issueUrlMatches, missingCreateMetadata, previewId, previewPayload, searchRequest, unsentInputFields, classifyCreateFailure, validSiteOrigin };

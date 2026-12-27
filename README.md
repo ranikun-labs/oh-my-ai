@@ -72,6 +72,7 @@ oh-my-ai doctor
 
 단계별 확인 사항:
 
+- **지식 문서 연결(선택)**: 설치는 문서 저장소를 받지 않는다. `oh-my-ai doctor`의 `지식 문서 연결` 절에 없는 저장소와 받는 명령이 나온다. 직접 받거나, 이미 받아 둔 상위 폴더를 `OHMYAI_DOCS_ROOT`로 지정한다.
 - **PATH와 설치 위치**: `install`은 `oh-my-ai`를 `LOCAL_BIN`(기본 `$HOME/.local/bin`)에 링크한다. 셸에서 `oh-my-ai` 명령을 치려면 그 경로가 PATH에 있어야 한다. 없으면 `oh-my-ai doctor`가 `로컬 bin 미포함`을 표시한다. 단 이 표시는 명령 실행만의 문제다.
 - **훅은 PATH·`LOCAL_BIN`을 보지 않는다**: Claude·Codex 훅 래퍼는 `$HOME/.local/bin/oh-my-ai`를 고정 경로로 부른다. 그 파일이 없거나 실행 불가면 훅은 아무것도 하지 않고 통과시킨다(무음 no-op). 그래서 `LOCAL_BIN`을 다른 경로로 바꾸면 명령은 동작해도 안전 훅은 보호하지 않는다. `oh-my-ai doctor`는 이 경우 `LOCAL_BIN ... 와 다릅니다` 경고와 함께 `미보장`으로 표시한다. 안전 훅을 쓰려면 `LOCAL_BIN`을 해제하거나 `$HOME/.local/bin`에 설치한다. 이 상태는 "정상 보호"가 아니다.
 - **Codex `/hooks` 수동 신뢰**: 설치 후 Codex에서 `/hooks`를 열어 훅을 직접 검토·승인해야 한다. 자동 승인되지 않으며 `oh-my-ai doctor`에서도 Codex trust는 `unverified`로 표시된다.
@@ -200,7 +201,7 @@ double-quoted shell argument or an unquoted heredoc, because shell command
 substitution can execute an installation example.
 
 - `make doctor`: 기존 설정·Hook·Skill 충돌 가능성을 읽기 전용으로 점검합니다.
-- `make install-shared`: 기존 설정을 무단으로 덮어쓰지 않고 공유 Runtime Entry와 Work-start Skill을 설치합니다.
+- `make install-shared`: 기존 설정을 무단으로 덮어쓰지 않고 공유 Runtime Entry와 Core Skill(Claude·Codex 양쪽)을 설치합니다.
 - `make doctor-strict`: 설치된 Runtime Entry, 필수 Hook과 Skill 경계를 엄격하게 검증합니다.
 
 설치는 non-destructive 방식입니다. 같은 이름의 사용자 Skill이나 손상된 설정처럼 자동으로 해결할 수 없는 충돌은 원본을 보존하고 실패로 보고합니다.
@@ -503,6 +504,17 @@ make doctor-strict   # 위와 동일한 점검을 하되, 문제 발견 시 exit
 
 `doctor-strict`는 CLI, Runtime별 필수 Hook, `work-start` Skill, `harness-event`, Hook 활성화 상태와 설치된 Public Engine Entry를 모두 확인한다. Public Entry가 현재 source의 실행 가능한 `scripts/work-start.sh` 또는 Skill 계약으로 이어지지 않으면 Runtime은 `incomplete`이며 strict는 실패한다. Codex trust 미확인만으로는 strict를 실패시키지 않지만 `/hooks`의 수동 검토는 별도로 필요하다. `doctor-strict`가 실패해도 원인이 이 레포가 만들지 않은 기존 dangling link라면, 그 실패는 이 레포의 결함이 아니라 Host Pre-existing 상태다. `make doctor`로 원인을 먼저 구분한다.
 
+`Codex: configured`는 CLI·Hook·`work-start` Skill이 준비됐고, 전역 지시문이 Codex가 읽는 홈(`CODEX_HOME`, 없으면 `~/.codex`)에 있다는 뜻이다. 지시문이 빠졌거나(개인 `AGENTS.md`·`AGENTS.override.md`, 끊긴 링크) 설치 위치 `CODEX_DIR`이 그 홈과 다른 폴더이면 `Codex: partial`로 표시한다. `CODEX_DIR`은 이 설치기만 쓰는 값이라 Codex는 읽지 않는다. 개인 파일은 바꾸지 않고 종료 코드도 그대로다.
+
+`Codex instructions:` 줄은 네 상태를 나눠 보여 준다. 설치기가 판정하는 것은 Installed뿐이고, 나머지는 추측하지 않는다.
+
+| 상태 | 뜻 | 표시 |
+|---|---|---|
+| Installed (설치됨) | 전역 지시문이 Codex가 읽는 자리에 있다 | `yes` / `no (이유)` |
+| Loaded (전달됨) | Codex가 잘림 없이 실제로 읽었다 | `NOT_CHECKED`. 작업할 저장소에서 `codex debug prompt-input hello`(모델 호출 없음)로 직접 본다 |
+| Compliant (정책 준수) | 모델이 규칙대로 행동한다 | `NOT_RUN` |
+| Enforced (강제됨) | 훅이 위반 동작을 실제로 막는다. 지시문만으로는 막지 못한다 | `NOT_CHECKED`. 등록 조건은 `oh-my-ai doctor`의 "안전 훅 보장" 절, 신뢰는 Codex `/hooks`에서 본다 |
+
 정상 설치의 Runtime 상태는 `configured`다. `disableAllHooks: true`(Claude) 또는 `~/.codex/config.toml`의 `[features] hooks = false`(Codex)는 정의된 Hook을 실행하지 않으므로 `incomplete`와 non-zero로 처리하며, 설치기는 해당 사용자 설정을 자동 변경하지 않는다. Codex는 CLI에서 Hook trust를 신뢰성 있게 읽을 수 없어 `trust: unverified`로 표시한다. 설치 후 Codex `/hooks`에서 Hook을 직접 검토·승인해야 한다.
 
 ### Release Notes
@@ -676,7 +688,7 @@ git clone https://github.com/ranikun-labs/oh-my-ai && cd oh-my-ai && ./install
 ```
 
 - `./install`은 읽기 전용 점검 → 공용 지침·CLI·훅 연결 → Core Skill(Claude·Codex) 연결을 순서대로 실행한다. 기존 파일과 충돌하면 아무것도 바꾸지 않고 멈추며 충돌 경로를 보여준다.
-- 설치 후 최신화는 같은 저장소에서 `oh-my-ai update`로 변경 내용을 먼저 확인하고, `oh-my-ai update --apply`로 적용한다. 적용은 clean fast-forward만 하며 render·Core 링크·doctor까지 이어진다. `oh-my-ai install`은 기본 dry-run이고 `--apply`를 붙여야 적용된다.
+- 설치 후 최신화는 같은 저장소에서 `oh-my-ai update`로 변경 내용을 먼저 확인하고, `oh-my-ai update --apply`로 적용한다. 적용은 clean fast-forward만 하며 render·공용 설치(CLI·지침·훅)·Core 링크·doctor까지 이어진다. 기존 사용자 훅·설정은 보존한다. `oh-my-ai install`은 기본 dry-run이고 `--apply`를 붙여야 적용된다.
 - 마지막에 Codex에서 `/hooks`를 한 번 열어 훅을 신뢰(trust)로 승인해야 한다. 자동 승인되지 않는다.
 - `oh-my-ai`가 PATH에 없다고 나오면 셸 설정에 `export PATH="$HOME/.local/bin:$PATH"` 한 줄을 추가한다.
 
@@ -688,8 +700,8 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 1. 레포 위치 확인: 이미 clone되어 있으면 그 경로로 `cd`한다. 없으면 [Quick Start](#quick-start)의 clone 명령을 쓴다.
 2. 읽기 전용 점검: `make doctor`. 기존 스킬·설정·훅을 바꾸지 않는다. 충돌(`conflict`), 손상(`incomplete`), 기존 로컬 Skill 이름 충돌을 먼저 확인한다.
 3. 승인: 2단계의 점검 결과(충돌·손상·기존 Skill 이름 충돌 포함)를 사용자에게 보여주고 설치 승인을 받는다. 승인 전에는 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`의 설정·Hook·Skill을 수정하는 명령을 실행하지 않는다.
-4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고 `work-start`만 개별 링크한다.
-   Codex용 workflow Skill 3개(`dev-main-flow`, `adaptive-goal-closure`, `engineering-communication-ko`)를 `~/.agents/skills`에 따로 연결하려면 `make install-dev-main-flow`를 추가로 실행한다(옵트인). 먼저 `make doctor-dev-main-flow`(읽기 전용)나 `make install-dev-main-flow DRY_RUN=1`로 확인할 수 있다.
+4. 설치(승인 후에만): `make install-shared`. 승인 후에는 추가 입력 없이 끝난다. 관리 Hook만 기존 settings/hooks에 additive merge하고, Core Skill을 Claude와 Codex 양쪽에 개별 링크한다(같은 이름의 기존 항목은 보존하고 경고).
+   Codex의 `dev-main-flow` 등 Core Skill도 이 명령 하나로 연결되므로 추가 설치가 필요 없다. `make install-dev-main-flow`는 Core가 아닌 선택 Skill을 Codex에 더할 때만 쓴다(옵트인): `WITH_RECORD_SYNC=1`(`work-record-sync`), `WITH_SPEC=1`(`spec-to-implementation`). `DRY_RUN=1`을 붙이면 바꾸지 않고 계획만 보여 준다.
 5. 검증: `make doctor-strict`(실패 시 nonzero 종료), 아래 "검증" 절.
 5a. (선택, Owner 프로필 옵트인) `skills/`의 **모든** Skill을 Claude(`~/.claude/skills`)와 Codex(`~/.agents/skills`)에 심링크로 연결한다. `make install`·`make install-shared`에는 포함되지 않는다. 목적: 다른 저장소의 Claude 세션과 Codex에서 `f1`, `senior`, `dev-main-flow`, `jira-ticket` 등이 보이지 않는 문제를 없앤다.
    - 기존 실제 디렉터리·파일은 절대 바꾸지 않고 `CONFLICT`로 보고한다. 다른 대상의 심링크도 기본은 보존하며, `FORCE=1`을 줄 때만 심링크를 교체한다(실제 디렉터리·파일은 교체하지 않는다).
@@ -703,16 +715,21 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
    - 경로 가드: 실제 경로(심링크를 푼 뒤)가 `/`·`/skills`이거나 HOME 밖이면 링크하지 않는다. HOME 밖 설치는 `OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1`을 명시할 때만 허용한다.
    - 교체 보장: `FORCE=1` 교체는 원자적 rename(`mv -T`, `ln -T`)을 실제로 지원하는 환경에서만 한다. 지원하지 않으면(예: macOS 기본 `mv`) 교체하지 않고 `FORCE unsupported on this platform`으로 `CONFLICT` 보고한다. 실제 파일은 지우지 않는다.
 6. (선택, 옵트인) 세션 시작 시 자동 최신화: `export OH_MY_AI_AUTO_UPDATE=1`을 셸 프로필(로컬) 또는 Cloud 개인 환경 설정에 둔다. 기본값은 꺼짐이다.
-   - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다.
+   - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다. `update.channel`을 정했으면 그 채널의 브랜치와 같을 때만 실행하고, 다르면 이유를 알린다.
+   - 갱신 기준 브랜치: `ohmyai config set update.channel dev|prod`로 정한다. detached 체크아웃은 `dev`면 `origin/dev`, `prod`면 준비된 `origin/main`을 따른다. 아래 설명의 `origin/master`는 채널을 정하지 않았을 때의 기준이다. 자세한 표는 `docs/harness/cli.md`의 설치 채널 절에 있다.
    - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 origin/master의 조상일 때만 `origin/master`로 옮긴다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
+   - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. Claude·Codex 세션 훅이 입력의 `source` 값을 그대로 넘긴다. `resume`·`clear`·`compact`·`fork`이거나 값이 없거나 모르는 값이면 갱신·재설치하지 않고 상태만 알린다.
+   - 다른 세션 보호: 같은 사용자의 다른 Claude·Codex 프로세스가 있거나 확인할 수 없으면 두 방식 모두 갱신을 미루고 이유를 알린다. 미룸은 실패로 세지 않는다. 다른 세션을 닫고 새로 시작하거나 `ohmyai update`를 쓴다.
    - 관리 기록은 setup 마지막에 한 번 실행한다: `node scripts/lib/session-start-auto-update.mjs record-managed-head`. 정식 원격의 깨끗한 detached 체크아웃이 아니면 아무것도 쓰지 않는다.
-   - 갱신이 적용되면 `make install-shared`를 백그라운드로 실행한다. dev-main-flow가 이미 연결된 환경이면 `make install-dev-main-flow`도 이어서 실행한다. 설치는 세션 시작을 막지 않으며(훅 제한 5초), 결과는 `~/.local/state/oh-my-ai/auto-update-install.log`와 상태 파일 `~/.local/state/oh-my-ai/auto-update-state.json`에 남는다.
-   - 체크아웃 SHA(`checkout_sha`)·설치 SHA(`installed_sha`)·설치 상태(`install_status`: running·succeeded·failed·unknown)를 따로 기록한다. 설치 프로세스가 성공(종료 코드 0)으로 끝나야만 `installed_sha`가 올라간다. 체크아웃만 갱신된 상태는 "최신 적용됨"이 아니다. Runtime 로딩 여부는 이 기능이 확인하지 못하므로 `runtime_loaded: unknown`으로 둔다.
+   - 갱신은 백그라운드에서 한다: 새 버전을 임시 사본·임시 HOME에 설치해 시험(설치, `doctor --strict`, 훅 실행, 문서 저장소 설정 읽기) → 통과하면 체크아웃 이동 → `make install-shared` → 완전 설치 확인. 시험에 떨어진 버전은 적용하지 않는다.
+   - 적용한 뒤 설치가 실패하면 이전 버전, `~/.claude/settings.json`, `~/.codex/hooks.json`, 새로 생긴 링크를 되돌린다. 그 사이 사람이 고친 설정은 덮지 않는다. 되돌리지 못하면 `halted`로 멈추고 할 일을 알리며, 문제를 정리한 뒤 `make install-shared`를 직접 실행해야 풀린다.
+   - `make install-dev-main-flow`는 실행하지 않는다(`make install-shared`가 Codex용 Core Skill도 연결한다). 이름이 같은 사용자 Skill은 덮어쓰지 않고 설치 로그에 경고로 남긴다. 단, 그 이름이 `work-start`·`work-assignment`·`ci-watch`이면 설치가 실패로 기록된다. 결과는 `~/.local/state/oh-my-ai/auto-update-install.log`와 상태 파일 `~/.local/state/oh-my-ai/auto-update-state.json`에 남는다.
+   - 체크아웃 SHA(`checkout_sha`)·설치 SHA(`installed_sha`)·설치 상태(`install_status`: running·succeeded·warn·failed·halted·unknown)를 따로 기록한다. 설치가 종료 코드 0으로 끝나고 필수 Skill 연결까지 확인돼야만 `installed_sha`가 올라간다. 덜 연결됐으면 `warn`이다. 체크아웃만 갱신된 상태는 "최신 적용됨"이 아니다. Runtime 로딩 여부는 이 기능이 확인하지 못하므로 `runtime_loaded: unknown`으로 둔다.
    - 세션 시작 메시지는 설치 상태를 그대로 보여 준다("설치 진행 중, 최신 안전장치 적용 미확정" 등).
-   - 설치가 확정되지 않았으면(실패·중단·불명확) HEAD가 최신이어도 다음 세션 시작 때 다시 설치한다. 6시간 제한은 확정된 상태에만 적용된다.
+   - 설치가 확정되지 않았으면(실패·중단·불명확) 다음 세션 시작 때 다시 시도한다. 같은 버전에서 두 번 실패하면(강제 종료 포함) 그 뒤로는 마지막 시도에서 6시간이 지나야 다시 시도하고, 그동안 세션 시작마다 설치 실패를 알린다. 새 버전이 올라오면 기다리지 않고 시도한다.
    - 동시 갱신·설치는 잠금 파일(`auto-update.lock`, 30분 초과 시 회수)로 한 번에 하나만 실행한다.
    - 6시간에 한 번만 시도한다(확정된 상태에 한함). 실패·오프라인·분기·CI 환경에서는 조용히 건너뛴다.
-   - 적용되면 세션에 `oh-my-ai updated a→b` 한 줄이 나온다.
+   - 로컬 브랜치 체크아웃은 적용되면 `oh-my-ai updated a→b`, detached 체크아웃은 시작할 때 `oh-my-ai 갱신 준비 a→b` 한 줄이 나온다.
    - Cloud 세션 설정 스크립트에 이 변수를 넣는 일은 별도 Owner 승인 단계다. 이미 재개된 장기 컨테이너는 setup script가 다시 돌지 않으므로 갱신 경로가 필요하다.
 
 **환경별 방법**
@@ -721,7 +738,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
 |------|------|
 | 로컬 / WSL | 위 공통 순서를 그대로 실행한다. 링크 대상은 `~/.claude`, `~/.codex`, `~/.agents`, `~/.local/bin`이다. |
 | Claude 클라우드 세션 | 환경 설정의 setup script에 아래 명령을 넣는다. setup script는 root로, 세션 레포를 clone한 뒤 실행된다. 레포 디렉터리명은 환경마다 다르므로 상대 경로를 쓴다. |
-| Codex | `make install-shared`가 Codex 쪽 hook과 `work-start`를 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. workflow Skill 3개를 `$HOME/.agents/skills`에 따로 연결하는 옵트인은 `make install-dev-main-flow`이며, 먼저 `make doctor-dev-main-flow`(읽기 전용)로 상태를 본다. |
+| Codex | `make install-shared`가 Codex 쪽 hook과 Core Skill을 연결한다. Codex trust는 자동 승인되지 않으므로 Codex `/hooks`에서 직접 확인한다. Core가 아닌 선택 Skill을 더할 때만 `make install-dev-main-flow WITH_RECORD_SYNC=1` 또는 `WITH_SPEC=1`을 쓴다(옵트인). |
 
 클라우드 setup script 예시(레포 디렉터리명 `oh-my-ai`를 가정):
 
@@ -747,11 +764,12 @@ fi
 
 **로컬 설치·업데이트·점검·되돌리기 (단계별)**
 
-- 설치: `./setup.sh --install-shared`와 `./setup.sh --install-core`가 둘 다 필요하다. `./install`은 두 단계를 함께 실행한다.
-  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, `work-start` 등과 Claude Core Skill까지 연결한다.
-  - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. Codex Core Skill은 이 단계에서만 전부 연결된다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
-- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). `make update`는 `--install-shared`까지만 하므로 Codex의 새 Core Skill은 `./setup.sh --install-core`로 연결한다.
-- 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. Codex 쪽 링크 누락 검출은 시험하지 않았다.
+- 설치: `./setup.sh --install-shared` 하나로 충분하다. `./install`은 충돌을 먼저 점검한 뒤 `--install-shared`와 `--install-core`를 함께 실행한다.
+  - `--install-shared`: CLI(`ohmyai`·`oh-my-ai`), 공용 지침, 훅, Claude·Codex 양쪽의 Core Skill까지 연결한다. 같은 이름의 사용자 Skill이 있으면 보존하고 경고하며, 요약에 `Core skills: incomplete`가 나온다. 저장소에서 Core Skill 원본이 사라진 경우에도 `incomplete`와 빠진 이름이 나온다(다른 문제가 없으면 exit 0). 원본은 자동으로 되돌리지 않는다.
+  - `--install-core`: Claude·Codex 양쪽의 Core Skill 링크만 만든다. 충돌이 있으면 exit 1이다. 이것만 하면 Skill은 보이지만 `ohmyai` 명령이 없다.
+- 업데이트: 권장 경로는 `oh-my-ai update`로 확인한 뒤 `oh-my-ai update --apply`로 적용하는 것이다. 대안인 `make update`는 브랜치를 체크아웃한 상태에서만 동작한다(Stable Tag·detached HEAD에서는 실패). 두 경로 모두 새 관리 훅을 기존 설정에 병합하고 새 Core Skill을 Claude·Codex 양쪽에 연결한다.
+  - `update --apply`의 훅 병합은 이 기능이 들어간 버전으로 올린 다음 실행부터 적용된다. 처음 올릴 때는 `oh-my-ai update --apply`를 한 번 더 실행한다.
+- 점검: `./setup.sh --doctor --strict`(= `make doctor-strict`)를 쓴다. `--strict` 없는 `--doctor`는 Skill 링크가 빠져도 exit 0이다. `ohmyai`만 없는 경우는 `--strict`도 exit 0이므로 `command -v ohmyai`를 따로 확인한다. `--strict`는 Claude·Codex 어느 쪽이든 Core Skill 링크가 빠지거나 저장소에 Core Skill 원본이 없으면 실패한다. 점검 범위는 링크까지다. Codex가 실제로 읽었는지는 `codex debug prompt-input hello`(모델 호출 없음) 출력에서 Skill 이름을 확인한다. 단, `senior`·`f1`·`dev-main-flow`처럼 암묵 호출을 끈 명시 전용 Skill(`agents/openai.yaml`의 `allow_implicit_invocation: false`)은 정상이어도 이 출력에 나오지 않는다. `knowledge-resolve`처럼 자동 호출되는 Skill로 확인한다.
 - 되돌리기: 업데이트 전에 `git rev-parse HEAD` 값을 적고 `~/.claude/settings.json`·`~/.codex/hooks.json`을 백업한다.
   - 코드를 이전 커밋으로 돌려도 새 버전이 추가한 훅 등록과 새 링크는 남는다. 백업 복원과 새 링크 삭제를 직접 해야 한다. 제거(uninstall) 명령은 없다.
   - 백업 파일 복원 절차는 시험하지 않았다. 복원하면 설치 뒤 직접 고친 설정은 사라진다.
@@ -765,7 +783,7 @@ Quick Start의 clone + `make install-shared`(`make install`은 동일 동작의 
 make doctor
 ```
 
-공유 core 설치는 opt-in이고 **non-destructive**다. 기존 settings/hooks가 유효 JSON이면 oh-my-ai 관리 Hook만 additive merge하고, 기존 `~/.claude/skills`·`~/.agents/skills`는 대체하지 않으며 `work-start`만 개별 연결한다. 공백, 안전한 double-quote 차이, 이전 direct entrypoint는 같은 관리 operation으로 정리하지만, 단순히 `oh-my-ai`라는 문자열만 포함한 사용자 Hook은 보존한다. 같은 이름의 사용자 Skill 또는 손상 JSON은 자동으로 바꾸지 않고 `conflict`/`incomplete`로 종료된다.
+공유 core 설치는 opt-in이고 **non-destructive**다. 기존 settings/hooks가 유효 JSON이면 oh-my-ai 관리 Hook만 additive merge하고, 기존 `~/.claude/skills`·`~/.agents/skills`는 대체하지 않으며 Core Skill 등 관리 Skill을 양쪽에 하나씩 개별 연결한다. 공백, 안전한 double-quote 차이, 이전 direct entrypoint는 같은 관리 operation으로 정리하지만, 단순히 `oh-my-ai`라는 문자열만 포함한 사용자 Hook은 보존한다. 같은 이름의 사용자 Skill 또는 손상 JSON은 자동으로 바꾸지 않고 `conflict`/`incomplete`로 종료된다.
 
 ```bash
 make install-shared
@@ -795,7 +813,7 @@ make install-profile PROFILE=<name>
 
 ### 설치 정책
 
-- shared 설치는 non-destructive다. 기존 설정에는 관리 Hook만 additive merge하고, 기존 Skill 디렉터리는 보존한 채 `work-start`만 개별 연결한다.
+- shared 설치는 non-destructive다. 기존 설정에는 관리 Hook만 additive merge하고, 기존 Skill 디렉터리는 보존한 채 Core Skill 등 관리 Skill을 Claude·Codex 양쪽에 하나씩 개별 연결한다.
 - Hook 병합은 유효 JSON을 임시 파일에 완성한 뒤 atomic replace한다. 손상 JSON 또는 충돌 경로는 원본을 보존하고 성공으로 처리하지 않는다.
 - 설치와 fixture는 Node 표준 라이브러리만 사용해 macOS와 Linux에서 같은 파일·symlink·byte hash 검사를 수행한다.
 - Codex trust는 자동 검증하거나 우회하지 않는다. `configured` 뒤에도 Codex `/hooks`에서 직접 trust 상태를 확인한다.
@@ -811,7 +829,7 @@ make install-profile PROFILE=<name>
 
 `skills/*`는 이 shared repo에 커밋해도 되는 공유/custom skill 원본으로 간주한다. 개인 장비·회사 계정·비공개 워크플로에 묶인 local skill은 shared repo에 넣지 않고 `~/.claude/skills`, `~/.agents/skills`, 별도 private repo, 또는 private plugin으로 관리한다.
 
-기존 `~/.claude/skills`와 `~/.agents/skills`는 디렉터리 단위로 대체하지 않는다. `make install-shared`는 `work-start`만 개별 연결하고, 같은 이름의 local Skill은 보존한 채 conflict를 보고한다. `make doctor`는 현재 runtime readiness와 충돌을 읽기 전용으로 보여준다.
+기존 `~/.claude/skills`와 `~/.agents/skills`는 디렉터리 단위로 대체하지 않는다. `make install-shared`는 Core Skill 등 관리 Skill을 하나씩 개별 연결하고, 같은 이름의 local Skill은 보존한 채 conflict를 보고한다. `make doctor`는 현재 runtime readiness와 충돌을 읽기 전용으로 보여준다.
 
 기존 local skills와 shared skills를 동시에 쓰고 싶다면 자동 병합에 의존하지 말고 다음 중 하나를 수동으로 고른다.
 
@@ -844,7 +862,7 @@ VS Code Settings (JSON)에 한 번만 추가:
 "dotfiles.installCommand": "setup.sh"
 ```
 
-이후 새 devcontainer 뜰 때마다 VS Code가 자동으로 레포 clone + `setup.sh` 실행. 기본 `setup.sh`는 non-destructive shared install로 관리 Hook만 additive merge하고 `work-start`만 개별 설치한다. 기존 다른 settings, hooks, skills는 보존한다.
+이후 새 devcontainer 뜰 때마다 VS Code가 자동으로 레포 clone + `setup.sh` 실행. 기본 `setup.sh`는 non-destructive shared install로 관리 Hook만 additive merge하고 Core Skill 등 관리 Skill을 Claude·Codex 양쪽에 하나씩 개별 연결한다. 기존 다른 settings, hooks, skills는 보존한다.
 
 ### devcontainer (심링크 방식)
 
@@ -878,4 +896,4 @@ $dev-main-flow
 
 `dev-main-flow`는 모든 직접 호출의 마지막 사용자용 섹션을 한국어 기능 중심 F1 보고로 작성한다. 이는 전체 이어가기뿐 아니라 bare 호출, 상태·설계 확인, 차단·승인 대기, READY 소진, 예산 종료에도 적용되며 별도 `/F1` 요청이 필요 없다. 읽기 전용 요청은 계속 읽기 전용이다. 누적 기능과 이번 실행의 변경을 분리하고, 문서·인계·검증 준비만 했다면 새 제품 기능은 없다고 밝히며, 준비된 Source와 실제 사용 가능·Native 적용·배포 상태를 구분한다.
 
-기존 `~/.claude/skills`나 `~/.agents/skills`가 있어도 core `work-start`는 개별 설치한다. 그 밖의 shared skill은 자동 병합하지 않으므로, 필요하면 `make doctor` 결과를 보고 직접 연결 방식을 결정한다. 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다. 특정 계정 전환 스크립트나 push guard가 필요하면 `profiles/local/` 아래 개인 profile 또는 레포 밖 private script로 분리해서 운영한다.
+기존 `~/.claude/skills`나 `~/.agents/skills`가 있어도 Core Skill은 하나씩 개별 연결한다. 같은 이름의 기존 항목은 보존하고 알린다. 그 밖의 shared skill은 자동 병합하지 않으므로, 필요하면 `make doctor` 결과를 보고 직접 연결 방식을 결정한다. 커밋·푸시 전 현재 `remote`, `branch`, `author`, GitHub 인증 계정을 확인한다. 특정 계정 전환 스크립트나 push guard가 필요하면 `profiles/local/` 아래 개인 profile 또는 레포 밖 private script로 분리해서 운영한다.

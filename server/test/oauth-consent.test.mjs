@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import {
   CONSENT_RETENTION_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, DISCONNECT_FLOOR_OFFSET_SECONDS, W_MAX_SECONDS, W_WRITE_SECONDS, EPS_TTL_SECONDS, MARGIN_SECONDS, authTxKey, consentKey, consentTtl, createConsentStore, createGrantBacklink, isValidConsent, normalizeOldItem,
 } from "../oauth/consent-store.mjs";
-import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 const TABLE = "test-oauth-state";
 const DAY = 24 * 60 * 60;
@@ -1122,7 +1122,7 @@ describe("라운드 6 · 해제 마커는 disconnectId를 함께 쓰고, 재시�
       .record({ accountId: ACC, clientId: CLI, resource: RES, consentedAt: T1, consentRef: "r" });
     let clock = T1;
     const flaky = flakyBacklinkClient(ddb);
-    const backlink = createGrantBacklink({ syncState: () => "synced", client: flaky.client, commands, tableName: TABLE, now: () => clock });
+    const backlink = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: flaky.client, commands, tableName: TABLE, now: () => clock });
     const bound = { consentRef: "r", consentedAt: T1 };
     // 발급 백링크의 인가 트랜잭션 전제(R7 MAJOR-02): 예약(issuedAt)됐고 닫히지 않았고 만료 전이며 고정된 동의 값·버전과 같다.
     const version = ddb.rawGet(TABLE, { pk: consentKey(ACC, CLI) }).consentVersion;

@@ -7,12 +7,23 @@
 //   - ClientEpoch: 시작 시점 에폭과 같을 때만 통과한다(세대 기준 a). 사용자 범위 재동의는 에폭을 올리지 않는다(읽은 값 조건만).
 //   - Consent#: 고정된 세대(AuthTx.bound*)가 있으면 셋 모두 같을 때만 통과한다.
 //     행이 없으면 새 consentVersion과 consentRef(핸드오프 nonce 해시, §10.2.a (f)·(i))·consentedAt(핸드오프 값)으로 만든다(b).
-//     행이 있고 재사용할 수 있으면(해제 없음, 8시간 안, resource·scope 같음) 기존 세대에 고정하고 행을 바꾸지 않는다(A안, RPL-447 B-PQ).
+//     행이 있고 재사용할 수 있으면(해제 없음, 8시간 안, mcpRevokedAfter보다 뒤, resource·scope 같음) 기존 세대에 고정하고 행을 바꾸지 않는다(A안, RPL-447 B-PQ).
 //     행이 있고 재사용할 수 없으면 재동의로 보고 새 consentVersion·consentRef·consentedAt을 적용한다(b). 클라이언트 에폭은 올리지 않는다.
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
-import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR } from "./consent-store.mjs";
-import { pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence, withCarriedGrants } from "./consent-store.mjs";
+import { afterSince, hasDocumentScope } from "./document-scopes.mjs";
+import { cancellationOf, conflictDelay, logGrantHistory, pkFor, readGrantHistory, StorageUnavailableError } from "./dynamo-adapter.mjs";
+
+const STATE_CHANGED = Symbol("state-changed");
+// 변경 표식의 자리. 앞선 읽기가 늦어져도 표식이 쓰기보다 앞서지 않도록, 전송 직전에 읽은 시각(ms)으로 바꾼다.
+const SEND_TIME_MS = Symbol("send-time-ms");
+function stampSendTime(ops, atMs) {
+  for (const { Update } of ops) {
+    const values = Update?.ExpressionAttributeValues;
+    for (const k of Object.keys(values ?? {})) if (values[k] === SEND_TIME_MS) values[k] = atMs;
+  }
+}
 
 export class Step2RejectedError extends Error {
   constructor() {
@@ -32,18 +43,28 @@ const isStr = (v) => typeof v === "string" && v !== "";
  * @param {string} options.consentTable 동의 테이블(AuthTx, ClientEpoch, Consent#)
  * @param {(uid: string) => string} [options.interactionKey] interaction 행의 pk. 기본은 oidc-provider 어댑터 키 Interaction#uid다.
  *   로그인 콜백이 읽는 행과 같은 키여야 한다(주입 계약). 다르면 2단계는 거부한다(행을 찾지 못한다).
+ * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633). 켜져 있으면 그 앞의 문서 동의는 재사용하지 않고 이번 동의로 새로 적는다.
+ * @param {() => string} options.syncState 시계 판독(clock-sync.mjs). "synced"일 때만 기록한다. 던지거나 다른 값이면 거부한다.
  */
-export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now() }) {
+export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState, documentScopesSince = null }) {
   if (typeof interactionKey !== "function") throw new Error("interaction 키 함수가 없다");
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
+
+  // 동의 기록도 동의 저장소·백링크와 같은 시계 판독을 거친다. 판독기가 없으면 만들지 않는다(fail-closed).
+  if (typeof syncState !== "function") throw new Error("2단계에는 시계 판독기(syncState)가 필요하다");
 
   async function read(table, pk) {
     const out = await client.send(new commands.GetCommand({ TableName: table, Key: { pk }, ConsistentRead: true }));
     return out?.Item;
   }
 
-  return {
+  const api = {
+    /** 시계 판독이 synced인지. 콜백은 핸드오프를 소비하기 전에 이 값을 본다. */
+    clockReady() {
+      try { return syncState() === "synced"; } catch { return false; }
+    },
+
     /**
      * @param {object} p
      * @param {string|undefined} p.cookieUid _interaction 쿠키의 uid(없으면 undefined)
@@ -55,10 +76,23 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
      * @param {string} p.consentRef 핸드오프의 nonce 해시(§10.2.a (f)·(i)). 핸드오프로 새로 기록한 동의의 consentRef다.
      * @param {string} p.resource 인가 요청의 resource(서버 interaction 파라미터). 새로 기록하는 동의의 범위다.
      * @param {string} p.scope 인가 요청의 scope(서버 interaction 파라미터).
+     * @param {number} [p.mcpRevokedAfter] 1단계가 읽은 계정의 MCP 차단 시각. 기존 동의가 이보다 뒤가 아니면 재사용하지 않고 새 동의로 바꾼다.
      * @param {number} p.now OAuth 서버 시계(epoch 초)
      * @returns {Promise<{ok: true, accountId: string, consentRef: string, consentedAt: number, consentVersion: string, renewed: boolean}>}
      */
-    async commit({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, now }) {
+    async commit(input) {
+      // 새 동의 행을 만들 때 발급 이력이나 동의 행이 읽은 뒤에 바뀌었거나, 다른 트랜잭션과 겹치기만 했으면 제한된 횟수만 다시 한다(RPL-619).
+      // 매번 전부 다시 읽고 시계도 다시 읽는다(신선도 70초, 에폭, 인가 거래 만료). 인가 거래·interaction 조건 실패는 다시 하지 않고 거부한다.
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const r = await api.commitOnce(attempt === 1 ? input : { ...input, now: clock() });
+        if (r !== STATE_CHANGED) return r;
+        await new Promise((resolve) => setTimeout(resolve, conflictDelay(attempt)));
+      }
+      throw new StorageUnavailableError(new Error("발급 이력이 계속 바뀐다"));
+    },
+
+    /** commit()의 한 번 시도. 직접 부르지 않는다. */
+    async commitOnce({ cookieUid, interactionUid, transactionId, accountId, clientId, consentedAt, consentRef, resource, scope, mcpRevokedAfter, now }) {
       // 쿠키 없음·uid 불일치: 저장소를 건드리지 않는다.
       if (typeof cookieUid !== "string" || cookieUid === "" || cookieUid !== interactionUid) throw new Step2RejectedError();
       if (!isStr(interactionUid) || !isStr(accountId) || !isStr(clientId) || !isStr(consentRef) || !isStr(resource) || !isStr(scope)
@@ -93,11 +127,12 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       const pinned = typeof tx.boundVersion === "string";
       let bound;
       let renewed = false;
+      let newRow = []; // 새 동의 행을 만들 때의 동의·이력 조건 위치
 
       // 동의 쓰기 조건(계약 §10.2 (f)·(f1)·(f2)·(f3), 동의 유효성 (k)). 행이 있거나 없거나 모두 같은 조건을 쓴다.
       // (f3) 신선도: 핸드오프 consentedAt이 now − 70초보다 새것이어야 한다. 이 판정과 쓰기 직전 JS 재검사(TransactWrite 직전)로 본다. 조건식으로는 쓰지 않는다(값끼리 비교).
       const lower = now - CONSENT_FRESHNESS_SECONDS;
-      const changedAt = nowMs();
+      const changedAt = SEND_TIME_MS;
       if (!pinned && !(consentedAt > lower)) throw new Step2RejectedError();
 
       // 세대 결정(§10.2 G1 (b)·계정 확정 경로).
@@ -117,21 +152,27 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         } });
       } else if (!consent) {
         // (b) 행 부재: 새 128비트 세대, 핸드오프 nonce 해시(consentRef), 핸드오프 consentedAt으로 만든다.
+        // 발급 이력이 있으면 이전 Grant가 남았을 수 있다. 그 목록을 새 동의가 이어받는다(RPL-619). Grant와 이력은 stateTable에 있다.
+        const issued = await readGrantHistory({ client, commands, tableName: stateTable, accountId, clientId });
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
         // DEC-141: Consent 기록에는 PutItem을 주지 않는다. 행 부재 조건부 UpdateItem으로 만든다(같은 조건·같은 항목 집합).
-        ops.push({ Update: {
+        ops.push({ Update: withCarriedGrants({
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
           UpdateExpression: "SET #acc = :acc, #cid = :cid, #res = :res, #scp = :scp, #cr = :cr, #ca = :ca, #vt = :vt, #ttl = :ttl, #bt = :true, #chg = :now, #cby = :tx",
           ConditionExpression: "attribute_not_exists(#pk)",
           ExpressionAttributeNames: { "#pk": "pk", "#acc": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#ttl": "ttl", "#bt": "backlinkTracked", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
           ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": scope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
-        } });
+        }, issued.history) });
+        ops.push({ ConditionCheck: issued.condition });
+        newRow = [ops.length - 2, ops.length - 1];
       } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
-        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)) {
+        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)
+        && (mcpRevokedAfter === undefined || consent.consentedAt > mcpRevokedAfter)
+        && (documentScopesSince === null || !hasDocumentScope(scope.split(" ")) || afterSince(consent.consentedAt, documentScopesSince))) {
         // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
-        // 해제 마커가 없고, 재사용 창(8시간) 안이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
+        // 해제 마커가 없고, 재사용 창(8시간) 안이고, 계정의 MCP 차단 시각보다 뒤이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
         bound = { consentRef: consent.consentRef, consentedAt: consent.consentedAt, consentVersion: consent.consentVersion };
         ops.push({ ConditionCheck: {
           TableName: consentTable,
@@ -160,7 +201,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         if (isNum(consent.consentedAt) && !(consent.consentedAt < consentedAt)) throw new Step2RejectedError();
         const consentVersion = newConsentVersion();
         bound = { consentRef, consentedAt, consentVersion };
-        ops.push({ Update: {
+        ops.push({ Update: clearConsentAbsence({
           TableName: consentTable,
           Key: { pk: consentKey(accountId, clientId) },
           UpdateExpression: "SET #cr = :cr, #ca = :ca, #vt = :nv, #res = :res, #scp = :scp, #ttl = :ttl, #bt = :true, #chg = :now, #cby = :tx",
@@ -168,7 +209,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           ConditionExpression: "#vt = :ov AND (attribute_not_exists(#ca) OR #ca < :ca) AND (attribute_not_exists(#dc) OR #dc < :ca)",
           ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope", "#ttl": "ttl", "#bt": "backlinkTracked", "#dc": "disconnectedAt", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
           ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
-        } });
+        }) });
       }
       // 세대 기준 (a): 클라이언트 에폭이 시작 시점과 같은지만 본다. 사용자 범위 재동의는 에폭을 올리지 않으므로 항상 ConditionCheck로 넣는다.
       ops.push({ ConditionCheck: {
@@ -219,13 +260,23 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         try { at = clock(); } catch { throw new Step2RejectedError(); }
         if (!isNum(at) || !(consentedAt > at - CONSENT_FRESHNESS_SECONDS)) throw new Step2RejectedError();
       }
+      // 전송 직전 시계 판독. synced가 아니면 아무것도 쓰지 않는다.
+      if (!api.clockReady()) throw new Step2RejectedError();
+      stampSendTime(ops, nowMs());
       try {
         await client.send(new commands.TransactWriteCommand({ TransactItems: ops }));
       } catch (err) {
+        const { conditionFailedAt, onlyConflict, tooLarge } = cancellationOf(err);
+        if (onlyConflict || (conditionFailedAt.length > 0 && conditionFailedAt.every((i) => newRow.includes(i)))) return STATE_CHANGED;
+        if (tooLarge) {
+          logGrantHistory("oauth_grant_history_too_large");
+          throw new StorageUnavailableError(err);
+        }
         if (err?.name === "TransactionCanceledException" || err?.name === "ConditionalCheckFailedException") throw new Step2RejectedError();
         throw new StorageUnavailableError(err);
       }
       return { ok: true, accountId, consentRef: bound.consentRef, consentedAt: bound.consentedAt, consentVersion: bound.consentVersion, renewed };
     },
   };
+  return api;
 }

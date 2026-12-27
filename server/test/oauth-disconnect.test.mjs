@@ -7,7 +7,7 @@ import { createDisconnectService, createFamilyRevoke, disconnectOpKey } from "..
 import { createDisconnectConsume, createDisconnectStart, DISCONNECT_INTERACTION_PREFIX } from "../oauth/disconnect-flow.mjs";
 import { createDynamoAdapterFactory, drainRevokeRetries, grantConsentScope, pkFor, revokeRetryPk, StorageUnavailableError } from "../oauth/dynamo-adapter.mjs";
 import { authTxKey, createConsentStore, createGrantBacklink, grantIdsOf } from "../oauth/consent-store.mjs";
-import { commands as fakeDynamoCommands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
+import { activeAccount, commands as fakeDynamoCommands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
 
 class PutCommand { constructor(input) { this.input = input; } }
 class GetCommand { constructor(input) { this.input = input; } }
@@ -191,6 +191,64 @@ describe("연결 해제 소비(서비스): completed는 Family 폐기 증명과 
   });
 });
 
+// ---- 허용 계정 거부의 로그 코드 (RPL-447) ----
+
+describe("목록 밖 거부는 고정 코드 로그로 저장소 장애와 구분된다", () => {
+  const CODE = "disconnect_account_not_allowed";
+  const SESSION = "S".repeat(43);
+
+  // 기본 로그(console.log)를 가로챈다. 운영에서 실제로 나가는 문자열을 본다.
+  async function consumeOnce({ handoff, service, accountAllowed = () => false, breakGet = false, onLog = () => {} }) {
+    const client = memoryClient();
+    const start = createDisconnectStart({ clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SESSION, returnUrl: RETURN_URL });
+    assert.equal((await start({ method: "GET", query: startQuery(), headers: {} })).statusCode, 303);
+    const flow = breakGet ? { send: async () => { throw new StorageUnavailableError(new Error("down")); } } : client;
+    const lines = [];
+    const original = console.log;
+    console.log = (...args) => { lines.push(args.map(String).join(" ")); onLog(); };
+    try {
+      const consume = createDisconnectConsume({
+        client: flow, commands: cmds, tableName: TABLE, now: () => NOW, accountAllowed,
+        handoff: { consume: handoff ?? (async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT, disconnectKey: KEY })) },
+        service: { consume: service ?? (async () => { throw new Error("부르면 안 된다"); }) },
+      });
+      const r = await consume({ method: "POST", body: JSON.stringify({ nonce: NONCE, interactionUid: UID }), headers: { cookie: cookieHeader(SESSION) } });
+      return { r, lines };
+    } finally {
+      console.log = original;
+    }
+  }
+
+  test("거부 때 정확히 한 줄, 코드만 남는다(계정·해시·nonce·키 없음)", async () => {
+    const { r, lines } = await consumeOnce({});
+    assert.equal(r.statusCode, 503);
+    assert.equal(lines.length, 1);
+    assert.deepEqual(JSON.parse(lines[0]), { event: CODE }, "코드 말고 다른 필드가 없다");
+  });
+
+  test("로그가 예외를 던져도 응답은 같은 503이다", async () => {
+    const normal = await consumeOnce({});
+    const broken = await consumeOnce({ onLog: () => { throw new Error("log down"); } });
+    assert.equal(broken.lines.length, 1, "전제: 로그를 시도했다");
+    assert.deepEqual(broken.r, normal.r);
+  });
+
+  test("저장소 장애 503과 허용 계정 처리에는 이 코드가 없다", async () => {
+    const down = async () => { throw new StorageUnavailableError(new Error("down")); };
+    const cases = [
+      [{ breakGet: true }, 503],
+      [{ handoff: down }, 503],
+      [{ accountAllowed: () => true, service: down }, 503],
+      [{ accountAllowed: () => true, service: async () => ({ status: "completed", disconnectId: "dx-log" }) }, 200],
+    ];
+    for (const [input, status] of cases) {
+      const { r, lines } = await consumeOnce(input);
+      assert.equal(r.statusCode, status);
+      assert.equal(lines.some((l) => l.includes(CODE)), false);
+    }
+  });
+});
+
 // ---- /disconnect/start · /disconnect/consume 핸들러 단위 ----
 
 function httpFlow({ handoffResult = null, serviceResult = { status: "completed", disconnectId: "dx-1" }, returnUrl = RETURN_URL } = {}) {
@@ -208,7 +266,7 @@ function httpFlow({ handoffResult = null, serviceResult = { status: "completed",
   const start = createDisconnectStart({
     clientId: CLIENT, client, commands: cmds, tableName: TABLE, now: () => NOW, newUid: () => UID, newSecret: () => SECRET, returnUrl,
   });
-  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+  const consume = createDisconnectConsume({ client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
   return { client, start, consume, handoffCalls, serviceCalls };
 }
 
@@ -398,13 +456,18 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
 
   test("백링크는 동의 키에 grantId를 ADD(String Set)하고 기록이 없으면 조건으로 막는다", async () => {
     const client = recordingClient();
-    const link = createGrantBacklink({ syncState: () => "synced", client, commands: fakeCommands, tableName: "test-consent-table" });
+    const link = createGrantBacklink({ accountStatusTable: "test-account-status", syncState: () => "synced", client, commands: fakeCommands, tableName: "test-consent-table" });
     await link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-1", expected: { consentRef: "ref-t", consentedAt: 100, version: "ver-t", transactionId: "tx-t-0000000001" } });
     // 쓰기는 한 TransactWrite다(R7 MAJOR-02): AuthTx 확인(ConditionCheck) + 동의 기록 ADD(Update).
     const [cmd] = client.sent;
     assert.ok(cmd instanceof fakeCommands.TransactWriteCommand, "백링크는 TransactWrite 1회다");
-    assert.equal(cmd.input.TransactItems.length, 2);
-    const [check, upd] = cmd.input.TransactItems.map((t) => t.ConditionCheck ?? t.Update);
+    // 마지막 항목은 계정 상태 조건이다(부록 P.6): 정상 계정이고 동의가 차단 시각보다 뒤일 때만 쓴다.
+    assert.equal(cmd.input.TransactItems.length, 3);
+    const [check, upd, status] = cmd.input.TransactItems.map((t) => t.ConditionCheck ?? t.Update);
+    assert.equal(status.TableName, "test-account-status");
+    assert.deepEqual(status.Key, { accountId: ACCOUNT });
+    assert.equal(status.ConditionExpression, "#as = :active AND #da = :granted AND (attribute_not_exists(#mr) OR #mr < :boundAt)");
+    assert.equal(status.ExpressionAttributeValues[":boundAt"], 100);
     assert.equal(check.Key.pk, "AuthTx#tx-t-0000000001", "예약된 인가 트랜잭션을 확인한다");
     assert.equal(upd.UpdateExpression, "ADD #gs :g");
     assert.equal(upd.ConditionExpression, "attribute_exists(#pk) AND attribute_exists(#ca) AND #ca > :lower AND (attribute_not_exists(#dc) OR #dc < #ca) AND #cr = :boundRef AND #ca = :boundAt AND #vt = :boundVersion");
@@ -417,12 +480,12 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
 
   test("기록이 없으면(조건 실패) 던진다", async () => {
     const e = new Error("cond"); e.name = "ConditionalCheckFailedException";
-    const link = createGrantBacklink({ syncState: () => "synced", client: recordingClient(e), commands: fakeCommands, tableName: "t" });
+    const link = createGrantBacklink({ accountStatusTable: "test-account-status", syncState: () => "synced", client: recordingClient(e), commands: fakeCommands, tableName: "t" });
     await assert.rejects(link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "g", expected: { consentRef: "r", consentedAt: 100, version: "v", transactionId: "tx-t-0000000002" } }), /연결할 수 없다/);
   });
 
   test("쓰기 장애는 StorageUnavailableError로 던진다", async () => {
-    const link = createGrantBacklink({ syncState: () => "synced", client: recordingClient(new Error("throttle")), commands: fakeCommands, tableName: "t" });
+    const link = createGrantBacklink({ accountStatusTable: "test-account-status", syncState: () => "synced", client: recordingClient(new Error("throttle")), commands: fakeCommands, tableName: "t" });
     await assert.rejects(link({ accountId: ACCOUNT, clientId: CLIENT, grantId: "g", expected: { consentRef: "r", consentedAt: 100, version: "v", transactionId: "tx-t-0000000003" } }), StorageUnavailableError);
   });
 
@@ -430,7 +493,7 @@ describe("Grant 발급 백링크: 동의 기록의 grantIds에 조건부 ADD, �
     // 기존 항목 읽기(Get)는 성공하고, 쓰기만 실패한다. 발급 쓰기는 백링크 트랜잭션 1회뿐이다(R8 MAJOR).
     const sent = [];
     const client = { send: async (cmd) => { sent.push(cmd); if (cmd instanceof fakeCommands.GetCommand) return {}; throw new Error("throttle"); } };
-    const backlink = createGrantBacklink({ syncState: () => "synced", client, commands: fakeCommands, tableName: "t" });
+    const backlink = createGrantBacklink({ accountStatusTable: "test-account-status", syncState: () => "synced", client, commands: fakeCommands, tableName: "t" });
     const adapterFor = createDynamoAdapterFactory({ client, commands: fakeCommands, tableName: "live-token-table", grantBacklink: backlink });
     const scope = { consentRef: "ref-x", consentedAt: 100, version: "ver-x", transactionId: "tx-x-0000000001" };
     await assert.rejects(grantConsentScope.run(scope, () => adapterFor("Grant").upsert("test-only-grant-2", { accountId: ACCOUNT, clientId: CLIENT, grantId: "test-only-grant-2" }, 3600)));
@@ -472,7 +535,7 @@ describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동�
     const at = nowv();
     const r = await store.record({ accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentedAt: at, consentRef: "ref-race-1" });
     assert.equal(r.written, true);
-    const raw = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    const raw = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
     // 호출 시점의 동의 버전에 묶은 예약을 만든다. 해제 뒤 호출은 해제 마커 조건에서 거부돼야 한다(버전 불일치가 아니라).
     const expectedNow = () => seedAuthTx(ddb, T, { consentRef: "ref-race-1", consentedAt: at, version: ddb.rawGet(T, { pk: `Consent#${ACC}#${CLI}` }).consentVersion });
     const link = (args) => raw({ ...args, expected: args.expected ?? expectedNow() });
@@ -514,14 +577,14 @@ describe("발급 백링크 원자 조건: 해제 경쟁·동시 발급·재동�
     const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
     const oldAt = nowv() - 8 * 3600 - 120;
     ddb.rawPut(T, { pk: `Consent#${ACC}#${CLI}`, accountId: ACC, clientId: CLI, resource: RES, scope: "mcp:read", consentRef: "ref-old", consentedAt: oldAt, consentVersion: "v-old" });
-    const link = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    const link = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
     const expected = seedAuthTx(ddb, T, { consentRef: "ref-old", consentedAt: oldAt, version: "v-old" });
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-stale", expected }), /연결할 수 없다/);
   });
 
   test("동의 기록이 없으면(연결할 기록 없음) 발급이 거부된다", async () => {
     const ddb = createFakeDynamo({ schemas: { [T]: Object.freeze(["pk"]) } });
-    const link = createGrantBacklink({ syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
+    const link = createGrantBacklink({ accountStatusTable: activeAccount(ddb, ACC), syncState: () => "synced", client: ddb.client, commands: fakeDynamoCommands, tableName: T, now: nowv });
     const expected = seedAuthTx(ddb, T, { consentRef: "ref-none", consentedAt: nowv(), version: "v-none" });
     await assert.rejects(link({ accountId: ACC, clientId: CLI, grantId: "test-only-g-none", expected }), /연결할 수 없다/);
   });
@@ -664,7 +727,7 @@ describe("D4 · 해제 시작 303은 한 번이고, 같은 소비를 다시 보�
       },
     };
     const svc = { consume: async (a) => { serviceCalls.push(a); return { status: "completed", disconnectId: "dx-d4" }; } };
-    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, now: () => NOW });
+    const consume = createDisconnectConsume({ client: f.client, commands: cmds, tableName: TABLE, handoff, service: svc, accountAllowed: (id) => id === ACCOUNT, now: () => NOW });
     const body = JSON.stringify({ nonce: NONCE, interactionUid: UID });
     const first = await consume({ method: "POST", body, headers: { cookie: cookieHeader() } });
     assert.equal(first.statusCode, 200);

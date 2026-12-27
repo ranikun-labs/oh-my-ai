@@ -60,5 +60,16 @@ metadata:
 - Owner-confirmed and publicly shareable conclusions follow `docs/contracts/review-knowledge-push.md` §11 (one line in the existing decision record). Unconfirmed, on-hold or private conclusions are not written to a public repository.
 - Resume: first find and read the existing record (from the user's handoff or the authorized detail document). Re-check only evidence whose observed date is older than the change window or whose version changed, and only the decision-critical items. Do not re-run the full research. Mark anything stale as "재확인 필요" until re-checked.
 
+### Experiment and troubleshooting record
+Single source for sessions that run experiments, measurements or related troubleshooting; other Skills link here. The session that ran the work keeps this record under its own write authority. Research itself stays READ-ONLY, and this section grants no write authority. Ordinary tool failures stay with `execution-recovery`.
+- ID: `KA-<AREA>-<NN>`. Search existing records first. Append to the same experiment's ID, or take the next unused number. Never renumber or reuse an ID.
+- Fields: ID, date, question, conditions and baseline, source commit, requested/actual model, items × repeats, scorer, result, cause and fix, verdict, Jira/PR. Troubleshooting: symptom, cause, fix, prevention, evidence.
+- Raw output first: save it to a file before summarizing, then record its location and SHA-256. Mark session or scratch paths `temporary` until moved to approved storage. A number without raw output is `reported only`.
+- Keep failed, invalid, NOT_RUN and rejected runs with reasons, and report the count of each. Append corrections as `old → new`; never overwrite.
+- Private: keep costs, private conversations and private-repository content only in an approved private location; elsewhere write `private` without the value. Never record secrets.
+- Store the body once; elsewhere use a link and one line. Writes to existing Jira or Confluence records follow [work-record-sync](../work-record-sync/SKILL.md); its readback also checks the ID and hash.
+- If saving fails, hand over the final Markdown, target link and SHA-256, marked `NOT_SAVED` (`UNKNOWN` if the write result is unclear).
+- Lessons are separate from this record and follow `docs/contracts/review-knowledge-push.md`.
+
 ## Output
 Lead with the conclusion, then what it is and how it works, evidence-backed comparison, refined recommendation, limitations and next action. For Korean users use clear Korean and the existing `engineering-communication-ko` principles where applicable. F1 is a presentation style, not reduced research depth; apply explicit `/f1` according to its existing contract. Use a diagram only when it materially helps; label source reconstruction vs proposed architecture. Distinguish direct execution, static inspection, source facts, external reports and unverified claims. If tools or sources are unavailable, report the affected claims as UNKNOWN/NOT_RUN; do not claim successful lookup or independent review.

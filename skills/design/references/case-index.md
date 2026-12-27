@@ -9,7 +9,7 @@
 작업 시작 시 design-system의 최신 HEAD를 먼저 확인하고 전체 SHA를 작업 기록에 남긴다.
 
 - `knowledge-resolve` 스킬을 쓸 수 있으면 그것으로 현재 유효한 정본과 HEAD를 확인한다.
-- 쓸 수 없으면 `git ls-remote https://github.com/ranikun-labs/design-system.git refs/heads/main`(또는 `dev`)으로 원격 HEAD를 읽는다. `gh api`로 같은 ref를 읽어도 된다.
+- 쓸 수 없으면 `git ls-remote https://github.com/ranikun-labs/design-system.git refs/heads/main`으로 원격 HEAD를 읽는다. `gh api`로 같은 ref를 읽어도 된다.
 - 이 파일이나 SKILL.md에 적힌 SHA는 조회 기준이 아니다. 최신 사례 검색은 항상 위에서 확인한 현재 HEAD로 한다.
 - 확인한 HEAD 전체 SHA를 작업 기록(`exploration-log.md`의 "정본 기준")에 쓴다.
 

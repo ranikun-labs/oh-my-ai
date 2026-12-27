@@ -24,11 +24,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # lambda-pilot.sh의 PACKAGE_PATHS와 같아야 한다. 바꾸면 두 스크립트를 함께 고친다.
-PACKAGE_PATHS=(server/src server/oauth server/package.json server/package-lock.json scripts/lib \
+PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json server/package-lock.json scripts/lib \
   scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
   contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
-  contracts/harness-procedures.v1.json \
+  contracts/harness-procedures.v1.json contracts/document-hub-tools.schema.json \
   skills/skill-index.json capabilities/runtime-capabilities.json \
   config/knowledge-repos.json)
 # lambda-pilot.sh의 zip 구성과 같다.
@@ -136,6 +136,15 @@ const callOff = await postOff({ jsonrpc: "2.0", id: 5, method: "tools/call",
   params: { name: "knowledge_resolve", arguments: { topic: "retriever" } } });
 const offOk = listOff.statusCode === 200 && !listOff.body.includes('"knowledge_resolve"')
   && callOff.body.includes('"isError":true') && callOff.body.includes("알 수 없는 도구: knowledge_resolve");
+// 토큰 검증기: 핸들러가 늦게 읽으므로 위 점검으로는 읽기 실패가 드러나지 않는다. 가짜 설정으로 만들기만 한다(AWS 호출 없음).
+const { createRuntimeVerifier } = await import(new URL("../oauth/runtime-verifier.mjs", process.env.SMOKE_LAMBDA_URL));
+const verifier = await createRuntimeVerifier({
+  OAUTH_TOKEN_TABLE: "smoke-token", OAUTH_ACCOUNT_STATUS_TABLE: "smoke-status", OAUTH_RESOURCE_ID: "https://smoke.example.invalid/mcp",
+});
+if (typeof verifier !== "function") {
+  console.error("smoke failed: token verifier");
+  process.exit(1);
+}
 if (!ok || !offOk) {
   console.error("smoke failed: " + [list.statusCode, check.statusCode, policy.statusCode].join(" ")
     + " off: " + [listOff.statusCode, listOff.body.includes('"knowledge_resolve"'), callOff.statusCode].join(" "));
@@ -145,7 +154,7 @@ SMOKE_JS
   if ! ( cd "$STAGE" && SMOKE_TOKEN="$SMOKE_TOKEN" SMOKE_LAMBDA_URL="file://$STAGE/server/src/lambda.mjs" node "$SMOKE_FILE" >&2 ); then
     die "패키지 실행 점검 실패. 모듈이나 계약 파일이 빠졌을 수 있습니다."
   fi
-  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy)"
+  log "패키지 실행 점검 통과 (tools/list, tech_hive_check_draft, model_policy, 토큰 검증기 읽기)"
 fi
 
 # 5) 결정적 zip: 파일 목록을 C locale로 정렬해 항목 순서를 고정하고, 디렉터리 항목(-D)과 추가 속성(-X)을 뺀다.

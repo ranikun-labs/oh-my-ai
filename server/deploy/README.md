@@ -140,6 +140,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 공개로 읽을 `owner/repo` 목록, 쉼표로 구분.
   - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 Beta 모드(허용 목록 3개(`BETA_TOOL_NAMES`: `harness_route`, `harness_procedure`, `harness_check`)만 노출). `harness_check`는 요청마다 Worker를 실행한다. 그 밖의 켜진 값도 켠 것으로 본다.
   - `OHMYAI_KNOWLEDGE_TOOL` (RPL-357, 노출 게이트): 값이 정확히 `on`일 때만 `knowledge_resolve`를 등록한다. 베타 배포에는 설정하지 않는다. 현재 `lambda-pilot.sh`와 workflow는 이 값을 함수에 넘기지 않는다. 넘기는 것은 운영 설정 변경이므로 Owner Gate다.
+  - 문서 허브 도구는 별도 스위치로 정한다(`OHMYAI_DOCUMENT_HUB_TOOLS`, RPL-633, 기본 꺼짐). 켜면 Beta 모드에서도 보인다.
 - 전달 경로: 워크플로 job `env`의 `vars.*` → `lambda-pilot.sh deploy`가 함수 환경변수로 넣는다. 배포마다 값을 다시 쓰므로, 실행 환경 값이 비면 함수에 이미 있는 값을 유지한다. 그래서 배포해도 설정이 사라지지 않는다.
 - 빈 허용 목록 거부: 실행 환경 값과 함수 값이 모두 없으면 배포를 AWS 쓰기 전에 중단한다. 빈 목록이면 `knowledge_resolve`가 모든 레포를 거부하기 때문이다(조용한 전면 거부 방지).
   - 의도한 빈 목록이면 로컬에서 `ALLOW_EMPTY_KNOWLEDGE_ALLOWLIST=1`을 주고 deploy를 실행한다. workflow에는 이 변수를 연결하지 않는다.
@@ -150,22 +151,28 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 
 ## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
 
-- 코드: `server/oauth/scheduled-drain.mjs`. 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
+- 코드: `server/oauth/scheduled-drain.mjs`(처리), `scheduled-event.mjs`(이벤트 판정), `lambda-handler.mjs`(진입 분기). 예약 이벤트만 drain 분기로 간다. HTTP 형태 이벤트는 예약 필드가 있어도 도달하지 않는다.
 - Scheduler 입력 모양(고정): `{"source":"aws.scheduler","task":"revoke-retry-drain"}`
-- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초.
-- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라 생성은 CICD 세션 몫이다. 이 코드는 아직 Lambda 핸들러에 연결되지 않았다(NOT_RUN).
+- 스위치: `OAUTH_REVOKE_RETRY_ENABLED`. 정확히 `true`일 때만 처리한다. 기본은 꺼짐이며, 꺼져 있으면 예약이 불러도 저장소를 읽거나 쓰지 않고 `revoke_retry_disabled` 로그만 남긴다. `oauth-lambda-deploy.sh`는 이 값을 주지 않으면 함수의 현재 상태를 유지하고, `false`로 끈다.
+- 켜는 순서: 색인 → 실행 역할의 색인 `Query` 권한 → 스위치 `true` → 예약 생성. 색인이나 권한이 없으면 실행이 실패로 끝난다.
+- 주기: 15분(§17.5a). 실행당 상한 50건, 20초, 쓰기 10건/초. 함수에 남은 시간이 더 짧으면 그보다 2초 먼저 멈추고 남은 후보를 다음 실행으로 넘긴다.
+- 차례: 한 표식의 토큰 정리는 100개씩 나눠 하고 다음 표식으로 넘어간다. 정리가 남으면 본 위치(`cleanupAfter`, 토큰 해시 키)와 다음 시각을 표식에 저장하고, 그 뒤부터 이어 간다. 소비된 갱신 토큰은 재사용 탐지 증거라 지우지 않으며 삭제도 보내지 않는다.
+- 색인: `oauth-state` 의 sparse GSI `revoke-retry-index`(PK `retryPending` S = `"1"`, SK `nextAt` N, KEYS_ONLY). 인프라(색인·권한·예약) 생성은 platform-infra 몫이다. 실제 AWS에서의 동작은 확인하지 않았다(NOT_RUN).
 - 구조화 로그(한 줄 JSON):
-  - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `candidates`, `pages`, `stoppedBy`
+  - `revoke_retry_run`: `processed`, `deferred`, `stuck`, `alarmFailed`, `done`, `absent`, `failed`, `throttled`, `raced`, `invalidScope`, `postponed`(정리가 남아 위치를 저장하고 넘긴 표식), `postponeFailed`, `lastError`(마지막 실패의 오류 이름), `candidates`, `pages`, `stoppedBy`
+  - `revoke_retry_failed`: 실행 전체가 실패했다. 호출도 실패로 끝나 Lambda `Errors`에 잡힌다. 오류 이름만 남기고 원문은 남기지 않는다.
+  - `revoke_retry_mark_failed`: 폐기 재시도 기록을 저장하지 못했다(RPL-517). 예약 실행이 아니라 요청을 처리하다가 남긴다. `errorName`(오류 종류)만 남긴다. 알림일 뿐이며 자동으로 복구하지 않는다.
+  - `revoke_retry_invalid_scope`: 재시도 이유나 범위가 불완전한 표식이다. 폐기도 삭제도 하지 않고 다음 시각만 1시간 미룬다. `grantIdHash`만 남긴다. 사람이 확인해야 한다.
   - `revoke_retry_stuck`: 시도 5회 이상, 표식당 1회. `grantIdHash`만 남긴다.
 - 경보 지표(제안):
-  - 주 경보: `revoke_retry_run` 로그의 `stuck > 0`. 실행마다 다시 계산되므로 경보 기록이나 해제가 실패해도 영구히 빠지지 않는다.
+  - 주 경보: `revoke_retry_run` 로그의 `stuck > 0` 또는 `invalidScope > 0`. 실행마다 다시 계산되므로 경보 기록이나 해제가 실패해도 영구히 빠지지 않는다.
   - 보조 지표: 로그 메트릭 필터 `revoke_retry_stuck` 발생 수(표식당 1회). 경보 기록이 실패하면 빠질 수 있어 보조로만 쓴다.
-  - Lambda `Errors` 알람, `Invocations` 0 알람(N시간 지속, N은 CICD에서 정한다).
+  - Lambda `Errors` 알람, 미실행 알람(N시간 지속, N은 인프라 PR에서 정한다). 이 함수는 HTTP 요청도 처리하므로 함수의 `Invocations`만으로는 예약이 멈춘 것을 알 수 없다. `revoke_retry_run` 로그 건수가 N시간 동안 0인지로 본다.
 - 운영 전제:
   - 쓰기 제한은 요청 건수 기준이며, 항목 1KB 이하를 가정한다. DEV에서 실측한다.
   - 20초와 쓰기 제한은 실행 한 번 안에서만 지키는 상한이다. 여러 실행이 겹치면 합산은 넘을 수 있다.
-  - Lambda timeout은 20초보다 넉넉하게 잡는다(CICD에서 정한다).
-  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(CICD가 적용한다).
+  - 지금 함수 제한 시간은 10초(`oauth-lambda-deploy.sh`)라서 실행 한 번은 약 7초까지만 처리한다(여유 2초와 진행 위치 저장 1초를 뺀다). 계약의 20초는 상한이므로 어기지 않으며, 남은 후보는 다음 실행이 처리한다. 20초를 모두 쓰려면 함수 제한 시간을 22초보다 길게 잡아야 한다. HTTP 요청에도 적용되는 값이라 별도로 정한다.
+  - 예약 실행 경로의 비동기 재시도는 0회로 설정한다(인프라가 적용한다). 실패한 표식은 다음 예약이 다시 처리한다.
 - 인프라 적용 전 확인: `retryPending`이 없는 기존 표식이 0건인지 확인한다. 0건이 아니면 Owner 승인을 받아 일회성 변환을 한 뒤 색인을 적용한다.
 
 ## OAuth Lambda 배포 경로 (기본 꺼짐, RPL-521)
@@ -173,10 +180,11 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 스크립트: `server/deploy/oauth-lambda-deploy.sh`. `--enable` 또는 `OAUTH_LAMBDA_ENABLE=1`이 없으면 아무것도 하지 않는다 (AWS 호출 0건).
 - MCP 배포(`lambda-pilot.sh`)와 그 CI workflow는 바꾸지 않았다. 함수 이름은 `<이름>-oauth`, 핸들러는 `server/oauth/lambda-handler.handler`다.
 - 공개 URL을 만들지 않는다. 외부 노출은 후속 PR의 커스텀 도메인 경로에서 한다.
-- 연결 해제 설정(`OAUTH_DISCONNECT_ENABLED`·`OAUTH_ORIGIN`·`OAUTH_DISCONNECT_RETURN_URL`)은 주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 `true`·`false`를 명시할 때만 되고, 바뀌는 항목은 첫 쓰기 전에 알린다(값은 출력하지 않는다). `OAUTH_CHATGPT_CLIENT_ID`·`OAUTH_RECONSENT_URL`도 같은 규칙이다. 규칙은 `OAUTH-LAMBDA.md` §5에 있다.
+- 연결 해제 설정(`OAUTH_DISCONNECT_ENABLED`·`OAUTH_ORIGIN`·`OAUTH_DISCONNECT_RETURN_URL`·`OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES`)은 주지 않으면 함수에 있던 값을 유지한다. 켜기·끄기는 `true`·`false`를 명시할 때만 되고, 바뀌는 항목은 첫 쓰기 전에 알린다(값은 출력하지 않는다). `OAUTH_CHATGPT_CLIENT_ID`·`OAUTH_RECONSENT_URL`도 같은 규칙이다. 규칙은 `OAUTH-LAMBDA.md` §5에 있다.
 - 연결 해제 켜기 조건의 원문은 harness-foundation-docs의 `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §10.2.a(P1–P4)에 있다. 네 조건이 모두 닫히고, 백링크 점검 PASS 기록과 Owner 승인이 있어야 켠다. 현재 상태값은 여기에 복사하지 않는다.
-- 켜기 명령에는 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`(사람 확인 표시, PASS 증명 아님)가 필요하다. 스크립트는 점검 기록과 승인을 검사하지 않는다.
-- 끄기는 명시 `OAUTH_DISCONNECT_ENABLED=false`일 때 함수에서 이어받은 깨진 연결 해제 주소와 깨진 재동의 주소를 뺀다. ChatGPT 클라이언트 ID가 깨졌거나 환경 조회가 실패하면 끌 수 없고 중단한다(`OAUTH-LAMBDA.md` §5).
+- 연결 해제는 스위치가 켜져도 `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES`에 있는 계정만 처리한다. 값이 없거나 틀리면 연결 해제만 503으로 닫힌다.
+- 켜기와 허용 계정 변경 명령에는 `OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved`(사람 확인 표시, PASS 증명 아님)가 필요하다. 허용 계정이 `all`이면 다른 문구를 요구한다(`OAUTH-LAMBDA.md` §5). 스크립트는 점검 기록과 승인을 검사하지 않는다.
+- 끄기는 명시 `OAUTH_DISCONNECT_ENABLED=false`일 때 함수에서 이어받은 깨진 연결 해제 주소, 깨진 허용 계정, 깨진 재동의 주소를 뺀다. ChatGPT 클라이언트 ID는 `OAUTH_CHATGPT_CLIENT_OFF=true`로 뺀다(깨진 값도 뺀다). 환경 조회가 실패하면 끌 수 없고 중단한다(`OAUTH-LAMBDA.md` §5).
 - 실행 역할·배포 역할 정책 초안과 근거 표는 `server/deploy/OAUTH-LAMBDA.md`에 있다. 전부 Owner 게이트이고 아직 적용하지 않았다.
 - 시험: `scripts/test-oauth-lambda-deploy.mjs` (가짜 aws, AWS 호출 없음).
 
@@ -188,9 +196,26 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
   - `OAUTH_RESOURCE_ID`: MCP 주소 (https, query·fragment 없음)
   - `OAUTH_RESOURCE_METADATA_URL`: Protected Resource Metadata 주소 (https)
   - `OAUTH_TOKEN_TABLE`, `OAUTH_ACCOUNT_STATUS_TABLE`: DynamoDB 테이블 이름
+- 선택 값 `OAUTH_ISSUER`(발급자 https origin, OAuth 함수와 같은 값, RPL-547): 있으면 MCP 함수가 `GET /.well-known/oauth-protected-resource`와 `GET /.well-known/oauth-protected-resource/mcp`에서 Protected Resource Metadata 문서를 낸다. 공개 읽기 전용 문서 2개뿐이다. 없으면 두 경로는 404다. 형식이 틀리면 쓰기 전에 중단한다. API Gateway 뒤에서는 이 두 GET 라우트가 MCP 함수로 연결돼야 문서가 보인다. 라우트는 이 스크립트가 만들지 않는다.
 - 실행 역할은 `--role-arn`으로 이미 있는 역할을 지정한다(예: platform-infra U-10 `mcp_resource` 역할). 지정하면 스크립트는 역할을 만들거나 정책을 쓰지 않고, `destroy`도 그 역할을 지우지 않는다. 이 역할에는 토큰 검증용 DynamoDB 읽기 권한이 있어야 한다. 이 스크립트는 그 권한을 확인하지 않는다(Owner 확인 필요).
-- 쓰기 전 거부: 켜진 상태에서 위 5개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
+- 쓰기 전 거부: 켜진 상태에서 `OAUTH_MCP_AUTH`와 위 필수 값 4개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
 - 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
+- 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`, `OHMYAI_DOCUMENT_HUB_TOOLS`(둘 다 `on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
+  - 쓰기 전 거부: 도구만 켜고 권한이나 함수 이름이 없을 때, OAuth가 꺼졌는데 둘 중 하나가 켜져 있을 때, 형식이 틀릴 때, `OAUTH_DOCUMENT_*`·`OHMYAI_DOCUMENT_*` 중 스크립트가 모르는 설정이 있을 때 중단한다.
+  - 기준 시각: 꺼짐에서 켤 때 필수이고 OAuth 함수와 같은 값을 준다. 켜진 동안 앞으로 되돌릴 수 없다. 권한을 끄면 함께 지운다.
+  - 배포 중 변경: 코드나 설정을 쓰기 직전에 다시 읽어, 시작할 때와 다르면 덮지 않고 멈춘다. 확인과 쓰기 사이에 바뀌면 AWS가 RevisionId 조건으로 거부한다. 코드만 올라간 뒤 멈출 수 있으니 `status`로 확인하고 다시 배포한다.
+  - OAuth를 끌 때 문서 허브가 켜져 있으면 두 스위치를 `off`로 함께 준다.
+  - 끄는 순서는 MCP 함수가 먼저, 켜는 순서는 OAuth 함수가 먼저다.
+  - 두 함수의 값이 같은지 확인: 배포 스크립트는 다른 함수를 읽지 않으므로 켠 뒤 아래를 직접 실행한다. 읽기만 하고 값은 출력하지 않는다. 둘 다 `같음`일 때만 켜진 것으로 본다.
+
+    ```bash
+    # OAUTH_FUNCTION, MCP_FUNCTION에 함수 이름을 넣는다
+    doc_var() { aws lambda get-function-configuration --function-name "$1" --query "Environment.Variables.$2" --output text; }
+    for n in OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE; do
+      a="$(doc_var "$OAUTH_FUNCTION" "$n")" && b="$(doc_var "$MCP_FUNCTION" "$n")" || { echo "$n: 읽지 못함"; continue; }
+      if [ "$a" != "$b" ]; then echo "$n: 다름"; elif [ -z "$a" ] || [ "$a" = None ]; then echo "$n: 없음"; else echo "$n: 같음"; fi
+    done
+    ```
 - 꺼진 기본 경로: 환경 파일은 기존과 같다(토큰·허용 호스트·허용 목록만). 시험이 이를 확인한다.
 - Terraform이 미리 만든 로그 그룹(`RanikunRuntime=password-dev` 태그)은 OAuth 모드에서만 소유로 인정한다. 이 로그 그룹의 보관 기간은 스크립트가 바꾸지 않는다. 기본(OAuth 꺼짐) 경로는 `Project`·`ManagedBy` 태그가 맞는 로그 그룹만 쓴다.
 - API Gateway 뒤에 둘 때: `--no-function-url --allowed-hosts <호스트 목록>`(또는 `LAMBDA_PILOT_ALLOWED_HOSTS`)으로 배포한다. Function URL과 공개 호출 권한을 만들지 않고, 허용 호스트는 입력 값을 그대로 쓴다(커스텀 도메인 Host 헤더 통과용). 이미 Function URL이 있으면 중단한다(먼저 delete-url). Function URL을 함께 쓰면 그 호스트도 --allowed-hosts에 넣는다.

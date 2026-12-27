@@ -96,7 +96,7 @@ describe("interactionHandler: uid·쿠키 게이트 → 소비 → 세션 완료
   const make = (consumer, extra = {}) => createLoginInteractionHandler({
     consumer, callbackPath: CB, nonceParam: "bridge",
     loadInteraction: async () => interactionRec(),
-    step2: { commit: async () => ({ ok: true }) },
+    step2: { clockReady: () => true, commit: async () => ({ ok: true }) },
     now: () => NOW,
     ...extra,
   });
@@ -292,7 +292,7 @@ describe("scope 결합 (계약 §10.2 #116 G5, 미발효 · RPL-447)", () => {
     const handler = createLoginInteractionHandler({
       consumer: { consume: async () => ({ ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, consentedAt: NOW, interactionUid: UID, scope: handoffScope }) },
       callbackPath: CB, nonceParam: "bridge", loadInteraction: async () => rec(interactionScope),
-      step2: { commit: async () => { counts.step2 += 1; return { ok: true }; } },
+      step2: { clockReady: () => true, commit: async () => { counts.step2 += 1; return { ok: true }; } },
       finishInteraction: async () => { counts.finish += 1; return { statusCode: 302, headers: {} }; },
       now: () => NOW,
     });
@@ -329,5 +329,37 @@ describe("scope 결합 (계약 §10.2 #116 G5, 미발효 · RPL-447)", () => {
     const ddb = createFakeDynamo({ schemas: { [HANDOFF]: Object.freeze(["nonceHash"]) } });
     assert.throws(() => createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF }), /계정 상태/);
     assert.throws(() => createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, accountStatusOf: "x" }), /계정 상태/);
+  });
+});
+
+describe("RPL-631 · 소비 뒤 판정은 핸드오프의 consentedAt을 기준으로 한다", () => {
+  const consume = async (account, consentedAt = NOW - 2) => {
+    const { ddb } = setup();
+    ddb.rawPut(HANDOFF, { ...ddb.rawGet(HANDOFF, { nonceHash: sha256Hex(NONCE) }), consentedAt });
+    const consumer = createLoginBridgeConsumer({ client: ddb.client, commands, tableName: HANDOFF, now: () => NOW, accountStatusOf: async () => ({ accountStatus: "ACTIVE", devAiAccess: "GRANTED", ...account }) });
+    return consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID });
+  };
+  test("같은 시각은 거부, 1초 뒤는 허용한다", async () => {
+    assert.deepEqual(await consume({ mcpRevokedAfter: NOW - 2 }), DENIED);
+    assert.equal((await consume({ mcpRevokedAfter: NOW - 3 })).ok, true);
+  });
+  test("형식이 깨진 값은 거부한다", async () => {
+    for (const bad of [String(NOW - 3), "2027-01-15T08:00:00Z", Number.NaN, {}]) {
+      assert.deepEqual(await consume({ mcpRevokedAfter: bad }), DENIED, `mcpRevokedAfter ${String(bad)}`);
+    }
+    assert.deepEqual(await consume({}, NOW - 2.5), DENIED, "정수가 아닌 consentedAt");
+    assert.deepEqual(await consume({}, "2027-01-15T08:00:00Z"), DENIED, "문자열 consentedAt");
+  });
+  test("차단 시각이 없으면 지금처럼 허용한다", async () => {
+    assert.equal((await consume({})).ok, true);
+  });
+});
+
+describe("RPL-557 · 연결값의 만료 경계", () => {
+  test("만료 시각과 같은 초면 거부하고 소비하지 않으며, 1초 전이면 허용한다", async () => {
+    const at = setup({ expiresAt: NOW });
+    assert.deepEqual(await at.consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID }), DENIED);
+    assert.equal(at.ddb.rawGet(HANDOFF, { nonceHash: sha256Hex(NONCE) }).consumedAt, undefined);
+    assert.equal((await setup({ expiresAt: NOW + 1 }).consumer.consume({ nonce: NONCE, bindingHash: BINDING, clientId: CLIENT_ID })).ok, true);
   });
 });

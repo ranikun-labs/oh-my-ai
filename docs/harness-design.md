@@ -468,8 +468,8 @@ commit (curated artifact로 Git tracking 시작)
 
 | 항목 | 트리거 (언제 착수) | 메모 (디테일·주의) |
 |------|-------------------|-------------------|
-| **/insights** (죽은 스킬 탐지) | usage 로그 데이터 쌓이면 | report-only(자동삭제 X). `실패횟수` 플래그는 현재 로그에 에러필드 없어 제외 |
-| **월간 prune·강화** | 데이터 쌓인 뒤 월 1회 | `harness-usage.log` `uniq -c` → 안 쓰는 스킬 정리, 자주 쓰는 건 강화 |
+| **/insights** (사용 기록 요약) | usage 로그 데이터 쌓이면 | report-only(자동삭제 X). 기록 0건은 미사용 근거가 아니다. `실패횟수` 플래그는 현재 로그에 에러필드 없어 제외 |
+| **Skill 변경 검토** | 실제 실패나 중복이 확인될 때 | 로그 횟수는 참고만 한다. 판정은 `skills/harness-automation/references/skill-change-criteria.md`를 따른다 |
 | **vendored 스킬 audit** | 외부 스킬(golang·kotlin 등)이 실제 거슬릴 때 | 승격 유지 vs 마켓플레이스로 제거 |
 | **must-have 결정적화** | 점진적 (안전·핵심 규칙부터) | soft 규칙 → 훅/스크립트/CI로 이전 |
 | **verdict 캡처** | "품질 판단 기록 필요" 느낄 때 | 품질은 사람이 느낌 — 정량 신호 아님(그래서 측정과 분리) |

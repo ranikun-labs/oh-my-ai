@@ -12,23 +12,32 @@
 //   OAUTH_CONSENT_TABLE        동의 기록 테이블 이름
 //   OAUTH_PROVIDER_JWK_PARAM   Provider 개인키 Parameter 이름
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
+// 선택: OAUTH_DOCUMENT_SCOPES, OAUTH_DOCUMENT_SCOPES_SINCE  문서 권한 스위치와 기준 시각(RPL-633, 발효 전, 기본 꺼짐, document-scopes.mjs).
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
+import { afterSince, documentScopesSince, supportedScopes } from "./document-scopes.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
-import { createBacklinkEnumerator } from "./backlink-proof.mjs";
+import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
+import { createBacklinkEnumerator, createLostConsentGrantLister } from "./backlink-proof.mjs";
 import { createDisconnectHandoffConsumer, createLoginBridgeConsumer, createLoginInteractionHandler, LOGIN_CALLBACK_PATH, LOGIN_NONCE_PARAM } from "./identity-bridge.mjs";
 import { createConsentHandler } from "./consent-flow.mjs";
+import { httpsUrl, nonEmpty, OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES, readOAuthCoreEnv } from "./env-core.mjs";
 import { createHandoffStep2 } from "./handoff-step2.mjs";
 import { createLoginStart, identityLoginTarget, LOGIN_INTERACTION_PREFIX } from "./login-start.mjs";
+
+export { OAUTH_ENV_NAMES, OAUTH_OPTIONAL_ENV_NAMES };
 
 // 선택 설정(없어도 조립은 된다). 없으면 동의 경로가 꺼져 승인을 받을 수 없다(fail-closed).
 // 연결 해제 기능 스위치. "true"일 때만 /disconnect/start·/disconnect/consume을 연다. 기본은 꺼짐(P1–P4 활성화 차단).
 export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
+// 해제를 처리할 계정(해시 목록 또는 단독 all, disconnect-allowlist.mjs). 스위치가 켜져도 이 값이 없거나 틀리면 해제 세 경로만 503이다.
+// 로그인·토큰 경로는 이 값의 영향을 받지 않는다.
+export const OAUTH_DISCONNECT_ALLOW_ENV_NAME = "OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES";
 
 // 해제 전용 선택 설정. 연결 해제 시작은 이 값이 없으면 503이다(fail-closed).
 //   OAUTH_DISCONNECT_RETURN_URL: FE 복귀 주소(https, query·fragment 없음). 303 Location의 기반이다. 요청값은 쓰지 않는다.
@@ -36,90 +45,25 @@ export const OAUTH_DISCONNECT_ENV_NAME = "OAUTH_DISCONNECT_ENABLED";
 // 로그인 설정(RPL-447 G3). 셋 다 있어야 로그인 시작·콜백이 열린다. 하나라도 없으면 해당 단계는 503이다(fail-closed).
 //   OAUTH_CONSENT_PATH: 상호작용 주소 기준(배포 필수). OAUTH_IDENTITY_LOGIN_URL: Identity 로그인 주소(https, query 없음).
 //   OAUTH_HANDOFF_TABLE: Identity 핸드오프 테이블 이름(Core가 쓰고 OAuth가 1회 소비한다).
-// 클라이언트 식별자 형식(G3 로그인 쿼리 형식과 같다, login-start.mjs CLIENT_ID_RE와 동일).
-const CLIENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-
-export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
-  consentPath: "OAUTH_CONSENT_PATH",
-  reconsentUrl: "OAUTH_RECONSENT_URL",
-  disconnectReturnUrl: "OAUTH_DISCONNECT_RETURN_URL",
-  origin: "OAUTH_ORIGIN",
-  identityLoginUrl: "OAUTH_IDENTITY_LOGIN_URL",
-  handoffTable: "OAUTH_HANDOFF_TABLE",
-  // RPL-605: ChatGPT 전용 정적 공개 클라이언트 식별자. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed).
-  chatgptClientId: "OAUTH_CHATGPT_CLIENT_ID",
-});
-
 const plainHttpsUrl = (raw) => {
   const u = httpsUrl(raw);
   if (u === null) return null;
   const parsed = new URL(u);
   return parsed.search === "" && parsed.hash === "" && !u.includes("#") ? u : null;
 };
-// OAUTH_ORIGIN은 정확한 https origin 문자열만 받는다(https://host[:port], 경로·후행 슬래시·대문자 호스트 없음).
-// Host·X-Forwarded-Host 헤더에서 만들지 않는다. 형식이 틀리면 null이다.
-const httpsOrigin = (raw) => {
-  const u = httpsUrl(raw);
-  if (u === null) return null;
-  return new URL(u).origin === u ? u : null;
-};
-
 const pathOrNull = (raw) => (typeof raw === "string" && raw.startsWith("/") && raw.length > 1 && !raw.endsWith("/") && !/[?#]|\.\./.test(raw) ? raw : null);
 
-export const OAUTH_ENV_NAMES = Object.freeze({
-  issuer: "OAUTH_ISSUER",
-  resourceId: "OAUTH_RESOURCE_ID",
-  clientId: "OAUTH_CLIENT_ID",
-  tokenTable: "OAUTH_TOKEN_TABLE",
-  accountStatusTable: "OAUTH_ACCOUNT_STATUS_TABLE",
-  consentTable: "OAUTH_CONSENT_TABLE",
-  providerJwkParam: "OAUTH_PROVIDER_JWK_PARAM",
-  cookieKeysParam: "OAUTH_COOKIE_KEYS_PARAM",
-});
-
 const UNAVAILABLE_BODY = { error: "ServiceUnavailable", error_description: "서비스 설정이 준비되지 않았다." };
-
-function nonEmpty(env, key) {
-  const v = env[key];
-  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
-}
-
-function httpsUrl(raw) {
-  if (raw === null) return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "https:" && url.username === "" && url.password === "" ? raw : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * env를 검사해 설정을 돌려준다. 하나라도 없거나 잘못되면 null이다. 오류 내용과 값은 밖으로 내보내지 않는다.
  * @returns {object|null}
  */
-export function readOAuthEnv(env) {
-  const issuer = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.issuer));
-  const resourceId = httpsUrl(nonEmpty(env, OAUTH_ENV_NAMES.resourceId));
-  const clientId = nonEmpty(env, OAUTH_ENV_NAMES.clientId);
-  const tokenTable = nonEmpty(env, OAUTH_ENV_NAMES.tokenTable);
-  const accountStatusTable = nonEmpty(env, OAUTH_ENV_NAMES.accountStatusTable);
-  const consentTable = nonEmpty(env, OAUTH_ENV_NAMES.consentTable);
-  const providerJwk = nonEmpty(env, OAUTH_ENV_NAMES.providerJwkParam);
-  const cookieKeys = nonEmpty(env, OAUTH_ENV_NAMES.cookieKeysParam);
-  if ([issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys].some((v) => v === null)) {
-    return null;
-  }
+export function readOAuthEnv(env, now) {
+  const core = readOAuthCoreEnv(env, now);
+  if (core === null) return null;
   const consentPath = pathOrNull(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.consentPath));
-  const reconsentRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.reconsentUrl);
-  const reconsentUrl = httpsUrl(reconsentRaw);
-  // D2: 재동의 URL이 주어졌는데 형식이 틀리면 설정 오류다. 조용히 빼지 않고 조립 자체를 실패시킨다(503으로 닫힘).
-  if (reconsentRaw !== null && reconsentUrl === null) return null;
   const disconnectReturnUrl = plainHttpsUrl(nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.disconnectReturnUrl));
-  const originRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.origin);
-  const origin = originRaw === null ? null : httpsOrigin(originRaw);
-  // OAUTH_ORIGIN이 주어졌는데 형식이 틀리면 설정 오류다. 호출자는 모든 요청을 403으로 닫는다.
-  const originInvalid = originRaw !== null && origin === null;
   // 로그인 주소가 형식이 틀리면 로그인 시작을 열지 않는다(null → 로그인 단계 503).
   const identityLoginRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.identityLoginUrl);
   let identityLoginUrl = null;
@@ -127,11 +71,8 @@ export function readOAuthEnv(env) {
     try { identityLoginUrl = identityLoginTarget(identityLoginRaw); } catch { identityLoginUrl = null; }
   }
   const handoffTable = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
-  // RPL-605: ChatGPT 클라이언트 식별자. 형식이 틀리거나 claude.ai 클라이언트와 같으면 설정 오류다(조립 실패 → 503으로 닫힘).
-  const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
-  if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
-  const chatgptClientId = chatgptClientIdRaw;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, consentPath, reconsentUrl, disconnectReturnUrl, origin, originInvalid, identityLoginUrl, handoffTable, chatgptClientId };
+  const disconnectAccountAllowed = parseDisconnectAllowlist(env[OAUTH_DISCONNECT_ALLOW_ENV_NAME]); // 무효면 null(조립은 계속한다)
+  return { ...core, consentPath, disconnectReturnUrl, disconnectAccountAllowed, identityLoginUrl, handoffTable };
 }
 
 /**
@@ -139,7 +80,7 @@ export function readOAuthEnv(env) {
  * defaultLoadDeps(lambda-handler.mjs)가 운영 클라이언트로 부르고, 시험도 같은 함수로 조립한다.
  * @returns {object} loginBridge·loginCallbackPath·loginNonceParam·loginLoadInteraction·loginStep2 (없으면 {})
  */
-export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now() }) {
+export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState }) {
   const tokenTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.tokenTable);
   const consentTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.consentTable);
   const statusTable = nonEmpty(env ?? {}, OAUTH_ENV_NAMES.accountStatusTable);
@@ -165,7 +106,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState, documentScopesSince: documentScopesSince(env, now()) }),
   };
 }
 
@@ -181,7 +122,7 @@ export function disconnectDepsFromEnv(env, { client, commands, now = () => Math.
 }
 
 function unavailableHandler() {
-  return async () => ({ statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify(UNAVAILABLE_BODY) });
+  return async () => ({ statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer" }, body: JSON.stringify(UNAVAILABLE_BODY) });
 }
 
 /**
@@ -196,15 +137,15 @@ function unavailableHandler() {
  * @param {Function} [deps.interactionHandler] 로그인·동의 연결점(Identity Bridge). 없으면 interaction 경로는 503이다.
  * @param {object} [deps.disconnectHandoff] createDisconnectHandoffConsumer 결과. 없으면 /disconnect/consume은 503이다.
  * @param {object} [deps.familyRevoke] Family 폐기 주입(createFamilyRevoke 결과). 없으면 열거 증명 부재로 항상 incomplete다.
- *   OAUTH_DISCONNECT_ENABLED가 "true"가 아니면 해제 경로는 모두 503이다.
+ *   OAUTH_DISCONNECT_ENABLED가 "true"가 아니거나 OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES가 유효하지 않으면 해제 경로는 모두 503이다.
  * @returns {Promise<{handler: Function, service: object|null}>}
  */
 export async function assembleOAuthLambda(env, deps) {
-  const cfg = readOAuthEnv(env ?? {});
+  const cfg = readOAuthEnv(env ?? {}, deps?.now?.());
   if (cfg === null) return { handler: unavailableHandler(), service: null };
   if (cfg.originInvalid) {
     // OAUTH_ORIGIN 형식 오류: 모든 요청을 403으로 닫는다(설정 오류, 원인 값은 응답에 넣지 않는다).
-    const deny = async () => ({ statusCode: 403, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "origin_config_invalid", error_description: "OAuth Origin 설정이 올바르지 않아 거부합니다." }), isBase64Encoded: false });
+    const deny = async () => ({ statusCode: 403, headers: { "content-type": "application/json", "cache-control": "no-store", "referrer-policy": "no-referrer" }, body: JSON.stringify({ error: "origin_config_invalid", error_description: "OAuth Origin 설정이 올바르지 않아 거부합니다." }), isBase64Encoded: false });
     return { handler: deny, service: null };
   }
   const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
@@ -220,16 +161,17 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete });
+    const consentStore = createConsentStore({ client, commands, tableName: cfg.consentTable, now, nowMs: deps.nowMs, syncState: deps.syncState, familyComplete, grantTable: cfg.tokenTable });
     // Grant 발급 백링크: 동의 기록의 grantIds에 grantId를 조건부로 추가한다. 실패하면 발급을 막는다(fail-closed).
     // R9-M02: 같은 시계 판독기를 쓴다. 판독이 synced가 아니면 백링크·Grant 쓰기를 하지 않는다.
-    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, now, syncState: deps.syncState });
+    const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, accountStatusTable: cfg.accountStatusTable, now, syncState: deps.syncState });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
     // RPL-605: 클라이언트마다 자기 콜백만 허용한다(교차 사용 차단). 두 클라이언트 모두 공개(none)·PKCE(S256)·mcp:read다.
     // 동의·Grant·해제·계정 판정은 모두 clientId 단위라서 두 클라이언트가 서로의 동의를 재사용하지 않는다.
     const publicClient = { grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: MCP_SCOPE };
-    const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient }];
+    // RPL-633: 스위치가 켜지면 문서 권한은 Claude 앱에만 더한다(인증 계약 부록 T.2, 발효 전). ChatGPT 앱은 mcp:read 그대로다.
+    const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient, scope: supportedScopes(cfg.documentScopes).join(" ") }];
     if (cfg.chatgptClientId !== null) clients.push({ client_id: cfg.chatgptClientId, redirect_uris: [CHATGPT_CALLBACK_URI], ...publicClient });
     // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.
     const consent = {
@@ -237,6 +179,13 @@ export async function assembleOAuthLambda(env, deps) {
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
         return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE });
+      },
+      // 지금 유효한 동의에 적힌 권한(RPL-633). 해제·차단됐거나, 기록이 없거나, 이 연결의 동의가 기준 시각 뒤가 아니면 빈 목록이다. 토큰의 문서 권한은 이 목록을 넘지 못한다.
+      consentedScopes: async ({ accountId, clientId, grantConsentedAt }) => {
+        if (!afterSince(grantConsentedAt, cfg.documentScopesSince)) return [];
+        const record = await consentStore.get({ accountId, clientId });
+        const status = await readStore.getAccountStatus(accountId);
+        return isValidConsent(record, status, { now: now(), accountId, clientId, resource: cfg.resourceId, scope: MCP_SCOPE }) ? record.scope.split(/\s+/) : [];
       },
       // O472-R12: /authorize에서 기존 Grant를 재사용하기 전 판정(8시간 재사용 상한, 요청 resource·scope, 해제 마커, 계정 상태).
       // consent-flow의 판정과 같은 isValidConsent를 쓴다(판정 한 곳). 읽기 실패는 던져서 프롬프트로 보내게 한다.
@@ -250,7 +199,7 @@ export async function assembleOAuthLambda(env, deps) {
           if (grantGeneration === null || record?.consentedAt === undefined || grantGeneration.consentedAt !== record.consentedAt
             || grantGeneration.consentVersion === undefined || grantGeneration.consentVersion !== record.consentVersion) return false;
         }
-        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true });
+        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopesSince: cfg.documentScopesSince });
         // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
         if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
           issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: record.consentVersion, epoch: await consentStore.readClientEpoch(clientId) });
@@ -260,6 +209,7 @@ export async function assembleOAuthLambda(env, deps) {
     };
     const service = await createOAuthService({
       issuer: cfg.issuer,
+      documentScopesSince: cfg.documentScopesSince,
       clients,
       resourceId: cfg.resourceId,
       getParameter: deps.getParameter,
@@ -289,13 +239,14 @@ export async function assembleOAuthLambda(env, deps) {
       interactionBase: cfg.consentPath ?? undefined,
       now,
     });
-    // 연결 해제(§10.2.b). 기능 스위치가 "true"일 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
+    // 연결 해제(§10.2.b). 기능 스위치가 "true"이고 허용 계정 설정이 유효할 때만 시작·소비 경로를 연다. 아니면 두 경로 모두 503이다.
     // Family 폐기는 완료 증명이 있어야만 completed가 된다. 열거 증명은 백링크 목록을 ConsistentRead로 읽은 것이다(backlink-proof.mjs).
     // [활성화 게이트] OAUTH_DISCONNECT_ENABLED=true는 createBacklinkProof 점검 결과가 PASS로 기록된 뒤에만 켠다(Owner Gate).
     //   이 파일은 점검 기록을 읽지 않는다. 기록 확인은 활성화 절차의 책임이다. 기본값은 꺼짐이다.
     const adapterFor = createDynamoAdapterFactory({ client, commands, tableName: cfg.tokenTable, now });
     const familyRevoke = deps.familyRevoke ?? createFamilyRevoke({
       enumerate: createBacklinkEnumerator({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
+      listLostGrants: createLostConsentGrantLister({ client, commands, grantTable: cfg.tokenTable, consentTable: cfg.consentTable }),
       revokeGrant: (grantId, scope) => adapterFor("Grant").revokeGrantRecord(grantId, scope),
       confirmRevoked: async (grantId) => {
         // 항목이 없으면 더 쓸 수 없는 grant다. 있으면 revoked 표식이 있어야 확정이다.
@@ -303,7 +254,7 @@ export async function assembleOAuthLambda(env, deps) {
         return !out?.Item || out.Item.revoked === true;
       },
     });
-    const disconnectEnabled = String(env[OAUTH_DISCONNECT_ENV_NAME] ?? "").trim() === "true";
+    const disconnectEnabled = String(env[OAUTH_DISCONNECT_ENV_NAME] ?? "").trim() === "true" && cfg.disconnectAccountAllowed !== null;
     let disconnectStart;
     let disconnectConsume;
     if (disconnectEnabled) {
@@ -314,7 +265,7 @@ export async function assembleOAuthLambda(env, deps) {
           consent: consentStore, familyRevoke, store: { client, commands, tableName: cfg.tokenTable }, now,
         });
         disconnectConsume = createDisconnectConsume({
-          client, commands, tableName: cfg.tokenTable, handoff: deps.disconnectHandoff, service, now,
+          client, commands, tableName: cfg.tokenTable, handoff: deps.disconnectHandoff, service, accountAllowed: cfg.disconnectAccountAllowed, now,
         });
       }
     }
@@ -360,7 +311,7 @@ export async function assembleOAuthLambda(env, deps) {
       : undefined;
     const consentHandler = cfg.consentPath
       ? createConsentHandler({
-        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart,
+        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopesSince: cfg.documentScopesSince,
       })
       : undefined;
     const interactionHandler = deps.interactionHandler ?? (async (ctx) => {
@@ -369,7 +320,7 @@ export async function assembleOAuthLambda(env, deps) {
       return { statusCode: 503, headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify({ error: "LoginUnavailable", error_description: "로그인·동의 연결이 아직 없다." }) };
     });
     const handler = createOAuthLambdaHandler({
-      service, issuer: cfg.issuer, resourceId: cfg.resourceId, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin: cfg.origin ?? undefined,
+      service, issuer: cfg.issuer, resourceId: cfg.resourceId, documentScopes: cfg.documentScopes, interactionHandler, disconnectStart, disconnectConsume, disconnectOrigin: cfg.origin ?? undefined,
       disconnectReturnUrl: cfg.disconnectReturnUrl ?? undefined,
       interactionPrefix: cfg.consentPath ?? "/interaction",
       loginCallbackPath: deps.loginCallbackPath,

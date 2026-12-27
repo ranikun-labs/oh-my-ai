@@ -15,7 +15,8 @@
 // 알려진 한계: Claude PreToolUse(Bash)에만 연결된다(Codex는 pr-finish 경로만). node·python 등 다른 인터프리터 안에서
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
-import { OWNER_CONFIRM_BASE_MESSAGE, OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, harnessSnapshot, isIntegrationBase, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
+import { appendOwnerConfirmAudit } from "./merge-boundary-owner-confirm-audit.mjs";
+import { OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, classifyMergeBase, epicSyncProblem, harnessSnapshot, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, optionalCheckEntries, optionalCheckVerdict, policyLandedAtMs, ownerConfirmEpics, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 // 래퍼별로 값을 받는 옵션만 나눈다(sudo -n 은 값이 없다. 전역 집합으로 두면 gh 가 건너뛰어진다).
@@ -470,13 +471,13 @@ function askTitle(v, deps) {
   return askClean(String(raw ?? "").trim(), 80) || "(제목 없음)";
 }
 
-// 확인 카드 조건: 같은 HEAD 검수 기록(보호 경로는 advisory 여도 필수), 같은 HEAD 체크 전부 성공·건너뜀·중립, 정책 경고 없음, 같은 저장소 PR.
+// 확인 카드 조건: 같은 HEAD 검수 기록(보호 경로는 advisory 여도 필수), 같은 HEAD 체크 전부 성공·건너뜀·중립(등록된 선택 검사의 취소만 optionalCheckVerdict 로 예외), 정책 경고 없음, 같은 저장소 PR.
 // 통과하면 { ok: true, reason }, 아니면 { ok: false, message }(deny 사유).
 function askGate({ t, v, base, branchPolicy, policy, deps, cwd, env }) {
   const fail = (message) => ({ ok: false, message });
   if ((branchPolicy?.warnings ?? []).length > 0 || (policy?.warnings ?? []).length > 0) return fail("정책 경고가 있어 확인 카드를 만들지 않습니다(fail-closed)");
   if (!v.facts || v.facts.headRepo !== t.repo || v.facts.baseRepo !== t.repo) return fail("포크 PR 이거나 저장소가 달라 확인 카드를 만들지 않습니다");
-  const review = requiredReviewProblem({ repo: t.repo, pr: t.pr, sha: t.sha, branchPolicy, cwd, env, listComments: deps.listComments, force: true });
+  const review = requiredReviewProblem({ repo: t.repo, pr: t.pr, sha: t.sha, branchPolicy, cwd, env, listComments: deps.listComments, force: true, forceMessage: v.reviewMessage });
   if (review) return fail(review);
   let raw;
   try {
@@ -485,16 +486,29 @@ function askGate({ t, v, base, branchPolicy, policy, deps, cwd, env }) {
     raw = null;
   }
   const checks = checksProblem(raw);
-  if (checks) return fail(checks);
+  let checkLines = [`체크: ${raw?.check_runs?.length}개 모두 완료(성공·건너뜀·중립)`];
+  if (checks) {
+    const entries = optionalCheckEntries(branchPolicy, t.repo);
+    if (entries.length === 0) return fail(checks);
+    const x = optionalCheckVerdict({ raw, optional: deps.optionalReads?.() ?? null, entries, base, createdAt: v.facts.createdAt, landedAtMs: deps.policyLandedAt?.() ?? null });
+    if (!x.ok) return fail(`${checks}. 선택 검사 예외도 쓰지 않습니다: ${x.message}`);
+    checkLines = [
+      `체크: 필수 ${x.requiredCount}개 성공, 통과하지 않은 선택 검사 ${x.unpassed.length}개`,
+      ...x.unpassed.map((e) => `통과하지 않은 선택 검사: ${askClean(e.name, 100)}(취소 또는 시간 초과) · 등록 근거: ${askClean(e.basis, 200)}`),
+      "위 선택 검사는 결과를 모르는 상태입니다. 끝까지 돌았다면 실패했을 수도 있습니다.",
+      `건너뛴 검사 ${x.skipped.length}개${x.skipped.length > 0 ? `: ${x.skipped.map((s) => askClean(s, 200)).join(", ")}` : ""}`,
+    ];
+  }
   const names = v.ownerPaths.map((f) => askClean(f, 200));
   const more = names.length > 5 ? ` 외 ${names.length - 5}개` : "";
   const reason = [
     `[RPL-533] Owner 확인 카드: ${t.repo}#${t.pr} "${askTitle(v, deps)}"`,
     `대상 브랜치: ${base} · HEAD(전체 SHA): ${t.sha}`,
     `확인 시각(UTC): ${new Date().toISOString()}`,
-    `보호 확인 경로 ${names.length}개: ${names.slice(0, 5).join(", ")}${more}`,
+    `Owner 확인 이유: ${askClean(v.confirmReason, 300)}`,
+    `보호 확인 경로 ${names.length}개${names.length > 0 ? `: ${names.slice(0, 5).join(", ")}${more}` : ""}`,
     "검수: 같은 HEAD 의 검수 기록 있음(MERGE_READY, 작성자가 조직 구성원·협업자, Writer·Reviewer 분리). 이 기록은 실제 검수가 수행됐는지 증명하지 않습니다. Owner가 확인하세요.",
-    `체크: ${raw.check_runs.length}개 모두 완료(성공·건너뜀·중립)`,
+    ...checkLines,
     "허용하면 AI 가 이 HEAD 를 rebase 방식으로 병합합니다(merge_method=rebase, sha 고정). 허용하지 않으면 병합하지 않습니다.",
     "알려진 한계: 이 시각 이후의 검수·체크 철회는 반영되지 않습니다(허용 뒤 훅이 다시 확인하지 않습니다).",
   ].join("\n");
@@ -529,6 +543,7 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
     const targets = analyzeText(command, cwd, {}, env, 0, stats);
     const askEnvelope = askEnvelopeOk(hookInput, targets);
     let askInfo = null;
+    let askTarget = null;
     // RPL-511: 통합 브랜치·병합 방식은 신뢰 기준(origin/dev)의 정책 파일에서 읽는다. 작업 트리(PR head)의 수정본은 쓰지 않는다.
     // 테스트 seam: deps.policyPath 를 주면 그 파일을 작업 트리 값으로 읽는다(deps.policyTrust 로 base-ref 도 고를 수 있다).
     // RPL-366 R3 B: 하네스 정책은 한 번 고정한 스냅샷에서 읽는다(브랜치 정책과 등급·경계 정책이 같은 SHA). 스냅샷을 못 얻으면 null → 실패 시 fail-safe.
@@ -542,7 +557,7 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       // RPL-495 후속: base 를 한 번 정한다. 통합 브랜치가 아니면(main·그 밖·조회 실패) 영수증과 무관하게 거부한다.
       // RPL-533 #644 1b: PR 상세 읽기는 facts 한 번으로 모은다(base 이름·base SHA 를 따로 조회하지 않는다).
       // RPL-533 Delta N-3: PR 사실은 자식 프로세스에서 동시에 읽는다. 필수 읽기 실패는 정책 거부가 아니라 조회 실패로 먼저 말한다(N-4).
-      const pre = deps.prFacts ? { facts: deps.prFacts(t) ?? null } : prefetchMergeFacts(t.repo, t.pr, t.sha, cwd, env);
+      const pre = deps.prFacts ? { facts: deps.prFacts(t) ?? null } : prefetchMergeFacts(t.repo, t.pr, t.sha, cwd, env, { epics: ownerConfirmEpics(t.repo, branchPolicy), optionalNames: optionalCheckEntries(branchPolicy, t.repo).map((e) => e.name) });
       const factsEarly = pre?.facts ?? null;
       if (!factsEarly) return denyOutput(`${t.repo}#${t.pr}: GitHub 조회 실패 또는 시간 초과로 PR 사실을 확인하지 못했습니다. 정책 거부가 아니므로 다시 실행하세요(fail-closed)`);
       // 읽기 성공분만 넘긴다. 없는 값은 기존 읽기 경로가 다시 읽고, 그때도 실패하면 fail-closed 로 거부한다.
@@ -550,12 +565,17 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
         ...deps,
         listComments: deps.listComments ?? (pre.comments ? () => pre.comments : undefined),
         listChecks: deps.listChecks ?? (pre.checks ? () => pre.checks : undefined),
+        optionalReads: deps.optionalReads ?? (() => pre.optional ?? null),
+        policyLandedAt: deps.policyLandedAt ?? (() => policyLandedAtMs(harnessSnap)),
       };
       const base = deps.resolveBase ? (deps.resolveBase() ?? null) : (factsEarly.baseRef ?? null);
-      if (!isIntegrationBase(t.repo, base, branchPolicy)) return denyOutput(`${t.repo}#${t.pr}: ${OWNER_CONFIRM_BASE_MESSAGE}(base: ${base ?? "알 수 없음"})`);
+      const target = classifyMergeBase(t.repo, base, branchPolicy);
+      if (target.kind === null) return denyOutput(`${t.repo}#${t.pr}: ${target.message}`);
+      const toEpic = target.kind === "epic";
       // 통합 브랜치 병합은 정책의 병합 방식(기본 rebase)만 일반 계약이다. merge(merge commit)는 순수 동기화로 판정된 PR 에서만 허용한다(RPL-526).
       // 생략·그 밖의 방식은 거부한다.
       const isSyncMerge = t.mergeMethod === SYNC_MERGE_METHOD && t.mergeMethod !== branchPolicy.mergeMethod;
+      if (toEpic && t.mergeMethod !== branchPolicy.mergeMethod && !isSyncMerge) return denyOutput(`${t.repo}#${t.pr}: 에픽 병합은 merge_method=${branchPolicy.mergeMethod}, dev 동기화 PR 은 merge_method=${SYNC_MERGE_METHOD} 만 허용합니다(생략·다른 방식 거부)`);
       if (t.mergeMethod !== branchPolicy.mergeMethod && !isSyncMerge) return denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다(생략·다른 방식 거부)`);
       // RPL-366 MAJOR-02: 변경 파일 판정 기준은 API 의 실제 base SHA다(deps.resolveBaseSha 는 테스트용 주입점).
       const baseSha = deps.resolveBaseSha ? deps.resolveBaseSha() : (factsEarly?.baseSha ?? null);
@@ -565,7 +585,9 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       const needFacts = true;
       const facts = needFacts ? factsEarly : null;
       // 거부 문구는 기존 계약 문구(merge_method=<정책 방식>만 허용)를 앞에 유지하고, 동기화 판정 사유를 뒤에 붙인다.
-      const syncDeny = (reason) => denyOutput(`${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다. 순수 동기화로 확인되지 않아 거부(${reason})`);
+      const syncDeny = (reason) => denyOutput(toEpic
+        ? `${t.repo}#${t.pr}: 에픽에 merge commit 은 dev 를 가져오는 동기화 PR 에만 허용합니다(${reason}). 일반 PR 이면 merge_method=${branchPolicy.mergeMethod} 로 다시 실행하세요`
+        : `${t.repo}#${t.pr}: 통합 브랜치 병합은 merge_method=${branchPolicy.mergeMethod}만 허용합니다. 순수 동기화로 확인되지 않아 거부(${reason})`);
       // RPL-526 R2(M-04): 한 번 고정한 PR 사실의 Base 이름·Base SHA·HEAD 가 요청·검수 대상과 같아야 한다.
       if (needFacts && (facts === null || facts.baseSha !== (baseSha ?? null) || facts.baseRef !== base || facts.headSha !== t.sha)) {
         // RPL-526 B(환경 오류와 정책 거부 구분): 조회 자체가 실패한 것과 base·HEAD 가 실제로 바뀐 것을 다른 사유로 말한다.
@@ -574,7 +596,11 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
           : "PR 사실을 병합 직전에 다시 확인하지 못했거나 base·HEAD 가 바뀌었습니다";
         return isSyncMerge ? syncDeny(reason) : denyOutput(`${t.repo}#${t.pr}: ${reason}(거부)`);
       }
-      if (isSyncMerge) {
+      if (isSyncMerge && toEpic) {
+        const problem = epicSyncProblem(facts);
+        // 사실을 못 읽은 경우는 아래 verifyMergeBoundary 가 다시 실행하라는 안내로 거부한다.
+        if (problem && facts.epicSync) return syncDeny(problem);
+      } else if (isSyncMerge) {
         let delta = null;
         try {
           delta = deps.delta ?? loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }).delta;
@@ -590,20 +616,30 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
       const policy = deps.delta ? { delta: deps.delta } : (deps.policyPath
         ? loadDeltaPolicy(deps.policyPath, { trust: deps.policyTrust ?? "file" })
         : loadDeltaPolicy(DEFAULT_POLICY_PATH, { trust: "base-ref", snapshot: harnessSnap ?? undefined }));
-      const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: pdeps.listReviews, listComments: pdeps.listComments, listFiles: pdeps.listFiles });
+      const v = verifyMergeBoundary({ repo: t.repo, pr: t.pr, sha: t.sha, base, baseSha: baseSha ?? undefined, branchPolicy, facts, policy, cwd, env, listReviews: pdeps.listReviews, listComments: pdeps.listComments, listChecks: pdeps.listChecks });
       if (!v.ok) {
-        // RPL-533: Owner 승인 병합이 꺼진 보호 경로만 사람 확인 카드로 넘긴다. 나머지 거부와 확인 조건 미달은 deny 다.
+        // RPL-533·RPL-629: Owner 승인 병합이 꺼진 보호 경로, 경로 허용 목록 밖 파일, Owner 확인으로 등록된 에픽만 사람 확인 카드로 넘긴다. 나머지 거부와 확인 조건 미달은 deny 다.
         if (v.code !== OWNER_CONFIRM_CODE) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}]`);
         if (!askEnvelope) return denyOutput(`${t.repo}#${t.pr}: ${v.message} [${v.stopped_reason}] ${askEnvelopeProblem(hookInput, targets)}`);
         const gate = askGate({ t, v, base, branchPolicy, policy, deps: pdeps, cwd, env });
         if (!gate.ok) return denyOutput(`${t.repo}#${t.pr}: ${gate.message} [${OWNER_CONFIRM_CODE}]`);
         askInfo = gate;
+        askTarget = t;
       }
     }
     if (stats.unquotedGh > stats.analyzedGh && MERGE_TEXT_RE.test(command)) {
       return denyOutput(`gh 호출을 허용 목록으로 확정할 수 없는 병합 텍스트가 있습니다. ${STANDARD_FORM_HINT}`);
     }
-    if (askInfo) return askOutput(askInfo.reason);
+    if (askInfo) {
+      // RPL-650: 확인 창을 낸 사실을 남긴다. 기록 실패는 판정을 바꾸지 않는다(ask 그대로).
+      try {
+        const rec = { stage: "requested", repo: askTarget.repo, pr: askTarget.pr, head: askTarget.sha, permission_mode: hookInput.permission_mode, tool_use_id: typeof hookInput.tool_use_id === "string" ? hookInput.tool_use_id : null };
+        if (deps.audit) deps.audit(rec); else appendOwnerConfirmAudit(rec, env);
+      } catch {
+        // 기록 실패는 무시한다(판정 불변).
+      }
+      return askOutput(askInfo.reason);
+    }
     return null;
   } catch {
     // fail-closed: 병합 신호가 보이는데 판정이 실패했으면 차단한다.

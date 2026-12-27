@@ -25,6 +25,8 @@ const approvedScope = {
     { id: "C", primaryJira: "C", owner: "C" },
   ],
 };
+// RPL-168: the engine needs a declared dependsOn on every task; the Checkpoint projection takes the scope without it.
+const engineScope = { ...approvedScope, items: approvedScope.items.map(item => ({ ...item, dependsOn: [] })) };
 const succeed = () => ({ status: "SUCCEEDED" });
 const WT = "/nonexistent/wt";
 const HEAD0 = "a".repeat(40);
@@ -85,7 +87,7 @@ function build({ statuses, plan = {} }) {
     return outcome;
   };
   const engine = createF4AutoContinue({
-    ledger, checkpointStore: store, approvedScope, observeSource: source.observe,
+    ledger, checkpointStore: store, approvedScope: engineScope, observeSource: source.observe,
     buildRequest: ({ taskId, attemptId, sourceRevision, checkpoint }) => {
       const ownerApproval = approvals[taskId];
       return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,

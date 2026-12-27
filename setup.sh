@@ -14,6 +14,7 @@ DRY_RUN=0
 STRICT=0
 DOCTOR_FAIL_COUNT=0
 INSTALL_FAILURE=0
+GIT_HOOK_INCOMPLETE=0
 DEV_MAIN_WITH_HANDOFF=0
 DEV_MAIN_WITH_RECORD_SYNC=0
 DEV_MAIN_WITH_SPEC=0
@@ -23,6 +24,8 @@ CORE_LINKED=0
 CORE_READY=0
 CORE_PLANNED=0
 CORE_SKIPPED=0
+SHARED_CORE_INCOMPLETE=0
+CORE_SOURCE_MISSING=""
 FORCE=0
 OWNER_LINKED=0
 OWNER_FORCED=0
@@ -167,8 +170,25 @@ entrypoint_status() {
 
 # Skill Source 디렉터리는 discovery CLI(--resolve)로만 찾는다. skills/<id> 경로를 직접 조립하지 않는다.
 # 실패(없음·중복·발견 오류·node 없음)면 빈 출력과 비정상 종료를 돌려준다.
+# Skill 마다 node 를 새로 띄우면 한 번 실행에 100번이 넘는다. 시작할 때 전체를 한 번 읽어 두고, 거기 없는 ID 만 따로 찾는다.
+SKILL_SOURCES=""
+TAB="$(printf '\t')"
+NEWLINE="
+"
+load_skill_sources() {
+  command -v node >/dev/null 2>&1 || return 0
+  # 실패하면 비워 둔다. 그러면 모든 ID 를 하나씩 찾으므로 결과는 같다.
+  SKILL_SOURCES="$NEWLINE$(node "$REPO/scripts/lib/skill-discovery.mjs" --resolve-all --root "$REPO" 2>/dev/null)$NEWLINE" || SKILL_SOURCES=""
+}
+
 resolve_skill_source() {
+  local rest
   command -v node >/dev/null 2>&1 || return 1
+  rest="${SKILL_SOURCES#*"$NEWLINE$1$TAB"}"
+  if [ "$rest" != "$SKILL_SOURCES" ]; then
+    printf '%s\n' "${rest%%"$NEWLINE"*}"
+    return 0
+  fi
   node "$REPO/scripts/lib/skill-discovery.mjs" --resolve "$1" --root "$REPO"
 }
 
@@ -306,6 +326,62 @@ runtime_status() {
   fi
 }
 
+# 심링크·끝 슬래시 차이를 없앤 실제 폴더 경로. 폴더가 없으면 적힌 경로에서 끝 슬래시만 뗀다.
+real_dir_path() {
+  (CDPATH="" cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "${1%/}"
+}
+
+# Codex 전역 지시문이 Codex가 읽는 자리에 놓였는지만 본다(파일 상태). Codex가 실제로 읽었는지·모델이 따르는지는 판정하지 않는다.
+# Codex가 읽는 홈은 CODEX_HOME(없으면 ~/.codex)이고 CODEX_DIR은 이 설치기만 쓰는 값이다. 둘이 다르면 지시문도 Hook도 닿지 않는다.
+# 같은 홈 안에서는 AGENTS.override.md(빈 파일 제외)가 AGENTS.md 보다 먼저 쓰인다.
+codex_instruction_state() {
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
+  if [ "$(real_dir_path "$codex_home")" != "$(real_dir_path "$CODEX_DIR")" ]; then
+    printf '%s\n' "other-home"
+  elif grep -q '[^[:space:]]' "$codex_home/AGENTS.override.md" 2>/dev/null; then
+    printf '%s\n' "override"
+  elif same_managed_path "$REPO/AGENTS.md" "$codex_home/AGENTS.md" || cmp -s "$REPO/AGENTS.md" "$codex_home/AGENTS.md"; then
+    printf '%s\n' "installed"
+  elif [ -e "$codex_home/AGENTS.md" ]; then
+    printf '%s\n' "own-file"
+  elif [ -L "$codex_home/AGENTS.md" ]; then
+    printf '%s\n' "broken-link"
+  else
+    printf '%s\n' "missing"
+  fi
+}
+
+# "configured" 는 설치 위치의 CLI·Hook·work-start Skill 만 본 결과다. 지시문이 닿지 않으면 성공으로 읽히지 않게 partial 로 표시한다(종료 코드는 그대로).
+codex_status_label() {
+  if [ "$1" != "configured" ]; then
+    printf '%s\n' "$1"
+    return 0
+  fi
+  case "$(codex_instruction_state)" in
+    installed) printf '%s\n' "configured" ;;
+    other-home) printf '%s\n' "partial (hooks and instructions were set up in a folder Codex does not read)" ;;
+    *) printf '%s\n' "partial (CLI, hooks and work-start skill are ready; oh-my-ai instructions are not installed)" ;;
+  esac
+}
+
+report_codex_instructions() {
+  state="$(codex_instruction_state)"
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
+  # 설치기가 아는 것은 Installed 뿐이다. 나머지는 추측하지 않고 확인 안 함으로 둔다.
+  installed="yes"
+  [ "$state" = "installed" ] || installed="no ($state)"
+  say "Codex instructions: Installed=$installed, Loaded=NOT_CHECKED, Compliant=NOT_RUN, Enforced=NOT_CHECKED"
+  case "$state" in
+    override) say "      $codex_home/AGENTS.override.md takes precedence over AGENTS.md; your file was preserved" ;;
+    own-file) say "      $codex_home/AGENTS.md is not the oh-my-ai file; it was preserved. To use both, copy the rules you want from $REPO/AGENTS.md yourself (hand-merged rules are not detected)" ;;
+    other-home) say "      Codex reads $codex_home (CODEX_HOME, default ~/.codex) but this installer writes to CODEX_DIR=$CODEX_DIR; point both to the same folder and install again" ;;
+    broken-link) say "      $codex_home/AGENTS.md is a broken symlink (target: $(readlink "$codex_home/AGENTS.md")); it was preserved. Check where it should point and fix it yourself before installing again" ;;
+    missing) say "      $codex_home/AGENTS.md is missing; run make install-shared" ;;
+  esac
+  say "      Loaded: run in your project (no model call): codex debug prompt-input hello"
+  say "      Enforced: only trusted hooks can block an action, instructions cannot; see the safe-hook section of oh-my-ai doctor"
+}
+
 install_runtime_hooks() {
   runtime="$1"
   source="$2"
@@ -370,17 +446,18 @@ install_repo_skill_link() {
 path_state() {
   path="$1"
   target="${2:-}"
+  target_check="${3:-$target}" # 상대 링크는 원본 존재를 절대 경로로 확인한다
   if [ -L "$path" ]; then
     link="$(readlink "$path")"
     if [ ! -e "$path" ]; then
       # install-shared can only relink when the managed source still exists.
       # If the source is gone it skips, so recommending it would leave the user
       # stuck in strict failure with no way out. Branch on source existence.
-      if [ -n "$target" ] && [ -e "$target" ]; then
+      if [ -n "$target" ] && [ -e "$target_check" ]; then
         say "dangling: $path -> $link (missing) — link preserved; resolve the conflict yourself before running make install-shared"
       elif [ -n "$target" ]; then
-        say "dangling: $path -> $link (missing) — source $target is also missing; install-shared will skip this path"
-        say "      to clear it: rm '$path'   (then restore $target and run make install-shared to re-create the link)"
+        say "dangling: $path -> $link (missing) — source $target_check is also missing; install-shared will skip this path"
+        say "      to clear it: rm '$path'   (then restore $target_check and run make install-shared to re-create the link)"
       else
         say "dangling: $path -> $link (missing) — unmanaged link with no known source"
         say "      to clear it: rm '$path'"
@@ -408,7 +485,11 @@ report_runtime_readiness() {
   esac
   case "$status" in
     configured)
-      say "$runtime_label: configured"
+      if [ "$runtime" = "codex" ]; then
+        say "$runtime_label: $(codex_status_label configured)"
+      else
+        say "$runtime_label: configured"
+      fi
       if [ "$runtime" = "codex" ]; then
         say "      trust: unverified — review the installed hook in Codex /hooks; oh-my-ai does not auto-approve trust"
       fi
@@ -470,8 +551,9 @@ safe_link() {
   src="$1"
   dest="$2"
   label="${3:-$dest}"
-  if [ ! -e "$src" ]; then
-    say "skip: $label source missing ($src)"
+  src_check="${4:-$src}" # 상대 링크는 원본 존재를 절대 경로로 확인한다
+  if [ ! -e "$src_check" ]; then
+    say "skip: $label source missing ($src_check)"
     return 0
   fi
   if same_link "$dest" "$src"; then
@@ -489,8 +571,8 @@ safe_link() {
     say "      manual options: keep as-is, back it up yourself, or merge/link intentionally"
     return 0
   fi
-  run mkdir -p "$(dirname "$dest")"
-  run ln -s "$src" "$dest"
+  run mkdir -p "$(dirname "$dest")" || return 1
+  run ln -s "$src" "$dest" || return 1
   say "linked: $label -> $src"
 }
 
@@ -512,27 +594,94 @@ git_hook_relative_target() {
   fi
 }
 
+# 이 체크아웃이 훅을 걸어도 되는 위치인지. 출력: own | none | worktree | external
+#  none: git 저장소 루트가 아니다(압축본, 다른 저장소의 하위 폴더 포함).
+#  worktree: 훅 폴더를 원 저장소와 함께 쓴다. 여기서 걸면 worktree를 지운 뒤 깨진 링크가 남는다.
+#  external: core.hooksPath 등으로 .git/hooks 밖을 쓴다. 다른 저장소에도 영향을 줄 수 있어 걸지 않는다.
+git_hook_scope() {
+  prefix="$(git -C "$REPO" rev-parse --show-prefix 2>/dev/null)" || { printf 'none\n'; return 0; }
+  git_dir="$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" || { printf 'none\n'; return 0; }
+  hook_path="$(git_hook_path)" || { printf 'none\n'; return 0; }
+  hook_dir="$(dirname "$hook_path")"
+  if [ -n "$prefix" ]; then
+    printf 'none\n'
+  elif [ -f "$git_dir/commondir" ]; then
+    printf 'worktree\n'
+  elif [ -L "$hook_dir" ] || [ "$(abs_path_norm "$hook_dir" || true)" != "$(abs_path_norm "$git_dir/hooks" || true)" ]; then
+    printf 'external\n'
+  else
+    printf 'own\n'
+  fi
+}
+
+# 훅을 걸지 않는 위치의 안내(설치·점검 공용). 실패로 세지 않는다.
+git_hook_scope_note() {
+  case "$1" in
+    none) say "skip: not inside a git repository; cannot install git pre-commit hook" ;;
+    worktree)
+      say "skip: git pre-commit hook is not linked from a linked worktree (it shares $(git_hook_path) with the main checkout)"
+      say "      run make install-shared in the main checkout instead"
+      ;;
+    external)
+      say "skip: git pre-commit hook is not linked because git uses a hooks folder other than this repository's .git/hooks ($(git_hook_path))"
+      say "      link $REPO/hooks/pre-commit there yourself if you want it"
+      ;;
+  esac
+}
+
 install_git_hook() {
   hook_src="$REPO/hooks/pre-commit"
+  hook_scope="$(git_hook_scope)"
+  if [ "$hook_scope" != "own" ]; then
+    git_hook_scope_note "$hook_scope"
+    return 0
+  fi
+  hook_path="$(git_hook_path)"
+  if [ -e "$hook_path" ] && same_link_target "$hook_path" "$hook_src"; then
+    say "ok: git pre-commit hook already managed"
+    return 0
+  fi
+  if [ -e "$hook_path" ]; then
+    say "warn: $hook_path exists and is not managed by this checkout; leaving your manual pre-commit hook in place"
+    return 0
+  fi
   if [ ! -f "$hook_src" ]; then
-    say "skip: git pre-commit hook source missing ($hook_src)"
+    say "warn: git pre-commit hook source missing ($hook_src)"
+    GIT_HOOK_INCOMPLETE=1
     return 0
   fi
+  hook_target="$(git_hook_relative_target "$(dirname "$hook_path")")"
+  if ! safe_link "$hook_target" "$hook_path" "git pre-commit hook" "$hook_src"; then
+    say "warn: could not create the git pre-commit hook link ($hook_path)"
+    GIT_HOOK_INCOMPLETE=1
+  fi
+}
 
-  hook_path="$(git_hook_path)" || {
-    say "skip: not inside a git repository; cannot install git pre-commit hook"
-    return 0
-  }
-  hook_dir="$(dirname "$hook_path")"
-  run mkdir -p "$hook_dir"
-
-  if [ -e "$hook_path" ] && [ ! -L "$hook_path" ]; then
-    say "warn: $hook_path exists and is not a symlink; leaving your manual pre-commit hook in place"
+# 훅 점검(읽기 전용). 이 체크아웃이 걸어야 하는데 걸리지 않은 경우만 실패로 센다.
+# 사용자 훅 줄에는 exists-local 같은 충돌 표시를 쓰지 않는다. ./install 이 그 표시를 보면 설치를 중단한다.
+doctor_git_hook() {
+  hook_src="$REPO/hooks/pre-commit"
+  hook_scope="$(git_hook_scope)"
+  if [ "$hook_scope" != "own" ]; then
+    git_hook_scope_note "$hook_scope"
     return 0
   fi
-
-  hook_target="$(git_hook_relative_target "$hook_dir")"
-  safe_link "$hook_target" "$hook_path" "git pre-commit hook"
+  hook_path="$(git_hook_path)"
+  if [ -e "$hook_path" ] && same_link_target "$hook_path" "$hook_src"; then
+    say "managed: $hook_path -> $(readlink "$hook_path")"
+  elif [ -e "$hook_path" ]; then
+    say "info: $hook_path is your own pre-commit hook; oh-my-ai leaves it in place"
+  elif [ -L "$hook_path" ]; then
+    path_state "$hook_path" "$(git_hook_relative_target "$(dirname "$hook_path")")" "$hook_src"
+  else
+    say "missing: $hook_path"
+    if [ -f "$hook_src" ]; then
+      say "      fix: make install-shared"
+    else
+      say "      source $hook_src is also missing; restore it (or update this checkout), then run make install-shared"
+    fi
+    DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+  fi
 }
 
 # 디렉터리 전체 링크(<root> -> $REPO/skills)인지. 그런 링크는 core/, library/ 그룹 디렉터리를 가짜 Skill로 노출한다.
@@ -663,29 +812,78 @@ SKILL_NAMES
   say "  installed: $installed_count, not installed: $absent_count (optional)"
 }
 
-# RPL-205: Claude 새 세션에서 Core Skill이 처음부터 보이려면 ~/.claude/skills 에 링크가 있어야 한다.
-# 하나라도 없으면(absent) 정상이 아니라 실패로 센다. 상태가 absent 가 아닌 항목은 doctor_skill_links 가 이미 판정한다.
+# RPL-205: 필수(Core)인데 이 체크아웃에 원본이 없는 Skill ID를 CORE_SOURCE_MISSING 에 공백으로 이어 담는다.
+# 목록과 판정은 skill-discovery 의 coreIdsOf() 하나다. 읽기만 하며 원본을 되돌리지 않는다. 확인하지 못하면 1.
+read_missing_core_sources() {
+  CORE_SOURCE_MISSING=""
+  missing_ids="$(node "$REPO/scripts/lib/skill-discovery.mjs" --missing-core --root "$REPO" 2>/dev/null)" || return 1
+  CORE_SOURCE_MISSING="$(printf '%s' "$missing_ids" | tr '\n' ' ')"
+}
+
+missing_core_source_hint() {
+  say "      fix (직접 실행): git -C \"$REPO\" status -- skills   # 지워졌거나 옮겨진 Skill 폴더 확인"
+  say "                      그 폴더를 원래 자리로 되돌리거나 체크아웃을 최신화한 뒤 make install-shared 재실행 (자동 복구 없음)"
+}
+
+# 원본 누락은 런타임과 무관하므로 한 번만 센다. node 없음·탐색 실패는 다른 점검이 이미 보고한다.
+doctor_core_sources() {
+  command -v node >/dev/null 2>&1 || return 0
+  read_missing_core_sources || return 0
+  [ -n "$CORE_SOURCE_MISSING" ] || return 0
+  say "missing source: Core skills not in this checkout: $CORE_SOURCE_MISSING"
+  missing_core_source_hint
+  DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+}
+
+# RPL-205·RPL-481: 새 세션에서 Core Skill이 보이려면 런타임의 skills 루트($2)에 링크가 있어야 한다. $1 = Claude | Codex.
+# 하나라도 없으면(absent) 실패로 센다. 충돌·끊어진 링크는 doctor_skill_links 가 이미 실패로 셌으므로 여기서는 이름만 모은다.
+# Codex 정책 공백으로 설치기가 일부러 뺀 Skill은 누락이 아니라 skipped 로 표시만 한다.
 doctor_core_skill_exposure() {
-  root="$1"
+  runtime="$1"
+  root="$2"
   is_legacy_dir_link "$root" && return 0
   command -v node >/dev/null 2>&1 || return 0
   core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" || return 0
   missing=""
+  unusable=""
+  skipped=""
   while IFS= read -r skill_id; do
     [ -n "$skill_id" ] || continue
     source_dir="$(resolve_skill_source "$skill_id" 2>/dev/null)" || source_dir=""
-    if [ "$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")" = "absent" ]; then
-      missing="$missing $skill_id"
-    fi
+    case "$(skill_link_state "$root/$skill_id" "$skill_id" "$source_dir")" in
+      ready) ;;
+      absent)
+        if [ "$runtime" = "Codex" ] && [ -n "$source_dir" ] && codex_policy_gap "$source_dir"; then
+          skipped="$skipped $skill_id"
+        else
+          missing="$missing $skill_id"
+        fi
+        ;;
+      *) unusable="$unusable $skill_id" ;;
+    esac
   done <<CORE_NAMES
 $core_names
 CORE_NAMES
+  if [ -n "$skipped" ]; then
+    say "  skipped: $runtime Core skills left out on purpose (no explicit-only policy file):$skipped"
+  fi
   if [ -n "$missing" ]; then
-    say "  missing: Claude Core skills not reachable from new sessions:$missing"
+    say "  missing: $runtime Core skills not reachable from new sessions:$missing"
     say "      fix: setup.sh --install-core (or make install-shared); existing files are never overwritten"
     DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+  fi
+  if [ -n "$unusable" ]; then
+    say "  not linked to this repo: $runtime Core skills (see their state above; resolve those paths yourself):$unusable"
+  fi
+  if [ -z "$missing$unusable$CORE_SOURCE_MISSING" ]; then
+    say "  core: all required Core skills linked for $runtime"
+  fi
+  # 링크가 있다고 런타임이 읽었다는 뜻은 아니다. 확인 범위를 밝혀 거짓 성공을 막는다.
+  if [ "$runtime" = "Codex" ]; then
+    say "  scope: links only; runtime discovery is not checked here (verify: codex debug prompt-input)"
+    say "      explicit-only skills (agents/openai.yaml allow_implicit_invocation: false, e.g. senior) are not listed there even when healthy"
   else
-    say "  core: all Core skills reachable from Claude"
+    say "  scope: links only; runtime discovery is not checked here (verify: the skill list in a new session)"
   fi
 }
 
@@ -694,9 +892,11 @@ doctor() {
   path_state "$CLAUDE_DIR/CLAUDE.md" "$REPO/claude/CLAUDE.md"
   path_state "$CLAUDE_DIR/agents" "$REPO/claude/agents"
   path_state "$CODEX_DIR/AGENTS.md" "$REPO/AGENTS.md"
+  doctor_core_sources
   doctor_skill_links "Claude" "$CLAUDE_DIR/skills"
-  doctor_core_skill_exposure "$CLAUDE_DIR/skills"
+  doctor_core_skill_exposure Claude "$CLAUDE_DIR/skills"
   doctor_skill_links "Codex" "$AGENT_DIR/skills"
+  doctor_core_skill_exposure Codex "$AGENT_DIR/skills"
   path_state "$LOCAL_BIN/oh-my-ai" "$REPO/scripts/oh-my-ai.mjs"
   path_state "$LOCAL_BIN/ohmyai" "$REPO/scripts/oh-my-ai.mjs"
   path_state "$LOCAL_BIN/harness-event" "$REPO/scripts/harness-event.mjs"
@@ -709,11 +909,8 @@ doctor() {
   say "=== Runtime readiness ==="
   report_runtime_readiness claude
   report_runtime_readiness codex
-  hook_path="$(git_hook_path 2>/dev/null || true)"
-  if [ -n "$hook_path" ]; then
-    hook_dir="$(dirname "$hook_path")"
-    path_state "$hook_path" "$(git_hook_relative_target "$hook_dir")"
-  fi
+  report_codex_instructions
+  doctor_git_hook
   say ""
   say "Core hooks are merged additively; work-start is installed as an individual skill path. Codex trust remains a manual /hooks check."
   say ""
@@ -739,25 +936,41 @@ doctor() {
   fi
 }
 
-# install-shared 전용: Claude(~/.claude/skills)만 링크하고, 충돌·실패는 경고로만 남긴다(종료코드·INSTALL_FAILURE 불변).
+# install-shared 전용: Core Skill을 Claude(~/.claude/skills)와 Codex(~/.agents/skills) 양쪽에 링크한다(RPL-481).
+# 충돌·실패는 경고로만 남긴다(종료코드·INSTALL_FAILURE 불변). Cloud 세션 시작이 막히지 않게 하기 위해서다.
+# 대신 연결하지 못한 것이 있으면 SHARED_CORE_INCOMPLETE=1 로 남겨 설치 요약이 성공처럼 보이지 않게 한다.
 # 사용자 파일은 보존한다. --install-core 의 동작과 종료코드는 바꾸지 않는다.
 install_shared_core_skills() {
-  command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills"; return 0; }
+  SHARED_CORE_INCOMPLETE=1
+  command -v node >/dev/null 2>&1 || { say "warn: node is missing; Core skills were not linked into $CLAUDE_DIR/skills and $AGENT_DIR/skills"; return 0; }
   core_names="$(node "$REPO/scripts/lib/skill-discovery.mjs" --list --tier core --format names --root "$REPO" 2>/dev/null)" \
     || { say "warn: skill discovery failed; Core skills were not linked (run: node scripts/lib/skill-discovery.mjs --check)"; discovery_failure_guidance; return 0; }
-  root="$CLAUDE_DIR/skills"
-  # 파이프라인은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
-  {
-    if core_root_check Claude "$root"; then
-      while IFS= read -r skill_id; do
-        [ -n "$skill_id" ] || continue
-        core_link_one Claude "$root" "$skill_id"
-      done <<CORE_IDS
+  # 명령 치환은 subshell 이므로 CORE_FAIL 등 부모 상태를 바꾸지 않는다. FAIL 줄만 warn 으로 낮춘다.
+  core_output="$({
+    install_shared_core_root Claude "$CLAUDE_DIR/skills"
+    install_shared_core_root Codex "$AGENT_DIR/skills"
+  } 2>&1 | sed 's/^FAIL:/warn:/')"
+  say "$core_output"
+  if ! read_missing_core_sources; then
+    say "warn: could not check whether every Core skill has a source in this checkout"
+    return 0
+  fi
+  if [ -n "$CORE_SOURCE_MISSING" ]; then
+    say "warn: Core skills with no source in this checkout: $CORE_SOURCE_MISSING"
+    return 0
+  fi
+  if ! grep -q '^warn:' <<<"$core_output"; then SHARED_CORE_INCOMPLETE=0; fi
+  return 0
+}
+
+install_shared_core_root() {
+  core_root_check "$1" "$2" || return 0
+  while IFS= read -r skill_id; do
+    [ -n "$skill_id" ] || continue
+    core_link_one "$1" "$2" "$skill_id"
+  done <<CORE_IDS
 $core_names
 CORE_IDS
-    fi
-  } 2>&1 | sed 's/^FAIL:/warn:/'
-  return 0
 }
 
 install_shared() {
@@ -779,7 +992,7 @@ install_shared() {
   install_repo_skill_link ci-watch Claude "$CLAUDE_DIR/skills/ci-watch"
   install_repo_skill_link ci-watch Codex "$AGENT_DIR/skills/ci-watch"
   safe_link "$REPO/claude/agents" "$CLAUDE_DIR/agents" "Claude shared agents"
-  # RPL-205: 어떤 저장소에서 새 세션을 열어도 Core Skill이 보이도록 ~/.claude/skills 에도 링크한다(충돌은 보존하고 보고).
+  # RPL-205·RPL-481: 어떤 저장소에서 새 세션을 열어도 Core Skill이 보이도록 Claude·Codex 양쪽에 링크한다(충돌은 보존하고 보고).
   install_shared_core_skills
   install_git_hook
 
@@ -794,7 +1007,8 @@ install_shared() {
   claude_status="$(runtime_status claude)"
   codex_status="$(runtime_status codex)"
   say "Claude: $claude_status"
-  say "Codex: $codex_status"
+  say "Codex: $(codex_status_label "$codex_status")"
+  report_codex_instructions
   if [ "$claude_status" = "incomplete" ] && [ "$(runtime_hooks_enabled_status claude "$CLAUDE_DIR/settings.json")" = "disabled" ]; then
     say "      Claude hooks are disabled by $CLAUDE_DIR/settings.json (disableAllHooks=true); preserving the setting"
   fi
@@ -808,7 +1022,24 @@ install_shared() {
     say "=== incomplete: existing user files were preserved; no manual merge was applied automatically ==="
     return 1
   fi
-  say "=== done: Runtime hook definitions are configured and work-start was installed without replacing existing directories ==="
+  if [ "$GIT_HOOK_INCOMPLETE" -ne 0 ]; then
+    say "Git pre-commit hook: incomplete — not linked (see the warn: lines above; check: setup.sh --doctor --strict)"
+  fi
+  if [ "$SHARED_CORE_INCOMPLETE" -ne 0 ]; then
+    say "Core skills: incomplete — some required skills were not linked (see the warn: lines above; check: setup.sh --doctor)"
+    if [ -n "$CORE_SOURCE_MISSING" ]; then
+      say "      Core skills with no source in this checkout: $CORE_SOURCE_MISSING"
+      missing_core_source_hint
+    fi
+    say "=== done with warnings: Runtime hook definitions are configured, but not every Core skill is linked; existing user files were preserved ==="
+  else
+    say "Core skills: linked for Claude and Codex (runtime discovery is not checked here)"
+    if [ "$GIT_HOOK_INCOMPLETE" -ne 0 ]; then
+      say "=== done with warnings: Runtime hook definitions are configured and Core skills were linked, but the git pre-commit hook is not linked; existing user files were preserved ==="
+    else
+      say "=== done: Runtime hook definitions are configured and Core skills were linked without replacing existing directories ==="
+    fi
+  fi
   say "Codex trust: unverified — review the installed hook in Codex /hooks before relying on execution."
 }
 
@@ -1617,6 +1848,11 @@ install_profile() {
   say "To use push-guard.sh as a Claude PreToolUse hook, add it to your local settings.json manually."
   [ "$INSTALL_FAILURE" -eq 0 ]
 }
+
+case "$MODE" in
+  init-profile|install-profile) ;;
+  *) load_skill_sources ;;
+esac
 
 case "$MODE" in
   doctor) doctor ;;

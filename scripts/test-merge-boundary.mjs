@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_POLICY_PATH, loadBranchPolicy, loadDeltaPolicy, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
+import { DEFAULT_POLICY_PATH, loadBranchPolicy, loadDeltaPolicy, prMergeFacts, pureSyncVerdict, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
 import { evaluateMergeBoundaryGuard } from "./lib/merge-boundary-guard.mjs";
 
 const REPO = "ranikun-labs/oh-my-ai";
@@ -30,7 +30,7 @@ const withReview = (mode, extra = {}) => ({
   ownerApproval: extra.logins ? { repos: { [REPO]: { logins: extra.logins } } } : file.ownerApproval,
 });
 const facts = (files = DOC_FILES, over = {}) => ({ headSha: HEAD, baseRef: "dev", baseSha: BASE_SHA, files, prAuthor: AUTHOR, ...over });
-const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", ...o });
+const verify = (o) => verifyMergeBoundary({ repo: REPO, pr: PR, sha: HEAD, base: "dev", baseSha: BASE_SHA, policy, cwd: "/nonexistent", listChecks: () => GREEN, ...o });
 const review = (login, state, commit = HEAD) => ({ user: { login }, state, commit_id: commit });
 // 검수 기록 코멘트 본문. 값을 null 로 주면 그 줄을 뺀다.
 const record = (over = {}) => {
@@ -46,6 +46,8 @@ const record = (over = {}) => {
   ];
   return { body: lines.filter((l) => l !== null).join("\n"), author_association: "MEMBER" };
 };
+// RPL-629: 가드가 통합 브랜치 대상에서도 체크를 읽으므로 체크 사실을 주입한다(기대값은 그대로).
+const GREEN = { total_count: 1, check_runs: [{ name: "test", status: "completed", conclusion: "success" }] };
 const comment = (body) => ({ body, author_association: "MEMBER" });
 
 let n = 0;
@@ -195,7 +197,7 @@ const ok = (name) => { n++; console.log(`ok - ${name}`); };
     cwd: "/nonexistent",
     tool_input: { command: `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=${method} -f sha=${HEAD}` },
   });
-  const guard = (method, deps) => evaluateMergeBoundaryGuard(hook(method), {}, { branchPolicy: bp, delta: policy.delta, resolveBaseSha: () => BASE_SHA, ...deps });
+  const guard = (method, deps) => evaluateMergeBoundaryGuard(hook(method), {}, { branchPolicy: bp, delta: policy.delta, resolveBaseSha: () => BASE_SHA, listChecks: () => GREEN, ...deps });
 
   const main = guard("rebase", { resolveBase: () => "main", prFacts: () => facts() });
   assert.ok(main, "main 승격은 차단 결과여야 한다");
@@ -211,6 +213,150 @@ const ok = (name) => { n++; console.log(`ok - ${name}`); };
   const rebaseOk = guard("rebase", { resolveBase: () => "dev", prFacts: () => facts() });
   assert.equal(rebaseOk, null, JSON.stringify(rebaseOk));
   ok("통합 브랜치 dev 대상 rebase 병합 + 같은 HEAD 사실은 ADVISORY 에서 통과한다");
+}
+
+// 6. RPL-612: main 브랜치가 없는 저장소. gh 대역으로 실제 읽기 경로 두 곳(훅의 동시 읽기, pr-finish 의 순차 읽기)을 지난다.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl612-main-absent-"));
+  fs.writeFileSync(path.join(tmp, "gh"), `#!/usr/bin/env node
+const s = JSON.parse(process.env.STUB);
+const ep = process.argv[3] ?? "";
+const bail = (body) => { process.stdout.write(body); process.exit(1); };
+const MAIN = { ref: "refs/heads/main", object: { type: "commit", sha: s.mainSha } };
+const SIBLING = { ref: "refs/heads/main-x", object: { type: "commit", sha: s.mainSha } };
+const lists = { present: [MAIN], withSibling: [MAIN, SIBLING], absent: [], siblingOnly: [SIBLING], badSha: [{ ref: "refs/heads/main", object: {} }], notList: {}, nullItem: [null] };
+if (ep.includes("/git/")) {
+  if (s.main.startsWith("http")) bail(JSON.stringify({ status: s.main.slice(4) }));
+  if (s.main === "network") process.exit(1);
+  if (s.main === "timeout") { setTimeout(() => {}, 60000); return; }
+  if (ep.endsWith("/git/ref/heads/main")) {
+    if (s.main === "present" || s.main === "withSibling") process.stdout.write(s.mainSha + "\\n");
+    else bail(JSON.stringify({ message: "Not Found", status: "404" }));
+  } else if (ep.endsWith("/git/matching-refs/heads/main")) {
+    process.stdout.write(s.main === "broken" ? "[{" : s.main === "empty" ? "" : JSON.stringify(lists[s.main]));
+  } else process.exit(1);
+  return;
+}
+const repo = { full_name: "${REPO}" };
+if (ep.includes("/compare/")) process.stdout.write("ahead\\n");
+else if (ep.endsWith("/pulls/${PR}/files")) process.stdout.write(s.file + "\\t\\n");
+else if (ep.endsWith("/pulls/${PR}")) process.stdout.write(JSON.stringify({ state: "open", title: "t", user: { login: "${AUTHOR}" }, mergeable: true, mergeable_state: "clean",
+  changed_files: 1, base: { ref: s.base, sha: "${BASE_SHA}", repo }, head: { ref: s.headRef, sha: s.headSha, repo } }));
+else if (ep.includes("/comments")) process.stdout.write("[]");
+else if (ep.includes("/check-runs")) process.stdout.write(JSON.stringify({ total_count: 0, check_runs: [] }));
+else process.exit(1);
+`, { mode: 0o755 });
+  const envFor = (s) => ({ ...process.env, PATH: `${tmp}:${process.env.PATH}`, STUB: JSON.stringify({ main: "present", mainSha: BASE_SHA, file: DOC_FILES[0], base: "dev", headRef: "feat/x", headSha: HEAD, ...s }) });
+  const hook = (method) => ({ tool_name: "Bash", cwd: tmp, tool_input: { command: `gh api -X PUT repos/${REPO}/pulls/${PR}/merge -f merge_method=${method} -f sha=${HEAD}` } });
+  const guard = (s, { method = "rebase", mode = "advisory" } = {}) =>
+    evaluateMergeBoundaryGuard(hook(method), envFor(s), { branchPolicy: withReview(mode), delta: policy.delta })?.hookSpecificOutput ?? null;
+  const seq = (s) => prMergeFacts(REPO, PR, tmp, envFor(s));
+  // 한 경우가 실패해도 나머지를 끝까지 확인하고 마지막에 한 번에 알린다(수정 전/후 비교용).
+  const failures = [];
+  const check = (name, fn) => {
+    try { fn(); ok(name); } catch (e) { failures.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  const denied = (out, re) => {
+    assert.equal(out?.permissionDecision, "deny");
+    assert.match(out.permissionDecisionReason, re);
+  };
+
+  check("main 없음: 훅은 정상 rebase 병합을 통과시킨다", () => assert.equal(guard({ main: "absent" }), null));
+  check("main 없음: 순차 읽기(pr-finish)는 mainTipSha=null 로 PR 사실을 준다", () => {
+    const f = seq({ main: "absent" });
+    assert.equal(f?.headSha, HEAD);
+    assert.equal(f.mainTipSha, null);
+  });
+  for (const main of ["present", "withSibling"]) {
+    check(`main 있음(${main}): rebase 통과, 순차 읽기는 main 끝 SHA 를 준다`, () => {
+      assert.equal(guard({ main }), null);
+      assert.equal(seq({ main })?.mainTipSha, BASE_SHA);
+    });
+  }
+  check("main 있음: head 가 main 끝인 순수 동기화 merge 는 통과한다", () => assert.equal(guard({ mainSha: HEAD, headRef: "main" }, { method: "merge" }), null));
+  check("main 있음: head 가 main 끝이 아닌 merge 는 거부한다", () => denied(guard({ headRef: "main" }, { method: "merge" }), /main의 현재 끝이 아님/));
+
+  for (const main of ["http401", "http403", "http404", "http500", "http503", "network", "timeout", "broken", "empty", "notList", "nullItem", "badSha", "siblingOnly"]) {
+    check(`main 조회가 확정되지 않으면(${main}) 두 경로 모두 거부한다`, () => {
+      assert.equal(seq({ main }), null);
+      denied(guard({ main }), /GitHub 조회 실패/);
+    });
+  }
+
+  check("main 없음: head 이름이 main 이어도 merge commit 은 거부한다", () => denied(guard({ main: "absent", headRef: "main" }, { method: "merge" }), /main 브랜치 없음 포함/));
+  check("main 없음: null·빈 SHA 끼리 같다고 순수 동기화로 통과하지 않는다", () => {
+    const f = { state: "open", baseRepo: REPO, headRepo: REPO, headRef: "main", baseRef: "dev", mergeable: true, mergeableState: "clean", compareStatus: "ahead", files: DOC_FILES };
+    const v = (tip, sha) => pureSyncVerdict({ repo: REPO, sha, base: "dev", facts: { ...f, headSha: sha, mainTipSha: tip }, delta: policy.delta });
+    for (const [tip, sha] of [[null, null], [undefined, undefined], ["", ""], [null, HEAD], [undefined, HEAD]]) assert.equal(v(tip, sha).ok, false);
+    assert.equal(v(HEAD, HEAD).ok, true);
+  });
+  check("main 없음: base 가 main 인 승격은 거부한다", () => denied(guard({ main: "absent", base: "main" }), /Owner 확인 대상/));
+  check("main 없음: 보호 경로는 거부한다", () => denied(guard({ main: "absent", file: PROTECTED }), /Owner 확인 경로\(scripts\/lib\/jira-tracking-guard\.mjs\)가 바뀌었지만/));
+  check("main 없음: HEAD 불일치는 거부한다", () => denied(guard({ main: "absent", headSha: OLD }), /HEAD 가 바뀌었습니다/));
+  check("main 없음: 검수 필수 저장소에 기록이 없으면 거부한다", () => denied(guard({ main: "absent" }, { mode: "required" }), /검수 기록이 없습니다/));
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  assert.deepEqual(failures, [], `RPL-612 실패 ${failures.length}건`);
+}
+
+
+// 7. RPL-401: 선택 검사 목록(owner_ask_optional_checks)의 형식. 깨지면 목록 전체를 버리고 정책 경고를 낸다.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpl401-optional-"));
+  const raw = JSON.parse(fs.readFileSync(DEFAULT_POLICY_PATH, "utf8"));
+  const E = { name: "sample-optional", basis: "근거", applies_from: "2026-01-10T00:00:00Z" };
+  const load = (value) => {
+    const p = path.join(tmp, "policy.json");
+    const next = { ...raw, owner_ask_optional_checks: value };
+    if (value === undefined) delete next.owner_ask_optional_checks;
+    fs.writeFileSync(p, JSON.stringify(next));
+    return loadBranchPolicy(p, { trust: "file" });
+  };
+  const entries = (bp, repo = REPO) => bp.optionalChecks?.repos?.[repo];
+  const failures = [];
+  const check = (name, fn) => {
+    try { fn(); ok(name); } catch (e) { failures.push(name); console.log(`not ok - ${name}: ${String(e.message).split("\n")[0]}`); }
+  };
+  check("선택 검사: 저장소의 실제 정책은 빈 목록이고 경고가 없다", () => {
+    assert.deepEqual(raw.owner_ask_optional_checks, { repos: {} });
+    assert.deepEqual(file.optionalChecks, { repos: {} });
+    assert.deepEqual(file.warnings, []);
+  });
+  check("선택 검사: 키가 없으면 빈 목록(경고 없음)", () => {
+    const bp = load(undefined);
+    assert.deepEqual(bp.optionalChecks, { repos: {} });
+    assert.deepEqual(bp.warnings, []);
+  });
+  check("선택 검사: 올바른 항목은 그 저장소에만 읽힌다", () => {
+    const bp = load({ repos: { [REPO]: [E] } });
+    assert.deepEqual(bp.warnings, []);
+    assert.deepEqual(entries(bp), [{ name: E.name, basis: E.basis, appliesFrom: E.applies_from }]);
+    assert.equal(entries(bp, "ranikun-labs/other"), undefined);
+  });
+  const one = (over) => ({ repos: { [REPO]: [{ ...E, ...over }] } });
+  const bad = {
+    "null": null, "배열": [], "repos 없음": {}, "모르는 키": { repos: {}, x: 1 }, "repos 배열": { repos: [] }, "목록이 객체": { repos: { [REPO]: {} } }, "저장소 이름 오류": { repos: { bad: [E] } },
+    "이름 없음": one({ name: "" }), "근거 없음": one({ basis: " " }), "근거 키 없음": { repos: { [REPO]: [{ name: E.name, applies_from: E.applies_from }] } },
+    "시각 없음": { repos: { [REPO]: [{ name: E.name, basis: E.basis }] } }, "시각 형식 오류": one({ applies_from: "2026-01-10" }), "없는 날짜": one({ applies_from: "2026-02-30T00:00:00Z" }), "시간대 표기": one({ applies_from: "2026-01-10T00:00:00+09:00" }),
+    "항목의 모르는 키": one({ extra: 1 }), "문자열 항목": { repos: { [REPO]: ["sample-optional"] } }, "와일드카드": one({ name: "sample-*" }), "앞뒤 공백": one({ name: " sample" }), "제어 문자": one({ name: "a\nb" }), "긴 이름": one({ name: "a".repeat(101) }),
+    "중복": { repos: { [REPO]: [E, E] } }, "한 저장소만 깨짐": { repos: { [REPO]: [E], "ranikun-labs/other": [{}] } },
+  };
+  for (const [name, value] of Object.entries(bad)) {
+    check(`선택 검사 형식 오류(${name}): 목록 전체를 버리고 경고`, () => {
+      const bp = load(value);
+      assert.deepEqual(bp.optionalChecks, { repos: {} });
+      assert.ok(bp.warnings.some((w) => w.startsWith("owner_ask_optional_checks:")), JSON.stringify(bp.warnings));
+    });
+  }
+  check("선택 검사: 안전·승인·규칙·보안·권한·비밀값·마이그레이션 검사와 알려진 필수 체크는 등록할 수 없다", () => {
+    for (const name of ["rules-snapshot-owner-approval", "rules-snapshot-owner-approval-pr", "validate-source", "All scripts/test-* on Node 22", "Security scan", "auth-tests", "permission-check", "secret-scan", "db-migration", "Agent Manifest Guard", "CodeQL"]) {
+      const bp = load(one({ name }));
+      assert.deepEqual(bp.optionalChecks, { repos: {} }, name);
+      assert.equal(bp.warnings.length, 1, name);
+    }
+  });
+  fs.rmSync(tmp, { recursive: true, force: true });
+  assert.deepEqual(failures, [], `RPL-401 정책 형식 실패 ${failures.length}건`);
 }
 
 console.log(`test-merge-boundary: ${n} checks passed`);

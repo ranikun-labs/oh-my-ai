@@ -1,0 +1,15 @@
+{
+  "read": {
+    "status": "done"
+  },
+  "edit": {
+    "status": "done"
+  },
+  "test": {
+    "status": "done"
+  },
+  "docs": {
+    "status": "skipped",
+    "reason": "문서 영향 없음 SENTINEL-DO-NOT-PRINT"
+  }
+}

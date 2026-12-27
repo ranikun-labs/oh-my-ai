@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+// 디자인 시안 1건을 정해진 순서로 만들고 검사한다. 제품 저장소는 읽기만 한다.
+import fs from "node:fs";
+import path from "node:path";
+import { createClaudeCliAdapter } from "./adapters/claude-cli.mjs";
+import { parseClaims } from "./claims.mjs";
+import { CLASS_LABEL } from "./content.mjs";
+import { BlockedError, contextCleared } from "./context.mjs";
+import { noOtherOutputs } from "./deliverables.mjs";
+import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
+import { verifyRun } from "./evidence.mjs";
+import { killActiveProcesses } from "./process.mjs";
+import { PRODUCT_APPLICATION } from "./prompts.mjs";
+
+const USAGE = `사용법
+  node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--deliver <파일,...>] [--json]
+  node scripts/design-agent/cli.mjs context --product <id> --screen <id> --config <비공개 설정> [--request-file <파일>] [--json]   (AI를 부르지 않고 자료만 확인)
+  node scripts/design-agent/cli.mjs verify <실행 폴더> [--json]
+  node scripts/design-agent/cli.mjs status <실행 폴더> [--json]
+모델은 --model 또는 OH_MY_AI_DESIGN_MODEL, 강도는 --effort 또는 OH_MY_AI_DESIGN_EFFORT로 정한다.
+종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수, 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
+저장소 위치가 설정과 다르면 OH_MY_AI_DESIGN_REPOS_ROOT에 저장소들이 있는 폴더의 절대 경로를 적는다(폴더 이름은 설정과 같아야 한다).
+--deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
+요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
+요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·states(칸이 보이는 상태)·source. 실제 고객 값은 쓰지 않는다), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
+const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
+const LABEL = {
+  DELIVERED: "완료: 필수 단계와 검사를 모두 통과한 시안입니다.",
+  DELIVERED_WITH_LIMITS: "한계 있음: 남은 결함이나 빠진 제품 자료가 있는 시안입니다. 완료나 검수 통과가 아닙니다.",
+  INCOMPLETE: "미검수: 필수 단계가 끝나지 않았습니다. 시안이 있어도 검수된 결과가 아닙니다.",
+  BLOCKED: "멈춤: 필요한 조건이 없어 진행하지 않았습니다.",
+  FAILED: "실패: 이 실행의 결과를 쓰지 마세요.",
+  INVALIDATED: "기록 무효: 파일이나 기록이 바뀌어 미검수로 봅니다.",
+};
+class UsageError extends Error {}
+
+const FLAGS = { run: ["product", "screen", "request-file", "config", "model", "effort", "out", "tier", "deliver"], context: ["product", "screen", "request-file", "config"], verify: [], status: [] };
+
+function parse(argv) {
+  const [command, ...rest] = argv;
+  if (!Object.hasOwn(FLAGS, command ?? "")) throw new UsageError(command ? `모르는 명령: ${command}` : "명령이 없습니다.");
+  const options = { command, json: false, paths: [] };
+  for (let i = 0; i < rest.length; i += 1) {
+    const item = rest[i];
+    if (item === "--json") options.json = true;
+    else if (item.startsWith("--")) {
+      const name = item.slice(2);
+      if (["resume", "approve", "classify", "runtime"].includes(name)) throw new UsageError(`--${name}은(는) 1차에서 지원하지 않습니다.`);
+      if (!FLAGS[command].includes(name)) throw new UsageError(`모르는 옵션: ${item}`);
+      if (rest[i + 1] === undefined || rest[i + 1].startsWith("--")) throw new UsageError(`${item} 값이 없습니다.`);
+      if (options[name] !== undefined) throw new UsageError(`${item}을(를) 두 번 적었습니다.`);
+      options[name] = rest[i += 1];
+    } else options.paths.push(item);
+  }
+  if (options.tier !== undefined && options.tier !== "STANDARD") throw new UsageError(`${options.tier}은(는) 지원하지 않습니다. 1차는 STANDARD만 됩니다.`);
+  const needed = { run: ["product", "screen", "request-file"], context: ["product", "screen"] }[command] ?? [];
+  for (const name of needed) if (!options[name]) throw new UsageError(`--${name}이(가) 필요합니다.`);
+  if (options.paths.length !== (["verify", "status"].includes(command) ? 1 : 0)) throw new UsageError("실행 폴더 인자가 맞지 않습니다.");
+  return options;
+}
+
+const readRequestFile = file => {
+  try { return fs.readFileSync(file, "utf8"); } catch { throw new UsageError(`요청 파일을 읽을 수 없습니다: ${file}`); }
+};
+
+/**
+ * 받은 사람이 규칙 준수, 디자인 품질, 제품 자료를 서로 대신해 읽지 않게 세 줄로 나눈다.
+ * 상태와 완료 조건은 바꾸지 않는다. 평가가 끝나지 않았거나 기록이 무효인 실행은 "평가하지 못함"이다.
+ */
+function verdictLines({ status, run, runDir }) {
+  if (!run) return [];
+  const steps = Array.isArray(run.steps) ? run.steps : [], open = Array.isArray(run.open_defects) ? run.open_defects : [];
+  const of = id => steps.find(step => step.id === id && step.version === run.final_version);
+  const done = of("evaluate"), unusable = { INVALIDATED: "기록이 무효임", FAILED: "실패한 실행임" }[status];
+  const evaluated = !unusable && ["PASS", "FAIL"].includes(done?.status) && done.gates !== undefined, partial = status === "INCOMPLETE" ? `(멈추기 전 ${run.final_version}판까지의 결과)` : "";
+  return [
+    `규칙 준수: ${evaluated ? `${ruleCounts(open, of, version => steps.find(step => step.id === "evaluate" && step.version === version))}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : of("checks")?.defect_count > 0 ? `. 자동 측정에서 찾은 결함 ${of("checks").defect_count}건` : ""}`}`,
+    `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
+    `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
+    ...contentLines(run, of, { unusable, evaluated, partial }),
+  ];
+}
+
+const COMMON = { omitted: "일부러 뺌", undeclared: "확인 안 됨(등록한 파일에 있는 것으로 보이나 설정에 없음. commonNotices에 적거나 commonOmitted에 뺀 이유를 적음)", unknown: "확인 안 됨(자료에서 찾지 못함)" };
+const contractLine = ({ items, common }) => `콘텐츠 계약: ${["exact", "meaning", "flexible", "decision", null].map(name => `${CLASS_LABEL[name]} ${items.filter(item => item.class === name).length}개`).join(", ")}. 화면 공통 안내: ${common.status === "contract" ? `계약에 적은 ${items.filter(item => item.origin === "common").length}개만 확인. 적지 않은 안내가 있는지는 모름` : COMMON[common.status]}${common.omitted.length > 0 ? `, 뺀 이유 ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}: ${item.reason}`).join(" / ")}` : ""}`;
+/** 코드가 잰 것, 평가 AI가 뜻을 본 것, 시각 품질은 서로를 대신하지 않는다. 계약을 기록하지 않던 이전 실행에는 나오지 않는다. */
+function contentLines(run, of, { unusable, evaluated, partial }) {
+  if (!run.content_contract) return [];
+  const checks = of("checks"), answers = of("evaluate")?.content_answers ?? [], measured = !unusable && ["PASS", "FAIL"].includes(checks?.status), open = run.open_defects ?? [];
+  const asked = new Set((run.required ?? []).map(item => item.id)).size, count = verdict => answers.filter(item => item.verdict === verdict && (verdict !== "kept" || item.verified)).length, decisions = open.filter(item => item.key?.startsWith("decision|")).length;
+  const sure = count("kept") + count("changed") + count("missing");
+  return [
+    `자동 검사: ${measured ? `결함 ${checks.defect_count}건, 필수 문구·조작 ${asked}개 중 원문 그대로 ${asked - (checks.required_not_found ?? []).length}개${partial}. 뜻이 맞는지와 시각 품질은 보지 않음` : "확인하지 못함"}`,
+    `의미 판단: ${evaluated ? `${answers.length > 0 ? `유지 ${count("kept")}개, 바뀜 ${count("changed")}개, 빠짐 ${count("missing")}개, 확인하지 못함 ${answers.length - sure}개(평가 AI 판단)` : "뜻을 물은 항목 없음"}${decisions > 0 ? `, 제품 결정 필요 ${decisions}건` : ""}${of("evaluate").regressions?.length > 0 ? `, 수정으로 나빠진 것 ${of("evaluate").regressions.length}건` : ""}${partial}` : "평가하지 못함"}`,
+    contractLine(run.content_contract),
+  ];
+}
+
+/** 나쁜 값을 넣어 본 범위. 데이터 칸을 적지 않은 설정과 이전 실행에는 나오지 않는다. */
+function dataLines(run) {
+  const data = run.data_check;
+  if (!data || data.fields.length + data.no_slot.length === 0) return [];
+  const open = (run.open_defects ?? []).filter(item => item.view?.startsWith("m375-data-")), unseen = open.filter(item => item.check === "data-no-slot"), found = open.length - unseen.length;
+  return [`나쁜 값 확인(${data.state} 상태, 폭 375, 보통 글자 크기, ${data.mode === "light" ? "밝은" : data.mode === "dark" ? "어두운" : data.mode} 모드만): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
+    ...(data.no_slot.length > 0 ? [`이 상태에 칸이 없어 확인 안 함: ${data.no_slot.join(", ")}`] : []), ...unseen.map(item => `이 상태에 칸이 없거나 값이 들어가지 않아 확인 안 함: ${item.selector === "long" ? "긴 값" : "빈 값"}`),
+    ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
+}
+
+/** 고른 이유는 실제로 센 수로 말한다. */
+function choiceText({ use, by, counts }) {
+  const why = { regression: "지켜지던 뜻이나 필수 안내가 나빠짐", required: `필수 결함이 ${use === "previous" ? "늘어남" : "줄어듦"}`, design: `필수 결함 수는 같고 디자인 지적이 ${use === "previous" ? "늘어남" : "줄어듦"}`, quality: use === "previous" ? "결함 수는 같고 품질이 나빠진 화면이 있음" : "결함 수가 같고 나빠졌다고 확인된 화면이 없음" }[by];
+  return `${use === "previous" ? "이전 판을 유지함" : "고친 판을 씀"}: ${why}(필수 결함 ${counts.required.join("→")}건, 디자인 지적 ${counts.design.join("→")}건, 품질이 나빠진 화면 ${counts.worse}개)${use === "revised" && counts.worse > 0 ? ". 나빠진 품질은 한계로 남김" : ""}`;
+}
+/** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
+function revisionLines(run) {
+  const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
+  const count = (...verdicts) => compared.compared_views.filter(item => verdicts.includes(item.verdict)).length;
+  return [
+    ...unseen.map(step => `수정 AI가 그림을 받지 못한 결함 상태: ${step.states_without_image.join(", ")}(그림은 최대 ${step.image_limit}장)`),
+    ...(compared ? [`수정 전후 그림 비교(${compared.version}판, 평가 AI 판단): 달라진 화면 ${compared.compared_views.length}개 중 새로 나빠짐 ${count("worse")}개, 확인하지 못함 ${count("unknown", "unanswered")}개`] : []),
+    ...run.steps.filter(step => step.id === "evaluate" && step.fix_answers).map(step => { const of = (...verdicts) => step.fix_answers.filter(item => verdicts.includes(item.verdict)).length; return `고칠 항목 ${step.fix_answers.length}개(${step.version}판, 평가 AI 판단): 해결 ${of("fixed")}개, 일부 ${of("partial")}개, 미해결 ${of("unfixed")}개, 확인하지 못함 ${of("unknown", "unanswered")}개`; }),
+    ...(run.selection ? [`고른 판: ${run.final_version}판. ${choiceText(run.selection)}`] : []),
+  ];
+}
+
+/** 통과와 불합격은 평가 AI의 답이다. 불합격이 "확인함"으로만 보이지 않게 따로 센다. 모름, 답 없음, 확인하지 못한 인용은 결함과 나눠 센다. 제품 자료는 자기 줄에서 말한다. */
+function ruleCounts(open, of, evaluationOf) {
+  const evaluate = of("evaluate"), gates = Object.values(evaluate.gates), saidIn = step => Object.fromEntries(!step ? [] : [
+    ...(step.output_answers ?? []).map(item => [`deliverable|answer|${item.id}`, item.verdict === "separate"]),
+    ...(step.notice_answers ?? []).map(item => [`notice|${item.check}|${item.view}`, item.verdict === "issue"]), ...(step.claim_answers ?? []).map(item => [`notice|claim|${item.id}`, item.verdict === "issue"]),
+  ]);
+  // 앞선 판에서 이어받은 결함은 이번 판이 아니라 그 결함을 적은 판의 답으로 나눈다.
+  const said = saidIn(evaluate), rows = open.filter(item => item.id !== "context"), unsure = item => item.status === "UNKNOWN" || (item.from_version ? saidIn(evaluationOf(item.from_version)) : said)[item.key] === false;
+  const count = test => rows.filter(test).length, human = item => !unsure(item) && item.carry === true && item.fixable === false;
+  const seen = (of("checks")?.unmeasured ?? []).filter(row => evaluate.notice_answers?.some(item => item.check === row.check && item.view === row.view && item.verdict === "ok")).length;
+  return [`필수 항목 ${gates.length}개 중 통과 ${gates.filter(gate => gate === "PASS").length}개, 불합격 ${gates.filter(gate => gate === "FAIL").length}개(평가 AI 판단), 화면 ${of("render")?.views?.length ?? 0}개 자동 측정. 고칠 결함 ${count(item => !unsure(item) && !human(item))}건`,
+    ...(count(human) > 0 ? [`사람이 정할 것 ${count(human)}건`] : []), ...(count(unsure) > 0 ? [`확인하지 못한 항목 ${count(unsure)}건`] : []), ...(seen > 0 ? [`도구가 재지 못해 AI가 이미지로만 본 것 ${seen}건`] : [])].join(", ");
+}
+
+/** 평가 파일의 권고. 읽지 못하면 null이다. 0건으로 보이면 권고가 없다는 뜻이 된다. */
+function readAdvice(run, runDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).issues.filter(item => item.severity === "should"); } catch { return null; }
+}
+
+function adviceSummary(run, runDir) {
+  const advice = readAdvice(run, runDir);
+  if (advice === null) return "AI 권고를 읽지 못함";
+  const areas = [...new Set(advice.map(item => item.area.replace(/\s+/g, " ").trim().slice(0, 40)))];
+  return advice.length === 0 ? "AI 권고 0건(권고가 없어도 디자인이 좋다는 뜻은 아님)" : `AI 권고 ${advice.length}건(AI가 적은 관점·위치: ${areas.slice(0, 8).join(", ")}${areas.length > 8 ? ` 외 ${areas.length - 8}개` : ""})`;
+}
+
+/** 완료로 끝났어도 어떤 제품 자료 없이 만들었는지 항상 보여 준다. 영향은 평가 AI의 답이고, 요청문 인용까지 맞을 때만 "없음"이다. */
+function gapSummary(run, answers, runDir) {
+  if (!Array.isArray(run.context_gaps)) return "확인하지 못함(자료 확인 기록이 없음)";
+  if (run.context_gaps.length === 0) return "빠진 자료 없음(자료가 충분한지는 판단하지 않음)";
+  // 정하지 못한 판단은 요청 내용을 담을 수 있어 run.json에 복사하지 않고 평가 파일에서 읽는다.
+  let undecided = [];
+  try { undecided = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).context.filter(item => item.verdict === "affected"); } catch { /* 묻지 않았거나 파일이 바뀌었다 */ }
+  const judgement = gap => { const said = undecided.find(item => item.id === gap.kind)?.reason.replace(/\s+/g, " ").trim().slice(0, 200); return answers?.some(item => item.id === gap.kind && item.verdict === "affected") ? `: ${said || "어떤 판단인지 적지 않음"}` : ""; };
+  const effect = gap => gap.needed === false ? "부분 수정이라 묻지 않았고 한계로 세지 않음" : contextCleared(gap, answers) ? "평가 AI가 이번 요청에는 영향이 없다고 답함, 요청문 인용 확인"
+    : run.open_defects?.find(item => item.key === `context|${gap.kind}`)?.reason.replace(gap.reason, "").replace(/^[.\s]+/, "") || (answers || gap.registered ? "이번 요청에 준 영향을 확인하지 못함" : "영향을 평가하지 못함");
+  return `빠진 자료 ${run.context_gaps.length}개. ${run.context_gaps.map(gap => `${gap.reason} (${effect(gap)}${contextCleared(gap, answers) ? "" : judgement(gap)})`).join(", ")}`;
+}
+
+const TYPE = { redesign: "새 화면·재설계", partial: "부분 수정" }, TYPE_SOURCE = { request: "요청문에 적힘", request_unclear: "요청문의 값을 알 수 없어 넓은 쪽으로 봄", config: "설정에 적힘", default: "적지 않아 넓은 쪽으로 봄" };
+const CASE_BASIS = { tag_match: "태그 일치", same_product_default: "같은 제품이 채택한 사례로 기본 제공" };
+const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 요청 유형에 쓰지 않음", not_needed_for_partial: "부분 수정에는 넣지 않음" };
+/** 요청 유형에 따라 무엇을 뺐는지 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
+const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
+
+/** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
+const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
+
+const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `${item.id === "content" ? item.area : "규칙 충돌(사람이 정할 일)"}: ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
+
+/** 도구가 재지 못한 대비·색을 통과로 읽지 않게 보여 준다. 이 항목이 없던 이전 기록에는 나오지 않는다. */
+function unmeasuredLines(run) {
+  const of = id => (Array.isArray(run?.steps) ? run.steps : []).find(step => step.id === id && step.version === run.final_version);
+  const rows = of("checks")?.unmeasured, answers = of("evaluate")?.notice_answers;
+  const said = { ok: "평가 AI가 이미지로 보고 괜찮다고 함", issue: "평가 AI가 문제라고 함", unknown: "평가 AI도 모름", unanswered: "평가 AI가 답하지 않음" };
+  if (!Array.isArray(rows)) return [];
+  return rows.map(row => `  재지 못함(통과 아님): ${row.check} ${row.view} ${row.reason}. ${said[Array.isArray(answers) ? answers.find(item => item.check === row.check && item.view === row.view)?.verdict : ""] ?? "평가 전"}`);
+}
+
+/** 별도 결과물이 없다는 것은 평가 AI의 판단이다. 사람이 요청과 맞는지 볼 수 있게 적는다. 이 답이 없던 이전 기록에는 나오지 않는다. */
+const outputLines = run => (noOtherOutputs((Array.isArray(run?.steps) ? run.steps : []).find(step => step.id === "evaluate" && step.version === run.final_version)?.output_answers, run?.request_outputs) ? ["별도 결과물 없음(평가 AI 판단)"] : []);
+
+/** 권고는 결함이 아니다. 필수 위반을 권고로 낮춰 적은 경우를 사람이 볼 수 있게 보여 준다. */
+function adviceLines(run, runDir) {
+  const advice = readAdvice(run, runDir) ?? [];
+  return [...advice.slice(0, 5).map(item => `  권고(결함 아님): ${item.area} ${item.fix}`.replace(/\s+/g, " ").slice(0, 300)), ...(advice.length > 5 ? [`  권고 전체: ${advice.length}건`] : [])];
+}
+
+/** 파일 도구가 연 경로를 세어 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
+const openedNote = files => (files === undefined ? "" : files === null ? ", 연 파일 알 수 없음" : `, 연 파일 ${new Set(files.filter(item => item.ok).map(item => item.path)).size}곳(실패 ${files.filter(item => !item.ok).length}건)`);
+
+/** record는 세 줄 요약에만 쓰는 기록이다. verify는 자세한 내용 없이 세 줄만 보여 준다. */
+function summarize({ status, run, runDir, reasons = [], record = run }) {
+  const lines = [LABEL[status] ?? status, ...verdictLines({ status, run: record, runDir })];
+  if (run) {
+    // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
+    const open = run.open_defects ?? [];
+    for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
+      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물", content: "콘텐츠" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
+    }
+    if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
+    const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
+    if (judged) {
+      lines.push(`필수 문구·조작 ${new Set(run.required.map(item => item.id)).size}개 중 원문이 없는 항목 ${judged.length}개(디자인 품질과 별개)`);
+      const why = { requested: "요청에 따라 바뀜", rephrased: "다르게 표현함", missing: "빠짐(결함)", conflict: "상태의 뜻과 어긋남(제품 결정 필요)" }, unsure = { unanswered: "평가 AI의 답이 없거나 서로 달라 확인하지 못함(결함)" };
+      // 평가자의 이유는 요청 내용을 담을 수 있어 run.json에 복사하지 않고 평가 파일에서 읽는다.
+      let reasons = [];
+      try { reasons = JSON.parse(fs.readFileSync(path.join(runDir, `evaluation/v${run.final_version}.json`), "utf8")).missing ?? []; } catch { /* 파일이 바뀐 것은 verify가 알린다 */ }
+      const said = id => reasons.find(item => item.id === id)?.reason?.replace(/\s+/g, " ").slice(0, 200);
+      for (const item of judged) lines.push(`  ${item.id} [${item.states.join(", ")}]: ${item.verified ? why[item.verdict] : unsure[item.verdict] ?? `${why[item.verdict]}이라고 했으나 확인하지 못함(결함)`}${item.quote ? ` → "${item.quote}"` : ""}${said(item.id) ? `. 평가자 이유: ${said(item.id)}` : ""}`);
+    }
+    const of = id => run.steps.find(step => step.version === run.final_version && (Array.isArray(id) ? id : [id]).includes(step.id));
+    const claims = of("checks")?.claims;
+    if (claims) {
+      lines.push(`실행기가 확인한 것: 화면 ${of("render")?.views?.length ?? 0}개 측정, 평가자가 연 이미지 ${of("evaluate")?.images_read?.length ?? 0}장, 인용 ${claims.quotes.length}개 중 ${claims.quotes.filter(item => item.verified).length}개는 넣어 준 자료에 같은 문장이 있음(근거로 맞는지는 별개)`);
+      if (claims.status !== "provided") lines.push("  제작 AI가 추가한 기능과 근거를 적지 않음");
+      if (claims.skipped.quotes + claims.skipped.additions > 0) lines.push(`  코드가 읽지 못한 항목: 인용 ${claims.skipped.quotes}개, 추가 항목 ${claims.skipped.additions}개`);
+      // 이름은 run.json에 옮기지 않고 제작 AI가 쓴 파일에서 읽는다.
+      let written = [];
+      try { written = parseClaims(fs.readFileSync(path.join(runDir, `versions/v${run.final_version}/claims.json`))).additions; } catch { /* 파일이 없거나 바뀐 것은 verify가 알린다 */ }
+      const basis = { request: "요청", source: "제품 자료", proposal: "신규 제안" };
+      for (const item of claims.additions) lines.push(`  추가 항목(제작 AI가 적은 근거): ${written.find(row => row.position === item.position)?.name.slice(0, 80) ?? `${item.position}번째`}, ${basis[item.basis]}${item.source_given === false ? "(그 자료를 넣은 적 없음)" : item.basis === "proposal" && item.shown_as_proposal !== true ? "(화면의 제안 표시를 코드가 확인하지 못함)" : ""}`.replace(/\s+/g, " "));
+      const said = of(["produce", "revise"])?.producer_statement;
+      if (said) lines.push(`제작 AI의 말(확인된 증거 아님): ${path.join(runDir, said.path)}`);
+    }
+    lines.push(...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir));
+    if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
+    else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
+    if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
+    if (run.revision_note === "revision_regressed_previous_kept") lines.push("수정했더니 지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지했습니다.");
+    if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
+    lines.push(...revisionLines(run), ...dataLines(run));
+    if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
+    if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
+    lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));
+    if (run.ai_calls.length > 0) {
+      lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);
+      for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초${openedNote(call.files_opened)}`);
+    }
+    lines.push(...expressionLines(run.expression_rules));
+    if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 ${run.review_lenses.given_as_questions ? "제작·수정에는 질문으로, 평가에는 검토 기준으로" : "평가에"} 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
+    if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}${item.basis ? `(${CASE_BASIS[item.basis]})` : ""}`).join(", ") || `0건(${run.experience.reason})`}`);
+    lines.push(...choiceLines(run.request_type, run.omitted_sources, run.blind_test));
+    lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
+  }
+  if (reasons.length > 0) lines.push(`확인 결과: ${reasons.slice(0, 10).join(", ")}`);
+  // 이 항목이 없던 이전 기록과 읽을 수 없는 기록에서도 같은 안내를 보여 준다.
+  lines.push(`제품 적용: 확인하지 않음(NOT_RUN). ${PRODUCT_APPLICATION.reason}. 디자인 상태와 별개다.`, `  이어서 남길 것: ${PRODUCT_APPLICATION.record.join(", ")}. 틀은 skills/design/references/evidence.md의 "제품 적용 기록"`);
+  if (runDir) lines.push(`실행 기록: ${runDir}`);
+  return lines.join("\n");
+}
+
+const gapNotice = gap => gap.needed === false ? `알림: ${gap.reason}. 부분 수정이라 없어도 한계로 세지 않습니다.` : `주의: ${gap.reason}. ${gap.registered ? '완료가 아니라 "한계 있음"으로 끝납니다' : '이번 요청에 필요한 자료면 "한계 있음"으로 끝날 수 있습니다'}.`;
+
+const outputNotice = kind => `주의: 요청이 ${kind}도 달라고 한 것으로 읽힙니다. 이 실행기는 화면 시안만 만들어 "한계 있음"으로 끝납니다.`;
+
+function printContext(info) {
+  return [
+    `자료 확인 통과: ${info.product}/${info.screen}, AI 호출 0회`,
+    `이름 ${info.name.join(" / ")}, 모드 ${info.modes.join(", ")}, 상태 ${info.states.join(", ")}`,
+    `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
+    `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
+    ...info.gaps.map(gap => gapNotice(gap)), ...info.request_outputs.map(outputNotice),
+    ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
+    ...(info.content_contract.items.length + info.content_contract.states.length > 0 || info.content_contract.common.status !== "unknown" ? [contractLine(info.content_contract)] : []),
+    `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
+    ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
+    ...expressionLines(info.expression_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test),
+    `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${CASE_BASIS[item.basis]}${item.matched.length > 0 ? `: ${item.matched.join("; ")}` : ""})`).join(", ")}`.trimEnd(),
+    "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
+  ].join("\n");
+}
+
+async function main(argv) {
+  const options = parse(argv);
+  const print = (value, human) => process.stdout.write(`${options.json ? JSON.stringify(value, null, 2) : human}\n`);
+  if (["verify", "status"].includes(options.command)) {
+    const runDir = path.resolve(options.paths[0]);
+    const { status, reasons, run } = verifyRun(runDir);
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir, record: run }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
+    else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
+    return EXIT[status];
+  }
+  const common = { configPath: options.config, productId: options.product, screenId: options.screen };
+  if (options.command === "context") {
+    try {
+      const info = previewContext({ ...common, request: options["request-file"] ? readRequestFile(options["request-file"]) : "" });
+      print({ status: "PASS", ...info }, printContext(info));
+      return 0;
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      print({ status: "BLOCKED", code: error.code, message: error.message, input: error.detail }, [`멈춤: ${error.message}`, ...(error.detail?.files ?? []).map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}`)].join("\n"));
+      return EXIT.BLOCKED;
+    }
+  }
+  let stopping = false;
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) {
+    process.on(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      void killActiveProcesses().finally(() => { removeActiveScratch(); process.exit(code); });
+    });
+  }
+  const { runDir, run } = await runDesign({
+    ...common, request: readRequestFile(options["request-file"]), adapter: createClaudeCliAdapter(),
+    model: options.model ?? process.env.OH_MY_AI_DESIGN_MODEL, effort: options.effort ?? process.env.OH_MY_AI_DESIGN_EFFORT,
+    stateRoot: options.out ? path.resolve(options.out) : undefined,
+    deliverables: options.deliver?.split(",").map(name => name.trim()),
+    onContext: (gaps, outputs) => { for (const line of [...gaps.map(gap => gapNotice(gap)), ...outputs.map(outputNotice)]) process.stderr.write(`${line}\n`); },
+    onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
+  });
+  const checked = verifyRun(runDir);
+  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: checked.reasons, run_dir: runDir, run }, summarize({ ...checked, runDir }));
+  return EXIT[checked.status];
+}
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  if (error instanceof UsageError) { process.stderr.write(`${error.message}\n\n${USAGE}\n`); process.exitCode = 2; }
+  else { process.stderr.write(`실패: ${error.code ?? error.name}: ${error.message}\n`); process.exitCode = 1; }
+}

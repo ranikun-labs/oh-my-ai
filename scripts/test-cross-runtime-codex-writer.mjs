@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { main } from "./cross-runtime-codex-run.mjs";
 import { runCodexReadOnly, runCodexRequest, runCodexWriter, ownerApprovalDigest, releaseWriterLock,
   writerGitGuard } from "./lib/cross-runtime-codex-runner.mjs";
+import * as runner from "./lib/cross-runtime-codex-runner.mjs";
 import { recordFailure } from "./lib/failure-ledger.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "writer-tests-"));
@@ -638,7 +639,7 @@ try {
     let moved = false;
     f.deps.git = (cwd, args) => {
       // The guard-env lookups are the last git calls before spawn; move HEAD right there.
-      if (!moved && args[0] === "config") {
+      if (!moved && args.includes("config")) {
         moved = true;
         execFileSync("git", ["-C", cwd, "commit", "-q", "--allow-empty", "-m", "moved before spawn"], { stdio: "ignore" });
       }
@@ -684,7 +685,7 @@ try {
     f.deps.git = (cwd, args) => {
       // The first HEAD read after app-server (the usage probe) is runCodex's beforeExecSync re-check.
       // Replace the executable at that point via rename so its inode, and therefore its identity, changes.
-      if (appServerRan && !swapped && args.join(" ") === "rev-parse HEAD") {
+      if (appServerRan && !swapped && args.slice(-2).join(" ") === "rev-parse HEAD") {
         swapped = true;
         const next = `${exe}.next`;
         fs.writeFileSync(next, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -912,6 +913,870 @@ try {
     assert.equal(headOf(f), revision, "HEAD must not move");
     assert.deepEqual(lockFiles(f), []);
   });
+  // K8 (RPL-238): a clean/process filter named by attributes Main already trusts must never run under Main.
+  // Only repo-local config is used. The fake filter creates a marker file whenever it is executed.
+  const filterFixture = ({ attrs = {}, edit, config } = {}) => {
+    const f = fixture();
+    const marker = path.join(f.repo.dir, "filter.marker");
+    const script = path.join(f.repo.dir, "filter.sh");
+    fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexec cat\n`, { mode: 0o755 });
+    for (const [name, text] of Object.entries(attrs)) fs.writeFileSync(path.join(f.repo.wt, name), text);
+    if (Object.keys(attrs).length > 0) {
+      git(f.repo.wt, "add", "-A");
+      git(f.repo.wt, "commit", "-q", "-m", "fixture");
+    }
+    for (const [key, value] of Object.entries(config ?? { "filter.probe.clean": script })) {
+      git(f.repo.main, "config", key, value === "SCRIPT" ? script : value);
+    }
+    reApprove(f, { revision: headOf(f) });
+    f.request.writerCommit = true;
+    const inner = f.deps.spawn;
+    f.deps.spawn = (exe, args, options) => {
+      if (args.includes("exec")) {
+        fs.rmSync(marker, { force: true });
+        (edit ?? (wt => fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n")))(f.repo.wt);
+      }
+      return inner(exe, args, options);
+    };
+    return { f, marker, script, revision: headOf(f) };
+  };
+  const writeInfoAttributes = (f, text) => {
+    fs.mkdirSync(path.join(f.repo.main, ".git", "info"), { recursive: true });
+    fs.writeFileSync(path.join(f.repo.main, ".git", "info", "attributes"), text);
+  };
+  const indexState = f => git(f.repo.wt, "ls-files", "-s");
+  const assertFilterRefused = async ({ f, marker, revision }, expected, label) => {
+    const before = indexState(f);
+    const result = await run(f);
+    assert.equal(fs.existsSync(marker), false, `${label}: the filter must not run`);
+    assert.equal(result.status, "INDETERMINATE", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", label);
+    assert.deepEqual(result.filterBlocked, expected, label);
+    assert.equal(headOf(f), revision, `${label}: HEAD must not move`);
+    assert.equal(indexState(f), before, `${label}: index must be unchanged`);
+    assert.deepEqual(lockFiles(f), [], label);
+  };
+  const probe = file => [{ file, driver: "probe" }];
+  await test("K8 writerCommit: a filter from attributes already in place is refused before the index changes", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    await assertFilterRefused(filterFixture({ attrs }), probe("src/new.txt"), "root, clean");
+    await assertFilterRefused(filterFixture({ attrs, config: { "filter.probe.process": "SCRIPT" } }),
+      probe("src/new.txt"), "root, process");
+    await assertFilterRefused(filterFixture({ attrs: { "src/.gitattributes": "*.txt filter=probe\n" } }),
+      probe("src/new.txt"), "subdirectory");
+    const info = filterFixture();
+    writeInfoAttributes(info.f, "src/new.txt filter=probe\n");
+    await assertFilterRefused(info, probe("src/new.txt"), "info/attributes");
+    const user = filterFixture();
+    const userAttrs = path.join(user.f.repo.dir, "user-attributes");
+    fs.writeFileSync(userAttrs, "src/new.txt filter=probe\n");
+    git(user.f.repo.main, "config", "core.attributesFile", userAttrs);
+    await assertFilterRefused(user, probe("src/new.txt"), "core.attributesFile");
+    const odd = "src/a b\nc.txt";
+    await assertFilterRefused(filterFixture({ attrs, edit: wt => fs.writeFileSync(path.join(wt, odd), "odd\n") }),
+      probe(odd), "space and newline in name");
+  });
+  await test("K8 writerCommit: reading a modified tracked file does not run its filter, and the edit is kept", async () => {
+    const c = filterFixture({ attrs: { ".gitattributes": "src/** filter=probe\n" },
+      edit: wt => fs.writeFileSync(path.join(wt, "src", "a.txt"), "b\n") });
+    await assertFilterRefused(c, probe("src/a.txt"), "tracked");
+    assert.equal(fs.readFileSync(path.join(c.f.repo.wt, "src", "a.txt"), "utf8"), "b\n");
+  });
+  await test("K8 writerCommit: no command, unfiltered file and deleted file are still committed, no filter runs", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    const cases = {
+      "name without command": filterFixture({ attrs, config: {} }),
+      "smudge only": filterFixture({ attrs, config: { "filter.probe.smudge": "SCRIPT" } }),
+      "changed file has no filter": filterFixture({ attrs: { ".gitattributes": "docs/** filter=probe\n" } }),
+      "deleted file": filterFixture({ attrs, edit: wt => fs.rmSync(path.join(wt, "src", "a.txt")) }),
+    };
+    for (const [name, { f, marker, revision }] of Object.entries(cases)) {
+      const result = await run(f);
+      assert.equal(result.status, "SUCCEEDED", `${name}: ${JSON.stringify(result)}`);
+      assert.equal(commitsSince(f, revision), "1", name);
+      assert.equal(fs.existsSync(marker), false, `${name}: the filter must not run`);
+    }
+  });
+  await test("K8 writerCommit: an untouched file whose stored form differs from its worktree form does not block", async () => {
+    // Like git-lfs: HEAD holds the converted form. Its stat data is racy because it was just added.
+    const c = filterFixture({ attrs: { ".gitattributes": "docs/*.bin filter=probe\n" } });
+    fs.writeFileSync(c.script, `#!/bin/sh\ntouch '${c.marker}'\ntr a-z A-Z\n`);
+    fs.writeFileSync(path.join(c.f.repo.wt, "docs", "big.bin"), "large\n");
+    git(c.f.repo.wt, "add", "docs");
+    git(c.f.repo.wt, "commit", "-q", "-m", "converted");
+    const revision = headOf(c.f);
+    reApprove(c.f, { revision });
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(fs.existsSync(c.marker), false, "the filter must not run after Codex");
+    assert.equal(git(c.f.repo.wt, "show", "HEAD:docs/big.bin"), "LARGE");
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+  });
+  await test("K8 writerCommit: attributes that change between the check and git add are caught, index restored", async () => {
+    const c = filterFixture();
+    c.f.deps.git = (cwd, args) => {
+      if (args.includes("add")) writeInfoAttributes(c.f, "src/** filter=probe\n");
+      return realGit(cwd, args);
+    };
+    await assertFilterRefused(c, probe("src/new.txt"), "race");
+  });
+  await test("K8 writerCommit: a refusal after git add restores the index but keeps staging done by someone else", async () => {
+    for (const foreign of [false, true]) {
+      const { f, revision } = filterFixture();
+      const before = indexState(f);
+      f.deps.git = (cwd, args) => {
+        if (args.includes("commit")) {
+          if (foreign) { fs.writeFileSync(path.join(cwd, "docs", "user.md"), "user\n"); git(cwd, "add", "docs/user.md"); }
+          throw new Error("simulated commit failure");
+        }
+        return realGit(cwd, args);
+      };
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+      assert.equal(headOf(f), revision);
+      if (foreign) assert.match(indexState(f), /docs\/user\.md/); else assert.equal(indexState(f), before);
+      assert.equal(fs.readFileSync(path.join(f.repo.wt, "src", "new.txt"), "utf8"), "in scope\n");
+    }
+  });
+  // K9-K12 (RPL-238 review): nested repositories, fsmonitor on every call, hidden attributes, foreign staging.
+  const nestedRepo = (dir, script) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q");
+    fs.writeFileSync(path.join(dir, "x.txt"), "x\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=w", "-c", "user.email=w@example.invalid", "commit", "-q", "-m", "nested");
+    if (script) armNested(dir, script);
+  };
+  const armNested = (dir, script) => {
+    git(dir, "config", "filter.evil.clean", script);
+    fs.writeFileSync(path.join(dir, ".git", "info", "attributes"), "* filter=evil\n");
+    fs.writeFileSync(path.join(dir, "x.txt"), "y\n");
+  };
+  const withGitlink = c => {
+    nestedRepo(path.join(c.f.repo.wt, "src", "sub"));
+    // ignore=none would win over a diff.ignoreSubmodules setting; only the command line option beats it.
+    fs.writeFileSync(path.join(c.f.repo.wt, ".gitmodules"),
+      "[submodule \"sub\"]\n\tpath = src/sub\n\turl = ./sub\n\tignore = none\n");
+    git(c.f.repo.wt, "add", "-A");
+    git(c.f.repo.wt, "commit", "-q", "-m", "gitlink");
+    c.revision = headOf(c.f);
+    reApprove(c.f, { revision: c.revision });
+    return c;
+  };
+  const refusedWithoutCommand = async (c, label) => {
+    const before = indexState(c.f);
+    const result = await run(c.f);
+    assert.equal(fs.existsSync(c.marker), false, `${label}: no command from the nested repository may run`);
+    assert.equal(result.code, "WRITER_COMMIT_FAILED", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(headOf(c.f), c.revision, label);
+    assert.equal(indexState(c.f), before, label);
+  };
+  await test("K9 writerCommit: a filter configured inside a nested repository never runs, nested changes are refused", async () => {
+    let c = filterFixture({ config: {}, edit: wt => nestedRepo(path.join(wt, "src", "sub"), c.script) });
+    await refusedWithoutCommand(c, "untracked nested repository");
+    c = filterFixture({ config: {}, edit: wt => {
+      fs.rmSync(path.join(wt, "src", "a.txt"));
+      nestedRepo(path.join(wt, "src", "a.txt"), c.script);
+    } });
+    await refusedWithoutCommand(c, "tracked file replaced by a nested repository");
+  });
+  const sub = f => path.join(f.repo.wt, "src", "sub");
+  const refusedBeforeStart = async (c, label) => {
+    const result = await run(c.f);
+    assert.equal(result.status, "BLOCKED", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_NESTED_REPOSITORY", label);
+    assert.deepEqual(result.nestedRepositories, ["src/sub"], label);
+    assert.equal(c.f.calls.length, 0, `${label}: Codex must not start`);
+    assert.equal(fs.existsSync(c.marker), false, `${label}: no command from the nested repository may run`);
+    assert.deepEqual(lockFiles(c.f), [], label);
+  };
+  await test("K9 writerCommit: an initialized gitlink is refused before Codex, uncommitted work inside is kept", async () => {
+    let c = withGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "src", "sub", "x.txt"), "CODEX\n") }));
+    fs.writeFileSync(path.join(sub(c.f), "x.txt"), "user work\n");
+    await refusedBeforeStart(c, "uncommitted work inside");
+    assert.equal(fs.readFileSync(path.join(sub(c.f), "x.txt"), "utf8"), "user work\n");
+    c = withGitlink(filterFixture({ config: {} }));
+    await refusedBeforeStart(c, "clean");
+    c = withGitlink(filterFixture({ config: {} }));
+    armNested(sub(c.f), c.script);
+    fs.writeFileSync(path.join(sub(c.f), "x.txt"), "x\n");
+    fs.rmSync(c.marker, { force: true });
+    await refusedBeforeStart(c, "only the nested git config changed");
+    c = withGitlink(filterFixture({ config: {} }));
+    fs.rmSync(path.join(sub(c.f), ".git"), { recursive: true });
+    await refusedBeforeStart(c, "files without .git, which git does not report either");
+  });
+  await test("K9 writerCommit: a gitlink that cannot be checked is refused before Codex", async () => {
+    const c = withGitlink(filterFixture({ config: {} }));
+    c.f.deps.fs = { ...fs, readdirSync: (dir, ...rest) => {
+      if (String(dir).endsWith("sub")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return fs.readdirSync(dir, ...rest);
+    } };
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0);
+  });
+  const emptyGitlink = c => {
+    withGitlink(c);
+    fs.rmSync(sub(c.f), { recursive: true });
+    fs.mkdirSync(sub(c.f));
+    return c;
+  };
+  await test("K9 writerCommit: a repository whose gitlinks are not initialized still commits", async () => {
+    const c = emptyGitlink(filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "diff"), "in scope\n") }));
+    reApprove(c.f, { scope: ["diff"] }); // a file named like the subcommand must not receive its option
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", c.revision, "HEAD"), "diff");
+  });
+  await test("K9 writerCommit: a gitlink initialized while Codex runs is refused, no nested command runs", async () => {
+    const edits = {
+      "new commit": (dir, script) => nestedRepo(dir, script),
+      "no commit yet": dir => { git(dir, "init", "-q"); fs.writeFileSync(path.join(dir, "x.txt"), "x\n"); },
+      "files only": dir => fs.writeFileSync(path.join(dir, "x.txt"), "x\n"),
+    };
+    for (const [label, change] of Object.entries(edits)) {
+      const c = emptyGitlink(filterFixture({ config: {}, edit: wt => {
+        change(path.join(wt, "src", "sub"), c.script);
+        fs.writeFileSync(path.join(wt, "src", "new.txt"), "in scope\n");
+      } }));
+      await refusedWithoutCommand(c, label);
+    }
+  });
+  await test("K8 writerCommit: a user edit made while the start state is recorded blocks the run", async () => {
+    const { f } = filterFixture();
+    let edited = false;
+    f.deps.git = (cwd, args) => {
+      if (!edited && args.includes("--list")) { edited = true; fs.writeFileSync(path.join(cwd, "src", "a.txt"), "user\n"); }
+      return realGit(cwd, args);
+    };
+    assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+    assert.equal(f.calls.length, 0);
+  });
+  // K13: git paths are bytes. A name that is not UTF-8 is decoded to U+FFFD and then names no file on disk.
+  const badName = Buffer.from([0x73, 0xff]);
+  await test("K13 path parsing: a git path that was not decoded exactly is an error, never a missing path", () => {
+    const decoded = badName.toString("utf8");
+    const entry = name => `160000 ${"a".repeat(40)} 0\tsrc/${name}\0`;
+    assert.deepEqual(runner.gitlinksIn(entry("sub") + `100644 ${"b".repeat(40)} 0\tsrc/${decoded}\0`), ["src/sub"]);
+    assert.throws(() => runner.gitlinksIn(entry("sub") + entry(decoded)), /not valid UTF-8/);
+    assert.deepEqual(runner.exactPaths(["src/a b\nc", "src/한글"]), ["src/a b\nc", "src/한글"]);
+    assert.throws(() => runner.exactPaths(["src/a", `src/${decoded}`]), /not valid UTF-8/);
+  });
+  await test("K13 writerCommit: a gitlink whose name is not UTF-8 is refused before Codex", async () => {
+    // The index entry is written directly, so this runs on file systems that reject such a name.
+    const c = filterFixture({ config: {} });
+    execFileSync("git", ["-C", c.f.repo.wt, "update-index", "-z", "--index-info"], { input: Buffer.concat([
+      Buffer.from(`160000 ${c.revision}\tsrc/`), badName, Buffer.from([0])]), stdio: ["pipe", "ignore", "pipe"] });
+    git(c.f.repo.wt, "commit", "-q", "-m", "gitlink");
+    reApprove(c.f, { revision: headOf(c.f) });
+    const dir = Buffer.concat([Buffer.from(`${path.join(c.f.repo.wt, "src")}/`), badName]);
+    const file = Buffer.concat([dir, Buffer.from("/x.txt")]);
+    let onDisk = true;
+    try { fs.mkdirSync(dir); fs.writeFileSync(file, "user work\n"); } catch { onDisk = false; }
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0, "Codex must not start");
+    if (onDisk) assert.equal(fs.readFileSync(file, "utf8"), "user work\n");
+  });
+  await test("K13 writerCommit: a filter driver whose name is not UTF-8 cannot be switched off, so the run is refused", async () => {
+    const c = filterFixture({ config: {}, edit: wt => fs.writeFileSync(path.join(wt, "src", "a.txt"), "b\n") });
+    fs.writeFileSync(path.join(c.f.repo.wt, ".gitattributes"),
+      Buffer.concat([Buffer.from("src/** filter="), badName, Buffer.from("\n")]));
+    git(c.f.repo.wt, "add", "-A");
+    git(c.f.repo.wt, "commit", "-q", "-m", "attributes");
+    reApprove(c.f, { revision: headOf(c.f) });
+    fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"),
+      Buffer.concat([Buffer.from('[filter "'), badName, Buffer.from(`"]\n\tclean = ${c.script}\n`)]));
+    const result = await run(c.f);
+    // Refused before any Writer content exists. The start check itself may still run the filter on committed content.
+    assert.equal(result.code, "WRITER_GUARD_UNAVAILABLE", JSON.stringify(result));
+    assert.equal(c.f.calls.length, 0, "Codex must not start");
+    assert.equal(fs.readFileSync(path.join(c.f.repo.wt, "src", "a.txt"), "utf8"), "a\n");
+  });
+  await test("K9 writerCommit: a gitlink filled after the first check is found right before Codex starts", async () => {
+    const c = emptyGitlink(filterFixture({ config: {} }));
+    let filled = false;
+    c.f.deps.git = (cwd, args) => {
+      if (!filled && args.includes("remote")) { filled = true; fs.writeFileSync(path.join(sub(c.f), "x.txt"), "user\n"); }
+      return realGit(cwd, args);
+    };
+    const result = await run(c.f);
+    assert.equal(result.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(result));
+    assert.equal(c.f.calls.some(call => call.args.includes("exec")), false, "codex exec was not spawned");
+    assert.deepEqual(lockFiles(c.f), []);
+  });
+  await test("K14 writerCommit: a repository whose index listing is larger than 1 MiB still commits", async () => {
+    // Index entries only, marked skip-worktree, so no file has to exist on disk. Long names keep the count low.
+    const { f } = filterFixture({ config: {} });
+    const blob = git(f.repo.wt, "rev-parse", "HEAD:src/a.txt");
+    const names = Array.from({ length: 5000 }, (_, i) => `docs/${String(i).padStart(240, "0")}`);
+    const feed = (args, input) => execFileSync("git", ["-C", f.repo.wt, "update-index", "-z", ...args],
+      { input, stdio: ["pipe", "ignore", "pipe"] });
+    feed(["--index-info"], names.map(name => `100644 ${blob}\t${name}\0`).join(""));
+    feed(["--skip-worktree", "--stdin"], names.map(name => `${name}\0`).join(""));
+    git(f.repo.wt, "commit", "-q", "-m", "many entries");
+    const revision = headOf(f);
+    reApprove(f, { revision });
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(f.repo.wt, "diff", "--name-only", revision, "HEAD"), "src/new.txt");
+  });
+  await test("K10 writerCommit: no git call of the Writer path runs fsmonitor, on success and on refusal", async () => {
+    for (const fail of [false, true]) {
+      const { f, marker, script } = filterFixture({ config: { "core.fsmonitor": "SCRIPT" } });
+      assert.ok(script);
+      const triggers = [];
+      f.deps.git = (cwd, args) => {
+        if (fail && args.includes("commit")) throw new Error("simulated commit failure");
+        fs.rmSync(marker, { force: true });
+        try { return realGit(cwd, args); } finally { if (fs.existsSync(marker)) triggers.push(args.join(" ")); }
+      };
+      const result = await run(f);
+      assert.equal(result.code ?? null, fail ? "WRITER_COMMIT_FAILED" : null, JSON.stringify(result));
+      assert.deepEqual(triggers, []);
+    }
+  });
+  await test("K11 writerCommit: a .gitattributes hidden by an ignore rule cannot switch a filter off", async () => {
+    const attrs = { ".gitattributes": "src/** filter=probe\n" };
+    const hide = (wt, dir, name = ".gitattributes") => {
+      fs.mkdirSync(path.join(wt, dir), { recursive: true });
+      fs.writeFileSync(path.join(wt, dir, ".gitignore"), "/.gitignore\n/.git[aA]ttributes\n");
+      fs.writeFileSync(path.join(wt, dir, name), "* -filter\n");
+    };
+    for (const [dir, name, file] of [["src", ".gitattributes", "src/big.bin"], ["src", ".gitattributes", "src/d/e/big.bin"],
+      ["src", ".gitAttributes", "src/big.bin"]]) {
+      const { f, revision } = filterFixture({ attrs, edit: wt => {
+        hide(wt, dir, name);
+        fs.mkdirSync(path.dirname(path.join(wt, file)), { recursive: true });
+        fs.writeFileSync(path.join(wt, file), "raw\n");
+      } });
+      const before = indexState(f);
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", `${name} ${file}: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.attributesBlocked, [`${dir}/${name}`]);
+      assert.equal(headOf(f), revision);
+      assert.equal(indexState(f), before);
+    }
+    const late = filterFixture({ attrs: { ".gitattributes": "docs/** filter=probe\n" } });
+    late.f.deps.git = (cwd, args) => {
+      const out = realGit(cwd, args);
+      if (args.includes("add")) hide(cwd, "src");
+      return out;
+    };
+    const result = await run(late.f);
+    assert.deepEqual(result.attributesBlocked, ["src/.gitattributes"], JSON.stringify(result));
+    assert.equal(headOf(late.f), late.revision);
+  });
+  await test("K12 writerCommit: a change someone else stages around git add is never dropped", async () => {
+    for (const when of ["before", "after"]) {
+      const { f, revision } = filterFixture();
+      const foreign = cwd => {
+        const file = path.join(cwd, "docs", "readme.md");
+        fs.writeFileSync(file, "user staged\n");
+        git(cwd, "add", "docs/readme.md");
+        fs.writeFileSync(file, "readme\n");
+      };
+      f.deps.git = (cwd, args) => {
+        const isAdd = args.includes("add");
+        if (isAdd && when === "before") foreign(cwd);
+        const out = realGit(cwd, args);
+        if (isAdd && when === "after") foreign(cwd);
+        return out;
+      };
+      const result = await run(f);
+      assert.equal(result.code, "WRITER_COMMIT_FAILED", JSON.stringify(result));
+      assert.equal(headOf(f), revision);
+      assert.equal(git(f.repo.wt, "show", ":docs/readme.md"), "user staged", `${when} git add`);
+    }
+  });
+  await test("K8 writerCommit: a driver with an empty name is refused like any other", async () => {
+    const c = filterFixture({ attrs: { ".gitattributes": "src/** filter=\n" }, config: {} });
+    fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"), `[filter ""]\n\tclean = ${c.script}\n`);
+    await assertFilterRefused(c, [{ file: "src/new.txt", driver: "" }], "empty name");
+  });
+  // K15-K16 (RPL-238 follow-up): no filter runs before or after Codex, with writerCommit on or off.
+  // Counts executions of the command per run. `setup` prepares the committed state, `edit` is what Codex does.
+  const writeIn = (wt, name, text, mode) => {
+    fs.mkdirSync(path.dirname(path.join(wt, name)), { recursive: true });
+    fs.writeFileSync(path.join(wt, name), text, mode ? { mode } : {});
+  };
+  const residualCase = (commit, { setup, config = {}, configure, edit }) => {
+    const f = fixture();
+    const marker = path.join(f.repo.dir, "residual.marker");
+    const script = path.join(f.repo.dir, "residual.sh");
+    const evil = `#!/bin/sh\necho run >> '${marker}'\nexec cat\n`;
+    fs.writeFileSync(script, evil, { mode: 0o755 });
+    setup?.(f.repo.wt);
+    git(f.repo.wt, "add", "-A");
+    git(f.repo.wt, "commit", "-q", "--allow-empty", "-m", "fixture");
+    for (const [key, value] of Object.entries(config)) git(f.repo.main, "config", key, value === "SCRIPT" ? script : value);
+    configure?.(f.repo);
+    reApprove(f, { revision: headOf(f) });
+    f.request.writerCommit = commit;
+    const inner = f.deps.spawn;
+    let edited = false;
+    f.deps.spawn = (exe, args, options) => {
+      if (args.includes("exec") && !edited) { edited = true; edit?.(f.repo.wt, script, evil); }
+      return inner(exe, args, options);
+    };
+    const executions = () => {
+      const count = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim().split("\n").length : 0;
+      fs.rmSync(marker, { force: true });
+      return count;
+    };
+    return { f, script, evil, executions };
+  };
+  const includeFile = repo => git(repo.main, "config", "include.path", path.join(repo.wt, "src", "shared.gitconfig"));
+  const cleanScript = "#!/bin/sh\nexec cat\n";
+  const evilConfig = script => `[filter "evil"]\n\tclean = ${script}\n`;
+  const residual = {
+    "A driver and attributes already in place": { config: { "filter.probe.clean": "SCRIPT" },
+      setup: wt => writeIn(wt, ".gitattributes", "src/** filter=probe\n"),
+      edit: wt => writeIn(wt, "src/a.txt", "writer\n") },
+    "B attributes added by Codex": { config: { "filter.probe.clean": "SCRIPT" }, edit: wt => {
+      writeIn(wt, "src/a.txt", "writer\n");
+      writeIn(wt, "src/.gitattributes", "* filter=probe\n");
+    } },
+    "B attributes added by Codex and hidden by an ignore rule": { config: { "filter.probe.clean": "SCRIPT" }, edit: wt => {
+      writeIn(wt, "src/a.txt", "writer\n");
+      writeIn(wt, "src/.gitignore", "*\n");
+      writeIn(wt, "src/.gitattributes", "* filter=probe\n");
+    } },
+    "C driver script in the repository": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/a.txt filter=probe\n"); writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/clean.sh", evil); } },
+    "C driver script that is itself filtered": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/** filter=probe\n"); writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => writeIn(wt, "src/clean.sh", evil) },
+    "C driver script that is ignored": { config: { "filter.probe.clean": "./src/clean.sh" },
+      setup: wt => { writeIn(wt, ".gitattributes", "src/a.txt filter=probe\n"); writeIn(wt, ".gitignore", "clean.sh\n");
+        writeIn(wt, "src/clean.sh", cleanScript, 0o755); },
+      edit: (wt, script, evil) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/clean.sh", evil); } },
+    "D config includes a file in the repository": { fromInclude: true, configure: includeFile,
+      setup: wt => writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"),
+      edit: (wt, script) => { writeIn(wt, "src/a.txt", "writer\n"); writeIn(wt, "src/.gitattributes", "a.txt filter=evil\n");
+        writeIn(wt, "src/shared.gitconfig", evilConfig(script)); } },
+    "D included file that is itself filtered": { fromInclude: true, configure: includeFile,
+      setup: wt => { writeIn(wt, ".gitattributes", "src/** filter=evil\n"); writeIn(wt, "src/shared.gitconfig", "[core]\n\tquotepath = true\n"); },
+      edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", evilConfig(script)) },
+  };
+  for (const commit of [true, false]) {
+    for (const [name, spec] of Object.entries(residual)) {
+      await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter runs in this run or the next (${name})`, async () => {
+        const c = residualCase(commit, spec);
+        c.executions();
+        const first = await run(c.f);
+        assert.ok(c.f.calls.some(call => call.args.includes("exec")), `Codex must have run: ${JSON.stringify(first)}`);
+        const during = c.executions();
+        const calls = c.f.calls.length;
+        const second = await run(c.f);
+        assert.deepEqual([during, c.executions()], [0, 0], "executions in the first and in the next run");
+        // A filter that comes from a file in the worktree is refused as an untrusted setting, before anything is listed.
+        assert.equal(first.status, commit || spec.fromInclude ? "INDETERMINATE" : "SUCCEEDED", JSON.stringify(first));
+        if (spec.fromInclude) assert.equal(first.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(first));
+        assert.equal(second.code, spec.fromInclude ? "WRITER_CONFIG_UNTRUSTED" : "WRITER_WORKTREE_DIRTY", JSON.stringify(second));
+        assert.equal(c.f.calls.length, calls, "the next run must not start Codex");
+      });
+    }
+    await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter from an initialized submodule runs (E)`, async () => {
+      const c = residualCase(commit, { setup: wt => nestedRepo(path.join(wt, "src", "sub")) });
+      armNested(path.join(c.f.repo.wt, "src", "sub"), c.script);
+      c.executions();
+      const result = await run(c.f);
+      assert.equal(c.executions(), 0, JSON.stringify(result));
+      assert.equal(result.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(result));
+      assert.equal(c.f.calls.length, 0);
+    });
+    await test(`K15 writerCommit ${commit ? "on" : "off"}: no filter from a submodule filled during the run runs (E)`, async () => {
+      const c = residualCase(commit, { setup: wt => nestedRepo(path.join(wt, "src", "sub")),
+        edit: (wt, script) => nestedRepo(path.join(wt, "src", "sub"), script) });
+      fs.rmSync(path.join(c.f.repo.wt, "src", "sub"), { recursive: true });
+      fs.mkdirSync(path.join(c.f.repo.wt, "src", "sub"));
+      c.executions();
+      const first = await run(c.f);
+      assert.ok(c.f.calls.some(call => call.args.includes("exec")), JSON.stringify(first));
+      const during = c.executions();
+      const second = await run(c.f);
+      assert.deepEqual([during, c.executions()], [0, 0], JSON.stringify([first, second]));
+      assert.equal(second.code, "WRITER_NESTED_REPOSITORY", JSON.stringify(second));
+    });
+    await test(`K16 writerCommit ${commit ? "on" : "off"}: user changes are dirty, out-of-scope changes are caught`, async () => {
+      const spec = { config: { "filter.probe.clean": "SCRIPT" }, setup: wt => writeIn(wt, ".gitattributes", "*.bin filter=probe\n*.txt filter=probe\n") };
+      const userEdits = { filtered: wt => writeIn(wt, "src/a.txt", "b\n"), unfiltered: wt => writeIn(wt, "docs/readme.md", "user\n"),
+        untracked: wt => writeIn(wt, "src/new.bin", "user\n"), deleted: wt => fs.rmSync(path.join(wt, "src", "a.txt")),
+        staged: wt => { writeIn(wt, "docs/readme.md", "user\n"); git(wt, "add", "docs/readme.md"); } };
+      for (const [name, edit] of Object.entries(userEdits)) {
+        const c = residualCase(commit, spec);
+        edit(c.f.repo.wt);
+        assert.equal((await run(c.f)).code, "WRITER_WORKTREE_DIRTY", name);
+        assert.equal(c.f.calls.length, 0, name);
+      }
+      for (const file of ["docs/readme.md", "docs/out.bin", "docs/new.md"]) {
+        const c = residualCase(commit, { ...spec, setup: wt => { spec.setup(wt); writeIn(wt, "docs/out.bin", "x\n"); },
+          edit: wt => writeIn(wt, file, "codex\n") });
+        const result = await run(c.f);
+        assert.equal(result.code, "WRITER_SCOPE_VIOLATION", `${file}: ${JSON.stringify(result)}`);
+        assert.deepEqual(result.outOfScope, [file]);
+      }
+    });
+  }
+  // K17 (RPL-622): a change that keeps size and mtime is found whatever the git settings or index flags say.
+  const editKeepingTimes = file => {
+    const { atime, mtime } = fs.statSync(file);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").toUpperCase());
+    fs.utimesSync(file, atime, mtime);
+  };
+  const quietEdit = (file, commit = false) => residualCase(commit, { edit: wt => editKeepingTimes(path.join(wt, file)) });
+  // Old file times and an index that recorded them, from an earlier second than the edit: git has no other reason to
+  // read the content again.
+  const settle = async (c, ...flags) => {
+    for (const file of ["src/a.txt", "docs/readme.md"]) fs.utimesSync(path.join(c.f.repo.wt, file), 1000, 1000);
+    git(c.f.repo.wt, "status", "--short");
+    for (const flag of flags) git(c.f.repo.wt, "update-index", flag, "src/a.txt", "docs/readme.md");
+    await new Promise(resolve => setTimeout(resolve, 1100));
+  };
+  const relaxed = { "core.trustctime": "false", "core.checkStat": "minimal" };
+  await test("K17 relaxed stat settings do not hide an out-of-scope change, wherever they are set", async () => {
+    const globalFile = path.join(root, "relaxed.gitconfig");
+    fs.writeFileSync(globalFile, "[core]\n\ttrustctime = false\n\tcheckStat = minimal\n");
+    const places = {
+      repository: [relaxed, {}],
+      global: [{}, { GIT_CONFIG_GLOBAL: globalFile }],
+      environment: [{}, { GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.trustctime", GIT_CONFIG_VALUE_0: "false",
+        GIT_CONFIG_KEY_1: "core.checkStat", GIT_CONFIG_VALUE_1: "minimal" }],
+      parameters: [{}, { GIT_CONFIG_PARAMETERS: "'core.trustctime'='false' 'core.checkstat'='minimal'" }],
+    };
+    for (const [name, [config, extra]] of Object.entries(places)) {
+      const c = quietEdit("docs/readme.md");
+      for (const [key, value] of Object.entries(config)) git(c.f.repo.main, "config", key, value);
+      await settle(c);
+      const saved = Object.fromEntries(Object.keys(extra).map(key => [key, process.env[key]]));
+      Object.assign(process.env, extra);
+      try {
+        const result = await run(c.f);
+        assert.equal(result.code, "WRITER_SCOPE_VIOLATION", `${name}: ${JSON.stringify(result)}`);
+        assert.deepEqual(result.outOfScope, ["docs/readme.md"], name);
+        assert.equal((await run(c.f)).code, "WRITER_WORKTREE_DIRTY", name);
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+      }
+    }
+  });
+  await test("K17 relaxed stat settings: an in-scope change is committed", async () => {
+    const c = quietEdit("src/a.txt", true);
+    for (const [key, value] of Object.entries({ ...relaxed, "core.ignoreStat": "true" })) git(c.f.repo.main, "config", key, value);
+    await settle(c);
+    const result = await run(c.f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(git(c.f.repo.wt, "diff", "--name-only", "HEAD^", "HEAD"), "src/a.txt");
+    assert.equal(git(c.f.repo.wt, "show", "HEAD:src/a.txt"), "A");
+  });
+  await test("K17 index flags do not hide a change, and unchanged flagged files do not block a run", async () => {
+    for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+      const outside = quietEdit("docs/readme.md");
+      await settle(outside, flag);
+      const violation = await run(outside.f);
+      assert.equal(violation.code, "WRITER_SCOPE_VIOLATION", `${flag}: ${JSON.stringify(violation)}`);
+      const inside = quietEdit("src/a.txt", true);
+      await settle(inside, flag);
+      const head = headOf(inside.f);
+      const refused = await run(inside.f);
+      assert.equal(refused.code, "WRITER_COMMIT_FAILED", `${flag}: ${JSON.stringify(refused)}`);
+      assert.equal(headOf(inside.f), head, flag);
+      assert.equal(git(inside.f.repo.wt, "diff", "--cached", "--name-only"), "", flag);
+      const untouched = residualCase(true, { edit: wt => writeIn(wt, "src/new.txt", "new\n") });
+      await settle(untouched, flag);
+      assert.equal((await run(untouched.f)).status, "SUCCEEDED", flag);
+      assert.equal(git(untouched.f.repo.wt, "diff", "--name-only", "HEAD^", "HEAD"), "src/new.txt", flag);
+    }
+  });
+  await test("K17 a sparse checkout still commits, a file created outside of it is caught", async () => {
+    for (const file of ["src/new.txt", "docs/readme.md"]) {
+      const c = residualCase(true, { edit: wt => writeIn(wt, file, "codex\n") });
+      git(c.f.repo.wt, "sparse-checkout", "set", "src");
+      git(c.f.repo.wt, "config", "sparse.expectFilesOutsideOfPatterns", "true");
+      assert.equal(fs.existsSync(path.join(c.f.repo.wt, "docs", "readme.md")), false);
+      const result = await run(c.f);
+      assert.equal(result.code ?? result.status, file.startsWith("src/") ? "SUCCEEDED" : "WRITER_SCOPE_VIOLATION",
+        JSON.stringify(result));
+    }
+  });
+  // K18 (RPL-623): a command named by a config file inside a worktree never runs under Main.
+  const uploadPack = script => `[remote "origin"]\n\tuploadpack = ${script}\n`;
+  const packScript = (c, marker) => fs.writeFileSync(c.script, `#!/bin/sh\necho run >> '${marker}'\nexec git-upload-pack "$@"\n`, { mode: 0o755 });
+  const shared = "[core]\n\tquotepath = true\n[color]\n\tui = always\n";
+  const includeShared = { configure: includeFile, setup: wt => writeIn(wt, "src/shared.gitconfig", shared) };
+  await test("K18 a command that Codex adds to an included file runs neither in this run nor in the next", async () => {
+    for (const commit of [true, false]) {
+      const c = residualCase(commit, { ...includeShared,
+        edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", shared + uploadPack(script)) });
+      packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+      const first = await run(c.f);
+      assert.ok(c.f.calls.some(call => call.args.includes("exec")), JSON.stringify(first));
+      const during = c.executions(), calls = c.f.calls.length;
+      const second = await run(c.f);
+      assert.deepEqual([during, c.executions()], [0, 0], "executions in the first and in the next run");
+      assert.equal(first.status, "INDETERMINATE", JSON.stringify(first));
+      assert.equal(first.code, "WRITER_CONFIG_UNTRUSTED");
+      assert.deepEqual(first.configBlocked, ["remote.*.uploadpack"]);
+      assert.equal(second.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(second));
+      assert.equal(c.f.calls.length, calls, "the next run must not start Codex");
+      assert.deepEqual(lockFiles(c.f), []);
+    }
+  });
+  await test("K18 command settings from a worktree file are refused before Codex, directly or through another file", async () => {
+    const outside = path.join(root, "outside.gitconfig");
+    const cases = {
+      "core.sshcommand": "[core]\n\tsshCommand = ./x\n",
+      "credential.helper": "[credential]\n\thelper = !./x\n",
+      "credential.*.helper": "[credential \"https://user:SECRET@example.invalid/a.b\"]\n\thelper = !./x\n",
+      "url.*.insteadof": "[url \"ext::./x \"]\n\tinsteadOf = https://\n",
+      "remote.*.url": "[remote \"other\"]\n\turl = ext::./x\n",
+      "remote.*.fetch": "[remote \"--upload-pack=./x\"]\n\tfetch = x\n",
+      "gpg.*.program": "[gpg \"ssh\"]\n\tprogram = ./x\n",
+      "include.path": `[include]\n\tpath = ${outside}\n`,
+      "includeif.*.path": `[includeIf "gitdir:/SECRET/"]\n\tpath = ${outside}\n`,
+      "user.name": "[user]\n\tname = someone else\n",
+      "alias.st": "[alias]\n\tst = status\n",
+    };
+    for (const [key, text] of Object.entries(cases)) {
+      const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", shared + text) });
+      const result = await run(c.f);
+      assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${key}: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.configBlocked, [key]);
+      assert.ok(!JSON.stringify(result).includes("SECRET"), key);
+      assert.equal(c.f.calls.length, 0, key);
+    }
+    const nested = residualCase(true, { ...includeShared, setup: wt => {
+      writeIn(wt, "src/shared.gitconfig", "[include]\n\tpath = more.gitconfig\n");
+      writeIn(wt, "src/more.gitconfig", uploadPack("./x"));
+    } });
+    assert.deepEqual((await run(nested.f)).configBlocked, ["remote.*.uploadpack"]);
+    // A symlink outside the worktree and another linked worktree lead to files that a Writer can edit as well.
+    const linked = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", uploadPack("./x")),
+      configure: repo => { const link = path.join(repo.dir, "link.gitconfig");
+        fs.symlinkSync(path.join(repo.wt, "src", "shared.gitconfig"), link); git(repo.main, "config", "include.path", link); } });
+    assert.equal((await run(linked.f)).code, "WRITER_CONFIG_UNTRUSTED");
+    const other = residualCase(true, { configure: repo => {
+      const second = path.join(repo.dir, "wt-other");
+      git(repo.main, "worktree", "add", "-q", "--detach", second);
+      writeIn(second, "src/shared.gitconfig", uploadPack("./x"));
+      git(repo.main, "config", "include.path", path.join(second, "src", "shared.gitconfig"));
+    } });
+    assert.equal((await run(other.f)).code, "WRITER_CONFIG_UNTRUSTED");
+  });
+  await test("K18 a path that passes through a worktree link counts as coming from the worktree", async () => {
+    const relink = (link, target) => { fs.rmSync(link, { recursive: true }); fs.symlinkSync(target, link); };
+    const evilDir = (repo, script) => {
+      const dir = fs.mkdtempSync(path.join(repo, "evil-"));
+      fs.writeFileSync(path.join(dir, "shared.gitconfig"), uploadPack(script));
+      return dir;
+    };
+    const cases = { // what the user's config includes, and the link that Codex puts in its place
+      file: ["src/conf/shared.gitconfig", (wt, dir) => relink(path.join(wt, "src/conf/shared.gitconfig"), path.join(dir, "shared.gitconfig"))],
+      directory: ["src/conf/shared.gitconfig", (wt, dir) => relink(path.join(wt, "src/conf"), dir)],
+      "directory followed by ..": ["src/conf/../shared.gitconfig", (wt, dir) => {
+        fs.mkdirSync(path.join(dir, "sub")); relink(path.join(wt, "src/conf"), path.join(dir, "sub")); }],
+    };
+    for (const [name, [file, edit]] of Object.entries(cases)) {
+      for (const outer of [false, true]) { // directly, or through a link of the user that is outside the worktree
+        const c = residualCase(false, {
+          setup: wt => { writeIn(wt, "src/conf/shared.gitconfig", shared); writeIn(wt, "src/shared.gitconfig", shared); },
+          configure: repo => {
+            const link = path.join(repo.dir, "user-link"), target = `${repo.wt}/${file}`;
+            if (outer) fs.symlinkSync(target, link);
+            git(repo.main, "config", "include.path", outer ? link : target);
+          },
+          edit: (wt, script) => edit(wt, evilDir(path.dirname(wt), script)) });
+        packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+        const result = await run(c.f);
+        assert.equal(c.executions(), 0, `${name}, outer ${outer}: ${JSON.stringify(result)}`);
+        assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${name}, outer ${outer}: ${JSON.stringify(result)}`);
+      }
+    }
+    const loop = residualCase(false, { ...includeShared, edit: wt => relink(path.join(wt, "src/shared.gitconfig"), "shared.gitconfig") });
+    const looped = await run(loop.f);
+    assert.equal(looped.status, "INDETERMINATE", JSON.stringify(looped));
+  });
+  const add = (wt, text) => writeIn(wt, "src/shared.gitconfig", shared + text);
+  const cases = {
+    "core.excludesfile": wt => { writeIn(wt, "src/ignore", "/docs/new.md\n"); add(wt, `[core]\n\texcludesFile = ${wt}/src/ignore\n`);
+      writeIn(wt, "docs/new.md", "x\n"); },
+    "core.ignorecase": wt => { add(wt, "[core]\n\tignoreCase = true\n"); writeIn(wt, "docs/README.md", "x\n"); },
+    "core.filemode": wt => { add(wt, "[core]\n\tfileMode = false\n"); fs.chmodSync(path.join(wt, "docs/readme.md"), 0o755); },
+    "http.cookiefile": wt => add(wt, "[http]\n\tcookieFile = ./x\n"),
+  };
+  for (const [key, edit] of Object.entries(cases)) {
+    await test("K18 a setting that Codex adds cannot hide a change or name a file to write: " + key, async () => {
+      const result = await run(residualCase(true, { ...includeShared, edit }).f);
+      assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", `${key}: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.configBlocked, [key]);
+    });
+  }
+  // The user's own settings come first in .git/config, so a file included after them can replace their values.
+  const afterUser = text => ({ setup: includeShared.setup,
+    configure: repo => { fs.appendFileSync(path.join(repo.main, ".git", "config"), text); includeFile(repo); } });
+  await test("K18 a worktree file cannot replace an alias that a command of the user relies on", async () => {
+    const c = residualCase(false, { ...afterUser(`[alias]\n\tpk = !git-upload-pack\n${uploadPack("git pk")}`),
+      edit: (wt, script) => writeIn(wt, "src/shared.gitconfig", `${shared}[alias]\n\tpk = !${script}\n`) });
+    packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+    const results = [await run(c.f), await run(c.f)];
+    assert.ok(c.f.calls.some(call => call.args.includes("exec")), JSON.stringify(results));
+    assert.equal(c.executions(), 0, JSON.stringify(results));
+    for (const result of results) assert.deepEqual([result.code, result.configBlocked], ["WRITER_CONFIG_UNTRUSTED", ["alias.pk"]]);
+  });
+  await test("K18 a worktree file cannot switch off a filter of the user to get a file committed unconverted", async () => {
+    const base = afterUser('[filter "enc"]\n\tclean = rev\n\trequired = true\n');
+    const c = residualCase(true, { ...base, setup: wt => { base.setup(wt); writeIn(wt, ".gitattributes", "*.sec filter=enc\n"); },
+      edit: wt => { writeIn(wt, "src/p.sec", "plain\n");
+        writeIn(wt, "src/shared.gitconfig", `${shared}[filter "enc"]\n\tclean =\n\trequired = false\n`); } });
+    const head = headOf(c.f), result = await run(c.f);
+    assert.equal(headOf(c.f), head, `nothing may be committed: ${JSON.stringify(result)}`);
+    assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(result));
+    assert.deepEqual(result.configBlocked, ["filter.*.clean", "filter.*.required"]);
+  });
+  await test("K18 a worktree file may include another one only without a condition", async () => {
+    for (const [section, blocked] of [["include", undefined], ['includeIf "gitdir:/SECRET/"', ["includeif.*.path"]]]) {
+      const c = residualCase(true, { ...includeShared, setup: wt => { writeIn(wt, "src/more.gitconfig", shared);
+        writeIn(wt, "src/shared.gitconfig", `[${section}]\n\tpath = more.gitconfig\n`); },
+        edit: wt => writeIn(wt, "src/a.txt", "writer\n") });
+      const result = await run(c.f);
+      assert.equal(result.code ?? result.status, blocked ? "WRITER_CONFIG_UNTRUSTED" : "SUCCEEDED", JSON.stringify(result));
+      assert.deepEqual(result.configBlocked, blocked);
+    }
+  });
+  await test("K18 trace2 settings never write a file, not even before the settings are checked", async () => {
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    try {
+      for (const target of ["normalTarget", "perfTarget", "eventTarget"]) {
+        const victim = path.join(root, `victim-${++seq}`);
+        fs.writeFileSync(victim, "user data\n");
+        const trace = `[trace2]\n\t${target} = ${victim}\n`;
+        const c = residualCase(false, { setup: wt => writeIn(wt, "src/shared.gitconfig", shared),
+          edit: wt => writeIn(wt, "src/shared.gitconfig", shared + trace) });
+        process.env.GIT_CONFIG_GLOBAL = path.join(c.f.repo.dir, "global.gitconfig");
+        fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, `[include]\n\tpath = ${c.f.repo.wt}/src/shared.gitconfig\n`);
+        const results = [await run(c.f), await run(c.f)];
+        assert.equal(fs.readFileSync(victim, "utf8"), "user data\n", target);
+        for (const result of results) assert.equal(result.code, "WRITER_CONFIG_UNTRUSTED", JSON.stringify(result));
+        // The setting itself works: without the runner's environment git does write there.
+        git(c.f.repo.main, "rev-parse", "HEAD");
+        assert.notEqual(fs.readFileSync(victim, "utf8"), "user data\n", target);
+      }
+    } finally { if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved; }
+  });
+  await test("K18 accepted settings do not change what is found", async () => {
+    const accepted = shared + "[color]\n\tdiff = always\n[color \"diff\"]\n\tnew = red\n[core]\n\tquotepath = false\n";
+    for (const file of ["src/a.txt", "docs/readme.md", "docs/\u00e9.md"]) {
+      const c = residualCase(true, { ...includeShared, setup: wt => writeIn(wt, "src/shared.gitconfig", accepted),
+        edit: wt => writeIn(wt, file, "codex\n") });
+      const result = await run(c.f);
+      if (file.startsWith("src/")) {
+        assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+        assert.equal(git(c.f.repo.main, "-c", "color.ui=never", "show", "--format=", "--name-only", result.writer.commit), file);
+      } else assert.deepEqual([result.code, result.outOfScope], ["WRITER_SCOPE_VIOLATION", [file]], JSON.stringify(result));
+    }
+  });
+  await test("K18 command settings of the user keep working, and so does a harmless included file", async () => {
+    const places = {
+      repository: (c, text) => fs.appendFileSync(path.join(c.f.repo.main, ".git", "config"), text),
+      "file outside the repository": (c, text) => {
+        const file = path.join(c.f.repo.dir, "user.gitconfig");
+        fs.writeFileSync(file, text);
+        git(c.f.repo.main, "config", "--add", "include.path", file);
+      },
+      global: (c, text) => {
+        const file = path.join(c.f.repo.dir, "global.gitconfig");
+        fs.writeFileSync(file, text);
+        process.env.GIT_CONFIG_GLOBAL = file;
+      },
+      "configuration of one worktree": (c, text) => {
+        git(c.f.repo.main, "config", "extensions.worktreeConfig", "true");
+        fs.writeFileSync(git(c.f.repo.wt, "rev-parse", "--path-format=absolute", "--git-path", "config.worktree"), text);
+      },
+    };
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    for (const [name, place] of Object.entries(places)) {
+      const c = residualCase(true, { ...includeShared, edit: wt => writeIn(wt, "src/a.txt", "writer\n") });
+      packScript(c, path.join(c.f.repo.dir, "residual.marker"));
+      try {
+        place(c, `${uploadPack(c.script)}[credential]\n\thelper = !./x\n[core]\n\tsshCommand = ssh -v\n\tfileMode = true\n[http]\n\tcookieFile = ./none\n[user]\n\tname = the user\n[alias]\n\tst = status\n[filter "x"]\n\tclean = cat\n`);
+        const result = await run(c.f);
+        assert.equal(result.status, "SUCCEEDED", `${name}: ${JSON.stringify(result)}`);
+        assert.equal(c.executions(), 2, `${name}: the user's own command runs before and after Codex`);
+        assert.equal(git(c.f.repo.wt, "diff", "--name-only", "HEAD^", "HEAD"), "src/a.txt", name);
+      } finally { if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved; }
+    }
+  });
+  await test("K18 a configuration that cannot be read is refused", async () => {
+    const f = fixture();
+    f.deps.git = (cwd, args) => {
+      if (args.includes("--show-origin")) throw new Error("config fault");
+      return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    };
+    assert.equal((await run(f)).code, "WRITER_GUARD_UNAVAILABLE");
+    assert.equal(f.calls.length, 0);
+  });
+  // Real git-lfs, configured in the repository only. A skipped case is reported and not counted as passed.
+  let skipped = 0;
+  if (spawnSync("git-lfs", ["version"]).status !== 0) {
+    skipped++;
+    console.log("SKIP K16 git-lfs: git-lfs is not installed, clean git-lfs worktrees were NOT checked");
+  } else {
+    await test("K16 git-lfs: clean worktrees are never refused, a touched file is dirty until git status", async () => {
+      const f = fixture();
+      for (const [key, value] of [["clean", "git-lfs clean -- %f"], ["smudge", "git-lfs smudge -- %f"],
+        ["process", "git-lfs filter-process"], ["required", "true"]]) git(f.repo.main, "config", `filter.lfs.${key}`, value);
+      writeIn(f.repo.main, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+      for (let i = 0; i < 20; i++) writeIn(f.repo.main, `docs/f${i}.bin`, `large content ${i}\n`);
+      git(f.repo.main, "add", "-A");
+      git(f.repo.main, "commit", "-q", "-m", "lfs");
+      assert.match(git(f.repo.main, "cat-file", "-p", "HEAD:docs/f0.bin"), /^version https:\/\/git-lfs/);
+      const revision = git(f.repo.main, "rev-parse", "HEAD");
+      let flagged = 0, last;
+      for (let i = 0; i < 20; i++) {
+        last = path.join(f.repo.dir, `lfs-${i}`);
+        git(f.repo.main, "worktree", "add", "-q", "--detach", last);
+        if (git(last, "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+          "diff", "--name-only", "HEAD") !== "") flagged++;
+        reApprove(f, { worktreePath: last, revision }, { worktreePath: last });
+        f.request.writerCommit = i % 2 === 0;
+        const result = await run(f);
+        assert.equal(result.status, "SUCCEEDED", `worktree ${i}: ${JSON.stringify(result)}`);
+      }
+      assert.ok(flagged > 0, "the case must include worktrees that look changed with filters off");
+      const file = path.join(last, "docs", "f0.bin");
+      fs.utimesSync(file, new Date(1000), new Date(1000));
+      assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+      git(last, "status", "--short");
+      assert.equal((await run(f)).status, "SUCCEEDED");
+      writeIn(last, "docs/f0.bin", "large content X\n");
+      assert.equal((await run(f)).code, "WRITER_WORKTREE_DIRTY");
+    });
+    await test("K16 git-lfs: a clean worktree in which 2500 files look changed still runs", async () => {
+      const f = fixture();
+      git(f.repo.main, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+      git(f.repo.main, "config", "filter.lfs.process", "git-lfs filter-process");
+      writeIn(f.repo.main, ".gitattributes", "*.bin filter=lfs -text\n");
+      for (let i = 0; i < 2500; i++) writeIn(f.repo.main, `docs/${"n".repeat(60)}-${i}.bin`, `content ${i}\n`);
+      git(f.repo.main, "add", "-A");
+      git(f.repo.main, "commit", "-q", "-m", "lfs");
+      const wt = path.join(f.repo.dir, "lfs-many");
+      git(f.repo.main, "worktree", "add", "-q", "--detach", wt);
+      // An index older than every file makes git compare the content of all of them.
+      fs.utimesSync(git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index"), new Date(1000), new Date(1000));
+      reApprove(f, { worktreePath: wt, revision: git(wt, "rev-parse", "HEAD") }, { worktreePath: wt });
+      for (const commit of [true, false]) {
+        f.request.writerCommit = commit;
+        const result = await run(f);
+        assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+      }
+    });
+  }
   // K4-K6: faults injected after the commit. The commit exists, so the outcome must be INDETERMINATE, never SUCCEEDED.
   await test("K4-K6 writerCommit: post-commit verification failures are INDETERMINATE WRITER_COMMIT_FAILED", async () => {
     const faults = {
@@ -1039,7 +1904,7 @@ try {
     assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
     assert.equal(calls, 0);
   });
-  console.log(`cross-runtime writer tests passed: ${count}`);
+  console.log(`cross-runtime writer tests passed: ${count}${skipped ? `, skipped: ${skipped}` : ""}`);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

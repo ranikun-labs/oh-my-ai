@@ -536,3 +536,71 @@ describe("RR-4: 폐기 확정 판단과 표식 TTL 갱신(계약 §17.2.c, Owner
     assert.equal(logs.length, 1);
   });
 });
+
+describe("RPL-517: 재시도 기록을 저장하지 못하면 운영자가 알 수 있게 신호를 남긴다", () => {
+  const SECRET = "secret-detail-in-message";
+  // 폐기 쓰기 또는 토큰 정리를 실패시키고, 필요하면 재시도 기록 쓰기도 실패시킨다. console.log로 나간 줄과 결과를 돌려준다.
+  async function attempt({ fail, markError, log }) {
+    clock = 1000;
+    const ddb = createFakeDynamo();
+    seed(ddb);
+    if (fail === "revoke") failOn(ddb, { command: "UpdateCommand", pkPrefix: "Grant#", errorName: "InternalServerError" });
+    if (fail === "cleanup") failOn(ddb, { command: "DeleteCommand", pkPrefix: "AccessToken#", errorName: "InternalServerError" });
+    const origSend = ddb.client.send;
+    ddb.client.send = async (command) => {
+      if (markError && command.constructor.name === "PutCommand" && String(command.input.Item?.pk).startsWith("RevokeRetry#")) throw markError;
+      return origSend.call(ddb.client, command);
+    };
+    const lines = [];
+    const original = console.log;
+    console.log = log ?? ((...a) => lines.push(a.join(" ")));
+    let result;
+    let error;
+    try { result = await grantAdapter(ddb).revokeGrantRecord(GID); } catch (err) { error = err; } finally { console.log = original; }
+    return { lines, result, error, ddb };
+  }
+  const putError = (name = "AccessDeniedException") => Object.assign(new Error(`${SECRET} ${GID}`), { name });
+  const expected = (errorName) => [{ level: "error", event: "revoke_retry_mark_failed", errorName }];
+
+  for (const fail of ["revoke", "cleanup"]) {
+    test(`${fail} 실패 뒤 기록도 실패하면 신호는 1건이고 오류 종류만 담는다`, async () => {
+      const r = await attempt({ fail, markError: putError() });
+      assert.deepEqual(r.lines.map((l) => JSON.parse(l)), expected("AccessDeniedException"));
+      for (const word of [GID, SECRET, TABLE]) assert.equal(r.lines.join().includes(word), false);
+    });
+
+    test(`${fail} 실패 뒤 기록이 저장되면 신호가 없다`, async () => {
+      const r = await attempt({ fail });
+      assert.deepEqual(r.lines, []);
+      assert.ok(r.ddb.rawGet(TABLE, { pk: markerPk(GID) }));
+    });
+
+    test(`${fail}: 신호를 남기지 못해도 응답은 같다`, async () => {
+      const a = await attempt({ fail, markError: putError() });
+      const b = await attempt({ fail, markError: putError(), log: () => { throw new Error("log"); } });
+      assert.deepEqual(b.result, a.result);
+      assert.equal(b.error?.name, a.error?.name);
+      if (fail === "revoke") assert.equal(b.error.name, "InternalServerError");
+      else assert.deepEqual(b.result, { cleaned: false });
+    });
+  }
+
+  test("폐기와 정리가 모두 되면 신호가 없다", async () => {
+    const r = await attempt({});
+    assert.deepEqual([r.lines, r.result], [[], { cleaned: true }]);
+  });
+
+  test("오류 종류가 이름 모양이 아니면 unknown으로 적는다", async () => {
+    for (const err of [putError(`${SECRET}: ${GID}`), putError(undefined), null, SECRET]) {
+      if (err?.name === "AccessDeniedException") err.name = "";
+      const r = await attempt({ fail: "cleanup", markError: err ?? Object.create(null) });
+      assert.deepEqual(r.lines.map((l) => JSON.parse(l)), expected("unknown"));
+    }
+  });
+
+  test("다른 요청의 기록과 충돌하면 지금처럼 충돌 오류를 던지고 이 신호는 남기지 않는다", async () => {
+    const r = await attempt({ fail: "cleanup", markError: new adapterMod.RevokeRetryConflictError() });
+    assert.ok(r.error instanceof adapterMod.RevokeRetryConflictError);
+    assert.deepEqual(r.lines, []);
+  });
+});

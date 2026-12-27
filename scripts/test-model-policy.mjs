@@ -957,9 +957,20 @@ function installIso(name, { source = ENV_SOURCE } = {}) {
   return iso;
 }
 
-function installCli(fx, env, { file = REL, repo = fx.repo, extra = [] } = {}) {
+// RPL-475: install fixtures approve the current trusted tip unless a test says otherwise.
+// approvedSha: undefined -> current tip of origin/<trusted branch> (when it exists), null -> no approval in the env.
+const APPROVED_ENV = "OH_MY_AI_POLICY_APPROVED_SHA";
+function approvalEnv(repo, env, approvedSha) {
+  if (approvedSha === null) return {};
+  if (approvedSha !== undefined) return { [APPROVED_ENV]: approvedSha };
+  const branch = String(env[TRUSTED_ENV] ?? "").split("@")[1] || "dev";
+  const tip = spawnSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`], { encoding: "utf8", env: FIXTURE_GIT_ENV });
+  return tip.status === 0 ? { [APPROVED_ENV]: tip.stdout.trim() } : {};
+}
+
+function installCli(fx, env, { file = REL, repo = fx.repo, extra = [], approvedSha } = {}) {
   const args = [CLI, "install-approved", "--policy-repo", repo, "--file", file, ...extra];
-  const out = spawnSync(process.execPath, args, { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  const out = spawnSync(process.execPath, args, { encoding: "utf8", env: { PATH: process.env.PATH, ...env, ...approvalEnv(repo, env, approvedSha) } });
   let json = null;
   try { json = JSON.parse(out.stdout); } catch { json = null; }
   return { status: out.status, json, stdout: out.stdout, stderr: out.stderr };
@@ -1128,7 +1139,7 @@ check("FX-MP-043 cloud-setup-model-policy.sh: skip (exit 0) when repo missing, n
   assert.match(noSource.stdout, /skip/);
   assert.equal(fs.existsSync(iso.defaultFile), false, "no trusted source means nothing is installed");
 
-  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: fx.repo });
+  const ok = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, [APPROVED_ENV]: git(fx.repo, ["rev-parse", "origin/dev"]), AI_INSTRUCTIONS_DIR: fx.repo });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(ok.stdout, /INSTALLED/);
   assert.equal(JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version, "v1");
@@ -1236,6 +1247,66 @@ check("FX-MP-050 RPL-414 F1: trustSource writes the file only after typed confir
   assert.deepEqual({ remote_url: stored.remote_url, branch: stored.branch }, { remote_url: FX_SLUG, branch: "dev" });
   assert.equal(fs.statSync(path.join(iso.dir, "policy-source.json")).mode & 0o777, 0o600);
   assert.ok(!fs.readFileSync(path.join(iso.dir, "policy-source.json"), "utf8").includes("fixture-secret"), "credentials must not be stored");
+});
+
+check("FX-MP-050a RPL-608: ambiguous or unparseable credentials never reach the slug, the confirmation, or policy-source.json", () => {
+  const { normalizeRemoteSlug, stripUrlCredentials } = libModelPolicy;
+  const ambiguous = [
+    `https://user:SYNTH_a@SYNTH_b@${FX_SLUG}`,
+    `https://user:SYNTH_a/SYNTH_b@${FX_SLUG}`,
+    `https://user:12/SYNTH_a/SYNTH_b?SYNTH_c@${FX_SLUG}`,
+    `https://SYNTH_a/SYNTH_b/SYNTH_c#x@${FX_SLUG}`,
+    `https://${FX_SLUG}?t=SYNTH_a@SYNTH_b`,
+  ];
+  for (const url of ambiguous) {
+    assert.doesNotMatch(stripUrlCredentials(url), /synth_/i);
+    assert.equal(normalizeRemoteSlug(url), null);
+    const iso = isolatedEnv(`trust-ambiguous-${ambiguous.indexOf(url)}`);
+    const seen = [];
+    const r = trustSource(iso.env, { remoteUrl: url, branch: "dev", isTTY: true, confirm: s => { seen.push(s); return true; } });
+    assert.equal(r.code, "SOURCE_INVALID");
+    assert.doesNotMatch(JSON.stringify([r, seen]), /synth_/i);
+    assert.equal(fs.existsSync(path.join(iso.dir, "policy-source.json")), false);
+  }
+  assert.doesNotMatch(stripUrlCredentials("https://SYNTH_a@example.invalid:99999/o/r"), /synth_/i, "a URL that does not parse");
+  for (const url of [`https://${FX_SLUG}.git`, `https://user:SYNTH_a@${FX_SLUG}`, `ssh://git@${FX_SLUG}.git`, `git@${FX_SLUG.replace("/", ":")}.git`]) {
+    assert.equal(normalizeRemoteSlug(url), FX_SLUG);
+  }
+});
+
+check("FX-MP-050b RPL-608: a URL with an empty host is refused, not read as the host in its path", () => {
+  const fx = policyRepoFixture("empty-host", jsonText(basePolicy()));
+  const iso = installIso("empty-host");
+  for (const url of [`https://a@/${FX_SLUG}`, `https://a:SYNTH_a@/${FX_SLUG}`, `ssh://git@/${FX_SLUG}`]) {
+    git(fx.repo, ["config", "remote.origin.url", url]);
+    assert.equal(libModelPolicy.normalizeRemoteSlug(url), null, url);
+    assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "INSTALL_SOURCE_INVALID", url);
+  }
+  git(fx.repo, ["config", "remote.origin.url", `https://a:SYNTH_a@${FX_SLUG}`]);
+  assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "SOURCE_OK");
+});
+
+check("FX-MP-050c RPL-608: a stored source that may hold password pieces is never printed; the message says how to register again", () => {
+  const fx = policyRepoFixture("stored-pieces", jsonText(basePolicy()));
+  git(fx.repo, ["config", "remote.origin.url", FX_URL]);
+  const iso = installIso("stored-pieces", { source: null });
+  fs.mkdirSync(iso.dir, { recursive: true });
+  // The second host has a dot, so a "looks like a hostname" rule would not catch it.
+  for (const stored of ["user/synth_a/synth_b", "first.last/synth_a/synth_b"]) {
+    fs.writeFileSync(path.join(iso.dir, "policy-source.json"), jsonText({ schema_version: 1, remote_url: stored, branch: "dev" }));
+    const mismatch = libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo });
+    assert.equal(mismatch.code, "INSTALL_SOURCE_INVALID");
+    const conflict = libModelPolicy.resolveTrustedSource({ ...iso.env, [TRUSTED_ENV]: ENV_SOURCE }).error;
+    assert.equal(conflict.code, "SOURCE_CONFLICT");
+    for (const r of [mismatch, conflict]) {
+      assert.doesNotMatch(JSON.stringify(r), /synth_/i);
+      assert.match(JSON.stringify(r), /trust-source/);
+      assert.ok(JSON.stringify(r).includes(FX_SLUG), "the safe side of the comparison stays visible");
+    }
+  }
+  // Registering again replaces the stored value.
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  assert.equal(libModelPolicy.checkTrustedSource(iso.env, { policyRepo: fx.repo }).code, "SOURCE_OK");
 });
 
 check("FX-MP-051 RPL-414 F1: file source (registered by trust-source) installs; env value that conflicts with the file is refused in trust-source", () => {
@@ -1557,6 +1628,552 @@ check("FX-MP-069 RPL-436: an explicit --capabilities-file that is not committed 
   assert.equal(r.json.code, "INSTALL_NOT_COMMITTED");
   assert.equal(fs.existsSync(iso.defaultFile), false);
   assert.equal(fs.existsSync(path.join(iso.dir, CAPS_NAME)), false);
+});
+
+// ---------- RPL-142: temporary overrides, `default` command, first install of a later version ----------
+const OV_START = Date.parse("2026-01-05T00:00:00Z");
+const OV_END = Date.parse("2026-01-12T00:00:00Z");
+const override = (patch = {}) => ({
+  id: "ov-1", role: "writer", runtime: "example-runtime", risk: "*", ...LARGE_FAST,
+  starts_at: "2026-01-05T00:00:00Z", ends_at: "2026-01-12T00:00:00Z", reason: "fixture window", approval_ref: "EXAMPLE-1", ...patch,
+});
+const withOverrides = (...entries) => basePolicy({ temporary_overrides: entries });
+const pick = (policy, now, extra = {}) => selectDefault({ policy, role: "writer", runtime: "example-runtime", risk: "medium", now, ...extra });
+
+check("FX-MP-071 RPL-142: every malformed temporary override makes the whole policy POLICY_INVALID; a valid one passes", () => {
+  assert.deepEqual(validateModelPolicy(withOverrides(override())).errors, []);
+  assert.deepEqual(validateModelPolicy(withOverrides()).errors, []);
+  const rejected = [
+    ["must be an array", basePolicy({ temporary_overrides: {} })],
+    ["must be an object", withOverrides("x")],
+    ["duplicates id", withOverrides(override(), override({ starts_at: "2026-02-01T00:00:00Z", ends_at: "2026-02-02T00:00:00Z" }))],
+    ["id missing or not", withOverrides(override({ id: "bad id" }))],
+    ["extra is not allowed", withOverrides(override({ extra: 1 }))],
+    ["role ghost is not defined", withOverrides(override({ role: "ghost" }))],
+    ["runtime must be a concrete runtime", withOverrides(override({ runtime: "*" }))],
+    ["risk must be", withOverrides(override({ risk: "gate" }))],
+    ["starts_at must be ISO-8601", withOverrides(override({ starts_at: "2026-01-05T00:00:00" }))],
+    ["starts_at must be ISO-8601", withOverrides(override({ starts_at: "2026-01-05" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: "2026-02-30T00:00:00Z" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: "2026-01-12T25:00:00Z" }))],
+    ["ends_at must be ISO-8601", withOverrides(override({ ends_at: OV_END }))],
+    ["must be before ends_at", withOverrides(override({ ends_at: "2026-01-05T09:00:00+09:00" }))],
+    ["references unknown model", withOverrides(override({ model: "example-unlisted" }))],
+    ["not listed in roles.writer.allowed", withOverrides(override({ mode: "standard" }))],
+    ["overlaps temporary_overrides[0]", withOverrides(override(), override({ id: "ov-2", risk: "low", starts_at: "2026-01-11T00:00:00Z", ends_at: "2026-01-20T00:00:00Z" }))],
+  ];
+  for (const key of Object.keys(override())) {
+    const entry = override();
+    delete entry[key];
+    rejected.push([`temporary_overrides[0].${key}`, withOverrides(entry)]);
+  }
+  const off = withOverrides(override());
+  off.models[1].modes.fast = false;
+  off.roles.writer.default = off.roles.writer.default.filter(rule => rule.model !== "example-large");
+  rejected.push(["selects an option that is OFF", off]);
+  const bare = withOverrides(override());
+  bare.roles.writer.default = [{ runtime: "example-runtime", risk: "low", ...SMALL_HIGH }];
+  rejected.push(["no permanent default to return to for risk medium/high", bare]);
+  for (const [message, policy] of rejected) {
+    const errors = validateModelPolicy(policy).errors;
+    assert.ok(errors.some(e => e.includes(message)), `${message}: ${JSON.stringify(errors)}`);
+    assert.equal(pick(policy, OV_START).code, "POLICY_INVALID", message);
+  }
+  // Back-to-back windows, disjoint risks and another runtime are not overlaps.
+  assert.deepEqual(validateModelPolicy(withOverrides(
+    override({ risk: "low" }), override({ id: "ov-2", risk: "high" }), override({ id: "ov-3", runtime: "other-runtime" }),
+    override({ id: "ov-4", starts_at: "2026-01-12T00:00:00Z", ends_at: "2026-01-13T00:00:00Z" }),
+  )).errors, []);
+});
+
+check("FX-MP-072 RPL-142: window is [start, end); after the end the permanent default returns with no write", () => {
+  const policy = withOverrides(override());
+  const permanent = pick(basePolicy(), OV_START);
+  assert.deepEqual(permanent.selection, SMALL_HIGH);
+  assert.equal(permanent.applied_override, null);
+  const snapshot = JSON.stringify(policy);
+  for (const now of [OV_START - 1, OV_END, OV_END + 1, NaN, "2026-01-06T00:00:00Z", new Date("x")]) {
+    assert.deepEqual(pick(policy, now), permanent, `no override at ${String(now)}`);
+  }
+  for (const now of [OV_START, OV_END - 1, new Date(OV_START)]) {
+    const r = pick(policy, now);
+    assert.equal(r.status, "SELECTED");
+    assert.deepEqual(r.selection, LARGE_FAST);
+    assert.deepEqual(r.applied_override, { id: "ov-1", starts_at: "2026-01-05T00:00:00Z", ends_at: "2026-01-12T00:00:00Z" });
+    assert.match(r.reasons.join(" "), /ov-1.*2026-01-12T00:00:00Z/);
+  }
+  assert.equal(JSON.stringify(policy), snapshot);
+  // Another runtime, and a risk outside the override, keep their permanent default inside the window.
+  assert.equal(pick(policy, OV_START, { runtime: "other" }).applied_override, null);
+  assert.equal(pick(withOverrides(override({ risk: "high" })), OV_START).applied_override, null);
+});
+
+check("FX-MP-073 RPL-142: +09:00 and Z spellings of the same instants give the same boundaries", () => {
+  const kst = withOverrides(override({ starts_at: "2026-01-05T09:00:00+09:00", ends_at: "2026-01-12T09:00:00+09:00" }));
+  for (const [now, model] of [[OV_START - 1, "example-small"], [OV_START, "example-large"], [OV_END - 1, "example-large"], [OV_END, "example-small"]]) {
+    assert.equal(pick(kst, now).selection.model, model);
+    assert.equal(pick(withOverrides(override()), now).selection.model, model);
+  }
+});
+
+// Policy with a writer override next to a reviewer role and review_grades, for the execution location.
+const defaultCaps = () => ({
+  example: { models: ["example-small", "example-large"], efforts: [...EFFORTS], modes: [...MODES], by_model: {
+    "example-small": { efforts: ["high"], modes: ["standard"] }, "example-large": { efforts: ["high"], modes: ["standard", "fast"] },
+  } },
+  ...capsOk(),
+});
+function overridePolicyWithReviewer(patch = {}) {
+  const p = withOverrides(override());
+  const rv = reviewerPolicy();
+  p.models.push(...rv.models);
+  p.roles.reviewer = { allowed: rv.roles.reviewer.allowed, default: [{ runtime: "claude", risk: "*", ...rvTuple("medium") }] };
+  p.review_grades = {
+    standard: [{ provider: RV_PROVIDER, model: RV_OPUS, effort: "medium" }],
+    high: [{ provider: RV_PROVIDER, model: RV_OPUS, effort: "high" }],
+  };
+  return { ...p, ...patch };
+}
+function defaultIso(name, policy, caps = defaultCaps()) {
+  const iso = isolatedEnv(name);
+  writeJson(iso.defaultFile, policy);
+  writeJson(path.join(iso.dir, CAPS_NAME), caps);
+  return iso;
+}
+const runDefault = (iso, args) => {
+  const r = runCli(["default", ...args], iso.env);
+  return { status: r.status, json: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+};
+const WRITER_ARGS = ["--role", "writer", "--runtime", "example-runtime", "--risk", "medium"];
+
+check("FX-MP-074 RPL-142: a reviewer override is rejected; reviewer defaults and review_grades are the same before, during and after", () => {
+  const bad = overridePolicyWithReviewer({ temporary_overrides: [override({ role: "reviewer", runtime: "claude", ...rvTuple("high") })] });
+  assert.ok(validateModelPolicy(bad).errors.some(e => e.includes("reviewer cannot be overridden")));
+  const policy = overridePolicyWithReviewer();
+  assert.deepEqual(validateModelPolicy(policy).errors, []);
+  const at = now => {
+    const byRisk = selectDefault({ policy, role: "reviewer", runtime: "claude", risk: "high", now });
+    assert.equal(byRisk.status, "SELECTED");
+    const byGrade = libModelPolicy.resolveDefaultSelection({ policy, runtimeCapabilities: capsOk(), role: "reviewer", runtime: "claude", grade: "standard", now });
+    assert.equal(byGrade.status, "ALLOW");
+    return JSON.stringify([byRisk, byGrade.requested, reviewerDefaults(policy, "standard"), reviewerDefaults(policy, "high")]);
+  };
+  assert.equal(at(OV_START), at(OV_START - 1));
+  assert.equal(at(OV_END), at(OV_START - 1));
+});
+
+check("FX-MP-075 RPL-142: CLI default reads the execution location and prints requested, UNKNOWN effective and the override", () => {
+  const iso = defaultIso("default-allow", overridePolicyWithReviewer());
+  const during = runDefault(iso, [...WRITER_ARGS, "--at", "2026-01-06T09:00:00+09:00"]);
+  assert.equal(during.status, 0, JSON.stringify(during));
+  assert.deepEqual(during.json.requested, { provider: "example", model: "example-large", family: "example-family", version: "2", effort: "high", mode: "fast" });
+  assert.deepEqual(during.json.effective, { model: "UNKNOWN", effort: "UNKNOWN", mode: "UNKNOWN" });
+  assert.equal(during.json.applied_override.id, "ov-1");
+  assert.equal(during.json.evaluated_at, "2026-01-06T00:00:00.000Z");
+  assert.equal(during.json.dry_run, true);
+  assert.equal(during.json.risk, "medium");
+  const after = runDefault(iso, [...WRITER_ARGS, "--at", "2026-01-12T00:00:00Z"]);
+  assert.equal(after.json.requested.model, "example-small");
+  assert.equal(after.json.applied_override, null);
+  const live = runDefault(iso, WRITER_ARGS);
+  assert.equal(live.status, 0);
+  assert.equal("dry_run" in live.json, false);
+  // The dry override path is ignored, as for status.
+  const elsewhere = path.join(sandbox, "default-allow", "other.json");
+  writeJson(elsewhere, basePolicy({ policy_version: "v9" }));
+  const r = runCli(["default", ...WRITER_ARGS], { ...iso.env, OH_MY_AI_MODEL_POLICY: elsewhere });
+  assert.equal(JSON.parse(r.stdout).policy_version, "v2");
+});
+
+check("FX-MP-076 RPL-142: CLI default --grade picks the runtime provider's tuple; missing one is NO_DEFAULT; misuse is exit 2", () => {
+  const iso = defaultIso("default-grade", overridePolicyWithReviewer());
+  const ok = runDefault(iso, ["--role", "reviewer", "--runtime", "claude", "--grade", "standard"]);
+  assert.equal(ok.status, 0, JSON.stringify(ok));
+  assert.equal(ok.json.requested.model, RV_OPUS);
+  assert.equal(ok.json.requested.mode, "standard");
+  assert.equal(ok.json.grade, "standard");
+  for (const [runtime, grade] of [["codex", "standard"], ["claude", "gate"], ["other", "standard"]]) {
+    const none = runDefault(iso, ["--role", "reviewer", "--runtime", runtime, "--grade", grade]);
+    assert.equal(none.status, 1);
+    assert.equal(none.json.code, "NO_DEFAULT");
+    assert.equal(none.json.requested, null);
+  }
+  for (const args of [
+    ["--role", "writer", "--runtime", "claude", "--grade", "high"],
+    ["--role", "reviewer", "--runtime", "claude", "--grade", "ultra"],
+    ["--role", "reviewer", "--runtime", "claude", "--grade", "high", "--risk", "high"],
+    ["--role", "writer", "--runtime", "claude"],
+    ["--role", "writer", "--risk", "low"],
+    [...WRITER_ARGS, "--at", "2026-01-06T00:00:00"],
+    [...WRITER_ARGS, "--model", "example-small"],
+    [...WRITER_ARGS, "extra"],
+  ]) assert.equal(runDefault(iso, args).status, 2, args.join(" "));
+});
+
+check("FX-MP-077 RPL-142: CLI default denies an unsupported model or effort without conversion; substitutes are listed, not applied", () => {
+  const effort = runDefault(defaultIso("default-effort", overridePolicyWithReviewer()), ["--role", "reviewer", "--runtime", "claude", "--grade", "high"]);
+  assert.equal(effort.status, 1);
+  assert.equal(effort.json.code, "RUNTIME_UNSUPPORTED");
+  assert.equal(effort.json.requested.effort, "high", "the denied effort is reported as is");
+  assert.deepEqual(effort.json.approved_substitutes, []);
+
+  const caps = defaultCaps();
+  caps.example = { ...caps.example, models: ["example-large"], by_model: { "example-large": caps.example.by_model["example-large"] } };
+  const policy = basePolicy({ substitutions: [
+    { from: SMALL_HIGH, to: LARGE_FAST },
+    { from: SMALL_HIGH, to: tuple("example-large", "medium") }, // listed but not allowed for the role: not a candidate
+    { from: LARGE_FAST, to: SMALL_HIGH },
+  ] });
+  const model = runDefault(defaultIso("default-model", policy, caps), WRITER_ARGS);
+  assert.equal(model.status, 1);
+  assert.equal(model.json.status, "DENY");
+  assert.equal(model.json.code, "RUNTIME_UNSUPPORTED");
+  assert.equal(model.json.requested.model, "example-small");
+  assert.deepEqual(model.json.approved_substitutes, [LARGE_FAST]);
+
+  const missing = runDefault(isolatedEnv("default-missing"), WRITER_ARGS);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.json.code, "POLICY_MISSING");
+  assert.equal(runDefault(defaultIso("default-draft", draftOf(basePolicy())), WRITER_ARGS).json.code, "POLICY_NOT_APPROVED");
+  assert.equal(runDefault(defaultIso("default-badcaps", basePolicy(), { example: {} }), WRITER_ARGS).json.code, "RUNTIME_CAPABILITIES_INVALID");
+});
+
+check("FX-MP-078 RPL-142: diff shows overrides ADDED/REMOVED/CHANGED; status lists their state without reason or approval_ref", () => {
+  const change = (from, to) => diffPolicies(from, to).changes.filter(c => c.path === "temporary_overrides[ov-1]").map(c => c.change);
+  const on = withOverrides(override());
+  assert.deepEqual(change(basePolicy(), on), ["ADDED"]);
+  assert.deepEqual(change(on, basePolicy()), ["REMOVED"]);
+  assert.deepEqual(change(on, withOverrides(override({ ends_at: "2026-01-13T00:00:00Z" }))), ["CHANGED"]);
+  assert.deepEqual(change(on, withOverrides(override({ approval_ref: "EXAMPLE-2" }))), ["CHANGED"]);
+  assert.deepEqual(change(on, structuredClone(on)), []);
+  const iso = defaultIso("status-overrides", on);
+  const state = now => describeActivePolicy(iso.env, { now }).temporary_overrides.map(o => `${o.id}:${o.state}`);
+  assert.deepEqual(state(OV_START - 1), ["ov-1:scheduled"]);
+  assert.deepEqual(state(OV_START), ["ov-1:active"]);
+  assert.deepEqual(state(OV_END), ["ov-1:expired"]);
+  const text = runCli(["status"], iso.env).stdout;
+  assert.match(text, /"temporary_overrides"/);
+  assert.ok(!text.includes("fixture window") && !text.includes("EXAMPLE-1"));
+});
+
+check("FX-MP-079 RPL-142: a first install accepts a non-null previous_version, rollback then has no archive; apply still denies", () => {
+  const policy = basePolicy({ policy_version: "v2", previous_version: "v1" });
+  const fx = policyRepoFixture("install-first-later", jsonText(policy));
+  const iso = installIso("install-first-later");
+  const r = installCli(fx, iso.env);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALLED");
+  assert.equal(describeActivePolicy(iso.env).previous_copy_available, false);
+  assert.equal(rollbackPolicy(iso.env, { isTTY: true, confirm: () => true }).code, "POLICY_MISSING");
+  const strict = isolatedEnv("apply-first-later");
+  const denied = applyPolicy(strict.env, fx.file, { isTTY: true, confirm: () => true });
+  assert.equal(denied.code, "POLICY_INVALID");
+  assert.equal(fs.existsSync(strict.defaultFile), false);
+});
+
+check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () => {
+  const iso = defaultIso("default-facade", basePolicy());
+  const r = spawnSync(process.execPath, [path.join(here, "oh-my-ai.mjs"), "models", "default", ...WRITER_ARGS],
+    { encoding: "utf8", env: { PATH: process.env.PATH, ...iso.env } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).requested.model, "example-small");
+});
+
+// ---------- RPL-502: cloud setup reads the approved commit, not the user's checkout ----------
+const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs", "scripts/lib/remote-redaction.mjs"];
+const runCloudSetup = (iso, extra = {}, script = path.join(root, CLOUD_FILES[0])) =>
+  spawnSync("bash", [script], { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
+const approve = fx => ({ [APPROVED_ENV]: git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]) });
+const checkoutState = repo => [["rev-parse", "HEAD"], ["symbolic-ref", "HEAD"], ["status", "--porcelain"], ["diff", "--cached", "--name-only"],
+  ["worktree", "list", "--porcelain"], ["for-each-ref", "refs/heads"]].map(args => git(repo, args));
+// Moves the clone to a branch without the policy file, plus a staged and an untracked user file.
+function onWorkBranch(fx) {
+  git(fx.repo, ["checkout", "-q", "-b", "work"]);
+  git(fx.repo, ["rm", "-q", "-r", "policy"]);
+  git(fx.repo, ["commit", "-q", "--allow-empty", "-m", "fixture: work branch without the policy"]);
+  fs.writeFileSync(path.join(fx.repo, "staged.txt"), "user\n");
+  git(fx.repo, ["add", "staged.txt"]);
+  fs.writeFileSync(path.join(fx.repo, "untracked.txt"), "user\n");
+}
+const NEW_REL = "policy/model-policy.json";
+
+check("FX-MP-081 RPL-502: cloud setup installs the approved file while the checkout is on a branch without it; checkout and worktree list unchanged", () => {
+  const fx = policyRepoFixture("cloud-worktree", jsonText(basePolicy({ policy_version: "v1" })));
+  onWorkBranch(fx);
+  const before = checkoutState(fx.repo);
+  const iso = installIso("cloud-worktree");
+  const tmp = path.join(sandbox, "cloud-worktree-tmp");
+  fs.mkdirSync(tmp);
+  const r = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp, ...approve(fx) });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /"INSTALLED"/);
+  assert.ok(!r.stdout.includes(APPROVAL.approved_by), "the approver never reaches the log");
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+  assert.deepEqual(fs.readdirSync(tmp), [], "the temporary worktree is removed");
+  // Removed after a refused install too, and nothing replaces the active policy.
+  pushRemoteVersion(fx, jsonText(draftOf(basePolicy({ policy_version: "v2", previous_version: "v1" }))));
+  const denied = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, TMPDIR: tmp, ...approve(fx) });
+  assert.equal(denied.status, 0);
+  assert.match(denied.stdout, /POLICY_NOT_APPROVED/);
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+  assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+check("FX-MP-082 RPL-502: policy file order is the explicit file, policy/model-policy.json on the trusted ref, then the v5.3 file", () => {
+  const fx = policyRepoFixture("cloud-file-order", jsonText(basePolicy({ policy_version: "old" })));
+  const version = iso => JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version;
+  // Only in the working copy: not on the trusted ref, so the v5.3 file is still used.
+  fs.writeFileSync(path.join(fx.repo, NEW_REL), jsonText(basePolicy({ policy_version: "local-only" })));
+  const fallback = installIso("cloud-file-fallback");
+  assert.equal(runCloudSetup(fallback, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).status, 0);
+  assert.equal(version(fallback), "old");
+  pushRemoteVersion(fx, jsonText(basePolicy({ policy_version: "new", previous_version: "old" })), NEW_REL);
+  const preferred = installIso("cloud-file-preferred");
+  assert.equal(runCloudSetup(preferred, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).status, 0);
+  assert.equal(version(preferred), "new");
+  const explicit = installIso("cloud-file-explicit");
+  assert.equal(runCloudSetup(explicit, { AI_INSTRUCTIONS_DIR: fx.repo, AI_INSTRUCTIONS_POLICY_FILE: REL, ...approve(fx) }).status, 0);
+  assert.equal(version(explicit), "old");
+});
+
+check("FX-MP-083 RPL-502: repo lookup is AI_INSTRUCTIONS_DIR only when set, else sibling, project dir, /home/user; a mismatched origin is refused", () => {
+  const project = policyRepoFixture("cloud-lookup-project", jsonText(basePolicy({ policy_version: "project" })));
+  // A copy of the scripts elsewhere, so that the sibling path is under the test's control.
+  const home = path.join(sandbox, "cloud-lookup-install");
+  const copyRoot = path.join(home, "oh-my-ai");
+  for (const rel of CLOUD_FILES) {
+    fs.mkdirSync(path.dirname(path.join(copyRoot, rel)), { recursive: true });
+    fs.copyFileSync(path.join(root, rel), path.join(copyRoot, rel));
+  }
+  const script = path.join(copyRoot, CLOUD_FILES[0]);
+  const version = iso => JSON.parse(fs.readFileSync(iso.defaultFile, "utf8")).policy_version;
+
+  const viaProject = installIso("cloud-lookup-project-env");
+  const r = runCloudSetup(viaProject, { CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(version(viaProject), "project");
+
+  const sibling = policyRepoFixture("cloud-lookup-install", jsonText(basePolicy({ policy_version: "sibling" })));
+  const viaSibling = installIso("cloud-lookup-sibling-env");
+  runCloudSetup(viaSibling, { CLAUDE_PROJECT_DIR: project.base, ...approve(sibling) }, script);
+  assert.equal(version(viaSibling), "sibling");
+
+  const only = installIso("cloud-lookup-only");
+  const missing = runCloudSetup(only, { AI_INSTRUCTIONS_DIR: path.join(sandbox, "nope"), CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
+  assert.equal(missing.status, 0);
+  assert.match(missing.stdout, /skip/);
+  assert.equal(fs.existsSync(only.defaultFile), false, "a set AI_INSTRUCTIONS_DIR never falls through to another repo");
+
+  // The found repo must still be the trusted one: no install and no fall through to the next candidate.
+  git(sibling.repo, ["remote", "set-url", "origin", "https://example.invalid/attacker/policy.git"]);
+  const refused = installIso("cloud-lookup-mismatch");
+  const m = runCloudSetup(refused, { CLAUDE_PROJECT_DIR: project.base, ...approve(project) }, script);
+  assert.equal(m.status, 0);
+  assert.match(m.stdout, /INSTALL_SOURCE_INVALID/);
+  assert.equal(fs.existsSync(refused.defaultFile), false);
+  // The last candidate is an absolute path outside the sandbox, so only its place in the order is checked.
+  const text = fs.readFileSync(script, "utf8");
+  assert.match(text, /ROOT"\)\/ai-instructions" .*CLAUDE_PROJECT_DIR.* "\/home\/user\/ai-instructions"/);
+});
+
+check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the approved policy and leave no worktree behind", () => {
+  const fx = policyRepoFixture("cloud-concurrent", jsonText(basePolicy({ policy_version: "v1" })));
+  onWorkBranch(fx);
+  const before = checkoutState(fx.repo);
+  const iso = installIso("cloud-concurrent");
+  const script = path.join(root, CLOUD_FILES[0]);
+  const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
+    { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...approve(fx), AI_INSTRUCTIONS_DIR: fx.repo } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
+  assert.deepEqual(checkoutState(fx.repo), before);
+});
+
+// ---------- RPL-475: only the exact commit the Owner approved is installed ----------
+const SOURCE_NAME = "policy-source.json";
+const OTHER_SHA = "a".repeat(40);
+const tipOf = fx => git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]);
+const writeSource = (iso, extra = {}) => writeJson(path.join(iso.dir, SOURCE_NAME), { schema_version: 1, remote_url: FX_SLUG, branch: "dev", ...extra });
+const dirBytes = dir => Object.fromEntries(fs.readdirSync(dir).sort().map(name => [name, fs.readFileSync(path.join(dir, name), "utf8")]));
+const policyV = (version, previous = null) => jsonText(basePolicy({ policy_version: version, previous_version: previous }));
+
+check("FX-MP-085 RPL-475: without an approved SHA the trusted tip is INSTALL_SHA_MISSING; nothing written (CLI and cloud script)", () => {
+  const fx = policyRepoFixture("sha-missing", policyV("v1"));
+  const iso = installIso("sha-missing");
+  const r = installCli(fx, iso.env, { approvedSha: null });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.json.code, "INSTALL_SHA_MISSING");
+  const cloud = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo });
+  assert.equal(cloud.status, 0, "session start never fails");
+  assert.match(cloud.stdout, /INSTALL_SHA_MISSING/);
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-086 RPL-475: a short, long, non-hex, branch or tag value is INSTALL_SHA_MISSING in env and in policy-source.json", () => {
+  const fx = policyRepoFixture("sha-format", policyV("v1"));
+  const sha = tipOf(fx);
+  git(fx.repo, ["tag", "approved"]);
+  for (const bad of [sha.slice(0, 12), sha.slice(0, 39), `${sha}0`, `${sha.slice(0, 39)}g`, "dev", "origin/dev", "approved", "HEAD"]) {
+    const iso = installIso("sha-format-env");
+    assert.equal(installCli(fx, iso.env, { approvedSha: bad }).json.code, "INSTALL_SHA_MISSING", bad);
+    const isoFile = installIso("sha-format-file");
+    writeSource(isoFile, { approved_sha: bad });
+    assert.equal(installCli(fx, isoFile.env, { approvedSha: null }).json.code, "INSTALL_SHA_MISSING", `file ${bad}`);
+    assert.equal(fs.existsSync(iso.defaultFile) || fs.existsSync(isoFile.defaultFile), false);
+  }
+});
+
+check("FX-MP-087 RPL-475: the matching SHA installs from env, file or both; env and file that disagree are INSTALL_SHA_MISMATCH", () => {
+  const fx = policyRepoFixture("sha-match", policyV("v1"));
+  const sha = tipOf(fx);
+  for (const [via, envSha, fileSha] of [["env", sha.toUpperCase(), undefined], ["file", null, sha], ["both", sha, sha]]) {
+    const iso = installIso(`sha-match-${via}`);
+    if (fileSha) writeSource(iso, { approved_sha: fileSha });
+    const r = installCli(fx, iso.env, { approvedSha: envSha });
+    assert.equal(r.json.code, "INSTALLED", r.stdout + r.stderr);
+    assert.equal(r.json.approved_sha, sha);
+    assert.equal(r.json.approved_sha_via, via);
+  }
+  const iso = installIso("sha-disagree");
+  writeSource(iso, { approved_sha: OTHER_SHA });
+  assert.equal(installCli(fx, iso.env, { approvedSha: sha }).json.code, "INSTALL_SHA_MISMATCH");
+  assert.equal(fs.existsSync(iso.defaultFile), false);
+});
+
+check("FX-MP-088 RPL-475: a newer tip, an ancestor approval or another branch's commit is INSTALL_SHA_MISMATCH; the installed files stay byte-identical, no archive", () => {
+  const fx = policyRepoWithCaps("sha-moved", jsonText(reviewerPolicy("v1")), jsonText(capsOk()));
+  const approved = tipOf(fx);
+  const iso = installIso("sha-moved");
+  assert.equal(installCli(fx, iso.env, { approvedSha: approved }).json.code, "INSTALLED");
+  const before = dirBytes(iso.dir);
+  // An unrelated commit moves the tip as well: the rule is the exact commit, not "the policy did not change".
+  pushRemoteVersion(fx, "# unrelated\n", "docs/unrelated.md");
+  const unrelated = installCli(fx, iso.env, { approvedSha: approved });
+  assert.equal(unrelated.status, 1);
+  assert.equal(unrelated.json.code, "INSTALL_SHA_MISMATCH");
+  pushRemoteVersion(fx, jsonText(reviewerPolicy("v2", "v1")));
+  assert.equal(installCli(fx, iso.env, { approvedSha: approved }).json.code, "INSTALL_SHA_MISMATCH");
+  assert.equal(installCli(fx, iso.env, { approvedSha: OTHER_SHA }).json.code, "INSTALL_SHA_MISMATCH");
+  const cloud = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, [APPROVED_ENV]: approved });
+  assert.equal(cloud.status, 0);
+  assert.match(cloud.stdout, /INSTALL_SHA_MISMATCH/);
+  assert.equal(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo }).status, 0);
+  assert.deepEqual(dirBytes(iso.dir), before);
+  // The Owner approves the new tip: the same script installs it.
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  assert.equal(readPolicyFile(iso.defaultFile).policy.policy_version, "v2");
+});
+
+check("FX-MP-089 RPL-475: the cloud script creates no worktree before the approved SHA equals the tip", () => {
+  const fx = policyRepoFixture("sha-no-worktree", policyV("v1"));
+  // git wrapper that records every worktree call, then runs the real git.
+  const bin = path.join(sandbox, "sha-no-worktree-bin");
+  const calls = path.join(sandbox, "sha-no-worktree-calls");
+  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: process.env.PATH } }).stdout.trim();
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash\ncase " $* " in *" worktree add "*) echo "$*" >> "${calls}";; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  const PATH = `${bin}:${process.env.PATH}`;
+  const iso = installIso("sha-no-worktree");
+  for (const extra of [{}, { [APPROVED_ENV]: OTHER_SHA }]) runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, PATH, ...extra });
+  assert.equal(fs.existsSync(calls), false, "no worktree for a refused approval");
+  runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, PATH, ...approve(fx) });
+  const added = fs.readFileSync(calls, "utf8").trim().split("\n");
+  assert.equal(added.length, 1);
+  assert.ok(added[0].endsWith(` ${tipOf(fx)}`), "the worktree is created at the approved SHA, not at a moving ref");
+});
+
+check("FX-MP-090 RPL-475: trust-source never writes an approved SHA and drops an old one, so the next install is refused and the policy kept", () => {
+  const fx = policyRepoFixture("sha-retrust", policyV("v1"));
+  const iso = installIso("sha-retrust", { source: null });
+  writeSource(iso, { approved_sha: tipOf(fx) });
+  assert.equal(installCli(fx, iso.env, { approvedSha: null }).json.code, "INSTALLED");
+  const before = fs.readFileSync(iso.defaultFile, "utf8");
+  assert.equal(trustSource(iso.env, { remoteUrl: FX_URL, branch: "dev", isTTY: true, confirm: () => true }).code, "TRUSTED");
+  assert.equal("approved_sha" in JSON.parse(fs.readFileSync(path.join(iso.dir, SOURCE_NAME), "utf8")), false);
+  assert.equal(installCli(fx, iso.env, { approvedSha: null }).json.code, "INSTALL_SHA_MISSING");
+  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), before);
+});
+
+check("FX-MP-091 RPL-475: no repository file that runs at setup or session start sets an approval input", () => {
+  for (const rel of ["Makefile", "setup.sh", ".claude/settings.json", "claude/settings.json", "codex/hooks.json", CLOUD_FILES[0]]) {
+    const file = path.join(root, rel);
+    if (!fs.existsSync(file)) continue;
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /OH_MY_AI_POLICY_(?:APPROVED_SHA|TRUSTED_SOURCE)["']?\s*[=:]\s*\S/, rel);
+  }
+});
+
+check("FX-MP-092 RPL-475: status shows installed_commit of the installed policy; UNKNOWN when unrecorded or changed by another path", () => {
+  const fx = policyRepoFixture("sha-status", policyV("v1"));
+  const iso = installIso("sha-status");
+  const first = tipOf(fx);
+  installCli(fx, iso.env);
+  const commit = () => describeActivePolicy(iso.env).installed_commit;
+  assert.equal(commit(), first);
+  assert.equal(JSON.parse(runCli(["status"], iso.env).stdout).installed_commit, first);
+  // Same policy bytes at a newly approved commit: already installed, and the record follows the approval.
+  pushRemoteVersion(fx, "# unrelated\n", "docs/unrelated.md");
+  assert.equal(installCli(fx, iso.env).json.code, "ALREADY_INSTALLED");
+  assert.equal(commit(), tipOf(fx));
+  assert.notEqual(commit(), first);
+  const candidate = path.join(sandbox, "sha-status", "v2.json");
+  writeJson(candidate, basePolicy({ policy_version: "v2", previous_version: "v1" }));
+  assert.equal(applyPolicy(iso.env, candidate, { isTTY: true, confirm: () => true }).code, "APPLIED");
+  assert.equal(commit(), "UNKNOWN", "apply does not come from an approved commit");
+  const bare = isolatedEnv("sha-status-bare");
+  writeJson(bare.defaultFile, basePolicy());
+  assert.equal(describeActivePolicy(bare.env).installed_commit, "UNKNOWN");
+});
+
+check("FX-MP-093 RPL-475: a skipped version stays refused, and status and default show the drift without changing the selection", () => {
+  const caps = defaultCaps();
+  const fx = policyRepoWithCaps("sha-skip", policyV("v1"), jsonText(caps));
+  const iso = installIso("sha-skip");
+  assert.equal(installCli(fx, iso.env).json.code, "INSTALLED");
+  const read = env => [JSON.parse(runCli(["status"], env).stdout), JSON.parse(runCli(["default", ...WRITER_ARGS], env).stdout)];
+  const installed = tipOf(fx);
+  const same = read({ ...iso.env, [APPROVED_ENV]: installed });
+  for (const out of same) {
+    assert.equal(out.approval_drift, false);
+    assert.equal(out.installed_file, REL);
+    assert.equal("approval_warning" in out, false);
+  }
+  pushRemoteVersion(fx, policyV("v3", "v2"));
+  const before = dirBytes(iso.dir);
+  const refused = runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) });
+  assert.match(refused.stdout, /POLICY_INVALID/);
+  assert.deepEqual(dirBytes(iso.dir), before);
+  const drifted = read({ ...iso.env, ...approve(fx) });
+  for (const out of drifted) {
+    assert.equal(out.approval_drift, true);
+    assert.equal(out.installed_commit, installed);
+    assert.equal(out.approved_sha, tipOf(fx));
+    assert.match(out.approval_warning, /not from the approved commit/);
+  }
+  assert.equal(drifted[1].status, "ALLOW");
+  assert.deepEqual(drifted[1].requested, same[1].requested);
+  // Unknown on either side is not drift.
+  for (const out of read(iso.env)) assert.deepEqual([out.approved_sha, out.approval_drift], ["UNKNOWN", null]);
+  fs.rmSync(path.join(iso.dir, "policy-install.json"));
+  for (const out of read({ ...iso.env, ...approve(fx) })) assert.deepEqual([out.installed_commit, out.installed_file, out.approval_drift], ["UNKNOWN", "UNKNOWN", null]);
+  // Recovery: approve the intermediate release first, then the newest one.
+  pushRemoteVersion(fx, policyV("v2", "v1"));
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  pushRemoteVersion(fx, policyV("v3", "v2"));
+  assert.match(runCloudSetup(iso, { AI_INSTRUCTIONS_DIR: fx.repo, ...approve(fx) }).stdout, /"INSTALLED"/);
+  assert.equal(read({ ...iso.env, ...approve(fx) })[0].approval_drift, false);
+});
+
+check("FX-MP-094 RPL-142: NO_DEFAULT names a role the policy does not define apart from a missing rule", () => {
+  const iso = defaultIso("default-unknown-role", basePolicy());
+  const ghost = runDefault(iso, ["--role", "ghost", "--runtime", "claude", "--risk", "low"]);
+  assert.equal(ghost.status, 1);
+  assert.equal(ghost.json.code, "NO_DEFAULT");
+  assert.deepEqual(ghost.json.reasons, ["role ghost is not defined in the policy"]);
+  const p = basePolicy();
+  p.roles.writer.default = [];
+  assert.match(pick(p, OV_START).reasons[0], /^no default for role writer/);
 });
 
 let passed = 0;

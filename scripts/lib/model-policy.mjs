@@ -10,9 +10,11 @@
  * checked after policy permission. Both must pass.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { HIDDEN_REMOTE, isAmbiguousRemote, sanitizeUrl } from "./remote-redaction.mjs";
 
 export const SCHEMA_VERSION = 1;
 export const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -24,14 +26,14 @@ export const DECISION_CODES = Object.freeze([
   "EFFORT_DISABLED", "MODE_DISABLED", "ROLE_NOT_ALLOWED", "RUNTIME_UNSUPPORTED",
   "SUBSTITUTION_NOT_APPROVED", "NO_DEFAULT", "DEFAULT_SELECTED", "APPLIED", "ROLLED_BACK",
   "APPLY_REQUIRES_TTY", "APPLY_NOT_CONFIRMED", "ROLLBACK_REQUIRES_TTY", "ROLLBACK_NOT_CONFIRMED",
-  "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH",
+  "INSTALLED", "ALREADY_INSTALLED", "INSTALL_SOURCE_INVALID", "INSTALL_NOT_COMMITTED", "INSTALL_WORKTREE_MISMATCH", "INSTALL_SHA_MISSING", "INSTALL_SHA_MISMATCH", "SHA_APPROVED",
   "SOURCE_NOT_REGISTERED", "SOURCE_CONFLICT", "SOURCE_INVALID", "SOURCE_OK", "TRUSTED", "TRUST_REQUIRES_TTY", "TRUST_NOT_CONFIRMED",
   "RUNTIME_CAPABILITIES_INVALID",
 ]);
 
 const TOP_KEYS = [
   "schema_version", "policy_version", "previous_version", "status", "approved_by", "approved_at",
-  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades",
+  "allow_path_override", "models", "roles", "cost_limits", "substitutions", "evaluation_ref", "review_grades", "temporary_overrides",
 ];
 const REQUIRED_TOP_KEYS = ["schema_version", "policy_version", "previous_version", "status", "models", "roles"];
 const MODEL_KEYS = ["provider", "family", "version", "id", "enabled", "efforts", "modes"];
@@ -226,6 +228,9 @@ export function validateModelPolicy(policy, options = {}) {
   if (hasOwn(policy, "review_grades") && policy.review_grades !== undefined) {
     errors.push(...reviewGradeErrors(policy.review_grades, policy));
   }
+  if (hasOwn(policy, "temporary_overrides") && policy.temporary_overrides !== undefined) {
+    errors.push(...temporaryOverrideErrors(policy.temporary_overrides, policy, modelKeys));
+  }
   if (options.runtimeCapabilities !== undefined && Array.isArray(policy.models)) {
     errors.push(...runtimeSupportErrors(policy.models, options.runtimeCapabilities));
   }
@@ -343,23 +348,130 @@ export function resolveModelSelection({ policy, role, requested, runtimeCapabili
   return { ...alt, substituted_for: requested };
 }
 
+// ---------- temporary overrides (RPL-142) ----------
+
+// RPL-142: time-boxed role defaults. Every key is required.
+const OVERRIDE_KEYS = ["id", "role", "runtime", "risk", ...TUPLE_KEYS, "starts_at", "ends_at", "reason", "approval_ref"];
+export const REVIEWER_ROLE = "reviewer";
+// Reviewer provider per runtime, used only to pick a review_grades tuple (selectReviewer).
+const REVIEW_PROVIDER_BY_RUNTIME = Object.freeze({ claude: "anthropic", codex: "openai" });
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** Epoch ms of an ISO-8601 instant that names its offset (Z or +hh:mm). NaN for anything else, including 02-30. */
+export function parseInstant(value) {
+  const m = typeof value === "string" ? ISO_INSTANT.exec(value) : null;
+  if (!m) return NaN;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return NaN;
+  return Date.parse(value);
+}
+
+const risksOf = risk => (risk === WILDCARD ? RISK_LEVELS : [risk]);
+const ruleCovers = (rule, runtime, risk) => isRecord(rule) && (rule.runtime === WILDCARD || rule.runtime === runtime)
+  && (rule.risk === WILDCARD || rule.risk === risk);
+
+// RPL-142 temporary_overrides. An override may only pick among tuples the role already allows, never for the reviewer
+// role, and only where a permanent default exists to return to at expiry.
+function temporaryOverrideErrors(overrides, policy, modelKeys) {
+  if (!Array.isArray(overrides)) return ["temporary_overrides must be an array"];
+  const errors = [];
+  const ids = new Set();
+  const placed = [];
+  overrides.forEach((o, i) => {
+    const where = `temporary_overrides[${i}]`;
+    if (!isRecord(o)) { errors.push(where + " must be an object"); return; }
+    for (const key of Object.keys(o)) if (!OVERRIDE_KEYS.includes(key)) errors.push(`${where}.${key} is not allowed`);
+    for (const key of ["role", "reason", "approval_ref"]) if (!present(o[key])) errors.push(`${where}.${key} missing`);
+    if (!present(o.id) || !VERSION.test(o.id)) errors.push(where + ".id missing or not [A-Za-z0-9._-]+");
+    else if (ids.has(o.id)) errors.push(`${where} duplicates id ${o.id}`);
+    else ids.add(o.id);
+
+    const runtimeOk = present(o.runtime) && o.runtime !== WILDCARD;
+    if (!runtimeOk) errors.push(where + ".runtime must be a concrete runtime");
+    const riskOk = [...RISK_LEVELS, WILDCARD].includes(o.risk);
+    if (!riskOk) errors.push(where + ".risk must be low/medium/high/*");
+    const start = parseInstant(o.starts_at);
+    const end = parseInstant(o.ends_at);
+    if (Number.isNaN(start)) errors.push(where + ".starts_at must be ISO-8601 with Z or an explicit offset");
+    if (Number.isNaN(end)) errors.push(where + ".ends_at must be ISO-8601 with Z or an explicit offset");
+    if (start >= end) errors.push(where + ".starts_at must be before ends_at");
+
+    const tuple = { provider: o.provider, model: o.model, effort: o.effort, mode: o.mode };
+    const tErrors = tupleErrors(tuple, where, modelKeys);
+    errors.push(...tErrors);
+    const entry = isRecord(policy.roles) && hasOwn(policy.roles, o.role) && isRecord(policy.roles[o.role]) ? policy.roles[o.role] : null;
+    if (o.role === REVIEWER_ROLE) errors.push(`${where}.role reviewer cannot be overridden (review strength is never time-boxed)`);
+    else if (present(o.role) && entry === null) errors.push(`${where}.role ${o.role} is not defined in roles`);
+    if (entry !== null && tErrors.length === 0) {
+      if (!list(entry.allowed).some(item => sameTuple(item, tuple))) errors.push(`${where} is not listed in roles.${o.role}.allowed`);
+      const model = list(policy.models).find(m => isRecord(m) && m.provider === tuple.provider && m.id === tuple.model);
+      if (model && !selectionOn(model, tuple)) errors.push(where + " selects an option that is OFF");
+    }
+    if (entry !== null && runtimeOk && riskOk) {
+      const bare = risksOf(o.risk).filter(risk => !list(entry.default).some(rule => ruleCovers(rule, o.runtime, risk)));
+      if (bare.length > 0) errors.push(`${where} has no permanent default to return to for risk ${bare.join("/")}`);
+    }
+    if (!present(o.role) || !runtimeOk || !riskOk || !(start < end)) return;
+    for (const p of placed) {
+      const sameSlot = p.role === o.role && p.runtime === o.runtime && risksOf(p.risk).some(risk => risksOf(o.risk).includes(risk));
+      if (sameSlot && start < p.end && p.start < end) errors.push(`${where} overlaps ${p.where} (same role, runtime, risk and time)`);
+    }
+    placed.push({ where, role: o.role, runtime: o.runtime, risk: o.risk, start, end });
+  });
+  return errors;
+}
+
+/** scheduled / active / expired at `now` (ms). The window is [starts_at, ends_at): the end instant is expired. */
+function overrideState(override, now) {
+  if (Number.isNaN(now)) return "unknown";
+  if (now < parseInstant(override.starts_at)) return "scheduled";
+  return now < parseInstant(override.ends_at) ? "active" : "expired";
+}
+
+// ms or Date -> ms. Anything else is NaN, which never activates an override.
+const toMs = now => (now instanceof Date ? now.getTime() : (typeof now === "number" ? now : NaN));
+
+// Missing, invalid or non-ACTIVE policy -> DENY decision, else null.
+function executablePolicyError(policy) {
+  if (policy === undefined || policy === null) return decision("DENY", "POLICY_MISSING", ["no model policy supplied"]);
+  const checked = validateModelPolicy(policy);
+  if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
+  if (policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`policy status ${policy.status} is not ACTIVE`]);
+  return null;
+}
+
 /**
  * Deterministic role default. No AI call. Rules: roles[role].default entries keyed by
  * runtime and risk ("*" = wildcard). Most specific wins: an exact runtime outranks an
  * exact risk; no match returns NO_DEFAULT (block, never a fallback). The returned
  * selection still has to pass resolveModelSelection (runtime support is checked there).
+ * RPL-142: a temporary_overrides entry active at `now` (ms or Date) wins over the permanent rules and is
+ * reported in applied_override and reasons. Expiry is this comparison only: nothing is written or scheduled.
  */
-export function selectDefault({ policy, role, runtime, risk } = {}) {
-  if (policy === undefined || policy === null) return decision("DENY", "POLICY_MISSING", ["no model policy supplied"]);
-  const checked = validateModelPolicy(policy);
-  if (!checked.valid) return decision("DENY", "POLICY_INVALID", checked.errors);
-  if (policy.status !== "ACTIVE") return decision("DENY", "POLICY_NOT_APPROVED", [`policy status ${policy.status} is not ACTIVE`]);
+export function selectDefault({ policy, role, runtime, risk, now = Date.now() } = {}) {
+  const blocked = executablePolicyError(policy);
+  if (blocked) return blocked;
   if (!present(runtime) || runtime === WILDCARD || !RISK_LEVELS.includes(risk)) {
     return decision("DENY", "NO_DEFAULT", ["selection key needs a concrete runtime and risk low|medium|high"]);
   }
+  const at = toMs(now);
+  const override = list(policy.temporary_overrides).find(o => o.role === role && ruleCovers(o, runtime, risk)
+    && overrideState(o, at) === "active");
+  if (override) {
+    return decision("SELECTED", "DEFAULT_SELECTED", [`temporary override ${override.id} applies until ${override.ends_at}`], {
+      role,
+      runtime,
+      risk,
+      policy_version: policy.policy_version,
+      rule: { runtime: override.runtime, risk: override.risk },
+      selection: { provider: override.provider, model: override.model, effort: override.effort, mode: override.mode },
+      applied_override: { id: override.id, starts_at: override.starts_at, ends_at: override.ends_at },
+    });
+  }
   const rules = hasOwn(policy.roles, role) && isRecord(policy.roles[role]) ? list(policy.roles[role].default) : [];
-  const matches = rules.filter(rule => (rule.runtime === WILDCARD || rule.runtime === runtime)
-    && (rule.risk === WILDCARD || rule.risk === risk));
+  const matches = rules.filter(rule => ruleCovers(rule, runtime, risk));
+  if (!hasOwn(policy.roles, role)) return decision("DENY", "NO_DEFAULT", [`role ${role} is not defined in the policy`]);
   if (matches.length === 0) return decision("DENY", "NO_DEFAULT", [`no default for role ${role} runtime ${runtime} risk ${risk} (blocked, not substituted)`]);
   const rank = rule => (rule.runtime === runtime ? 2 : 0) * 10 + (rule.risk === risk ? 1 : 0);
   const best = [...matches].sort((a, b) => rank(b) - rank(a))[0];
@@ -370,6 +482,7 @@ export function selectDefault({ policy, role, runtime, risk } = {}) {
     policy_version: policy.policy_version,
     rule: { runtime: best.runtime, risk: best.risk },
     selection: { provider: best.provider, model: best.model, effort: best.effort, mode: best.mode },
+    applied_override: null,
   });
 }
 
@@ -395,6 +508,55 @@ export function reviewerDefaults(policy, grade) {
   const grades = isRecord(policy) && isRecord(policy.review_grades) ? policy.review_grades : {};
   const list = Array.isArray(grades[grade]) ? grades[grade] : [];
   return list.map(t => ({ provider: t.provider, model: t.model, effort: t.effort }));
+}
+
+// First review_grades tuple of the runtime's own provider. A review tuple carries no mode, so it is standard.
+function selectReviewer(policy, runtime, grade) {
+  const provider = hasOwn(REVIEW_PROVIDER_BY_RUNTIME, runtime) ? REVIEW_PROVIDER_BY_RUNTIME[runtime] : null;
+  const first = provider === null ? undefined : reviewerDefaults(policy, grade).find(t => t.provider === provider);
+  if (!first) return decision("DENY", "NO_DEFAULT", [`no review_grades entry for grade ${grade} runtime ${runtime} (blocked, not substituted)`]);
+  return decision("SELECTED", "DEFAULT_SELECTED", [], { selection: { ...first, mode: "standard" }, applied_override: null });
+}
+
+/**
+ * What to request for one delegation or review (RPL-142, CLI `default`): pick the default, then pass it through
+ * resolveModelSelection with the runtime capabilities. Exactly one of risk / grade; grade is for the reviewer role.
+ * A DENY never switches models: approved_substitutes only lists exact substitutions pairs that would be ALLOWed.
+ * `effective` is always UNKNOWN because nothing has run yet.
+ */
+export function resolveDefaultSelection({ policy, runtimeCapabilities, role, runtime, risk, grade, now = Date.now() } = {}) {
+  if (grade !== undefined && (role !== REVIEWER_ROLE || risk !== undefined || !REVIEW_GRADES.includes(grade))) {
+    throw new TypeError("grade needs the reviewer role, a known grade and no risk");
+  }
+  const checkedAt = toMs(now);
+  const base = {
+    policy_version: isRecord(policy) ? policy.policy_version ?? null : null,
+    role,
+    runtime,
+    ...(grade === undefined ? { risk } : { grade }),
+    requested: null,
+    effective: { model: "UNKNOWN", effort: "UNKNOWN", mode: "UNKNOWN" },
+    applied_override: null,
+    evaluated_at: Number.isNaN(checkedAt) ? null : new Date(checkedAt).toISOString(),
+  };
+  const finish = (status, code, reasons, extra = {}) => ({ status, code, reasons, ...base, ...extra });
+  const picked = executablePolicyError(policy)
+    ?? (grade === undefined ? selectDefault({ policy, role, runtime, risk, now }) : selectReviewer(policy, runtime, grade));
+  if (picked.status !== "SELECTED") return finish("DENY", picked.code, picked.reasons, { approved_substitutes: [] });
+
+  const { selection } = picked;
+  const model = findModel(policy, selection.provider, selection.model);
+  const chosen = {
+    requested: { provider: selection.provider, model: selection.model, family: model.family, version: model.version, effort: selection.effort, mode: selection.mode },
+    applied_override: picked.applied_override,
+  };
+  const allows = requested => resolveModelSelection({ policy, role, requested, runtimeCapabilities });
+  const verdict = allows(selection);
+  if (verdict.status === "ALLOW") return finish("ALLOW", "ALLOW", picked.reasons, chosen);
+  const substitutes = list(policy.substitutions)
+    .filter(pair => sameTuple(pair.from, selection) && allows(pair.to).status === "ALLOW")
+    .map(pair => ({ ...pair.to }));
+  return finish("DENY", verdict.code, [...picked.reasons, ...verdict.reasons], { ...chosen, approved_substitutes: substitutes });
 }
 
 // ---------- paths ----------
@@ -509,7 +671,7 @@ export function maskApprover(value) {
   return `${String(value).slice(0, 1)}***`;
 }
 
-export function describeActivePolicy(env = process.env, { showApprover = false } = {}) {
+export function describeActivePolicy(env = process.env, { showApprover = false, now = Date.now() } = {}) {
   const loaded = loadExecutionPolicy(env);
   const summary = { path: loaded.path, via: loaded.via, status: loaded.status, errors: loaded.errors, advisory: ["cost_limits"] };
   const file = loaded.policy ?? (loaded.status === "POLICY_NOT_APPROVED" ? readPolicyFile(loaded.path).policy : null);
@@ -528,6 +690,7 @@ export function describeActivePolicy(env = process.env, { showApprover = false }
     policy_version: policy.policy_version,
     previous_version: policy.previous_version,
     previous_copy_available: archive !== null && fs.existsSync(archive),
+    ...describeApproval(env, loaded.path),
     evaluation_ref: policy.evaluation_ref ?? null,
     enabled_models: policy.models.filter(m => m.enabled === true).map(m => ({
       provider: m.provider,
@@ -538,6 +701,11 @@ export function describeActivePolicy(env = process.env, { showApprover = false }
       modes: Object.keys(m.modes ?? {}).filter(k => m.modes[k] === true),
     })),
     roles: Object.keys(policy.roles),
+    // reason and approval_ref stay in the private file; status output can end up in logs.
+    temporary_overrides: list(policy.temporary_overrides).map(o => ({
+      id: o.id, state: overrideState(o, toMs(now)), role: o.role, runtime: o.runtime, risk: o.risk,
+      provider: o.provider, model: o.model, effort: o.effort, mode: o.mode, starts_at: o.starts_at, ends_at: o.ends_at,
+    })),
   };
 }
 
@@ -565,6 +733,9 @@ function flattenPolicy(policy) {
   // RPL-395: 검수 등급 허용 목록. 항목이 빠지면 REMOVED, 새로 생기면 ADDED 로 보인다(약화를 diff 에서 숨기지 않는다).
   for (const [grade, entries] of Object.entries(isRecord(policy.review_grades) ? policy.review_grades : {})) {
     for (const t of list(entries)) out.set(`review_grades.${grade}[${t.provider}/${t.model}@${t.effort}]`, "ALLOWED");
+  }
+  for (const o of list(policy.temporary_overrides)) {
+    out.set(`temporary_overrides[${o.id}]`, `${o.role}|${o.runtime}|${o.risk} -> ${tupleKey(o)} from ${o.starts_at} until ${o.ends_at} (${o.reason}; ${o.approval_ref})`);
   }
   for (const [task, limit] of Object.entries(policy.cost_limits ?? {})) out.set(`cost_limits[${task}]`, JSON.stringify(limit));
   return out;
@@ -651,8 +822,10 @@ export function applyPolicy(env = process.env, candidatePath, options = {}) {
  * the candidate (VALID, ACTIVE) and passed its own gate. Checks the previous_version chain against
  * the active file, asks confirm(summary) (decline -> declineCode, nothing written), archives the
  * active copy, then replaces the active file atomically (0600). Target = execution location.
+ * allowMissingPrevious (install-approved only, RPL-142): with NO active file, a non-null previous_version is
+ * accepted, because a fresh container never had the earlier version. Rollback then has no archived copy.
  */
-function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode, companion = null }) {
+function replaceActivePolicy(env, { candidateText, candidate, confirm, successCode, declineCode, companion = null, allowMissingPrevious = false }) {
   const target = resolveExecutionPolicyPath(env).path;
   const activePath = fs.existsSync(target) ? fs.realpathSync(target) : target;
   let active = null;
@@ -665,7 +838,7 @@ function replaceActivePolicy(env, { candidateText, candidate, confirm, successCo
     if (candidate.previous_version !== active.policy.policy_version) {
       return decision("DENY", "POLICY_INVALID", ["candidate previous_version must equal the active policy_version"]);
     }
-  } else if (candidate.previous_version !== null) {
+  } else if (candidate.previous_version !== null && !allowMissingPrevious) {
     return decision("DENY", "POLICY_INVALID", ["no active policy: candidate previous_version must be null"]);
   }
   let archivePath = null;
@@ -708,6 +881,7 @@ function replaceActivePolicy(env, { candidateText, candidate, confirm, successCo
 
 /** Strip userinfo (user:password@), query and fragment so no credential reaches a record or output. */
 export function stripUrlCredentials(url) {
+  if (isAmbiguousRemote(url)) return HIDDEN_REMOTE;
   try {
     const parsed = new URL(url);
     parsed.username = "";
@@ -716,8 +890,9 @@ export function stripUrlCredentials(url) {
     parsed.hash = "";
     return parsed.toString();
   } catch {
-    // scp-like form (user@host:path) or a local path: drop anything before "@" and any query/fragment.
-    return url.replace(/^[^@/]*@/, "").replace(/[?#].*$/, "");
+    // scp-like form (user@host:path), a local path, or a URL that does not parse (e.g. a bad port):
+    // drop anything before "@" and any query/fragment.
+    return sanitizeUrl(url).replace(/^[^@/]*@/, "");
   }
 }
 
@@ -751,6 +926,8 @@ const gitText = (dir, args) => {
 
 export const TRUSTED_SOURCE_ENV = "OH_MY_AI_POLICY_TRUSTED_SOURCE";
 export const TRUSTED_SOURCE_FILE = "policy-source.json";
+// A file registered before RPL-608 may hold pieces of a password that look like a normal slug, so its value is never printed.
+const REREGISTER_HINT = `the value in ${TRUSTED_SOURCE_FILE} is not shown; if it is wrong, register again with trust-source`;
 const jsonText = value => JSON.stringify(value, null, 2) + "\n";
 const SLUG_RE = /^[a-z0-9.-]+(?:\/[a-z0-9._-]+){2,}$/;
 const BRANCH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
@@ -761,23 +938,26 @@ function validBranch(branch) {
 }
 
 /**
- * "host/owner/repo" from a git remote URL. Credentials, query and fragment are removed first, then
+ * "host/owner/repo" from a git remote URL. Credentials, query, fragment,
  * scheme, port, a trailing "/" and ".git" are dropped. Null for anything that is not a hosted URL
- * (local paths, file://, too few path segments). Lowercased: hosted owner/repo names are case-insensitive.
+ * (local paths, file://, too few path segments) and for ambiguous credentials, where a slug could hold
+ * secret pieces or name the wrong repository. Lowercased: hosted owner/repo names are case-insensitive.
  */
 export function normalizeRemoteSlug(url) {
-  if (!present(url)) return null;
-  const clean = stripUrlCredentials(url.trim());
+  if (!present(url) || isAmbiguousRemote(url)) return null;
+  const raw = url.trim();
   let host;
   let repoPath;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    // Parse the original, not the stripped text: stripping "https://a@/github.com/o/r" (empty host) would leave
+    // a URL that parses as github.com, a host the original never named.
     let parsed;
-    try { parsed = new URL(clean); } catch { return null; }
+    try { parsed = new URL(raw); } catch { return null; }
     if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return null;
     host = parsed.hostname;
     repoPath = parsed.pathname;
   } else {
-    const m = /^([^:/]+):(.+)$/.exec(clean); // scp-like form: host:owner/repo
+    const m = /^([^:/]+):(.+)$/.exec(stripUrlCredentials(raw)); // scp-like form: host:owner/repo
     if (!m) return null;
     host = m[1];
     repoPath = m[2];
@@ -811,7 +991,7 @@ function readTrustedSourceFile(file) {
     || !SLUG_RE.test(obj.remote_url) || !validBranch(obj.branch)) {
     return { state: "invalid" };
   }
-  return { state: "ok", source: { remote_url: obj.remote_url, branch: obj.branch } };
+  return { state: "ok", source: { remote_url: obj.remote_url, branch: obj.branch }, approved_sha: obj.approved_sha };
 }
 
 /**
@@ -829,7 +1009,7 @@ export function resolveTrustedSource(env = process.env) {
   const fromFile = file.state === "ok" ? file.source : null;
   if (fromEnv && fromFile) {
     if (fromEnv.remote_url !== fromFile.remote_url || fromEnv.branch !== fromFile.branch) {
-      return deny("SOURCE_CONFLICT", `env source ${fromEnv.remote_url}@${fromEnv.branch} differs from file source ${fromFile.remote_url}@${fromFile.branch}`);
+      return deny("SOURCE_CONFLICT", `env source ${fromEnv.remote_url}@${fromEnv.branch} differs from the file source; ${REREGISTER_HINT}`);
     }
     return { source: fromEnv, kind: "env" };
   }
@@ -860,11 +1040,104 @@ export function checkTrustedSource(env = process.env, { policyRepo } = {}) {
   const origin = gitText(repoDir, ["config", "--get", "remote.origin.url"]);
   const originSlug = origin.ok ? normalizeRemoteSlug(origin.text) : null;
   if (originSlug !== resolved.source.remote_url) {
-    return deny("INSTALL_SOURCE_INVALID", `origin URL does not match the trusted source ${resolved.source.remote_url}`);
+    const expected = resolved.kind === "env" ? resolved.source.remote_url : `(${REREGISTER_HINT})`;
+    return deny("INSTALL_SOURCE_INVALID", `origin ${originSlug ?? "(not a usable hosted URL)"} does not match the trusted source ${expected}`);
   }
   return decision("ALLOW", "SOURCE_OK", [], {
     remote_url: resolved.source.remote_url, branch: resolved.source.branch, kind: resolved.kind,
   });
+}
+
+// ---------- approved commit SHA (RPL-475) ----------
+// Only the exact commit the Owner approved is installed. The SHA comes from Owner configuration: the environment, or
+// approved_sha in policy-source.json. It is never derived from the repo, a branch, a tag or the policy file, and nothing
+// in this repository writes it. Limit: whoever controls the environment or the config directory controls the value.
+export const APPROVED_SHA_ENV = "OH_MY_AI_POLICY_APPROVED_SHA";
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** { sha, via: "env" | "file" | "both" } or { error: DENY decision }. Never throws. */
+export function resolveApprovedSha(env = process.env) {
+  const deny = (code, reason) => ({ error: decision("DENY", code, [reason]) });
+  const file = readTrustedSourceFile(trustedSourceFilePath(env));
+  if (file.state === "invalid") return deny("SOURCE_INVALID", `${TRUSTED_SOURCE_FILE} is unreadable or invalid`);
+  const found = [];
+  if (present(env[APPROVED_SHA_ENV])) found.push({ via: "env", name: APPROVED_SHA_ENV, value: env[APPROVED_SHA_ENV] });
+  if (file.approved_sha !== undefined) found.push({ via: "file", name: `${TRUSTED_SOURCE_FILE} approved_sha`, value: file.approved_sha });
+  if (found.length === 0) {
+    return deny("INSTALL_SHA_MISSING", `no approved commit SHA: the Owner sets ${APPROVED_SHA_ENV} or approved_sha in ${TRUSTED_SOURCE_FILE}`);
+  }
+  for (const entry of found) {
+    entry.sha = typeof entry.value === "string" ? entry.value.trim().toLowerCase() : "";
+    if (!FULL_SHA_RE.test(entry.sha)) return deny("INSTALL_SHA_MISSING", `${entry.name} must be a full 40- or 64-character hex commit SHA`);
+  }
+  if (found.length === 2 && found[0].sha !== found[1].sha) {
+    return deny("INSTALL_SHA_MISMATCH", `${found[0].name} and ${found[1].name} name different commits`);
+  }
+  return { sha: found[0].sha, via: found.length === 2 ? "both" : found[0].via };
+}
+
+/**
+ * The fetched trusted tip must be exactly the approved commit (no ancestor allowance). ALLOW SHA_APPROVED carries
+ * {approved_sha, approved_sha_via, ref} plus the trusted source fields; anything else is a DENY decision. Read-only.
+ */
+export function checkApprovedCommit(env = process.env, { policyRepo } = {}) {
+  const trusted = checkTrustedSource(env, { policyRepo });
+  if (trusted.status !== "ALLOW") return trusted;
+  const approved = resolveApprovedSha(env);
+  if (approved.error) return approved.error;
+  // The full ref name avoids any ambiguity with a local branch called origin/<branch>.
+  const ref = `refs/remotes/origin/${trusted.branch}`;
+  const tip = gitText(path.resolve(policyRepo), ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (!tip.ok || !FULL_SHA_RE.test(tip.text)) {
+    return decision("DENY", "INSTALL_SOURCE_INVALID", [`trusted branch ${trusted.branch} is not fetched as ${ref}`]);
+  }
+  if (tip.text !== approved.sha) {
+    return decision("DENY", "INSTALL_SHA_MISMATCH", [`trusted branch ${trusted.branch} is at ${tip.text}, not at the approved commit ${approved.sha}; nothing written`]);
+  }
+  return decision("ALLOW", "SHA_APPROVED", [], {
+    remote_url: trusted.remote_url, branch: trusted.branch, kind: trusted.kind, ref, approved_sha: approved.sha, approved_sha_via: approved.via,
+  });
+}
+
+// Which approved commit and file the installed policy came from, for display only (never read by a decision). The hash
+// ties the record to the policy bytes, so a later apply, rollback or manual edit makes it UNKNOWN instead of wrong.
+export const INSTALL_RECORD_FILE = "policy-install.json";
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+
+function recordInstall(activePath, bytes, { commit, file }) {
+  const target = path.join(path.dirname(activePath), INSTALL_RECORD_FILE);
+  const text = jsonText({ schema_version: 1, commit, file, policy_sha256: sha256(bytes) });
+  try {
+    if (!fs.existsSync(target) || fs.readFileSync(target, "utf8") !== text) writeFileAtomic(target, text);
+  } catch { /* the install itself succeeded; status then shows UNKNOWN or the earlier commit of the same bytes */ }
+}
+
+function readInstallRecord(policyPath) {
+  try {
+    const activePath = fs.realpathSync(policyPath);
+    const record = JSON.parse(fs.readFileSync(path.join(path.dirname(activePath), INSTALL_RECORD_FILE), "utf8"));
+    if (FULL_SHA_RE.test(record.commit) && record.policy_sha256 === sha256(fs.readFileSync(activePath))) {
+      return { commit: record.commit, file: present(record.file) ? record.file : "UNKNOWN" };
+    }
+  } catch { /* absent or unreadable record */ }
+  return { commit: "UNKNOWN", file: "UNKNOWN" };
+}
+
+/**
+ * Installed policy against the Owner-approved commit, for `status` and `default` output. approval_drift is null unless
+ * both commits are known. Display only: it never changes a selection and nothing is repaired here.
+ */
+export function describeApproval(env, policyPath) {
+  const installed = readInstallRecord(policyPath);
+  const approved = resolveApprovedSha(env).sha ?? "UNKNOWN";
+  const drift = installed.commit === "UNKNOWN" || approved === "UNKNOWN" ? null : installed.commit !== approved;
+  return {
+    installed_commit: installed.commit,
+    installed_file: installed.file,
+    approved_sha: approved,
+    approval_drift: drift,
+    ...(drift === true ? { approval_warning: "the installed policy is not from the approved commit; the approved one was not installed (see the install log)" } : {}),
+  };
 }
 
 // ---------- runtime capabilities source (RPL-395) ----------
@@ -1008,6 +1281,7 @@ function readApprovedFile(repoDir, commit, refName, file, { allowAbsent = false 
  * Install the approved policy file (and the runtime capabilities file, RPL-395) from the trusted branch, without a TTY.
  * The ref is fixed to refs/remotes/origin/<trusted branch>: no caller can choose another ref or remote. Both files are
  * read from the same resolved commit and validated before anything is written; any refusal writes nothing.
+ * RPL-475: that commit must be exactly the SHA the Owner approved (checkApprovedCommit).
  *
  * Approval means: the file is committed on that remote-tracking ref, which the Owner-approved merge reached. Local
  * branches, uncommitted files, local edits, and untracked or ignored copies are refused. The installed bytes are the
@@ -1032,16 +1306,12 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
   if (!cleanRelativePath(file) || !cleanRelativePath(capsRel) || file === capsRel) {
     return deny("INSTALL_SOURCE_INVALID", "file and capabilities-file must be different clean relative paths inside the policy repo");
   }
+  const approved = checkApprovedCommit(env, { policyRepo });
+  if (approved.status !== "ALLOW") return approved;
+  const refName = approved.ref;
+  const commit = approved.approved_sha;
 
-  // The trusted branch must have been fetched as its remote-tracking ref. The full ref name avoids any
-  // ambiguity with a local branch called origin/<branch>.
-  const refName = `refs/remotes/origin/${trusted.branch}`;
-  const commit = gitText(repoDir, ["rev-parse", "--verify", "--quiet", `${refName}^{commit}`]);
-  if (!commit.ok || !/^[0-9a-f]{40,64}$/.test(commit.text)) {
-    return deny("INSTALL_SOURCE_INVALID", `trusted branch ${trusted.branch} is not fetched as ${refName}`);
-  }
-
-  const policyRead = readApprovedFile(repoDir, commit.text, refName, file);
+  const policyRead = readApprovedFile(repoDir, commit, refName, file);
   if (policyRead.deny) return policyRead.deny;
   const approvedBytes = policyRead.bytes;
 
@@ -1058,7 +1328,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
 
   // RPL-395: the capabilities file, same commit, same rules. Default path absent everywhere is a valid outcome
   // (policy alone). An explicit path is never absent: readApprovedFile denies it with INSTALL_NOT_COMMITTED (RPL-436).
-  const capsRead = readApprovedFile(repoDir, commit.text, refName, capsRel, { allowAbsent: !capsExplicit });
+  const capsRead = readApprovedFile(repoDir, commit, refName, capsRel, { allowAbsent: !capsExplicit });
   if (capsRead.deny) return capsRead.deny;
   const capsBytes = capsRead.absent ? null : capsRead.bytes;
   if (capsBytes !== null) {
@@ -1073,7 +1343,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
     remote: "origin",
     remote_url: trusted.remote_url,
     ref: refName,
-    commit: commit.text,
+    commit,
     file,
     kind: trusted.kind,
   };
@@ -1089,10 +1359,14 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
   }
   const capsSame = capsBytes === null ? capsCurrent === null : (capsCurrent !== null && capsCurrent.equals(capsBytes));
   const capsState = capsBytes === null ? "absent" : (capsSame ? "already_installed" : "installed");
-  const withCaps = fields => decision("ALLOW", fields.code, [], {
-    ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
-    ...(capsBytes === null && capsCurrent !== null ? { capabilities_removed: true } : {}),
-  });
+  const withCaps = fields => {
+    recordInstall(activePath, approvedBytes, { commit, file });
+    return decision("ALLOW", fields.code, [], {
+      ...fields.body, source, approved_by: policy.approved_by, capabilities: capsState,
+      approved_sha: commit, approved_sha_via: approved.approved_sha_via,
+      ...(capsBytes === null && capsCurrent !== null ? { capabilities_removed: true } : {}),
+    });
+  };
 
   // Idempotent no-op: the identical policy and capabilities are already installed (every cloud session start).
   const policyInstalled = fs.existsSync(activePath) && fs.readFileSync(activePath).equals(approvedBytes);
@@ -1113,6 +1387,7 @@ export function installApprovedPolicy(env = process.env, { policyRepo, file, cap
     successCode: "INSTALLED",
     declineCode: "APPLY_NOT_CONFIRMED",
     companion: { path: capsPath, bytes: capsBytes },
+    allowMissingPrevious: true,
   });
   if (outcome.status !== "ALLOW") return { ...outcome, source, approved_by: policy.approved_by };
   return withCaps({ code: outcome.code, body: outcome });

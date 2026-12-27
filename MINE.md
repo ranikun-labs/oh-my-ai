@@ -58,7 +58,7 @@
 - `docs/incidents/2026-06-24-bwrap-retry-loop.md` — 편집 도구 장애의 재시도·토큰 폭주 incident와 방지 규칙
 - `docs/devcontainer-workflow.md` — oh-my-ai/심링크/계정 워크플로 상세 (CLAUDE.md에서 강등)
 - `scripts/oh-my-ai.mjs` — 공유 설정 파일 위치에 의존하지 않는 런타임 훅 진입점
-- `scripts/harness-event.mjs` + XDG state — Claude/Codex SkillStart를 Git 저장소 단위로 기록·집계 (월간 prune용)
+- `scripts/harness-event.mjs` + XDG state — Claude/Codex SkillStart를 Git 저장소 단위로 기록·집계 (횟수는 참고용)
 - `scripts/prompt-routing-hook.mjs` — UserPromptSubmit에서 toil·handoff·project-context 신호를 결정적으로 보강
 - `profiles/example/PROFILE.md` — 개인 profile 분리 예시 템플릿
 - `profiles/example/commit-helper.sh.example` — 개인 커밋 helper 예시 템플릿
