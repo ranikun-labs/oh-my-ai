@@ -24,8 +24,25 @@ const find = (steps, spec, version) => steps.find(step => spec.split("|").includ
   && (SHARED.has(step.id) || step.version === version));
 const executed = step => Boolean(step) && (step.status === "PASS" || (step.status === "FAIL" && MAY_FAIL.has(step.id)));
 
-/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)와 수정으로 풀 수 없는 결함(carry)은 판 비교에 넣지 않는다. */
-export const countDefects = defects => new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key)).size;
+// 지적의 번호는 판마다 달라지므로 위치로 같은 지적인지 본다.
+const defectId = key => key.replace(/^must\|\d+\|/, "must|");
+/** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)와 수정으로 풀 수 없는 결함(carry)은 판 비교에 넣지 않는다. 판 고르기에 쓰는 값만 남긴다. 기록에 그대로 저장해 나중에 같은 함수로 다시 계산한다. */
+export const comparable = defects => [...new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key))];
+/**
+ * 고친 판을 쓸지 정한다. before·after는 필수 결함의 key, fixes는 고칠 항목마다의 답, worse는 근거가 있는 품질 저하 화면이다.
+ * 필수 결함이 줄고 새로 생기지 않았으면 품질이 나빠졌어도 고친 판을 쓴다. 하나도 줄지 않고 품질만 나빠졌으면 앞선 판을 쓴다.
+ */
+export function chooseVersion({ before, after, fixes = [], worse = [], regressed = false }) {
+  const [was, now] = [before, after].map(keys => [...new Set(keys.map(defectId))]);
+  // 평가가 "해결"이라고 해도 같은 결함이 남아 있으면 줄어든 것이 아니다.
+  const answered = id => fixes.filter(item => defectId(item.key) === id);
+  const resolved = was.filter(id => !now.includes(id) && answered(id).every(item => item.verdict === "fixed")), added = now.filter(id => !was.includes(id));
+  const out = (use, reason) => ({ use, reason, resolved: resolved.length, added: added.length, worse: worse.length });
+  if (regressed) return out("previous", "revision_regressed_previous_kept");
+  if (added.length > 0) return after.length > before.length ? out("previous", "revision_worse_previous_kept") : out("revised", "fewer_or_same_defects");
+  if (resolved.length > 0) return out("revised", worse.length > 0 ? "required_improved_quality_worse" : "required_improved");
+  return worse.length > 0 ? out("previous", "revision_quality_worse_previous_kept") : out("revised", "no_new_problem");
+}
 
 /** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
 export function decideResult({ steps, finalVersion, openDefects, halt, deliverables }) {
@@ -46,7 +63,7 @@ const HALT_BY_STATUS = { BLOCKED: "BLOCKED", NOT_RUN: "INCOMPLETE", FAIL: "FAILE
  * save(state)는 단계마다 불려 중단돼도 어디까지 했는지 남긴다.
  */
 export async function runWorkflow({ ops, save = () => {}, now = Date.now, deliverables }) {
-  const state = { deliverables, steps: [], finalVersion: null, revisions: 0, openDefects: [], halt: null, revisionNote: null, result: null };
+  const state = { deliverables, steps: [], finalVersion: null, revisions: 0, openDefects: [], halt: null, revisionNote: null, selection: null, result: null };
 
   async function step(id, version = null, input = {}) {
     if (state.halt) return null;
@@ -87,7 +104,7 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now, delive
     const own = [...machine, ...(evaluation.defects ?? [])];
     // 사람이 정할 결함(carry)은 이번 평가가 말하지 않아도 앞선 판의 것을 이어 붙인다.
     const carried = (earlier?.defects ?? []).filter(defect => defect.carry && !own.some(item => item.key === defect.key)).map(defect => ({ from_version: earlier.version, ...defect }));
-    return { version, defects: [...own, ...carried], regressed: evaluation.regressed === true };
+    return { version, defects: [...own, ...carried], regressed: evaluation.regressed === true, fixes: evaluation.fixes ?? [], worse: evaluation.worse ?? [] };
   }
 
   await step("context");
@@ -112,8 +129,9 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now, delive
     const next = await inspect(version, best);
     if (!next) break;
     // 지켜지던 뜻이나 필수 안내가 나빠진 판은 결함 수가 적어도 앞선 판을 대신하지 못한다.
-    if (next.regressed) { state.revisionNote = "revision_regressed_previous_kept"; break; }
-    if (countDefects(next.defects) > countDefects(best.defects)) { state.revisionNote = "revision_worse_previous_kept"; break; }
+    const inputs = { before: comparable(best.defects), after: comparable(next.defects), fixes: next.fixes, worse: next.worse, regressed: next.regressed }, choice = chooseVersion(inputs);
+    state.selection = { from: best.version, to: version, inputs, ...choice };
+    if (choice.use === "previous") { state.revisionNote = choice.reason; break; }
     best = next;
     state.finalVersion = version;
     state.openDefects = next.defects;

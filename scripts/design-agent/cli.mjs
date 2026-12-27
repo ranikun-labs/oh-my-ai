@@ -98,6 +98,11 @@ function contentLines(run, of, { unusable, evaluated, partial }) {
   ];
 }
 
+const CHOICE = {
+  required_improved: "필수 결함이 줄고 새로 생기지 않아 고친 판을 씀", required_improved_quality_worse: "필수 결함이 줄어 고친 판을 쓰고, 나빠진 품질은 한계로 남김",
+  no_new_problem: "새 문제가 없어 고친 판을 씀", fewer_or_same_defects: "새 필수 결함이 있으나 전체가 늘지 않아 고친 판을 씀",
+  revision_quality_worse_previous_kept: "필수 결함은 줄지 않고 품질만 나빠져 이전 판을 유지함", revision_worse_previous_kept: "필수 결함이 늘어 이전 판을 유지함", revision_regressed_previous_kept: "지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지함",
+};
 /** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
 function revisionLines(run) {
   const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
@@ -105,6 +110,8 @@ function revisionLines(run) {
   return [
     ...unseen.map(step => `수정 AI가 그림을 받지 못한 결함 상태: ${step.states_without_image.join(", ")}(그림은 최대 ${step.image_limit}장)`),
     ...(compared ? [`수정 전후 그림 비교(${compared.version}판, 평가 AI 판단): 달라진 화면 ${compared.compared_views.length}개 중 새로 나빠짐 ${count("worse")}개, 확인하지 못함 ${count("unknown", "unanswered")}개`] : []),
+    ...run.steps.filter(step => step.id === "evaluate" && step.fix_answers).map(step => { const of = (...verdicts) => step.fix_answers.filter(item => verdicts.includes(item.verdict)).length; return `고칠 항목 ${step.fix_answers.length}개(${step.version}판, 평가 AI 판단): 해결 ${of("fixed")}개, 일부 ${of("partial")}개, 미해결 ${of("unfixed")}개, 확인하지 못함 ${of("unknown", "unanswered")}개`; }),
+    ...(run.selection ? [`고른 판: ${run.final_version}판. ${CHOICE[run.selection.reason]}(줄어든 필수 결함 ${run.selection.resolved}건, 새 필수 결함 ${run.selection.added}건, 품질이 나빠진 화면 ${run.selection.worse}개)`] : []),
   ];
 }
 
