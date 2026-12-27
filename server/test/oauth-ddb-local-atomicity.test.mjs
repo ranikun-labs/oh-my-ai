@@ -70,12 +70,24 @@ before(async () => {
   if (SKIP) return;
   assertLocalEndpoint(ENDPOINT);
   const raw = new ddb.DynamoDBClient({ region: "ap-northeast-2", endpoint: ENDPOINT, credentials: { accessKeyId: "local", secretAccessKey: "local" }, maxAttempts: 1 });
-  for (const [name, key] of [[TABLE, "pk"], ["ddb-local-token", "pk"], [ACCT, "accountId"]]) {
+  // 운영과 같은 색인을 만든다. 토큰 테이블: grantId-index(HASH grantId, KEYS_ONLY, 정리 조회)와
+  // revoke-retry-index(sparse: HASH retryPending, RANGE nextAt, KEYS_ONLY). 동의·계정 상태 테이블은 색인을 쓰지 않는다(제품 코드 검색 근거).
+  const tokenIndexes = [
+    { IndexName: "grantId-index", KeySchema: [{ AttributeName: "grantId", KeyType: "HASH" }], Projection: { ProjectionType: "KEYS_ONLY" } },
+    { IndexName: "revoke-retry-index", KeySchema: [{ AttributeName: "retryPending", KeyType: "HASH" }, { AttributeName: "nextAt", KeyType: "RANGE" }], Projection: { ProjectionType: "KEYS_ONLY" } },
+  ];
+  const tables = [
+    { name: TABLE, attrs: [{ AttributeName: "pk", AttributeType: "S" }], key: "pk" },
+    { name: "ddb-local-token", attrs: [{ AttributeName: "pk", AttributeType: "S" }, { AttributeName: "grantId", AttributeType: "S" }, { AttributeName: "retryPending", AttributeType: "S" }, { AttributeName: "nextAt", AttributeType: "N" }], key: "pk", gsis: tokenIndexes },
+    { name: ACCT, attrs: [{ AttributeName: "accountId", AttributeType: "S" }], key: "accountId" },
+  ];
+  for (const t of tables) {
     try {
       await raw.send(new ddb.CreateTableCommand({
-        TableName: name,
-        AttributeDefinitions: [{ AttributeName: key, AttributeType: "S" }],
-        KeySchema: [{ AttributeName: key, KeyType: "HASH" }],
+        TableName: t.name,
+        AttributeDefinitions: t.attrs,
+        KeySchema: [{ AttributeName: t.key, KeyType: "HASH" }],
+        ...(t.gsis ? { GlobalSecondaryIndexes: t.gsis } : {}),
         BillingMode: "PAY_PER_REQUEST",
       }));
     } catch (err) {
@@ -223,8 +235,40 @@ describe("DynamoDB Local: 해제끼리 동시 실행", { skip: SKIP }, () => {
   });
 });
 
-describe("DynamoDB Local: 해제와 재동의 동시 실행", { skip: SKIP }, () => {
-  test("20회 반복: 재동의와 해제가 겹쳐도 기록된 재동의는 자기 값을 잃지 않고, 해제 마커와 모순되지 않는다", async () => {
+describe("DynamoDB Local: 해제와 재동의", { skip: SKIP }, () => {
+  // 순서 강제 A(해제 먼저, 재동의 뒤): 재동의 성공 경로가 반드시 실행된다.
+  test("순서 강제 A (해제 먼저): 해제 뒤 새 재동의는 기록되고 자기 값을 유지한다", async () => {
+    const client = realClient();
+    const acc = uniq("rcA");
+    const pk = consentKey(acc, "cli");
+    const dis = await storeFor(client, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "d-rcA" });
+    assert.equal(dis.markerOk, true, JSON.stringify(dis));
+    const rec = await storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 + 20, consentRef: "ref-rcA", transactionId: "tx-rcA" });
+    assert.equal(rec.written, true, `해제 뒤 새 재동의가 기록되지 않았다: ${JSON.stringify(rec)}`);
+    const item = await readRaw(client, realCommands, pk);
+    assert.equal(item.consentRef, "ref-rcA", "재동의 값을 잃었다");
+    assert.equal(item.consentedAt, T0 + 20);
+    assert.equal(item.disconnectedAt, MARKER(T0), "재동의가 해제 마커를 지웠다");
+  });
+
+  // 순서 강제 B(재동의 먼저, 해제 뒤): 기록된 재동의가 해제 뒤에도 남고 마커는 재동의보다 이르다.
+  test("순서 강제 B (재동의 먼저): 재동의가 기록되고, 뒤의 해제가 그 재동의 값을 지우지 않는다", async () => {
+    const client = realClient();
+    const acc = uniq("rcB");
+    const pk = consentKey(acc, "cli");
+    const rec = await storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: RES, consentedAt: T0 + 20, consentRef: "ref-rcB", transactionId: "tx-rcB" });
+    assert.equal(rec.written, true, `재동의가 기록되지 않았다: ${JSON.stringify(rec)}`);
+    const dis = await storeFor(client, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: "d-rcB" });
+    assert.equal(dis.markerOk, true, JSON.stringify(dis));
+    const item = await readRaw(client, realCommands, pk);
+    assert.equal(item.consentRef, "ref-rcB", "해제가 재동의 값을 지웠다");
+    assert.equal(item.consentedAt, T0 + 20);
+    assert.equal(item.disconnectedAt, MARKER(T0));
+    assert.ok(item.disconnectedAt < item.consentedAt, "마커가 재동의보다 이르지 않다");
+  });
+
+  // 동시 실행: 승패와 무관하게 불변식만 단언한다. 재동의 기록 횟수는 기록만 한다.
+  test("동시 실행 20회: 기록된 재동의는 자기 값을 잃지 않고, 해제가 성공하면 마커가 맞다 (재동의 횟수는 기록만)", async () => {
     const ROUNDS = 20;
     let recordOk = 0;
     for (let i = 0; i < ROUNDS; i += 1) {
@@ -234,7 +278,7 @@ describe("DynamoDB Local: 해제와 재동의 동시 실행", { skip: SKIP }, ()
       const consentedAt = T0 + 5;
       const ref = `ref-${i}`;
       const [rec, dis] = await Promise.all([
-        storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: "https://m.example.invalid/mcp", consentedAt, consentRef: ref, transactionId: `tx-${i}` }).catch((e) => ({ thrown: e?.name })),
+        storeFor(client, realCommands).record({ accountId: acc, clientId: "cli", resource: RES, consentedAt, consentRef: ref, transactionId: `tx-${i}` }).catch((e) => ({ thrown: e?.name })),
         storeFor(client, realCommands).disconnect({ accountId: acc, clientId: "cli", disconnectedAt: T0, disconnectId: `d-${i}` }).catch((e) => ({ thrown: e?.name })),
       ]);
       const item = await readRaw(client, realCommands, pk);
@@ -247,7 +291,7 @@ describe("DynamoDB Local: 해제와 재동의 동시 실행", { skip: SKIP }, ()
         assert.equal(item?.disconnectedAt, MARKER(T0), "해제가 성공했는데 마커가 없다");
       }
     }
-    console.log(`[ddb-local] 재동의·해제 동시 실행: ${ROUNDS}회 반복, 재동의 기록 성공 ${recordOk}건`);
+    console.log(`[ddb-local] 재동의·해제 동시 실행(기록만): ${ROUNDS}회, 재동의 기록 성공 ${recordOk}건`);
   });
 });
 
@@ -299,25 +343,31 @@ async function setupIssuance(client, acc, commands = realCommands) {
 function spyOn(client, log) {
   return { config: client.config, send: async (cmd) => {
     const name = cmd?.constructor?.name ?? "?";
+    const index = cmd?.input?.IndexName;
     try {
       const out = await client.send(cmd);
-      log.push({ name, ok: true });
+      log.push({ name, index, ok: true });
       return out;
     } catch (err) {
-      log.push({ name, ok: false, errName: err?.name, reasons: (err?.CancellationReasons ?? []).map((r) => r?.Code) });
+      log.push({ name, index, ok: false, errName: err?.name, reasons: (err?.CancellationReasons ?? []).map((r) => r?.Code) });
       throw err;
     }
   } };
 }
 
-// 허용한 발급 거부만 {ok:false}로 바꾼다. 그 밖의 예외(설정 오류, 저장소 장애, 잘못된 인자)는 다시 던진다.
-// 1) 계정 상태 조건 실패, 2) Grant 쓰기 조건 실패, 3) 동의·인가 트랜잭션 조건 실패, 4) 해제가 발급을 막음(봉인 폐기·동의 충돌).
+// 발급 거부 분류. 이 분류만 "거부"로 센다. 그 밖의 발급 거부는 시험 실패로 드러난다.
+// 해제 승으로 세는 것은 두 가지뿐이다: 동의 마커 조건 실패(CONSENT_MARKER_REJECTED), 봉인 폐기(SEAL_REVOKED).
 const CONSENT_REJECT = /동의 기록 또는 인가 트랜잭션이 유효하지 않아/;
-const GRANT_REJECT_DETAILS = new Set(["폐기되었거나 다른 동의로 기록된 grant다", "연결 해제로 폐기된 grant다", "다른 동의로 기존 grant를 다시 쓸 수 없다"]);
+const SEAL_DETAIL = "연결 해제로 폐기된 grant다";
+const GRANT_OTHER_DETAILS = new Set(["폐기되었거나 다른 동의로 기록된 grant다", "다른 동의로 기존 grant를 다시 쓸 수 없다"]);
 function classifyRejection(err) {
   if (err?.code === "ACCOUNT_STATUS_REJECTED" || err?.code === "GRANT_PUT_REJECTED") return err.code;
-  if (CONSENT_REJECT.test(String(err?.message ?? ""))) return "CONSENT_OR_AUTHTX_REJECTED";
-  if (err instanceof errors.InvalidGrant && GRANT_REJECT_DETAILS.has(String(err.error_detail ?? ""))) return "GRANT_REJECTED";
+  if (CONSENT_REJECT.test(String(err?.message ?? ""))) return "CONSENT_OR_AUTHTX";
+  if (err instanceof errors.InvalidGrant) {
+    const detail = String(err.error_detail ?? "");
+    if (detail === SEAL_DETAIL) return "SEAL_REVOKED";
+    if (GRANT_OTHER_DETAILS.has(detail)) return "GRANT_OTHER";
+  }
   return null;
 }
 
@@ -333,8 +383,16 @@ async function issue(client, acc, gid, expected, commands = realCommands) {
     await grantConsentScope.run({ ...expected }, () => adapter.upsert(gid, { grantId: gid, accountId: acc, clientId: "cli" }, grantExpiresIn));
     return { ok: true, reason: null, log };
   } catch (err) {
-    const reason = classifyRejection(err);
-    if (reason === null) throw err;
+    const category = classifyRejection(err);
+    if (category === null) throw err;
+    const tx = lastTx(log);
+    let reason = category;
+    // 동의·인가 트랜잭션 거부는 DB 응답으로 가른다: 인가 트랜잭션(0번)은 통과, 동의 기록(1번)만 조건 실패면 마커 거부다.
+    if (category === "CONSENT_OR_AUTHTX") {
+      reason = tx?.ok === false && tx.reasons[0] === "None" && tx.reasons[1] === "ConditionalCheckFailed" ? "CONSENT_MARKER_REJECTED" : "CONSENT_OR_AUTHTX_OTHER";
+    }
+    // 봉인 폐기는 백링크 트랜잭션이 DB에서 성공한 뒤에만 나온다. 그렇지 않으면 다른 경로다.
+    if (category === "SEAL_REVOKED" && tx?.ok !== true) reason = "SEAL_WITHOUT_BACKLINK";
     return { ok: false, reason, log };
   }
 }
@@ -372,7 +430,8 @@ async function consumeSafe(client, acc, key, commands = realCommands) {
 }
 
 describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP }, () => {
-  test("결정적 순서 A (해제 먼저): 해제 뒤 발급은 동의 마커 조건으로 거부되고 Grant가 남지 않는다", async () => {
+  // 순서 강제 시험 두 개: 해제 먼저(A), 발급 먼저(B). 순차 실행이라 승패가 우연에 기대지 않는다.
+  test("순서 강제 A (해제 먼저): 해제 뒤 발급은 동의 마커 조건으로 거부되고 Grant가 남지 않는다", async () => {
     const client = realClient();
     const acc = uniq("ordA");
     const { expected } = await setupIssuance(client, acc);
@@ -380,33 +439,31 @@ describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP 
     assert.equal(disc.status, "completed", JSON.stringify(disc));
     const iss = await issue(client, acc, "g-ordA", expected);
     assert.equal(iss.ok, false, "해제 뒤 발급이 성공했다");
-    assert.equal(iss.reason, "CONSENT_OR_AUTHTX_REJECTED", `거부 이유가 동의 마커가 아니다: ${iss.reason}`);
-    const tx = lastTx(iss.log);
-    assert.ok(tx && tx.ok === false, "거부된 요청이 DB에 가지 않았다");
-    assert.equal(tx.reasons[1], "ConditionalCheckFailed", "동의 기록(마커) 조건이 실패하지 않았다");
+    assert.equal(iss.reason, "CONSENT_MARKER_REJECTED", `거부 이유가 마커 조건이 아니다: ${iss.reason}`);
+    assert.equal(lastTx(iss.log)?.reasons?.[1], "ConditionalCheckFailed", "동의 기록(마커) 조건이 DB에서 실패하지 않았다");
     assert.equal(await readTok(client, GRANT_PK("g-ordA")), undefined, "해제 뒤 Grant가 남았다");
   });
 
-  test("결정적 순서 B (발급 먼저): 발급 뒤 해제는 그 Grant를 폐기하고 완료된다", async () => {
+  test("순서 강제 B (발급 먼저): 발급 뒤 해제는 그 Grant를 폐기하고 완료되며, 정리 조회(grantId-index)가 성공한다", async () => {
     const client = realClient();
     const acc = uniq("ordB");
     const { expected } = await setupIssuance(client, acc);
     const iss = await issue(client, acc, "g-ordB", expected);
     assert.equal(iss.ok, true, JSON.stringify(iss.reason));
     assert.equal(lastTx(iss.log)?.ok, true, "발급 트랜잭션이 DB에서 성공하지 않았다");
-    const disc = await consumeSafe(client, acc, `k-${acc}`);
+    const log = [];
+    const disc = await consumeSafe(spyOn(client, log), acc, `k-${acc}`);
     assert.equal(disc.status, "completed", JSON.stringify(disc));
+    assert.ok(log.some((e) => e.name === "QueryCommand" && e.index === "grantId-index" && e.ok === true), "정리 조회(grantId-index)가 성공하지 않았다");
     const g = await readTok(client, GRANT_PK("g-ordB"));
     assert.equal(g?.revoked, true, "발급 뒤 해제가 Grant를 폐기하지 않았다");
   });
 
-  test("동시 실행: 매 회차 허용된 최종 상태만 나온다. 발급 승과 해제 승이 모두 실제로 관찰될 때까지 최대 80회 돈다", async () => {
-    const MIN_ROUNDS = 24;
-    const MAX_ROUNDS = 80;
+  // 무작위 동시 실행: 회차마다 불변식만 단언한다. 승패 횟수는 기록만 하고 회차를 늘리지 않는다.
+  test("동시 실행 24회: 허용된 최종 상태만 나온다 (승패 횟수는 기록만 한다)", async () => {
+    const ROUNDS = 24;
     const win = { issuance: 0, disconnect: 0, reasons: {} };
-    let round = 0;
-    for (; round < MAX_ROUNDS; round += 1) {
-      if (round >= MIN_ROUNDS && win.issuance > 0 && win.disconnect > 0) break;
+    for (let round = 0; round < ROUNDS; round += 1) {
       const client = realClient();
       const acc = uniq("race");
       const gid = `g-race-${round}`;
@@ -420,22 +477,17 @@ describe("DynamoDB Local: 해제와 Grant 발급 (제품 경로)", { skip: SKIP 
       const consent = await readRaw(client, realCommands, consentKey(acc, "cli"));
       assert.notEqual(consent?.disconnectedAt, undefined, `회차 ${round}: 해제 마커가 없다`);
       if (iss.ok) {
-        // 발급 승: 토큰이 나왔다면 해제가 뒤에 폐기해야 한다. 살아 있는 Grant가 남으면 실패다.
         assert.equal(lastTx(iss.log)?.ok, true, `회차 ${round}: 발급 승인데 DB 트랜잭션이 성공하지 않았다`);
         assert.equal(grant?.revoked, true, `회차 ${round}: 발급이 이겼는데 해제 뒤 살아 있는 Grant가 남았다`);
         win.issuance += 1;
       } else {
-        // 해제 승: 발급 거부. 토큰은 없고, Grant는 없거나 폐기 표식만 남는다.
-        assert.ok(iss.reason, `회차 ${round}: 발급 거부 이유가 없다`);
-        assert.ok(lastTx(iss.log), `회차 ${round}: 거부 이유가 있는데 DB 요청 기록이 없다`);
+        assert.ok(["CONSENT_MARKER_REJECTED", "SEAL_REVOKED"].includes(iss.reason), `회차 ${round}: 예상하지 않은 발급 거부 ${iss.reason}`);
         assert.ok(grant === undefined || grant.revoked === true, `회차 ${round}: 해제가 이겼는데 살아 있는 Grant가 남았다`);
         win.reasons[iss.reason] = (win.reasons[iss.reason] ?? 0) + 1;
         win.disconnect += 1;
       }
     }
-    console.log(`[ddb-local] 해제·발급 동시 실행 ${round}회: 발급 승 ${win.issuance}, 해제 승 ${win.disconnect}, 거부 사유 ${JSON.stringify(win.reasons)}`);
-    assert.ok(win.issuance > 0, `발급이 이긴 회차가 ${round}회 중 0회다: 발급 승 경로를 관찰하지 못했다`);
-    assert.ok(win.disconnect > 0, `해제가 이긴 회차가 ${round}회 중 0회다: 해제 승 경로를 관찰하지 못했다`);
+    console.log(`[ddb-local] 해제·발급 동시 실행 ${ROUNDS}회(기록만): 발급 승 ${win.issuance}, 해제 승 ${win.disconnect}, 거부 사유 ${JSON.stringify(win.reasons)}`);
   });
 });
 
@@ -530,7 +582,7 @@ describe("DynamoDB Local: 묘비·옛 동의·발급 마커 조건", { skip: SKI
     } }));
     const iss = await issue(client, acc, "g-mk", { consentRef: cons.consentRef, consentedAt: cons.consentedAt, version: cons.consentVersion, transactionId: tx });
     assert.equal(iss.ok, false, "마커 뒤 발급이 성공했다");
-    assert.equal(iss.reason, "CONSENT_OR_AUTHTX_REJECTED", `거부 이유가 마커 조건이 아니다: ${iss.reason}`);
+    assert.equal(iss.reason, "CONSENT_MARKER_REJECTED", `거부 이유가 마커 조건이 아니다: ${iss.reason}`);
     assert.equal(lastTx(iss.log)?.reasons?.[1], "ConditionalCheckFailed", "동의 기록(마커) 조건이 DB에서 실패하지 않았다");
     assert.equal(await readTok(client, GRANT_PK("g-mk")), undefined, "마커 뒤 Grant가 남았다");
   });
