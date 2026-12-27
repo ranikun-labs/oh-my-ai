@@ -193,10 +193,12 @@ Owner 조건(지켜야 하는 경계):
 
 - 목적: 이미 AI 검수(`- 상태: COMPLETED`)를 받은 PR에 커밋이 더해지면, PR 전체가 아니라 이전 검수 HEAD 이후 바뀐 부분만 보내 검수 비용을 줄인다. 불확실하면 지금처럼 전체를 보낸다.
 - 이전 검수 HEAD 찾기: 워크플로의 `이전 검수 HEAD 찾기` step이 같은 PR의 `github-actions[bot]` 코멘트 중 첫 줄 마커(CRLF 허용)가 있고, 본문에서 처음 나오는 `- 상태: ` 줄이 `- 상태: COMPLETED`이거나 `- 상태: COMPLETED (`로 시작하는 것 가운데 가장 최근 것의 HEAD를 고른다. 실제 완료 본문은 `- 상태: COMPLETED (판정 JSON 검증 통과)`처럼 사유를 붙이므로 줄 전체 일치로 보지 않는다. 뒤쪽 줄의 같은 문자열은 인정하지 않는다. STARTED·ERROR·BLOCKED·NOT_RUN은 쓰지 않는다. 조회 실패·없음·40자 소문자 16진수가 아니면 빈 값이고, 이 step은 실패로 끝나지 않는다(유료 호출 아님). 호출 step에는 env `PREV_HEAD`로만 넘기고, `--prev`는 값이 있을 때만 붙인다.
-- 범위 판정(`decideScope`, `scripts/auto-review-ci.mjs`): DELTA는 아래를 모두 만족할 때만이다. (a) 이전 SHA가 40자 소문자 16진수이고 새 HEAD와 다름 (b) 로컬 git에 있음 (c) 이전 HEAD가 새 HEAD의 조상 (d) base와의 merge-base가 이전 HEAD와 새 HEAD에서 같음 (e) 이전 HEAD 이후 merge 커밋 없음 (f) 이전 HEAD 이후 변경 파일이 있음. 하나라도 어긋나거나 git 오류면 FULL(`base...head` 전체)이고, 사유를 `scope.reason`에 적는다. DELTA의 git 오류는 BLOCKED가 아니라 FULL로 돌아간다.
+- 합류점 기준(RPL-541 MINOR-1): 매 실행은 `git merge-base <base> <새 HEAD>`를 구해 `scope.merge_base`와 코멘트 줄 `- 합류점: <SHA>`에 남긴다. 구하지 못하면 `UNKNOWN`이고 다음 기준점이 되지 않는다. 워크플로는 기준 코멘트의 HEAD와 합류점을 같은 코멘트에서 한 쌍으로 읽어 `--prev`·`--prev-merge-base`로 넘기고, 쌍이 안 맞으면 둘 다 비운다(옛 형식 코멘트 포함 전체 검수).
+- 기준 코멘트 선택(RPL-541 MINOR-2): `- verdict: `가 `MERGE_READY`·`CHANGES_REQUIRED`인 완료 코멘트만 인정한다. `BLOCKED`는 제외하고 더 오래된 유효 검수로 물러난다. 가장 최근 유효 검수에 합류점이 없으면 물러나지 않고 전체 검수다.
+- 범위 판정(`decideScope`, `scripts/auto-review-ci.mjs`): DELTA는 아래를 모두 만족할 때만이다. (a) 이전 SHA가 40자 소문자 16진수이고 새 HEAD와 다름 (b) 로컬 git에 있음 (c) 이전 HEAD가 새 HEAD의 조상 (d) base와의 merge-base가 이전 HEAD와 새 HEAD에서 같음 (d') 기록된 이전 합류점이 40자 소문자 16진수이고 지금의 merge-base(base, 새 HEAD)와 같음 (e) 이전 HEAD 이후 merge 커밋 없음 (f) 이전 HEAD 이후 변경 파일이 있음. 하나라도 어긋나거나 git 오류면 FULL(`base...head` 전체)이고, 사유를 `scope.reason`에 적는다. DELTA의 git 오류는 BLOCKED가 아니라 FULL로 돌아간다.
 - 보호 경로: DELTA여도 보호 경로 검사는 항상 PR 전체 파일(`base...head`)로 한다. 보호 파일이 이전 커밋에만 있어도 BLOCKED다.
 - diff: DELTA와 FULL 모두 `--no-ext-diff --no-textconv --no-renames`를 쓴다. 모델 응답의 `reviewed_files`는 보낸 파일 목록과 같아야 한다.
-- 결과 기록: 결과 JSON에 `scope: { kind: "FULL"|"DELTA", prev_head, reason }`를 넣는다. 코멘트에는 `- 검수 범위: ...` 한 줄을 넣는다. 이 줄은 `- 상태:` 줄이 아니므로 중복 확인(`- 상태: NOT_RUN`)과 COMPLETED 검색을 바꾸지 않는다. DELTA 줄에는 이전·새 HEAD와 "이번 변경분만", "PR 전체 통과가 아니다"를 적는다.
+- 결과 기록: 결과 JSON에 `scope: { kind: "FULL"|"DELTA"|"NONE", prev_head, reason, merge_base }`를 넣는다. `NONE`은 범위 판정 전에 막힌 결과이며 코멘트에 `- 검수 범위: 검수하지 않음`으로 적는다(PR 전체가 아니다). 코멘트에는 `- 검수 범위: ...` 한 줄을 넣는다. 이 줄은 `- 상태:` 줄이 아니므로 중복 확인(`- 상태: NOT_RUN`)과 COMPLETED 검색을 바꾸지 않는다. DELTA 줄에는 이전·새 HEAD와 "이번 변경분만", "PR 전체 통과가 아니다"를 적는다.
 - 프롬프트: DELTA면 사용자 메시지에 "이전 검수 HEAD <SHA> 이후 변경분만이다. PR 전체가 아니다"를 넣는다. 이전 지적은 보내지 않는다.
 - 알려진 한계(후속 과제):
   - 이전 지적이 닫혔는지는 확인하지 못한다. 이전 검수가 BLOCKED·CHANGES_REQUIRED였어도 DELTA 결과가 그 지적을 다시 보지 않는다. 그래서 DELTA 결과는 PR 전체 통과가 아니다.

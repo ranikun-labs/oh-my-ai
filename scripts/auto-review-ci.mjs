@@ -122,7 +122,8 @@ const WIF_VARS = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKE
 // RPL-541 DELTA: 이번 호출이 보낼 검수 범위를 정한다. 확실하지 않으면 전체(FULL)다. 예외를 던지지 않는다.
 // (a) 이전 SHA 가 40자 소문자 16진수이고 새 HEAD 와 다름 (b) 로컬 git 에 있음 (c) 이전 HEAD 가 새 HEAD 의 조상
 // (d) base 와의 merge-base 가 이전 HEAD·새 HEAD 에서 같음(dev 를 합친 커밋이 섞이면 전체) (e) 이전 HEAD 이후 merge 커밋 없음 (f) 변경 파일이 있음
-export function decideScope({ prevSha, headSha, baseSha, git }) {
+// RPL-541 MINOR-1: 이전 검수가 기록한 합류점(prevMergeBase)이 지금의 merge-base(base, 새 HEAD)와 같아야 DELTA 다. 기록이 없거나 형식이 틀리면 FULL 이다.
+export function decideScope({ prevSha, prevMergeBase, headSha, baseSha, git }) {
   const full = (reason, prev = null) => ({ kind: "FULL", prev_head: prev, reason, paths: null });
   if (prevSha === undefined || prevSha === null || prevSha === "") return full("이전 검수 HEAD 없음");
   if (typeof prevSha !== "string" || !FULL_SHA.test(prevSha)) return full("이전 검수 HEAD 형식 오류");
@@ -140,6 +141,8 @@ export function decideScope({ prevSha, headSha, baseSha, git }) {
   const mbHead = tryGit(["merge-base", baseSha, headSha]);
   if (!mbPrev.ok || !mbHead.ok) return full("git 오류로 판정 불가(전체 검수로 전환)", prevSha);
   if (mbPrev.out.trim() === "" || mbPrev.out.trim() !== mbHead.out.trim()) return full("base 와의 합류점이 달라짐(dev 를 합친 커밋 가능성, 전체 검수로 전환)", prevSha);
+  if (typeof prevMergeBase !== "string" || !FULL_SHA.test(prevMergeBase)) return full("이전 검수의 합류점이 없거나 형식이 틀림(옛 형식 또는 UNKNOWN, 전체 검수로 전환)", prevSha);
+  if (prevMergeBase !== mbHead.out.trim()) return full("base 와 새 HEAD 의 합류점이 이전 검수 때와 달라짐(base 변경·되돌림, 전체 검수로 전환)", prevSha);
   const merges = tryGit(["rev-list", "--merges", "--count", `${prevSha}..${headSha}`]);
   if (!merges.ok) return full("git 오류로 판정 불가(전체 검수로 전환)", prevSha);
   if (merges.out.trim() !== "0") return full("이전 HEAD 이후에 merge 커밋이 있음(전체 검수로 전환)", prevSha);
@@ -154,19 +157,32 @@ export function decideScope({ prevSha, headSha, baseSha, git }) {
 const gitNames = (git, range) => git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", range]).split("\0").filter((s) => s !== "");
 const gitPatches = (git, range, paths) => paths.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", range, "--", path]) }));
 
-export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
+// RPL-541 MINOR-1: 이번 실행의 합류점(base 와 새 HEAD 의 merge-base). 구하지 못하면 null(UNKNOWN)이고 다음 실행의 기준점이 되지 않는다.
+function headMergeBase(git, baseSha, headSha) {
+  try {
+    const out = String(git(["merge-base", baseSha, headSha])).trim();
+    return FULL_SHA.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
   let secrets = [];
   const ctx = {
     repo: isValidRepo(repo) ? repo : null,
     pr: Number.isInteger(pr) && pr > 0 ? pr : null,
     head_sha: FULL_SHA.test(headSha ?? "") ? headSha : null,
-    scope: { kind: "FULL", prev_head: null, reason: "검수 범위 판정 전" },
+    // RPL-541 NOTE: 범위 판정 전에 막힌 결과는 PR 전체를 검수한 것이 아니므로 "검수하지 않음"으로 적는다.
+    scope: { kind: "NONE", prev_head: null, reason: "검수 범위 판정 전", merge_base: null },
   };
   const out = (extra) => scrub(base({ ...ctx, ...extra }), secrets);
 
   if (!ctx.repo || !ctx.pr || !ctx.head_sha || !FULL_SHA.test(baseSha ?? "")) {
     return out({ status: "BLOCKED", reason: "입력 확인 불가(저장소·PR 번호·고정 HEAD·base SHA 형식 오류)" });
   }
+  const mergeBase = headMergeBase(git, baseSha, headSha);
+  ctx.scope = { ...ctx.scope, merge_base: mergeBase };
 
   let fullNames;
   try {
@@ -183,14 +199,14 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, env
   }
 
   // 검수 범위. DELTA 의 git 이 실패하면 BLOCKED 가 아니라 전체 검수로 돌아간다.
-  const decided = decideScope({ prevSha, headSha, baseSha, git });
-  ctx.scope = { kind: decided.kind, prev_head: decided.prev_head, reason: decided.reason };
+  const decided = decideScope({ prevSha, prevMergeBase, headSha, baseSha, git });
+  ctx.scope = { kind: decided.kind, prev_head: decided.prev_head, reason: decided.reason, merge_base: mergeBase };
   let files = null;
   if (decided.kind === "DELTA") {
     try {
       files = gitPatches(git, `${prevSha}..${headSha}`, decided.paths);
     } catch {
-      ctx.scope = { kind: "FULL", prev_head: decided.prev_head, reason: "git 오류로 이전 HEAD 이후 변경분을 얻지 못해 전체 검수로 전환" };
+      ctx.scope = { kind: "FULL", prev_head: decided.prev_head, reason: "git 오류로 이전 HEAD 이후 변경분을 얻지 못해 전체 검수로 전환", merge_base: mergeBase };
     }
   }
   if (files === null) {
@@ -319,7 +335,14 @@ function scopeLine(r) {
     return `- 검수 범위: 이번 변경분만 (이전 검수 HEAD ${show(s.prev_head)} → 새 HEAD ${show(r.head_sha)}). 이전 지적이 닫혔는지는 확인하지 못했다. PR 전체 통과가 아니다.`;
   }
   if (s?.kind === "FULL") return `- 검수 범위: PR 전체(base...head)${s.reason ? ` — 사유: ${codeText(s.reason, 200)}` : ""}`;
+  if (s?.kind === "NONE") return "- 검수 범위: 검수하지 않음(범위 판정 전에 막힘)";
   return "- 검수 범위: UNKNOWN";
+}
+
+// RPL-541 MINOR-1: 다음 실행이 기준점으로 읽는 합류점 줄. 값은 git 이 낸 전체 SHA 또는 UNKNOWN 이다(모델 글이 들어가지 않는다).
+function mergeBaseLine(r) {
+  const mb = r.scope?.merge_base;
+  return `- 합류점: ${typeof mb === "string" && FULL_SHA.test(mb) ? mb : "UNKNOWN"}`;
 }
 
 export function renderComment(r) {
@@ -331,6 +354,7 @@ export function renderComment(r) {
     `- 상태: ${r.status}${r.reason ? ` (${codeText(r.reason, 500)})` : ""}`,
     `- HEAD SHA: ${show(r.head_sha)}`,
     scopeLine(r),
+    mergeBaseLine(r),
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
     `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
@@ -344,7 +368,7 @@ export function renderComment(r) {
 }
 
 function parseArgs(argv) {
-  const allowed = new Set(["--repo", "--pr", "--head", "--base", "--prev", "--out-json", "--out-md"]);
+  const allowed = new Set(["--repo", "--pr", "--head", "--base", "--prev", "--prev-merge-base", "--out-json", "--out-md"]);
   const o = {};
   for (let i = 0; i < argv.length; i += 2) {
     if (!allowed.has(argv[i]) || argv[i + 1] === undefined) throw new Error("알 수 없는 옵션 또는 값 누락");
@@ -367,6 +391,7 @@ async function main() {
     headSha: a.head,
     baseSha: a.base,
     prevSha: a.prev,
+    prevMergeBase: a["prev-merge-base"],
     env: process.env,
     fetchImpl: globalThis.fetch,
   });
