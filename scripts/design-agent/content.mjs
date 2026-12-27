@@ -31,6 +31,40 @@ export function readStateMeanings(screen) {
   });
 }
 
+const DATA_KIND = { text: "이름·문구", number: "숫자", amount: "금액", date: "날짜" };
+/** 줄이거나 가리면 뜻이 바뀌는 값. */
+export const mustShowWhole = kind => kind !== "text";
+// 설정에 실제 사람의 값이 들어오지 않게 하는 최소한의 확인이다. 이름은 코드로 가려낼 수 없다.
+const REAL_VALUE = /@(?!example\.)[\w-]+\.\w|01[016789][-\s]?\d{3,4}[-\s]?(?!0000)\d{4}|\b\d{6}-?[1-4]\d{6}\b/;
+/** 제품에 있는 데이터 칸(선택). 칸 이름이 원본에 있는지는 부른 쪽이 확인한다. */
+export function readDataFields(screen) {
+  const listed = screen.dataFields ?? [];
+  if (!Array.isArray(listed) || listed.length > 12) block("dataFields는 12개까지의 목록이어야 합니다.");
+  return listed.map((item, index) => {
+    if (!isObject(item) || !filled(item.field) || !Object.hasOwn(DATA_KIND, item.kind) || !filled(item.long) || item.long.length > 200 || ![undefined, true, false].includes(item.optional) || listed.findIndex(row => row?.field === item.field) !== index) block(`dataFields에는 겹치지 않는 field(원본에 적힌 칸 이름), kind(${Object.keys(DATA_KIND).join("|")}), long(있을 법한 가장 긴 값, 200자까지), source와 선택으로 optional(비울 수 있음)이 필요합니다.`);
+    if (REAL_VALUE.test(item.long)) block(`dataFields ${item.field}: 실제 연락처나 주민등록번호로 보이는 값은 쓸 수 없습니다. 지어낸 값(example.com, 끝자리 0000)을 쓰세요.`);
+    return { field: item.field, kind: item.kind, long: item.long, optional: item.optional === true };
+  });
+}
+
+/** 나쁜 값 검증에서 실제로 볼 것과, 계약에 없어 보지 않는 것. 상태는 있는 것만 쓰고 새로 만들지 않는다. */
+export function dataPlan(fields, states, allStates) {
+  const stateOf = (outcome, name) => states.find(item => item.outcome === outcome)?.state ?? allStates.find(state => state === name) ?? null;
+  const known = [["0건", stateOf("empty", "empty")], ["불러오는 중", stateOf("progress", "loading")], ["오류", stateOf("failure", "error")]];
+  const cases = fields.length === 0 ? [] : ["long", ...(fields.some(item => item.optional) ? ["empty"] : [])];
+  return { cases, states: known.filter(([, state]) => state).map(([label, state]) => ({ label, state })), notChecked: [...(cases.includes("empty") ? [] : ["빈 값"]), ...known.filter(([, state]) => !state).map(([label]) => label)] };
+}
+
+export function dataBlock(fields = []) {
+  if (fields.length === 0) return "";
+  const empty = fields.some(item => item.optional);
+  return ["<나쁜 값>", `주소의 data 값(예: #state=default&mode=light&data=long)이 있으면 첫 번째 상태를 아래 값으로 그리고 <html data-values>에 그 이름을 적는다. hashchange도 처리한다. data가 없으면 평소 값으로 그리고 data-values를 지운다. 실행기가 이 화면도 잰다.`,
+    "- data=long: 칸마다 long의 값을 한 글자도 바꾸지 않고 넣는다. 나머지는 평소 화면과 같다.",
+    ...(empty ? ["- data=empty: 비울 수 있는 칸을 비운다. undefined나 null, 빈 괄호, 값 없는 이름표가 보이지 않게 한다. 제품 자료에 없는 안내나 기능을 만들어 채우지 않는다."] : []),
+    "- 숫자·금액·날짜는 줄이거나 반올림하거나 말줄임하지 않는다. 이름이나 문구를 줄여 보이면, 제품에 이미 있는 방법으로 전체를 볼 수 있어야 한다.",
+    ...fields.map(({ field, kind, long, optional }) => `- ${JSON.stringify({ 칸: field, 종류: DATA_KIND[kind], long, "비울 수 있음": optional }).replace(/</g, "\\u003c")}`), "</나쁜 값>"].join("\n");
+}
+
 /** 여러 화면을 감싸는 안내(하단 링크, 고지)를 이 화면의 모든 상태에 요구한다. 일부러 뺀 것은 이유가 있어야 한다. */
 export function commonItems(product, screen) {
   const listed = product.commonNotices ?? [], left = screen.commonOmitted ?? [];

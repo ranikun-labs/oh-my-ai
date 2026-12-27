@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { classOf, commonItems, commonStatus, contractBlock, readStateMeanings } from "./content.mjs";
+import { classOf, commonItems, commonStatus, contractBlock, dataBlock, dataPlan, readDataFields, readStateMeanings } from "./content.mjs";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -518,7 +518,9 @@ export function collectContext({ config, reader, productId, screenId, request = 
   const { items, shared } = readRequired(product, screen, bundle);
   const common = { status: commonStatus(shared, bundle.wholeTexts(["nav", "shell", "screen"])), omitted: shared.omitted };
   // required는 지금까지처럼 원문을 화면에서 찾는 항목이다. 뜻만 지킬 것과 바꿔도 되는 것은 content에만 둔다.
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states: readStateMeanings(screen), common } };
+  const fields = readDataFields(screen), states = readStateMeanings(screen);
+  for (const [index, { field }] of fields.entries()) if (!bundle.add("required", screen.dataFields[index].source, { inject: false }).text.includes(field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states, common }, data: { fields, ...dataPlan(fields, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -653,9 +655,9 @@ export function collectKnowledge({ config, context, request }) {
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
 export function measureInput({ context, request, limit }) {
   const documents = context.bundle.documents();
-  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length;
-  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + request.length;
-  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
+  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length, dataChars = dataBlock(context.data?.fields).length;
+  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + dataChars + request.length;
+  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...(dataChars > 0 ? [{ label: "(나쁜 값)", chars: dataChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
   if (chars > limit) throw Object.assign(new BlockedError("context_too_large", `넣을 자료가 ${chars}자로 상한 ${limit}자를 넘습니다.`), { detail });
   return detail;
 }

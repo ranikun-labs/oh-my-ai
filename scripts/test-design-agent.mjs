@@ -43,13 +43,15 @@ const sha = v => createHash("sha256").update(v).digest("hex"); const [, , , conf
 const bytes = fs.readFileSync(configPath); const cfg = JSON.parse(bytes); const html = fs.readFileSync(cfg.file, "utf8");
 const n = key => Number(html.match(new RegExp("fake-" + key + "=(\\\\d+)"))?.[1] ?? 0);
 const ids = ["page-overflow","text-clipped","js-error","state-rendered","product-name","mockup-label","sample-data-label"];
-const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.id), Buffer.from(n("png") ? "판" + n("png") : "")]);
+const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.data && html.includes("fake-nodata") ? "m375" : v.id), Buffer.from(n("png") ? "판" + n("png") : "")]);
   fs.writeFileSync(path.join(out, v.id + ".png"), png);
   const checks = ids.map(id => ({ id, level: "fail", status: "PASS", findings: [] }));
   if (v.id === "m375") for (const [key, at] of [["over", 0], ["clip", 1]]) if (n(key)) Object.assign(checks[at], { status: "FAIL", findings: Array.from({ length: n(key) }, (_, i) => ({ selector: "#" + key + i, text: "글자", detail: "d" })) });
   const words = html.replace(/<[^>]*>/g, "").replace(/\\s+/g, ""), old = html.match(/fake-old=(\\w+)/)?.[1];
   const lost = (v.expectTexts ?? []).filter(t => !words.includes(t.text.replace(/\\s+/g, "")) || html.includes("fake-hide=" + v.id + ":" + t.id)).map(t => ({ ...t, detail: "이유-" + v.id }));
   if (old !== "missing") checks.push({ id: "expected-text", level: "notice", status: old ?? (v.expectTexts ? lost.length ? "FAIL" : "PASS" : "SKIPPED"), findings: lost });
+  if (v.data && html.includes("fake-ellipsis")) checks.push({ id: "text-ellipsis", level: "notice", status: "FAIL", findings: [{ selector: "h2", text: html.match(/fake-ellipsis=([^-]+)/)[1], detail: "줄임" }] });
+  if (v.data && v.data.case === html.match(/fake-dataclip=(\\w+)/)?.[1]) Object.assign(checks[1], { status: "FAIL", findings: [{ selector: "#name", text: "긴", detail: "가로 40px 잘림" }] });
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
   for (const [mark, id] of [["contrast", "contrast"], ["color", "off-theme-color"]]) if (v.id === "m375" && n(mark)) checks.push({ id, level: "notice", status: "FAIL", findings: [{ selector: "p", detail: "대비 3.10:1" }] });
   if (v.id === "m375" && n("gradient")) checks.push({ id: "contrast", level: "notice", status: "PASS", findings: [], reason: "이미지·그라데이션 위 글자 2개는 재지 못함" });
@@ -2238,4 +2240,68 @@ test("한국어 제목: 짧은 제목만 줄을 고르게 나누라고 제작과
   assert.ok(rule(ai.calls[0]) && rule(ai.calls[0]) === rule(ai.calls[2]));
   for (const wanted of [/짧은 제목에는 text-wrap: balance/, /긴 제목과 본문에는 쓰지 않는다/, /모든 제목의 줄 길이를 같게 만들라는 뜻이 아니다/, /글자를 줄이거나, 잘라 숨기거나, 줄바꿈을 억지로 넣어 맞추지 않는다/, /글자 2배에서 읽히는 것이 먼저/]) assert.match(rule(ai.calls[0]), wanted);
   assert.equal(rule(ai.calls[1]), undefined, "평가는 기존 줄바꿈 관점으로 본다");
+});
+
+// ---- 나쁜 값: 긴 값, 빈 값, 0건 ----
+const LONG_NAME = "아주긴이름을가진주식회사 가나다라마바사 서울중앙물류센터 제3지점", BIG = "1,234,567,890원";
+const dataWorld = (edit = () => {}) => world({
+  files: { "model.ts": "customerName: string\nmemo?: string\namount: number\n" },
+  mutate: (config, { product }) => {
+    const source = { repo: product, path: "model.ts" }, screen = config.products.sample.screens.list;
+    screen.dataFields = [{ field: "customerName", kind: "text", long: LONG_NAME, source }, { field: "amount", kind: "amount", long: BIG, source }, { field: "memo", kind: "text", long: "문 앞에 두고 문자 남겨 주세요", optional: true, source }];
+    edit(screen, source);
+  },
+});
+const valued = `<h2>${LONG_NAME}</h2><b>${BIG}</b><i>문 앞에 두고 문자 남겨 주세요</i>`;
+
+test("나쁜 값: 긴 값과 빈 값을 넣은 화면을 기존 측정으로 다시 재고, 버티면 완료다", async () => {
+  const ai = fakeAi({ html: html(valued) }, pass), r = await go(ai, { w: dataWorld() });
+  assert.equal(r.run.result, "DELIVERED");
+  const views = JSON.parse(fs.readFileSync(path.join(r.runDir, "render/v1.config.json"), "utf8")).views;
+  assert.deepEqual(views.slice(-2).map(view => [view.id, view.hash, view.expectAttrs["data-values"]]), [["m375-data-long", "state=default&mode=light&data=long", "long"], ["m375-data-empty", "state=default&mode=light&data=empty", "empty"]]);
+  assert.ok(ai.calls[0].prompt.includes(LONG_NAME) && ai.calls[1].seen.includes("m375-data-long.png"));
+  assert.match(statusOf(r), /나쁜 값 확인\(첫 번째 상태, 폭 375\): 긴 값 3칸, 빈 값 1칸, 남은 결함 0건\. 같은 측정에서 본 상태: 0건 empty, 오류 error/);
+  assert.match(statusOf(r), /계약에 없어 확인 안 함: 불러오는 중$/m);
+  assert.deepEqual(verifyRun(r.runDir).reasons, []);
+  assert.ok(!JSON.stringify(r.run.data_check).includes(LONG_NAME));
+});
+
+test("나쁜 값: 잘리거나, 금액이 줄거나, 값이 안 들어갔거나, 빈 값이 그대로 드러나면 결함이다", async () => {
+  const kept = { output: verdict() }, run = async page => { const r = await go(fakeAi({ html: html(page) }, kept, { html: html(`${page}<!--고침-->`) }, kept), { w: dataWorld() }); assert.deepEqual(verifyRun(r.runDir).reasons, []); return [r.run.result, [...new Set(r.run.open_defects.map(item => item.check))]]; };
+  const limited = check => ["DELIVERED_WITH_LIMITS", [check]];
+  assert.deepEqual(await run(`${valued}<!--fake-dataclip=long-->`), limited("text-clipped"));
+  assert.deepEqual(await run(`${valued}<!--fake-dataclip=empty-->`), limited("text-clipped"));
+  assert.deepEqual(await run(valued.replace(BIG, "12.3억")), limited("data-value-lost"));
+  assert.deepEqual(await run(valued.replace(LONG_NAME, "아주긴")), limited("data-value-missing"));
+  assert.deepEqual(await run(`${valued}<!--fake-nodata-->`), limited("data-not-rendered"));
+  assert.deepEqual(await run(`${valued}<u>메모 undefined</u>`), limited("data-placeholder-shown"));
+});
+
+test("나쁜 값: 이름을 말줄임으로 줄인 것은 알림이고, 금액은 말줄임이어도 결함이다", async () => {
+  const short = valued.replace(LONG_NAME, "아주긴이름을…"), page = { html: html(`${short}<!--fake-ellipsis=아주긴이름을…-->`) }, ai = fakeAi(page, pass), r = await go(ai, { w: dataWorld() });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.match(ai.calls[1].prompt, /data-value-shortened\] 화면 m375-data-long/);
+  const money = { html: html(`${valued.replace(BIG, "1,234…")}<!--fake-ellipsis=1,234…-->`) }, cut = await go(fakeAi(money, pass, { html: html(`${valued.replace(BIG, "1,234…")}<!--fake-ellipsis=1,234…--><!--고침-->`) }, pass), { w: dataWorld() });
+  assert.deepEqual(cut.run.open_defects.map(item => item.check), ["data-value-lost"]);
+});
+
+test("나쁜 값: 계약에 없는 상태와 빈 값은 만들지 않고 확인 안 함으로 남기고, 칸을 적지 않은 설정은 전과 같다", async () => {
+  const only = dataWorld(screen => { screen.states = ["default", "done"]; screen.dataFields = screen.dataFields.slice(0, 2); }), ai = fakeAi({ html: html(valued) }, pass), r = await go(ai, { w: only });
+  assert.deepEqual([r.run.result, r.run.data_check.cases, r.run.data_check.not_checked], ["DELIVERED", ["long"], ["빈 값", "0건", "불러오는 중", "오류"]]);
+  assert.match(statusOf(r), /계약에 없어 확인 안 함: 빈 값, 0건, 불러오는 중, 오류/);
+  assert.ok(!ai.calls[0].prompt.includes("data=empty:"));
+  const named = await go(fakeAi({ html: html(valued) }, judged({ meanings: meaningsOf(["state:done", "kept", "문 앞에"]) })), { w: dataWorld(screen => { screen.states = ["default", "done"]; screen.stateMeanings = { done: { outcome: "empty", meaning: "주문이 없다" } }; }) });
+  assert.deepEqual(named.run.data_check.states, [{ label: "0건", state: "done" }]);
+  const plain = fakeAi(good, pass), before = await go(plain);
+  assert.equal(imagesOf(plain.calls[1]).length, 7);
+  assert.ok(!plain.calls[0].prompt.includes("<나쁜 값>") && !/나쁜 값|확인 안 함:/.test(statusOf(before)));
+});
+
+test("나쁜 값: 제품에 없는 칸, 실제 연락처로 보이는 값, 잘못된 설정은 AI를 부르기 전에 멈춘다", async () => {
+  const change = over => screen => { screen.dataFields = [{ ...screen.dataFields[0], ...over }]; };
+  for (const [edit, code] of [[change({ field: "nickname" }), "data_field_stale"], [change({ long: "minji@corp.co.kr" }), "config_invalid"], [change({ long: "010-1234-5678" }), "config_invalid"], [change({ kind: "image" }), "config_invalid"], [change({ long: "" }), "config_invalid"], [screen => { screen.dataFields = [screen.dataFields[0], screen.dataFields[0]]; }, "config_invalid"]]) {
+    const ai = fakeAi(), r = await go(ai, { w: dataWorld(edit) });
+    assert.deepEqual([r.run.blocked?.code, ai.calls.length], [code, 0]);
+  }
+  for (const long of ["name@example.com", "010-0000-0000"]) assert.equal((await go(fakeAi({ html: html(long) }, pass), { w: dataWorld(change({ long })) })).run.result, "DELIVERED");
 });
