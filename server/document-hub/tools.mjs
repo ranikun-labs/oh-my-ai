@@ -163,9 +163,13 @@ function hubError(reply, tool) {
   return new ToolError(reply.error, extra);
 }
 
-/** 도구별 안내가 있으면 그것을, 없으면 공통 안내를 쓴다. 생성 도구의 재생·확정 실패 문구가 여기서 갈린다. */
-function actionFor(tool, code) {
-  return tool.error_actions?.[code] ?? contract.error_actions[code];
+/**
+ * 도구별 안내가 있으면 그것을, 없으면 공통 안내를 쓴다. 생성 도구의 재생·확정 실패 문구가 여기서 갈린다.
+ * 입력 오류는 문제 항목(field)별 키(예: INVALID_REQUEST:request_id)가 먼저 본다.
+ */
+function actionFor(tool, code, field) {
+  const specific = field === undefined ? undefined : tool.error_actions?.[`${code}:${field}`];
+  return specific ?? tool.error_actions?.[code] ?? contract.error_actions[code];
 }
 
 function errorResult(code, extra, action = contract.error_actions[code]) {
@@ -236,7 +240,7 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS, onH
         const notSent = error instanceof HubError && error.code === "HUB_NO_TIME";
         // 보낸 뒤의 일시 오류는 저장됐을 수도 있으므로 "일시 오류"라고 하지 않는다.
         const code = spec.creates && known.code === "TEMPORARILY_UNAVAILABLE" && !notSent ? "RESULT_UNKNOWN" : known.code;
-        return errorResult(code, known.extra, actionFor(tool, code));
+        return errorResult(code, known.extra, actionFor(tool, code, known.extra?.field));
       }
     }];
   }));

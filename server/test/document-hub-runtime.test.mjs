@@ -446,3 +446,45 @@ describe("생성 안내 문구 (RPL-633)", () => {
     assert.notEqual((await handler(newDoc(), ALICE)).isError, true);
   });
 });
+
+// RPL-633 추가: INVALID_REQUEST는 field에 따라 안내가 갈린다. request_id 형식 오류는 새 request_id, 그 밖은 같은 request_id로 입력을 고쳐 재전송.
+describe("입력 오류 안내 (RPL-633 추가)", () => {
+  const next = result => JSON.parse(result.content[0].text).next_action;
+  const NOT_SAVED = "이번 요청은 저장되지 않았습니다";
+  const SAME_ID = "같은 request_id로 앞서 보낸 요청의 저장 여부는 알 수 없습니다";
+
+  test("request_id 형식이 틀리면 저장되지 않았다고 말하고 형식에 맞는 새 request_id를 쓰라고 한다. 앞선 저장 여부 안내는 넣지 않는다", async () => {
+    const result = await run(replying({ ok: true, result: {} }), "create", newDoc({ request_id: "잘못된 값!" }));
+    assertError(result, "INVALID_REQUEST", { field: "request_id" });
+    assert.ok(next(result).startsWith(NOT_SAVED));
+    assert.match(next(result), /새 request_id/);
+    assert.equal(next(result).includes(SAME_ID), false);
+  });
+
+  test("허브가 requestId 항목을 거부해도 같은 방식으로 안내한다", async () => {
+    const result = await run(replying({ ok: false, error: "INVALID_REQUEST", field: "requestId" }), "create", newDoc());
+    assertError(result, "INVALID_REQUEST", { field: "request_id" });
+    assert.match(next(result), /새 request_id/);
+    assert.equal(next(result).includes(SAME_ID), false);
+  });
+
+  test("그 밖의 입력 오류는 저장되지 않았다고 말하고, 입력을 고쳐 같은 request_id로 다시 보내라고 하며 앞선 저장 여부를 유지한다", async () => {
+    const local = await run(replying({ ok: true, result: {} }), "create", newDoc({ title: "" }));
+    assertError(local, "INVALID_REQUEST", { field: "title" });
+    for (const result of [local, await run(replying({ ok: false, error: "INVALID_REQUEST" }), "create", newDoc())]) {
+      assert.ok(next(result).startsWith(NOT_SAVED));
+      assert.match(next(result), /같은 request_id로 다시 보내/);
+      assert.ok(next(result).includes(SAME_ID));
+      assert.equal(next(result).includes("새 request_id"), false);
+    }
+  });
+
+  test("문서가 너무 큰 거부는 저장되지 않았다고 말하고, 입력을 고쳐 같은 request_id로 다시 보내라고 하며 앞선 저장 여부를 유지한다", async () => {
+    const result = await run(replying({ ok: true, result: {} }), "create", newDoc({ content: "a".repeat(102401) }));
+    assertError(result, "DOCUMENT_TOO_LARGE");
+    assert.ok(next(result).startsWith(NOT_SAVED));
+    assert.match(next(result), /같은 request_id로 다시 보내/);
+    assert.ok(next(result).includes(SAME_ID));
+    assert.equal(next(result).includes("새 request_id"), false);
+  });
+});
