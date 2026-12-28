@@ -1,6 +1,6 @@
 # 제3자 구성 요소 고지 (THIRD_PARTY_NOTICES)
 
-이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 스킬 17개의 출처, 라이선스, 저작권 고지를 정리한다. 뒤쪽 디자인 외부 원문 보관(`external-sources/design/`)의 고지도 포함한다.
+이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 후보 스킬 21개의 출처, 라이선스, 저작권 고지를 정리한다. 21개 중 17개는 2026-12-11 조사, 4개(`kubernetes-skill`, `healthcare-emr-patterns`, `healthcare-phi-compliance`, `database-migration`)는 2026-12-28 추가 확인분이다. 뒤쪽 디자인 외부 원문 보관(`external-sources/design/`)의 고지도 포함한다.
 이 고지는 저장소 근거로 MIT 표기와 저작권 문구를 확인한 결과다. 17개 전체의 출처와 재배포 권한이 확정됐다는 뜻은 아니다.
 
 ## 확인 기준
@@ -21,6 +21,17 @@
 - ECC 파생 10개 중 레포 `origin: ECC` 표기만 근거: 6개 (미확인 항목 아님, 근거는 레포 표기)
 - 스킬 단위 원본 경로 확인: 7개 (`postgres`, `legacy-modernizer`, `find-skills`, ECC 직접 확인 4개)
 - 스킬 단위 원본 경로 미확인: 10개 (golang 3개 UNKNOWN, ECC origin-only 6개, `redis-development` 개별 파일 미확인)
+
+## 추가 확인 (2026-12-28)
+
+2026-12-11 조사 결과는 위 요약과 아래 1~6번 항목에 그대로 두었다. 이 절은 2026-12-28에 추가된 4개 스킬만 다룬다.
+
+- 추가 후보 스킬: 4개 (`kubernetes-skill`, `healthcare-emr-patterns`, `healthcare-phi-compliance`, `database-migration`)
+- 라이선스 근거 확인: 3개
+  - `kubernetes-skill`: MIT, 저장소 안 LICENSE 파일 기준 (7번)
+  - `healthcare-emr-patterns`, `healthcare-phi-compliance`: ECC 저장소(MIT) 고정 커밋 기준 같은 이름 스킬과 본문 일치 확인. 기여 원문 자체의 라이선스 문구는 확인하지 못했다(UNKNOWN). (8번)
+- 출처·라이선스 미확인: 1개 (`database-migration`, 9번). MIT로 표기하지 않았고, 직접 만든 것으로도 단정하지 않았다.
+- 전체 외부 출처 후보 스킬: 21개 (2026-12-11 기준 17개 + 2026-12-28 추가 4개)
 
 ## 업스트림별 고지
 
@@ -91,6 +102,28 @@
 - 해당 스킬:
   - `skills/find-skills/` (업스트림 경로 `skills/find-skills/SKILL.md`)
 
+### 7. LukasNiessen/kubernetes-skill (MIT) — 2026-12-28 추가
+
+- 저장소: https://github.com/LukasNiessen/kubernetes-skill
+- 라이선스 근거: 저장소 안 `skills/kubernetes-skill/LICENSE` 파일 (이 파일의 MIT 문구를 기준으로 했다)
+- 가져온 시점 커밋: UNKNOWN
+- 2026-12-28 확인: 업스트림 main의 SKILL.md와 본문이 같음
+- 저작권 고지 (LICENSE 원문 그대로): `Copyright 2025 Lukas Niessen <lks.niessen@gmail.com> https://lukasniessen.com`
+- 해당 스킬:
+  - `skills/kubernetes-skill/` (업스트림 경로 `SKILL.md`)
+
+### 8. affaan-m/everything-claude-code 파생 (MIT, 기여 원문 UNKNOWN) — 2026-12-28 추가
+
+- 출처 저장소: https://github.com/affaan-m/everything-claude-code (고정 커밋 `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`, 2026-12-28 확인, 위 2번 항목과 같은 저장소)
+- 라이선스 근거: 위 저장소 MIT. 단, 아래 스킬의 frontmatter origin은 별도 기여자를 가리키며, 기여 원문 자체의 저작권·라이선스 문구는 확인하지 못했다(UNKNOWN). 이름은 옮기지 않았다. 원문 표기는 각 SKILL.md의 origin 표기 참고.
+- 해당 스킬:
+  - `skills/healthcare-emr-patterns/`: 같은 이름 스킬과 본문 일치 확인
+  - `skills/healthcare-phi-compliance/`: 같은 이름 스킬과 본문 일치 확인
+
+### 9. 출처·라이선스 미확인 (UNKNOWN) — 2026-12-28 추가
+
+- `skills/database-migration/`: 출처와 라이선스를 확인하지 못했다. MIT로 표기하지 않는다. 직접 만든 것으로도 단정하지 않는다. frontmatter에 origin·license 항목이 없다. 재배포 근거가 확인되기 전까지 이 항목으로 분리해 둔다.
+
 ## 디자인 외부 원문 보관 (external-sources/design)
 
 원문은 `external-sources/design/`에 바이트 그대로 보관하며, 스킬 탐색 폴더 밖이라 실행 Skill로 색인되지 않는다. 각 출처의 고정 버전과 원문 목록은 `external-sources/design/manifest.json`에 있다.
@@ -148,7 +181,7 @@
 
 ## MIT License 원문
 
-아래 MIT 라이선스 본문은 위 1~6번 항목과 디자인 원문 중 D3·D4·D5·D6·D7·D8 항목(MIT)에만 적용된다. D1(Apache-2.0)과 D2(CC BY 4.0)는 각자의 LICENSE 파일을 따른다. 각 저작권 고지는 해당 항목을 따른다.
+아래 MIT 라이선스 본문은 위 1~8번 항목(7번 kubernetes-skill, 8번 ECC 파생 스킬 포함, 8번은 기여 원문 UNKNOWN 한계를 따른다)과 디자인 원문 중 D3·D4·D5·D6·D7·D8 항목(MIT)에만 적용된다. D1(Apache-2.0)과 D2(CC BY 4.0)는 각자의 LICENSE 파일을 따른다. 각 저작권 고지는 해당 항목을 따른다.
 
 ```
 MIT License
