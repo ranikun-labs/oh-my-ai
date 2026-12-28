@@ -26,7 +26,7 @@ jobs:
   test:
     # 스위치가 꺼져 있으면 시험도 돌리지 않는다(비용 없음).
     name: All scripts/test-* on Node 22 (same commands as baseline-all-tests)
-    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && (vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false') && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -57,7 +57,7 @@ jobs:
   build-oauth:
     name: Build OAuth ZIP once (devai-oauth)
     needs: test
-    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && (vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false') && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -99,7 +99,7 @@ jobs:
   build-mcp:
     name: Build MCP ZIP once (devai-mcp)
     needs: test
-    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && (vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false') && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -140,7 +140,7 @@ jobs:
   release-oauth:
     name: DEV release devai-oauth (reusable)
     needs: build-oauth
-    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && (vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false') && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     permissions:
       contents: read
       actions: read
@@ -160,7 +160,7 @@ jobs:
   release-mcp:
     name: DEV release devai-mcp (reusable)
     needs: build-mcp
-    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && (vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false') && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     permissions:
       contents: read
       actions: read
@@ -186,6 +186,7 @@ jobs:
       contents: read
     env:
       SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+      HOLD: ${{ vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD }}
       TEST_RESULT: ${{ needs.test.result }}
       OAUTH_BUILD: ${{ needs.build-oauth.result }}
       MCP_BUILD: ${{ needs.build-mcp.result }}
@@ -194,6 +195,13 @@ jobs:
       OAUTH_STATE: ${{ needs.release-oauth.outputs.deploy_state }}
       MCP_STATE: ${{ needs.release-mcp.outputs.deploy_state }}
     steps:
+      # 요약도 저장소의 분류 스크립트를 부르므로 먼저 같은 커밋을 체크아웃한다. 없으면 127로 죽는다.
+      - name: Check out the pushed commit (for the classifier script)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Report each function separately
         run: |
           # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다(SUCCESS·SKIPPED·BLOCKED·FAILED).
@@ -207,6 +215,10 @@ jobs:
             local name="$1" build="$2" result="$3" state="$4" cls text
             if [[ "$SWITCH" != "true" ]]; then
               cls=SKIPPED; text="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
+            elif [[ "$HOLD" == "true" ]]; then
+              cls=SKIPPED; text="보류 중 (DEV_LAMBDA_AUTO_DEPLOY_HOLD=true). 배포하지 않음. 되돌리기는 영향받지 않음"
+            elif [[ -n "$HOLD" && "$HOLD" != "false" ]]; then
+              cls=SKIPPED; text="보류 (DEV_LAMBDA_AUTO_DEPLOY_HOLD 값이 true·false·빈 값이 아니어서 안전하게 배포하지 않음)"
             elif [[ "$TEST_RESULT" != "success" ]]; then
               cls=FAILED; text="시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"
             elif [[ "$build" != "success" ]]; then

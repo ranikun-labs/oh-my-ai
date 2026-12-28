@@ -260,9 +260,10 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 4. 환경 두 개(`dev-lambda-devai-oauth`, `dev-lambda-devai-mcp`)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다.
    - 배포 브랜치는 `dev`만 허용한다.
    - 필수 검토자 유무는 Owner가 정한다.
-5. 되돌리기 워크플로(`dev-lambda-rollback.yml`)는 이 변경에 포함됐다. 켜기 전에 dev 브랜치에서 실행 가능한지 확인한다(함수 입력 검사 뒤 BLOCKED로 멈추는지 포함).
+5. 스위치를 켜기 전에 되돌리기 workflow(`dev-lambda-rollback.yml`)를 dev 브랜치에서 한 번 실행한다. 스위치가 꺼져 있으므로 결과는 SKIPPED(되돌리지 않음)여야 한다. 이 결과로 workflow가 실행되는지 확인한다.
 6. 변수는 읽는 작업 위치에 맞춰 넣는다.
    - 저장소 변수(repository): `DEV_LAMBDA_RELEASE_ENABLED`(스위치, 마지막에 `true`). 자동 배포와 되돌리기가 함께 읽는다. 같은 이름을 환경에 두지 않는다.
+   - 저장소 변수(repository): `DEV_LAMBDA_AUTO_DEPLOY_HOLD`(보류). 빈 값 또는 `false`가 평소다. `true`면 자동 배포만 SKIPPED(보류 중)로 끝나고 되돌리기는 영향받지 않는다. 그 밖의 값은 안전하게 배포하지 않는다(보류). 배포 직전 조건에서도 다시 본다.
    - 저장소 변수(repository): `DEV_LAMBDA_DEVAI_OAUTH_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_OAUTH_DB_APPLIED_SHA_PARAMETER`, `DEV_LAMBDA_DEVAI_MCP_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_MCP_DB_APPLIED_SHA_PARAMETER`. 호출자 작업이 `with`로 읽는다. 비어 있으면 릴리스가 거절된다(fail closed).
    - 환경 변수(각 `dev-lambda-devai-*` 환경): `DEV_LAMBDA_RELEASER_ROLE_ARN`, `DEV_LAMBDA_ARTIFACT_BUCKET`, `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`. 재사용 워크플로의 배포·되돌리기 작업이 환경을 지정해 읽는다. 환경마다 값이 다를 수 있다.
 
@@ -276,14 +277,29 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 ### 되돌리기
 
 - 자동 배포를 멈추려면 `DEV_LAMBDA_RELEASE_ENABLED`를 `true`가 아닌 값으로 바꾸거나 지운다. 다음 push부터 시험과 배포를 하지 않는다. 이미 배포된 코드는 그대로다.
-- 이미 배포된 버전을 되돌리려면 `DEV Lambda rollback (manual)` workflow를 사람이 실행한다.
-  1. Actions에서 `DEV Lambda rollback (manual)`을 연다. Run workflow의 브랜치는 `dev`만 쓴다.
-  2. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다.
-  3. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다.
-  4. 환경 `dev-lambda-devai-*`의 승인이 필요하면 승인한다.
-- 스위치가 꺼져 있으면 되돌리기 workflow는 SKIPPED로 끝나며 되돌리지 않는다. 스위치를 끈 상태에서 되돌려야 하면 자동 절차가 없으므로 별칭을 수동으로 옮긴다. 절차는 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/b96bfd2d94648c154b809541d82973e96e29a23d/docs/dev-lambda-release.md) 4절과 12.5절이다.
-- 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다.
-- 되돌리기 결과가 BLOCKED이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
+- 자동 배포만 잠시 멈추려면 보류 변수 `DEV_LAMBDA_AUTO_DEPLOY_HOLD`를 `true`로 준다. 해제는 `false`(또는 빈 값)로 준다. 해제만으로는 배포되지 않는다. 다음 dev push에서 배포된다.
+- 되돌리는 순서(스위치가 켜져 있을 때). 되돌린 뒤 무관한 dev push가 문제 버전을 다시 배포하지 않게 한다.
+  1. 보류를 켠다: `DEV_LAMBDA_AUTO_DEPLOY_HOLD=true`.
+  2. Actions에서 진행 중인 자동 배포 실행이 끝났는지 확인한다. 끝나기 전에 되돌리면 두 실행이 겹친다.
+  3. `DEV Lambda rollback (manual)` workflow를 실행한다. Run workflow의 브랜치는 `dev`만 쓴다. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다. 환경 `dev-lambda-devai-*`의 승인이 필요하면 승인한다.
+  4. 고친 커밋을 dev에 병합한다.
+  5. 보류를 해제한다: `DEV_LAMBDA_AUTO_DEPLOY_HOLD=false`.
+  6. 다음 dev push에서 고친 커밋이 배포된다.
+- 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다. 보류 변수는 되돌리기에 영향을 주지 않는다.
+- 되돌리기 결과 판단:
+  - 대기 중인 되돌리기는 새 배포 요청에 밀려 취소될 수 있다. 취소되면 다시 실행한다.
+  - BLOCKED이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
+  - 도구 상태가 비어 있으면(빈 상태) 별칭이 옮겨지지 않았다고 단정하지 않는다. 로그와 별칭 `live`를 직접 확인한다.
+- 스위치를 끈 상태에서 되돌려야 하면 자동 절차가 없다. 되돌리기 workflow는 SKIPPED로 끝나며 되돌리지 않는다. 이때는 별칭을 수동으로 옮긴다(읽기와 쓰기 모두 `<함수 이름>`은 플랫폼 문서의 표에서 확인한다).
+  1. 현재 별칭을 읽는다: `aws lambda get-alias --function-name <함수 이름> --name live`. 출력의 `FunctionVersion`과 `RevisionId`를 기록한다.
+  2. 되돌릴 게시 버전으로 옮긴다: `aws lambda update-alias --function-name <함수 이름> --name live --function-version <되돌릴 버전> --revision-id <1에서 읽은 RevisionId>`.
+  3. 다시 읽어 `FunctionVersion`이 되돌릴 버전인지 확인한다.
+  - 절차 원문은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/b96bfd2d94648c154b809541d82973e96e29a23d/docs/dev-lambda-release.md) 4절과 12.5절이다.
+
+### 알려진 한계
+
+- push가 잦으면 배포가 밀린다. 각 push가 시험과 배포를 요청하고 함수별로 줄을 서기 때문이다.
+- 무관한 시험 실패도 배포를 멈춘다. 전체 시험이 배포 조건이기 때문이다.
 
 ### 확인 방법
 
