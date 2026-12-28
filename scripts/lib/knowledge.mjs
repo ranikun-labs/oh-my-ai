@@ -12,6 +12,7 @@ import { MANIFEST_FILE, UNLISTED_REASONS, buildManifestFromSource, coverageLine,
 import { createLocalSource } from "./knowledge-local.mjs";
 import { INIT_PROBE_PATHS, planInitFromSnapshot } from "./knowledge-init-plan.mjs";
 import { createInReview } from "./knowledge-in-review.mjs";
+import { runKnowledgeCandidates } from "./knowledge-candidates.mjs";
 import { runKnowledgeResolve } from "./knowledge-resolve.mjs";
 import { runKnowledgeShow } from "./knowledge-show.mjs";
 
@@ -224,6 +225,8 @@ export function runKnowledge(args, { out, err, cwd = process.cwd(), env = proces
   if (sub === "resolve") return runKnowledgeResolve(rest, { out, err, cwd, env, inReview });
   // RPL-608: show 는 resolve 와 같은 판정으로 본문 하나를 읽는다. 로직은 knowledge-show.mjs.
   if (sub === "show") return runKnowledgeShow(rest, { out, err, cwd, env, inReview });
+  // RPL-608: 본문 후보. 기본 꺼짐이고 이용자에게 제공하기 전이라 USAGE 에 싣지 않는다.
+  if (sub === "candidates") return runKnowledgeCandidates(rest, { out, err, cwd, env });
   let apply = false;
   const positional = [];
   for (const a of rest) {

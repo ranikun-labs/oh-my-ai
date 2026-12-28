@@ -381,7 +381,8 @@ function findSupersedesCycles(docs, byId) {
   return out;
 }
 // 목록(manifest)에 못 올라간 .md 의 사유. 이 목록은 check 가 보여 주기만 한다(manifest JSON 에는 들어가지 않는다).
-// 반환: { manifest, errors, warnings, warnItems, unlisted, coverage }
+// 반환: { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy, ignoreUnverified }
+//  - ignoreUnverified: 원천이 무시 판정 중 경고를 냈다. .gitignore 대상이 섞여 있을 수 있다는 뜻이다(RPL-608).
 //  - warnItems: [{ path|null, message }] (warnings 와 같은 순서, path 는 GitHub annotation 용 문서 경로)
 //  - unlisted: [{ path, reason }] reason ∈ unlisted_no_id | index_readme | internal | ignored | invalid_id
 export const UNLISTED_REASONS = Object.freeze(["unlisted_no_id", "index_readme", "internal", "ignored", "invalid_id"]);
@@ -400,6 +401,7 @@ export function buildManifestFromSource(source) {
   // 무시 판정은 원천이 한다. 원천의 예외는 가리지 않고 그대로 전파한다.
   const ignored = new Set();
   for (const rel of all) if (source.isIgnored(rel, warn)) ignored.add(rel);
+  const ignoreUnverified = warnings.length > 0;
   for (const rel of all) if (ignored.has(rel)) unlisted.push({ path: rel, reason: "ignored" });
   const candidates = all.filter(rel => !ignored.has(rel));
   const docs = [];
@@ -520,7 +522,7 @@ export function buildManifestFromSource(source) {
     internal,
     unlisted: unlistedCounts,
   };
-  return { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy };
+  return { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy, ignoreUnverified };
 }
 export function serializeManifest(manifest) {
   return `${JSON.stringify(manifest, null, 2)}\n`;
@@ -602,6 +604,20 @@ export function judge(doc, byId, cyclic) {
     return { eligibility: "excluded", reason: "superseded_full", evidence };
   }
   return { eligibility: "partial", reason: null, effective_scope: remaining, evidence };
+}
+
+// 목록에 없는 문서가 스스로 폐기·전체 대체됐다고 적었는지 본다. 판정 규칙은 judge 를 그대로 쓴다(RPL-608).
+export function isRetiredText(text) {
+  const { data, statusRaw } = readMeta(text);
+  const quiet = () => {};
+  return judge({
+    id: "",
+    ...normalizeStatus(firstScalar(data, STATUS_KEYS), "", quiet, statusRaw),
+    superseded_by: refsOf(data.superseded_by, quiet),
+    superseded_by_notes: notesOf(data.superseded_by),
+    superseded_scope: scopeOf(data.superseded_scope),
+    remaining_valid_scope: scopeOf(data.remaining_valid_scope),
+  }, new Map(), new Set()).eligibility === "excluded";
 }
 
 export function keywordsOf(topic) {
@@ -707,7 +723,8 @@ export function readEffectiveFrom(text) {
 // v2 (true): MCP 스키마 v2용. 항목에 effective_from 과 내부 표지 effective_from_invalid 를 붙이고,
 //   doc_missing 문서를 excluded 에 reason "source_removed" 로 남긴다. CLI 는 이 옵션을 쓰지 않아 출력이 그대로다.
 //   effective_from_invalid 경고는 여기서 만들지 않는다. 응답에 실제로 나온 항목을 본 서버가 고른다.
-export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false }) {
+// inspect(선택): 판정이 끝난 뒤 한 번 부른다. 원천을 더 읽는 호출자(knowledge-candidates)용이며 반환값과 판정은 바꾸지 않는다.
+export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false, inspect = null }) {
   const warnings = [];
   const stop = (state, message) => {
     warnings.push({ code: state, message });
@@ -742,6 +759,7 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false }) {
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
   const judged = judgeRepo(repoId, docs, opts, keys);
+  inspect?.({ source, docs, judged, unlisted: built.unlisted, ignoreUnverified: built.ignoreUnverified });
   if (!v2) return { state: "ok", warnings, judged };
 
   for (const r of [...judged.results, ...judged.excluded]) {
