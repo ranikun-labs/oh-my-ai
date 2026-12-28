@@ -266,6 +266,51 @@ await test("실제 진입점: devai 인자 오류는 종료 2 와 사용법만 �
   assert.equal(r.stdout, "");
 });
 
+await test("헤더는 받았지만 본문이 멈춘 경우: 시간 초과로 응답 없음, 종료 1", async () => {
+  // 헤더(200, HTML)는 즉시 오고 본문은 끝나지 않는다. 실제 fetch 처럼 신호(abort)에서 본문 스트림도 실패시킨다.
+  const stallBody = init => {
+    const stream = new ReadableStream({
+      start(controller) {
+        const keepAlive = setInterval(() => {}, 1000); // unref 타이머만으로는 프로세스가 기다리지 않는다
+        init.signal.addEventListener("abort", () => {
+          clearInterval(keepAlive);
+          controller.error(init.signal.reason);
+        });
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/html" } });
+  };
+  const started = Date.now();
+  const r = await run({ ...okRoutes, [WEB_URL]: stallBody }, ["status", "--json"]);
+  assert.equal(r.code, 1);
+  const web = stateOf(JSON.parse(r.out), "web");
+  assert.equal(web.state, "no_response");
+  assert.equal(web.httpStatus, null);
+  assert.ok(Date.now() - started < 5000, "시간 제한(100ms 주입) 안에 끝나야 함");
+  const text = await run({ ...okRoutes, [WEB_URL]: stallBody });
+  assert.match(text.out, /웹 화면: 응답 없음 \(시간 초과, \d+ ms\)/);
+});
+
+await test("텍스트: 응답함 줄에 '응답함'이 한 번만 나오고 세부 사유가 붙지 않는다", async () => {
+  const { out } = await run(okRoutes);
+  const lines = out.split("\n").filter(line => line.startsWith("- "));
+  assert.equal(lines.length, 3);
+  for (const line of lines) assert.match(line, /^- .+: 응답함 \(HTTP \d+, \d+ ms\)$/);
+});
+
+await test("일부만 무응답: 서비스 문제일 수 있다는 안내와 방화벽·프록시 확인, 인터넷 먼저 안내는 없음", async () => {
+  const { code, out } = await run({ ...okRoutes, [MCP_URL]: hangs });
+  assert.equal(code, 1);
+  assert.match(out, /해당 서비스 문제일 수 있음\. 계속되면 이 PC의 방화벽·프록시 확인/);
+  assert.doesNotMatch(out, /인터넷 연결을 먼저 확인/);
+});
+
+await test("셋 다 무응답: 인터넷 연결을 먼저 확인 안내, 서비스 문제 안내는 없음", async () => {
+  const { out } = await run({ [WEB_URL]: hangs, [OAUTH_URL]: hangs, [MCP_URL]: hangs });
+  assert.match(out, /인터넷 연결을 먼저 확인/);
+  assert.doesNotMatch(out, /해당 서비스 문제일 수 있음/);
+});
+
 let failed = 0;
 for (const r of results) {
   if (r.ok) console.log(`PASS ${r.name}`);

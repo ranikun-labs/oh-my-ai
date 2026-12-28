@@ -404,7 +404,7 @@ Notice는 자동 Update·자동 설치·자동 Login이 **아니다.**
 
 ### Network Behavior
 
-기본적으로 oh-my-ai는 Network를 사용하지 않는다. 예외는 사용자가 명령을 직접 실행했을 때만 일어나는 두 가지다.
+기본적으로 oh-my-ai 코드는 HTTP 요청을 직접 보내지 않는다. 아래 두 예외(Work-start의 Notice 요청, `ohmyai devai status`)는 사용자가 명령을 실행했을 때만 일어난다.
 
 ```text
 명시적 Work-start 실행 시
@@ -422,6 +422,8 @@ ohmyai devai status 실행 시 (RPL-661)
 ```
 
 응답함은 연결이나 로그인 성공을 뜻하지 않는다. 주소는 코드에 고정되어 있어 설정으로 바꿀 수 없다.
+
+별도로, 원격과 통신하는 명령은 git이나 gh를 통해 네트워크를 쓴다. `ohmyai update`는 `git fetch`, `pr-finish`는 `gh`, 옵트인 세션 시작 자동 갱신(`OH_MY_AI_AUTO_UPDATE=1`)은 `git fetch`를 쓴다. 이 요청은 oh-my-ai 코드가 직접 HTTP로 보내는 것이 아니라 git·gh가 보낸다.
 
 일반적인 HTTPS 요청 과정에서 Client IP·요청 시각 같은 Network Metadata가 요청 대상 Host에 노출될 수 있다는 점은 축소하지 않고 명시한다. 이는 oh-my-ai가 별도로 수집·전송하는 데이터가 아니라 HTTPS 요청 자체의 일반 속성이다.
 
