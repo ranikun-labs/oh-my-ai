@@ -573,8 +573,9 @@ resolve_document_env() {
   if [ "$tools" = "on" ]; then
     [ "$scopes" = "on" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OAUTH_DOCUMENT_SCOPES도 on이어야 합니다 (없으면 모든 문서 도구가 다시 연결하라고 답한다). 아무것도 바꾸지 않았습니다."
     [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
-    # 꺼짐에서 켜는 경우에만 개인정보 안내 확인 기록을 요구한다. 이미 켜진 재배포는 요구하지 않는다 (RPL-633).
-    if [ "$CUR_DOC_TOOLS" != "on" ]; then
+    # 개인정보 안내 확인 기록은 처음 켜거나 함수 이름이 바뀔 때 요구한다. 이미 켜진 재배포는 면제한다 (RPL-633).
+    # 면제는 도구 스위치·문서 권한·OAuth 모드·함수 이름이 모두 현재 함수와 같을 때만 인정한다.
+    if [ "$CUR_DOC_TOOLS" != "on" ] || [ "$CUR_DOC_SCOPES" != "on" ] || [ "$OAUTH_ON" -ne 1 ] || [ "$CUR_DOC_FUNCTION" != "$fn" ]; then
       [ -n "$DOCUMENT_NOTICE_DATE" ] \
         || die "문서 도구를 처음 켜려면 --document-notice-date YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
       document_notice_ok "$DOCUMENT_NOTICE_DATE" \

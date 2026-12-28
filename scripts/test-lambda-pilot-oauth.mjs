@@ -695,3 +695,33 @@ test("문서 도구 켜기: 형식이 맞는 확인 기록이면 진행하고, �
   assert.notEqual(missing.status, 0, missing.out);
   assert.doesNotMatch(missing.calls, WRITE);
 });
+
+// 이미 켜진 판정(RPL-633 후속): 도구 스위치·문서 권한·함수 이름이 모두 현재 함수와 같을 때만 확인 기록을 면제한다.
+test("문서 도구 재배포: 함수 이름을 바꾸면 이미 켜진 것으로 보지 않아 확인 기록을 요구한다", () => {
+  const current = onFunction({ ...ONE, ...HUB });
+  const renamed = { OHMYAI_DOCUMENT_HUB_FUNCTION: "example-other-hub" };
+  const refused = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...current, ...renamed } });
+  assert.notEqual(refused.status, 0, refused.out);
+  assert.match(refused.out, /중단: .*--document-notice-date/);
+  assert.doesNotMatch(refused.calls, WRITE);
+  const ok = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { ...EXISTING, extraEnv: { ...current, ...renamed } });
+  assert.equal(ok.status, 0, ok.out);
+  // 같은 함수 이름의 재배포는 확인 기록 없이 된다 (면제는 그대로).
+  const same = run(setup(), DEPLOY, { ...EXISTING, extraEnv: current });
+  assert.equal(same.status, 0, same.out);
+});
+
+// 날짜 확인은 date -d(GNU 전용)에 기대지 않는다. BSD date처럼 -d를 거부하는 date에서도 오늘 UTC 날짜를 받아야 한다.
+test("개인정보 안내 날짜 확인: date -d를 거부하는 date에서도 오늘(UTC)은 통과하고 미래·잘못된 날짜는 막힌다", () => {
+  const ctx = setup();
+  const realDate = spawnSync("bash", ["-c", "command -v date"], { encoding: "utf8" }).stdout.trim();
+  fs.writeFileSync(path.join(ctx.bin, "date"), `#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = -d ] && exit 1; done\nexec ${realDate} "$@"\n`, { mode: 0o755 });
+  const check = (value) => spawnSync("bash", ["-c", 'source "$1"; document_notice_ok "$2" && echo OK || echo NO', "x", path.join(ROOT, "server", "deploy", "document-notice-check.sh"), value], {
+    env: { PATH: `${ctx.bin}:${process.env.PATH}` }, encoding: "utf8",
+  }).stdout.trim();
+  assert.equal(check(todayUtc()), "OK");
+  assert.equal(check(todayUtc(-1)), "OK");
+  assert.equal(check(todayUtc(1)), "NO");
+  assert.equal(check("2026-02-30"), "NO");
+  assert.equal(check("2026-1-1"), "NO");
+});
