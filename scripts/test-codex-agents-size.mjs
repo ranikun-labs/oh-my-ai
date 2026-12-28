@@ -78,6 +78,14 @@ if (boundary < 0) failures.push(`상세 절 경계가 없다: ${DETAIL_BOUNDARY}
 else if (boundary <= previous) failures.push(`상세 절 경계가 필수 항목 앞에 있다: ${DETAIL_BOUNDARY}`);
 else if (boundary > SAFE_BYTES) failures.push(`필수 영역 끝(${boundary})이 ${SAFE_BYTES}바이트를 넘는다`);
 
+// The whole quality section (RPL-482) must also fit under the real cap, so a Codex
+// load keeps all of it, not just the first lines. Checked only when the boundary exists.
+if (boundary >= 0) {
+  const qualityEndChar = text.indexOf("\n## ", lineStartChar(DETAIL_BOUNDARY) + 1);
+  const qualityEnd = toBytes(qualityEndChar < 0 ? text.length : qualityEndChar);
+  if (qualityEnd > CAP_BYTES) failures.push(`품질 기준 절 끝(${qualityEnd})이 상한 ${CAP_BYTES}바이트를 넘는다`);
+}
+
 for (const item of MUST_KEEP_LINES) {
   const start = lineStart(item);
   if (start < 0) failures.push(`필수 줄이 없다: ${item}`);
