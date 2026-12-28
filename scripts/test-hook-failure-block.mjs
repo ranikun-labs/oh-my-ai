@@ -103,9 +103,9 @@ check("실행 파일이 있으면 입력·출력·종료코드를 그대로 전�
     assert.equal(r.stderr, "");
   }
 });
-check("누락 시 차단은 Bash 가드 훅 하나에만 있다", () => {
+check("누락 시 차단은 Bash 가드 훅과 두 역할 Agent 가드 훅에만 있다", () => {
   const blocking = Object.values(source.hooks).flat().flatMap((group) => group.hooks).filter((hook) => /exit 2/.test(hook.command));
-  assert.deepEqual(blocking, [bashGroup(source).hooks[0]]);
+  assert.deepEqual(blocking, [source.hooks.PreToolUse.find((group) => group.matcher === "^(Agent|Task)$").hooks[0], bashGroup(source).hooks[0]]);
 });
 
 const installer = (mode, target) => {
@@ -172,12 +172,16 @@ check("사용자가 고친 가드 훅은 덮어쓰지 않고 충돌로 남긴다
 
 // RPL-142: 작성·검수 Agent 모델 가드 훅(matcher ^(Agent|Task)$)도 같은 설치 규칙을 따른다. 설치는 한 번만 되고 재설치는 중복을 만들지 않는다.
 const agentGroups = (settings) => settings.hooks.PreToolUse.filter((group) => group.matcher === "^(Agent|Task)$");
+const agentGroupsOf = agentGroups;
+// 옛 설치본(이전 커밋의 wrapper 명령): 실행 파일 없을 때의 검사가 없는 형태.
+const legacyCommand = (command) => command.slice(0, command.indexOf("; else ")) + "; else cat >/dev/null 2>&1 || :; fi";
 check("Agent 모델 가드 훅은 원본에 한 번만 있고 PreToolUse 명령으로 판정을 호출한다", () => {
   const groups = agentGroups(source);
   assert.equal(groups.length, 1);
   assert.equal(groups[0].hooks.length, 1);
   assert.match(groups[0].hooks[0].command, /hook claude PreToolUse/);
-  assert.equal(groups[0].hooks[0].timeout, 5);
+  assert.equal(groups[0].hooks[0].timeout, 15);
+  assert.equal(groups[0].hooks[0].onFailure, "block");
 });
 check("Agent 모델 가드 훅: 설치 전 설치본에 넣고 재설치해도 중복이 없다", () => {
   const target = path.join(tmp, "agent-guard-fresh.json");
@@ -205,6 +209,63 @@ check("Agent 모델 가드 훅: 옛 설치본(가드 그룹 없음)에 추가하
   assert.equal(agentGroups(merged).length, 1);
   assert.deepEqual(merged.hooks.PreToolUse.find((group) => group.matcher === "^Agent$").hooks, [userAgentHook]);
   assert.equal(installer("check", target), "ready");
+});
+
+// RPL-142 검수 지적(MAJOR-2): 작성·검수 Agent 가드 훅도 Bash 가드와 같은 실패 처리를 받는다.
+const agentHook = () => agentGroupsOf(source)[0].hooks[0];
+const runAgentHook = (home, input) => spawnSync("/bin/sh", ["-c", agentHook().command], { input, encoding: "utf8", env: { PATH: process.env.PATH, HOME: home }, timeout: 10000 });
+check("Agent 가드 훅은 시작 실패 시 막고(onFailure block) 제한 시간 15초를 쓴다", () => {
+  assert.equal(agentHook().onFailure, "block");
+  assert.equal(agentHook().timeout, 15);
+});
+check("Agent 가드 훅: 실행 파일이 종료 코드 1로 실패하면 실패로 끝난다", () => {
+  const home = fs.mkdtempSync(path.join(tmp, "agent-home-"));
+  fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".local", "bin", "oh-my-ai"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const r = runAgentHook(home, JSON.stringify({ tool_name: "Agent", tool_input: { subagent_type: "harness-writer" } }));
+  assert.notEqual(r.status, 0);
+});
+check("Agent 가드 훅: 실행 파일이 없으면 두 역할 Agent 입력만 exit 2로 막는다(변형 포함)", () => {
+  const home = fs.mkdtempSync(path.join(tmp, "agent-nobin-"));
+  for (const name of ["harness-writer", "Harness Writer", "independent_reviewer", "oh-my-ai:Independent-Reviewer:", "harness\u200Bwriter"]) {
+    const r = runAgentHook(home, JSON.stringify({ tool_name: "Agent", tool_input: { subagent_type: name, model: "x", effort: "high" } }));
+    assert.equal(r.status, 2, `${name}: status ${r.status}`);
+    assert.match(r.stderr, /가드/);
+  }
+  for (const input of [
+    JSON.stringify({ tool_name: "Agent", tool_input: { subagent_type: "general-purpose", prompt: "harness-writer" } }),
+    JSON.stringify({ tool_name: "Agent", tool_input: { subagent_type: "independent-reviewer-helper" } }),
+    JSON.stringify({ tool_name: "Bash", tool_input: { command: "echo harness-writer" } }),
+    "",
+  ]) {
+    const r = runAgentHook(home, input);
+    assert.equal(r.status, 0, `통과해야 함: ${input.slice(0, 60)} status ${r.status}`);
+  }
+});
+check("Agent 가드 훅: 옛 형태(검사 없는 wrapper, timeout 5)가 설치돼 있으면 새 형태로 바꾸고 재설치는 중복을 만들지 않는다", () => {
+  const target = path.join(tmp, "agent-guard-legacy.json");
+  const legacy = structuredClone(source);
+  const legacyGroup = agentGroupsOf(legacy)[0];
+  legacyGroup.hooks[0] = { type: "command", command: legacyCommand(agentHook().command), timeout: 5 };
+  fs.writeFileSync(target, JSON.stringify(legacy));
+  assert.equal(installer("check", target), "incomplete");
+  installer("merge", target);
+  const merged = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(agentGroupsOf(merged).length, 1);
+  assert.equal(agentGroupsOf(merged)[0].hooks.length, 1);
+  assert.equal(agentGroupsOf(merged)[0].hooks[0].command, agentHook().command);
+  assert.equal(agentGroupsOf(merged)[0].hooks[0].timeout, 15);
+  assert.equal(agentGroupsOf(merged)[0].hooks[0].onFailure, "block");
+  assert.equal(installer("check", target), "ready");
+  const once = fs.readFileSync(target, "utf8");
+  installer("merge", target);
+  assert.equal(fs.readFileSync(target, "utf8"), once);
+});
+check("Bash 가드 항목은 이번 변경으로 바뀌지 않는다(matcher·명령·timeout 15·block)", () => {
+  assert.match(bashGroup(source).matcher, /^\^\(Bash\|/);
+  assert.equal(bashGroup(source).hooks.length, 1);
+  assert.equal(bashGroup(source).hooks[0].timeout, 15);
+  assert.equal(bashGroup(source).hooks[0].onFailure, "block");
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });

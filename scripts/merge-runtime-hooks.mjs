@@ -139,6 +139,15 @@ function looksLikeCustomisedManagedOperation(operation, command) {
   return false;
 }
 
+// RPL-142: 두 역할 Agent 가드 명령(claude/settings.json과 같은 문자열). 실행 파일이 없을 때는 Bash 가드처럼
+// 입력을 보고 막는다. 판정 대상은 subagent_type 필드의 마지막 비어 있지 않은 콜론 구간이다(이름 정규화는 판정 모듈과 같다).
+// 이 명령을 바꿀 때는 지금 형태를 지우지 말고 새 형태를 더한다(설치본이 충돌로 판정되지 않게).
+const AGENT_GUARD_COMMAND = String.raw`if [ -x "$HOME/.local/bin/oh-my-ai" ]; then "$HOME/.local/bin/oh-my-ai" hook claude PreToolUse; else I=$(cat 2>/dev/null) || I=; S=$(printf '%s' "$I" | LC_ALL=C tr -d '\n' | LC_ALL=C sed -nE 's/.*"subagent_type" *: *"([^"]*)".*/\1/p' | head -n 1); K=$(printf '%s' "$S" | LC_ALL=C tr ':' '\n' | LC_ALL=C tr -cd 'a-zA-Z0-9\n' | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C grep -v '^$' | LC_ALL=C tail -n 1); case "$K" in harnesswriter|independentreviewer) echo "작성·검수 Agent 모델 가드 실행 파일(oh-my-ai)이 없어 두 역할 Agent 호출을 막았습니다. make install-shared 로 다시 설치한 뒤 실행하세요." >&2; exit 2;; esac; fi`;
+
+function isAgentGuardOperation(command) {
+  return normaliseCommand(command) === normaliseCommand(AGENT_GUARD_COMMAND);
+}
+
 const operationSpecs = [
   {
     id: "claude.session-start-routing",
@@ -224,12 +233,16 @@ const operationSpecs = [
     ),
   },
   {
-    // RPL-142: 작성·검수 Agent 모델 가드. 같은 wrapper 명령이지만 matcher가 달라 jira-tracking-guard와 구별된다.
+    // RPL-142: 작성·검수 Agent 모델 가드. matcher가 달라 jira-tracking-guard와 구별된다.
+    // 옛 설치본(검사 없는 wrapper)도 같은 operation으로 보고 새 명령으로 바꾼다.
     id: "claude.agent-model-guard",
     runtime: "claude",
     event: "PreToolUse",
     matcher: "literal:^(Agent|Task)$",
-    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
+    matches: (hook) => hook?.type === "command" && (
+      isWrapperOperation(hook.command, "claude", "PreToolUse")
+      || isAgentGuardOperation(hook.command)
+    ),
   },
   {
     id: "claude.korean-report-guard",
