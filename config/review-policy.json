@@ -207,6 +207,7 @@
       "scripts/lib/jira-ticket-bundle.mjs",
       "scripts/lib/jira-ticket-create-workflow.mjs",
       "scripts/lib/jira-ticket-runtime-entry.mjs",
+      "scripts/lib/knowledge-candidates.mjs",
       "scripts/lib/knowledge-core.mjs",
       "scripts/lib/knowledge-in-review.mjs",
       "scripts/lib/knowledge-init-plan.mjs",

@@ -31,7 +31,7 @@ export const DEFAULT_TYPES = ["spec", "adr", "decision"];
 
 export const USAGE_RESOLVE = "usage: ohmyai knowledge resolve [--repos a,b] [--topic \"text\"] [--sort relevance] [--include-draft] [--no-partial] [--types spec,adr,decision] [--offline] [--root <dir>] [--format json|text]";
 
-class UsageError extends Error {}
+export class UsageError extends Error {}
 // 커밋 트리를 풀 임시 폴더를 만들지 못한 경우(읽기 전용 샌드박스 등). 일반 오류(1)·사용 오류(2)와 구분해 3으로 끝낸다.
 export class TmpDirError extends Error {}
 export const EXIT_TMP_UNWRITABLE = 3;
@@ -52,7 +52,7 @@ export function loadRepoConfig(file = REPO_CONFIG) {
   return data.repos;
 }
 
-function parseArgs(args) {
+export function parseArgs(args) {
   const o = { repos: null, topic: null, sort: null, includeDraft: false, noPartial: false, types: DEFAULT_TYPES, offline: false, root: null, format: "json" };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -202,7 +202,8 @@ export function extractTree(clone, sha, tmp, remote, extraEnv = {}) {
 }
 
 // 레포 한 개를 조회한다. 반환: { coverage, warnings, judged: {results, excluded} | null, missingClone?: true }
-export function processRepo(repo, root, opts, keys) {
+// inspect(선택): 임시 트리를 지우기 전에 judgeSnapshot 이 부른다. 결과를 내지 않는 레포에서는 부르지 않는다.
+export function processRepo(repo, root, opts, keys, inspect = null) {
   const clone = path.join(root, repo.id);
   const ref = `origin/${repo.branch}`;
   const warnings = [];
@@ -258,7 +259,7 @@ export function processRepo(repo, root, opts, keys) {
     if (!ex.ok) return stop("unreachable", ex.error);
     // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
     // opts.ignoreTimeoutMs 는 시험에서만 줄인다. CLI 인자로는 받지 않는다.
-    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp, { ignoreTimeoutMs: opts.ignoreTimeoutMs }), opts, keys });
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp, { ignoreTimeoutMs: opts.ignoreTimeoutMs }), opts, keys, inspect });
     for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
     if (snap.state !== "ok") {
       coverage.state = snap.state;
