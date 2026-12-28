@@ -69,8 +69,9 @@ const TWO_LAYERS = [
   "- 순서 번호, 상태, 선택, 정보를 전하는 요소는 브랜드 강조의 개수로 세지 않는다.",
 ];
 /** 넣은 기준이나 받지 못한 기준(NOT_RUN)이 있을 때만 블록을 낸다. 조건이 안 맞아 뺀 기준(SKIPPED)은 말하지 않는다. */
-const expertShown = context => (context.expert ?? []).some(rule => rule.status === "PASS" || rule.status === "NOT_RUN");
-const expertMissing = context => (context.expert ?? []).filter(rule => rule.status === "NOT_RUN").map(rule => `- 받지 못한 전문 기준: ${rule.label}, ${rule.reason}. 추측해서 채우거나 근거로 들지 않는다.`);
+const allExpert = context => [...(context.expert ?? []), ...(context.expertLate ?? [])];
+const expertShown = context => allExpert(context).some(rule => rule.status === "PASS" || rule.status === "NOT_RUN");
+const expertMissing = context => allExpert(context).filter(rule => rule.status === "NOT_RUN").map(rule => `- 받지 못한 전문 기준: ${rule.label}, ${rule.reason}. 추측해서 채우거나 근거로 들지 않는다.`);
 export const expertProduceBlock = context => (expertShown(context) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...expertMissing(context), "</전문 기준>"].join("\n") : "");
 const expertEvaluateBlock = (context, motion) => (expertShown(context) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", ...expertMissing(context), motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
 

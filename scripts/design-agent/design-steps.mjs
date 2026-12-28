@@ -15,7 +15,7 @@ import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { motionFacts } from "./context.mjs";
+import { addLateMotionRules, motionFacts } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 
@@ -280,8 +280,12 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         // 바이트가 같은 화면은 나빠질 수 없으므로 달라진 화면만 짝지어 준다.
         const pairs = !before ? [] : images.flatMap(image => { const old = before.images.find(item => item.file === image.file && item.sha256 !== image.sha256); return old ? [{ view: image.file.replace(/\.png$/, ""), old }] : []; });
         const compareViews = pairs.map(pair => pair.view), beforeFiles = compareViews.map(beforeName), fixIds = recheck.map((_, index) => fixId(index)), askKeep = !before;
+      const htmlText = () => { try { return readRegular(record.path(`versions/v${version}/index.html`)).toString("utf8"); } catch { return null; } };
+      addLateMotionRules({ config, context, request, html: htmlText(), version });
+      run.expert_rules = [...(context.expert ?? []), ...(context.expertLate ?? [])];
+      const lateMotion = () => motionFacts(htmlText());
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, motion: motionFacts(readRegular(record.path(`versions/v${version}/index.html`)).toString("utf8")), defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words }),
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, motion: lateMotion(),  defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words }),
           files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: [...compareViews, ...fixIds], withKeep: askKeep }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
