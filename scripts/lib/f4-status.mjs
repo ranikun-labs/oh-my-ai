@@ -28,7 +28,7 @@ const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,79}$/;
 const sha256 = value => createHash("sha256").update(value, "utf8").digest("hex");
 
 export const FOOTER = "저장된 기록 기준이며 Jira·GitHub의 현재 상태는 확인하지 않았습니다. 실행 승인이 아닙니다.";
-export const NOT_CHECKED = "실패 장부, 상태 폴더 바인딩, Jira, GitHub, 목표 범위 변경(scopeRevision·owner·업무 제거), 승인 기록의 scope 형식은 확인하지 않음";
+export const NOT_CHECKED = "실패 장부, 상태 폴더 바인딩, Jira, GitHub, 목표 범위 변경(scopeRevision·owner·업무 제거), 승인 기록의 scope 형식, 목표 정의 형식(source, scopeRevision, 업무 항목 키)은 확인하지 않음";
 const CATEGORY_LABEL = Object.freeze({
   DONE: "완료",
   RESULT_WAIT: "결과 대기",
@@ -123,10 +123,6 @@ function judgeOne(item, c) {
   const historyKnown = c.history.status !== "unreadable";
   const verdict = (category, code, reason) => row(taskId, category, code, reason);
 
-  // 0. The engine refuses the whole call on an input problem, before it reads any record.
-  if (c.inputProblems.has(taskId)) {
-    return verdict("NOT_READY", c.inputProblems.get(taskId), "엔진이 입력을 거부함. 업무 설정과 프롬프트 파일을 확인해야 함");
-  }
   // 1. Stored DONE.
   if (row0?.status === "DONE") return verdict("DONE", "DONE", "저장된 기록에서 완료됨");
   // 2. A file exists but cannot be read or does not match its task.
@@ -153,6 +149,10 @@ function judgeOne(item, c) {
     return verdict("NEEDS_PERSON", "ATTEMPT_RECORD_DAMAGED", "실행 이력에는 기록이 있으나 실행 기록 파일이 없음");
   }
 
+  // The stored DONE and the stored Attempt come first (above). A task without a stored record is refused by the input check.
+  if (c.inputProblems.has(taskId)) {
+    return verdict("NOT_READY", c.inputProblems.get(taskId), "엔진이 입력을 거부함. 업무 설정과 프롬프트 파일을 확인해야 함");
+  }
   // 10. No Attempt: dependencies first.
   const deps = item.dependsOn;
   if (!Array.isArray(deps) || !deps.every(dep => typeof dep === "string" && dep.length > 0)) {
