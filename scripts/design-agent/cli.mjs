@@ -241,6 +241,8 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     lines.push(...revisionLines(run), ...dataLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
+    // 목적지를 비교한 실행만 한계 한 줄을 붙인다(다른 실행은 바꾸지 않는다).
+    if (run.steps.some(step => step.contract_link_limit)) lines.push("한계: 도구가 못 보는 링크가 있을 수 있음(목적지는 도구가 보이는 링크만 비교함)");
     lines.push("단계:", ...run.steps.map(step => `  ${step.id}${step.version ? ` v${step.version}` : ""}: ${step.status}${step.reason ? ` (${step.reason})` : ""} ${(step.ms / 1000).toFixed(1)}초`));
     if (run.ai_calls.length > 0) {
       lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);

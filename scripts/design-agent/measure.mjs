@@ -184,7 +184,9 @@ const externalRequests = result => result.blockedRequests.map(item => ({
 const squeeze = value => String(value).replace(/\s+/g, " ").trim();
 const compact = value => String(value).replace(/\s+/g, "");
 // 이름 비교: 앞뒤 기호·공백을 뺀다(기존 문구 검사와 같은 정규화). {{이름}} 자리표시는 아무 글자나 맞는다.
-const nameOf = value => squeeze(value).replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, "");
+// 앞뒤 기호를 빼되 {{이름}} 자리표시의 중괄호는 남긴다. 기호만 있는 이름("×")은 빈 값이 아니라 원문으로 비교한다.
+const nameOf = value => squeeze(value).replace(/^(?:(?!\{\{)[\s\p{P}\p{S}])+/u, "").replace(/(?:(?!\}\})[\s\p{P}\p{S}])+$/u, "");
+const labelOf = value => nameOf(value) || squeeze(value);
 const sameText = (actual, wanted) => {
   if (!/\{\{[^{}]*\}\}/.test(wanted)) return compact(actual) === compact(wanted);
   const pattern = wanted.split(/\{\{[^{}]*\}\}/).map(part => compact(part).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*");
@@ -199,30 +201,48 @@ export const normalizeHref = value => {
 /** 말줄임 여부는 글자가 아니라 도구의 text-ellipsis 결과로 안다. 보인 제목이 전체 글의 앞부분이면 잘린 것이다. */
 const titleCut = (view, shown) => (view.checks ?? []).some(check => check.id === "text-ellipsis"
   && (Array.isArray(check.findings) ? check.findings : []).some(row => /(^|\s|>)h1$/.test(row?.selector ?? "") || (compact(row?.text ?? "").startsWith(compact(shown)) && compact(row?.text ?? "").length > compact(shown).length)));
+const actualHref = row => (typeof row.href === "string" ? normalizeHref(row.href) : null);
+/** 같은 상태·같은 이름의 필수 링크 묶음을 함께 판정한다. 목적지가 빠지면 결함, 목록에 적지 않은 같은 이름 링크가 있으면 한계, 모두 맞으면 통과. */
+function linkGroupChecks(view, key, group, defects, notRun) {
+  const ids = group.map(item => item.id).join(",");
+  const rows = view.visibleLinks.filter(row => row && sameText(labelOf(row.name ?? ""), key));
+  // 이름이 목록에 없으면 없다고 단정하지 않는다(카드 전체 링크, 스크립트 이동 등을 못 볼 수 있다).
+  if (rows.length === 0) { notRun.push(`link-not-listed:${ids}`); return; }
+  if (rows.some(row => /…$/.test(row.name ?? ""))) { notRun.push(`link-name-cut:${ids}`); return; }
+  const listed = group.map(item => normalizeHref(item.href));
+  const missing = group.filter(item => !rows.some(row => actualHref(row) === normalizeHref(item.href)));
+  if (missing.length > 0) {
+    const shown = rows.map(row => row.href ?? "주소 없음").join(", ");
+    const detail = group.length === 1 && rows.length === 1
+      ? `필수 링크 목적지가 다름. 기대 ${group[0].href}, 실제 ${rows[0].href ?? "주소 없음"}`
+      : `필수 링크 목적지가 없음. 기대 ${missing.map(item => item.href).join(", ")}, 이 이름의 실제 링크 ${shown}`;
+    defects.push({ check: "contract-link", view: view.id, selector: `"${group[0].text}"`, text: shown, detail });
+    return;
+  }
+  for (const row of rows) {
+    if (listed.includes(actualHref(row))) continue;
+    notRun.push(`link-extra:${ids}: 같은 이름의 적지 않은 링크 있음 "${key}" → ${row.href ?? "주소 없음"}`);
+  }
+}
 export function contractChecks(view, items, state) {
   const defects = [], notRun = [];
-  for (const item of items) {
-    if (item.href !== undefined) {
-      if (!Array.isArray(view.visibleLinks)) { notRun.push(`link-unmeasured:${item.id}`); continue; }
-      if (view.visibleLinksTruncated) { notRun.push(`link-truncated:${item.id}`); continue; }
-      const rows = view.visibleLinks.filter(row => row && sameText(nameOf(row.name ?? ""), nameOf(item.text)));
-      // 이름이 목록에 없으면 없다고 단정하지 않는다(카드 전체 링크, 스크립트 이동 등을 못 볼 수 있다).
-      if (rows.length === 0) notRun.push(`link-not-listed:${item.id}`);
-      else if (rows.some(row => /…$/.test(row.name ?? ""))) notRun.push(`link-name-cut:${item.id}`);
-      for (const row of rows) {
-        const actual = typeof row.href === "string" ? row.href : null;
-        if (actual === null || normalizeHref(actual) !== normalizeHref(item.href)) {
-          defects.push({ check: "contract-link", view: view.id, selector: `"${item.text}"`, text: actual ?? "(주소 없음)", detail: `필수 링크 목적지가 다름. 기대 ${item.href}, 실제 ${actual ?? "주소 없음"}` });
-        }
-      }
+  const links = items.filter(item => item.href !== undefined);
+  if (links.length > 0 && !Array.isArray(view.visibleLinks)) for (const item of links) notRun.push(`link-unmeasured:${item.id}`);
+  else if (links.length > 0 && view.visibleLinksTruncated) for (const item of links) notRun.push(`link-truncated:${item.id}`);
+  else if (links.length > 0) {
+    const groups = new Map();
+    for (const item of links) {
+      const key = labelOf(item.text);
+      groups.set(key, [...(groups.get(key) ?? []), item]);
     }
-    if (item.role === "title") {
-      if (view.visibleTitle === undefined) { notRun.push(`title-unmeasured:${item.id}`); continue; }
-      if (Array.isArray(view.visibleTitles)) { notRun.push(`title-multiple:${item.id}`); continue; }
-      if (view.visibleTitle === null) { notRun.push(`title-missing:${item.id}`); continue; }
-      if (titleCut(view, view.visibleTitle)) { notRun.push(`title-cut:${item.id}`); continue; }
-      if (!sameText(view.visibleTitle, item.text)) defects.push({ check: "contract-title", view: view.id, selector: `h1 (${state})`, text: view.visibleTitle, detail: `상태 ${state}의 제목이 원문과 다름. 기대 "${item.text}", 실제 "${view.visibleTitle}"` });
-    }
+    for (const [key, group] of groups) linkGroupChecks(view, key, group, defects, notRun);
+  }
+  for (const item of items.filter(item => item.role === "title")) {
+    if (view.visibleTitle === undefined) { notRun.push(`title-unmeasured:${item.id}`); continue; }
+    if (Array.isArray(view.visibleTitles)) { notRun.push(`title-multiple:${item.id}`); continue; }
+    if (view.visibleTitle === null) { notRun.push(`title-missing:${item.id}`); continue; }
+    if (titleCut(view, view.visibleTitle)) { notRun.push(`title-cut:${item.id}`); continue; }
+    if (!sameText(view.visibleTitle, item.text)) defects.push({ check: "contract-title", view: view.id, selector: `h1 (${state})`, text: view.visibleTitle, detail: `상태 ${state}의 제목이 원문과 다름. 기대 "${item.text}", 실제 "${view.visibleTitle}"` });
   }
   return { defects, notRun };
 }
