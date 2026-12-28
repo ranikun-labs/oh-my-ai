@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MANIFEST_FILE, buildManifestFromSource, judgeRepo, readHeadings, readTitle } from "./knowledge-core.mjs";
-import { createLocalSource } from "./knowledge-local.mjs";
+import { createSnapshotSource } from "./knowledge-local.mjs";
 import { extractTree, git, gitError, normalizeRemote } from "./knowledge-resolve.mjs";
 import { UPDATE_CHANNEL_BRANCHES, resolveUpdateChannel } from "./update-channel.mjs";
 
@@ -143,7 +143,7 @@ function compareDev(repo, clone, opts, keys, main, entry) {
   try {
     const ex = extractTree(clone, devSha, tmp, remote, env);
     if (!ex.ok) throw new Unknown(ex.error);
-    const built = buildManifestFromSource(createLocalSource(tmp));
+    const built = buildManifestFromSource(createSnapshotSource(tmp));
     // 구조 오류(id 중복 등)가 있으면 목록을 믿을 수 없다. dev 의 목록 파일이 낡은 것(drift)은 판정에 쓰지 않으므로 막지 않는다.
     if (built.errors.length) throw new Unknown(`origin/${DEV} 문서 구조 오류 ${built.errors.length}건: ${built.errors[0]}`);
     const docs = built.manifest.documents.map(d => {

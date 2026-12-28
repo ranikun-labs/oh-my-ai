@@ -68,7 +68,8 @@ function commit(work, files, message, manifest = true) {
     const g = spawnSync(process.execPath, [CLI, "knowledge", "manifest", work, "--apply"], { encoding: "utf8" });
     assert.equal(g.status, 0, g.stderr);
   }
-  git(work, ["add", "-A"]);
+  // -f: .gitignore 대상이 커밋된 저장소도 만든다.
+  git(work, ["add", "-A", "-f"]);
   git(work, ["commit", "-q", "-m", message]);
 }
 // main 과 (있으면) dev 를 가진 원격과 클론.
@@ -272,6 +273,44 @@ test("dev 의 목록 파일이 낡아도 알리고, 구조 오류면 확인 못 
   assert.equal(r.in_review.repos["docs-m"].state, "unknown");
   assert.match(r.in_review.repos["docs-m"].reason, /구조 오류/);
   assert.equal(r.results.length, 2);
+});
+
+const G = makeRepo("docs-g", {
+  ".gitignore": "private/\n",
+  "adr/ADR-0301-g.md": doc("ADR-0301", "accepted", "감마 공개"),
+  "private/ADR-0302-g.md": doc("ADR-0302", "accepted", "감마 무시됨"),
+}, {
+  "adr/ADR-0301-g.md": doc("ADR-0301", "accepted", "감마 공개", "dev 본문"),
+  "private/ADR-0302-g.md": doc("ADR-0302", "accepted", "감마 무시됨", "dev 본문"),
+  "private/ADR-0303-g.md": doc("ADR-0303", "accepted", "감마 dev 무시됨"),
+});
+test("상속된 git 환경에서도 무시 문서는 검토 중에 나오지 않는다", () => {
+  const linked = path.join(base, "linked-g");
+  git(G.clone, ["worktree", "add", "-q", "--detach", linked, "origin/dev"]);
+  const dir = git(linked, ["rev-parse", "--absolute-git-dir"]);
+  const env = { GIT_DIR: dir, GIT_INDEX_FILE: path.join(dir, "index") };
+  const args = ["resolve", "--repos", "docs-g", "--topic", "감마", "--include-draft"];
+  const r = run([...args, ...J], { env });
+  assert.deepEqual(reasons(json(r)), { "ADR-0301": "dev_changed" }, r.err);
+  assert.doesNotMatch(r.out + r.err, /무시됨|private\//);
+  assert.deepEqual(json(r), json(run([...args, ...J])));
+  for (const id of ["ADR-0301", "ADR-0302", "ADR-0303"]) {
+    const show = ["show", id, "--repos", "docs-g", ...T];
+    const inherited = run(show, { env });
+    const plain = run(show);
+    assert.deepEqual([inherited.code, inherited.out, inherited.err], [plain.code, plain.out, plain.err]);
+    assert.doesNotMatch(inherited.out + inherited.err, /무시됨|private\//);
+    if (id === "ADR-0301") assert.match(inherited.out, /검토 중/);
+    else assert.doesNotMatch(inherited.out + inherited.err, /검토 중/);
+  }
+});
+
+test("고정 커밋 스냅숏은 격리된 원천으로만 읽는다", () => {
+  for (const f of ["knowledge-resolve.mjs", "knowledge-in-review.mjs"]) {
+    const text = fs.readFileSync(path.join(repoRoot, "scripts", "lib", f), "utf8");
+    assert.match(text, /createSnapshotSource\(tmp/, f);
+    assert.doesNotMatch(text, /createLocalSource/, f);
+  }
 });
 
 fs.rmSync(base, { recursive: true, force: true });
