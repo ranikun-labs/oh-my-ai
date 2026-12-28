@@ -690,6 +690,7 @@ export function collectClaudeSessionUsage({ root, sessionId }) {
 
   const agentTypeCache = new Map();
   const groups = [];
+  let mainWake = null;
   for (const { file, subagent } of sources) {
     let text;
     try {
@@ -699,6 +700,8 @@ export function collectClaudeSessionUsage({ root, sessionId }) {
       continue;
     }
     coverage.files += 1;
+    // 메인 세션 파일만 행 순서대로 읽어 깨어난 원인을 붙인다(하위 에이전트 파일은 원인 구분 없이 sidechain 으로 센다).
+    if (!subagent) mainWake = analyzeMainWakeText(text);
     const { records, stats } = parseClaudeSessionJsonl(text, { file });
     coverage.linesRead += stats.linesRead;
     coverage.malformedLines += stats.malformedLines;
@@ -716,7 +719,139 @@ export function collectClaudeSessionUsage({ root, sessionId }) {
   const merged = mergeRecords(groups);
   coverage.requestsDeduped = merged.records.length;
   coverage.duplicateRowsRemoved += merged.duplicatesRemoved;
-  return { records: merged.records, coverage };
+  return { records: merged.records, coverage, mainWake };
+}
+
+// ---------------------------------------------------------------------------
+// 깨어난 원인 (RPL-141): 메인 세션이 어떤 신호 때문에 깨어나 요청했는지 센다.
+// 메인 세션 행을 순서대로 읽으며 "현재 원인"을 들고 있다가, 뒤따르는 assistant 요청을 그 원인에 붙인다.
+// 본문(message.content 텍스트)은 아래 판정에만 쓰고 출력에는 넣지 않는다.
+// ---------------------------------------------------------------------------
+
+export const WAKE_CAUSE_LABELS = Object.freeze({
+  owner: "사용자 입력",
+  agent_message: "다른 에이전트 메시지",
+  agent_notification: "하위 에이전트 완료 알림",
+  remote_notification: "원격 알림",
+  stop_hook: "Stop 훅",
+  compaction: "압축 요약",
+  unknown: "원인 미확인",
+});
+const WAKE_UNKNOWN = "unknown";
+const WAKE_CAUSE_ORDER = Object.freeze(Object.keys(WAKE_CAUSE_LABELS));
+const STOP_HOOK_PREFIX = "Stop hook feedback";
+const REMOTE_NOTIFICATION_MARK = "queued-remote-notifications";
+
+// 본문 텍스트. content 는 문자열이거나 블록 배열이다(text 블록만 쓴다).
+function messageBodyText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => (asObj(block)?.type === "text" && typeof block.text === "string" ? block.text : "")).join("");
+}
+
+// user 행 하나가 원인을 바꾸면 그 원인을, 바꾸지 않으면 null 을 돌려준다. 판정 순서는 고정이다.
+function wakeCauseOfUserRow(top) {
+  const message = asObj(top.message);
+  const content = message?.content;
+  if (Array.isArray(content) && content.some((block) => asObj(block)?.type === "tool_result")) return null;
+  if (top.isCompactSummary === true) return "compaction";
+  const kind = asObj(top.origin)?.kind;
+  if (kind === "human") return "owner";
+  if (kind === "peer") return "agent_message";
+  if (kind === "task-notification") {
+    return messageBodyText(content).includes(REMOTE_NOTIFICATION_MARK) ? "remote_notification" : "agent_notification";
+  }
+  if (top.isMeta === true && messageBodyText(content).startsWith(STOP_HOOK_PREFIX)) return "stop_hook";
+  if (top.isMeta === true) return null; // 스킬 본문 등 메타 행은 원인을 바꾸지 않는다.
+  return WAKE_UNKNOWN;
+}
+
+// 도구 이름. mcp__서버__도구 는 서버까지만 묶는다(도구 이름 조각은 출력에 넣지 않는다).
+function toolGroupName(name) {
+  if (name.startsWith("mcp__")) {
+    const server = name.split("__")[1];
+    if (server) return `mcp__${server}`;
+  }
+  return name;
+}
+
+// 메인 세션 텍스트 한 덩어리를 원인별 집계와 도구 호출 수로 바꾼다. 하위 에이전트 행(isSidechain)은 뺀다.
+// 요청은 requestId(없으면 message.id) 기준으로 한 번만 세며, 같은 요청이 여러 행으로 나뉜 경우 도구는 tool_use id 로 중복을 뺀다.
+export function analyzeMainWakeText(text) {
+  const buckets = new Map(); // cause -> { turns, records }
+  const bucketOf = (cause) => {
+    if (!buckets.has(cause)) buckets.set(cause, { turns: 0, records: [] });
+    return buckets.get(cause);
+  };
+  const seenRequests = new Set();
+  const seenTools = new Set();
+  const toolCounts = new Map();
+  let cause = WAKE_UNKNOWN;
+
+  for (const line of String(text ?? "").split("\n")) {
+    if (line.trim() === "") continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const top = asObj(row);
+    if (!top || top.isSidechain === true) continue;
+
+    if (top.type === "user") {
+      const next = wakeCauseOfUserRow(top);
+      if (next !== null) {
+        cause = next;
+        bucketOf(cause).turns += 1;
+      }
+      continue;
+    }
+    if (top.type !== "assistant") continue;
+
+    const message = asObj(top.message);
+    const requestKey = asStr(top.requestId) ?? asStr(message?.id);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    for (const block of content) {
+      const b = asObj(block);
+      if (b?.type !== "tool_use") continue;
+      const name = toolGroupName(asStr(b.name) ?? "UNKNOWN");
+      // 이름 대신 원본 이름으로 중복 키를 만든다(같은 도구가 다른 요청에서 쓰였으면 다른 호출이다).
+      const rawName = asStr(b.name) ?? "UNKNOWN";
+      const callKey = asStr(b.id) ?? `${requestKey ?? ""}\u0000${rawName}`;
+      if (seenTools.has(callKey)) continue;
+      seenTools.add(callKey);
+      toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1);
+    }
+
+    // parseClaudeSessionJsonl 은 한 줄에 대해 요청 record 를 0건 또는 1건 만든다(필드 허용 목록은 거기서만 관리한다).
+    const [record] = parseClaudeSessionJsonl(line).records;
+    if (!record) continue;
+    if (seenRequests.has(record.identity.requestId)) continue;
+    seenRequests.add(record.identity.requestId);
+    bucketOf(cause).records.push(record);
+  }
+
+  // 요청이 하나도 없는 원인(깨어났지만 요청이 없었던 경우)은 뺀다. 그래야 원인별 합이 메인 요청 수와 정확히 같고, 요청이 0건인 세션은 기존 출력을 유지한다.
+  const wakeCauses = [...buckets.entries()]
+    .filter(([, bucket]) => bucket.records.length > 0)
+    .map(([key, bucket]) => {
+      const group = summarizeGroup(bucket.records);
+      return {
+        cause: key,
+        label: WAKE_CAUSE_LABELS[key],
+        turns: bucket.turns,
+        requests: group.requests,
+        tokens: group.tokens,
+        unknown: group.unknown,
+        cacheWrite: cacheWriteOf(bucket.records),
+      };
+    })
+    .sort((a, b) => b.requests - a.requests || b.turns - a.turns || WAKE_CAUSE_ORDER.indexOf(a.cause) - WAKE_CAUSE_ORDER.indexOf(b.cause));
+  const mainTools = [...toolCounts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { wakeCauses, mainTools };
 }
 
 // 캐시 쓰기 = 1h + 5m. 한쪽이라도 없는 요청은 합산에서 빼고 미확인 건수로 센다(부분 합을 전체처럼 보이지 않게).
@@ -740,6 +875,21 @@ function formatPartial(total, unknown) {
   if (total === null) return "UNKNOWN";
   const value = total.toLocaleString("en-US");
   return unknown > 0 ? `${value} (미확인 ${unknown}건 제외)` : value;
+}
+
+// 깨어난 원인 줄. 기록이 없으면 null을 돌려 줄을 빼므로 기존 출력은 그대로 남는다.
+function wakeCauseLine(causes) {
+  if (!causes || causes.length === 0) return null;
+  const parts = causes.map(
+    (c) => `${c.label} ${c.turns}번·요청 ${c.requests}건·캐시 읽기 ${formatPartial(c.tokens.cacheRead, c.unknown.cacheRead)}`,
+  );
+  return `깨어난 원인별(main): ${parts.join(" / ")}`;
+}
+
+// 도구 줄. 상위 5개만 쓴다. 기록이 없으면 null.
+function mainToolsLine(tools) {
+  if (!tools || tools.length === 0) return null;
+  return `main 도구: ${tools.slice(0, 5).map((t) => `${t.name} ${t.count}`).join(" / ")}`;
 }
 
 function f1RoleLabel(group) {
@@ -780,6 +930,10 @@ export function claudeSessionUsageF1Block(summary) {
       ? "- 모델별: 기록 없음"
       : `- 모델별: ${modelGroups.map((g) => groupPart(g.model, g)).join(" / ")}`,
   );
+  const wakeLine = wakeCauseLine(summary.wakeCauses);
+  if (wakeLine) lines.push(`- ${wakeLine}`);
+  const toolsLine = mainToolsLine(summary.mainTools);
+  if (toolsLine) lines.push(`- ${toolsLine}`);
   const advisor = advisorLine(totals.advisor);
   if (advisor) lines.push(`- ${advisor}`);
   if (summary.experiment) lines.push(`- 실험 arm: ${summary.experiment.arm}`);
@@ -846,12 +1000,16 @@ export function runUsageSessionCommand(rest, { env = process.env, stdout, stderr
     sessionId = latest.sessionId;
   }
 
-  const { records, coverage } = collectClaudeSessionUsage({ root: resolvedRoot, sessionId });
+  const { records, coverage, mainWake } = collectClaudeSessionUsage({ root: resolvedRoot, sessionId });
   if (!coverage.sessionFound) {
     stderr.write("세션을 찾지 못했습니다. --session 값을 확인하거나 --root 로 지정하세요.\n");
     return 1;
   }
-  const summary = summarizeUsage(records, { groupBy: "agent", window: null, coverage, experiment: picked.experiment });
+  const summary = {
+    ...summarizeUsage(records, { groupBy: "agent", window: null, coverage, experiment: picked.experiment }),
+    wakeCauses: mainWake?.wakeCauses ?? [],
+    mainTools: mainWake?.mainTools ?? [],
+  };
 
   if (json) {
     const byModel = summarizeUsage(records, { groupBy: "model" }).groups;
