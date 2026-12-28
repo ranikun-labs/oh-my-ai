@@ -696,8 +696,13 @@ export function locateRequired(text, rule) {
   const lines = linesOf(text);
   const ranges = rule.cell ? cellRanges(lines, rule.cell) : sectionFor(lines, rule);
   if (!ranges) return null;
+  // 제목이나 표 첫 칸만 있는 빈 절은 전달된 본문이 아니다. 기존 hasBody와 같은 기준으로 본다.
+  const own = rule.cell
+    ? lines[ranges.at(-1)[0]].split("|").slice(2).some(cell => cell.trim() !== "")
+    : hasBody(lines.slice(ranges[0][0] + 1, ranges[0][1] + 1).join("\n"), "policy");
+  if (!own) return null;
   const body = ranges.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n");
-  return body.trim() === "" ? null : { ranges, body };
+  return { ranges, body };
 }
 
 /**
@@ -706,25 +711,36 @@ export function locateRequired(text, rule) {
  */
 function addRequiredRules({ config, context, request, type }) {
   if (type !== "redesign") return null;
-  const found = [], missing = [], skipped = [];
+  const found = [], skipped = [], missing = [];
   for (const rule of REQUIRED_RULES) {
     let reason = null;
     try {
       const file = context.bundle.add(REQUIRED_KIND, { repo: "design-system", path: rule.path }, { inject: false });
       const located = locateRequired(file.text, rule);
       if (located) { found.push({ id: rule.id, label: rule.label, path: rule.path, ranges: located.ranges, sha256: sha256(located.body), status: "PASS" }); continue; }
-      reason = "정본에 없음";
+      reason = "정본에 없거나 본문이 없음";
     } catch (error) {
       if (!(error instanceof BlockedError)) throw error;
       reason = "정본에서 읽지 못함";
     }
-    if (rule.optional) skipped.push({ id: rule.id, label: rule.label, path: rule.path, status: "NOT_RUN", reason });
-    else missing.push(`${rule.label}(${reason})`);
+    const row = { id: rule.id, label: rule.label, path: rule.path, status: "NOT_RUN", reason };
+    if (rule.optional) skipped.push(row); else missing.push(row);
   }
-  if (missing.length > 0) block("required_rule_missing", `필수 디자인 규칙이 빠져 완성 시안을 만들지 않습니다: ${missing.join(", ")}`);
+  // 멈출 때도 찾은 규칙과 빠진 규칙을 기록에 남긴다(run.blocked에 함께 적힌다).
+  const listed = () => [...found, ...skipped, ...missing];
+  if (missing.length > 0) {
+    throw Object.assign(new BlockedError("required_rule_missing", `필수 디자인 규칙이 빠져 완성 시안을 만들지 않습니다: ${missing.map(item => `${item.label}(${item.reason})`).join(", ")}`), { details: { required_rules: listed() } });
+  }
+  const limit = config.limits.contextChars, before = measureInput({ context, request, limit: Infinity }).chars;
   for (const unit of found) context.bundle.add(REQUIRED_KIND, { repo: "design-system", path: unit.path }, { ranges: unit.ranges });
-  if (measureInput({ context, request, limit: Infinity }).chars > config.limits.contextChars) block("context_too_large", `필수 디자인 규칙(${found.map(unit => unit.label).join(", ")})을 넣으면 입력 상한(${config.limits.contextChars}자)을 넘습니다. 자르지 않고 멈춥니다.`);
-  return [...found.map(({ ranges, ...rest }) => ({ ...rest, ranges })), ...skipped];
+  const after = measureInput({ context, request, limit: Infinity }).chars;
+  if (after > limit) {
+    const message = before > limit
+      ? `필수 디자인 규칙과 무관하게 입력이 이미 상한(${limit}자)을 넘습니다(${before}자). 자르지 않고 멈춥니다.`
+      : `필수 디자인 규칙(${found.map(unit => unit.label).join(", ")})을 넣으면 입력 상한(${limit}자)을 넘습니다(실제 ${after}자). 자르지 않고 멈춥니다.`;
+    throw Object.assign(new BlockedError("context_too_large", message), { details: { required_rules: listed(), input: { chars: after, limit, before_required: before } } });
+  }
+  return listed();
 }
 
 /** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
