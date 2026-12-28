@@ -341,6 +341,10 @@ test-cross-runtime-codex-writer:
 test-f4-auto-continue:
 	node ./scripts/test-f4-auto-continue.mjs
 
+.PHONY: test-f4-status
+test-f4-status:
+	node ./scripts/test-f4-status.mjs
+
 .PHONY: test-f4-source-observer
 test-f4-source-observer:
 	node ./scripts/test-f4-source-observer.mjs

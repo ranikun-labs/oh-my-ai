@@ -159,7 +159,7 @@ async function withLockedLocation(
   callback,
 ) {
   try {
-    const relativePath = `${CHECKPOINT_RELATIVE_ROOT}/checkpoint-${hashObjectiveId(objectiveId)}.json`;
+    const relativePath = f4ScopePreservationCheckpointRelativePath(objectiveId);
     const location = stateRootOptions === undefined
       ? userLocalState.resolveUserLocalStateLocation(cwd, relativePath)
       : userLocalState.resolveUserLocalStateLocation(cwd, relativePath, stateRootOptions);
@@ -267,6 +267,13 @@ function inspectExactDataObject(value, requiredKeys, optionalKeys = []) {
   } catch {
     return failure("invalid");
   }
+}
+
+// RPL-120: the one rule that names a checkpoint file inside the user-local namespace. The read-only status tool
+// (scripts/lib/f4-status.mjs) uses it too, so the two cannot drift apart. Returns null for an invalid objectiveId.
+export function f4ScopePreservationCheckpointRelativePath(objectiveId) {
+  if (!isObjectiveId(objectiveId)) return null;
+  return `${CHECKPOINT_RELATIVE_ROOT}/checkpoint-${hashObjectiveId(objectiveId)}.json`;
 }
 
 function hashObjectiveId(objectiveId) {
