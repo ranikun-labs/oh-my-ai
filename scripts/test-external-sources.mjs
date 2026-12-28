@@ -1,8 +1,10 @@
 // 외부 원문 보관(external-sources/design, 정책 v1.5)의 무결성과 비노출을 확인한다.
 // 확인: manifest.json(schema_version, field, sources[], ours[])과 실제 파일의 1:1 대응, sha256 일치,
-// 경로 규칙(<출처>/<원래 경로>, .claude·.agents·.codex 점 제거), 라이선스 파일 존재,
-// 보류 출처는 원문 0개, 실행 가능한 지침·훅·실행 파일 없음, 탐색 폴더 링크 없음,
-// 그리고 변경·누락·목록 밖 파일·탐색 폴더 링크가 실패로 잡히는지(임시 사본에서만 확인).
+// 경로 규칙(<출처>/<원래 경로>, .claude·.agents·.codex 점 제거), 라이선스·고지 파일 존재(Impeccable NOTICE 포함),
+// 충돌 기록(conflicts)이 가리키는 ours 파일의 존재와 등록, 보류 출처는 원문 0개,
+// 실행 가능한 지침·훅·실행 파일 없음, 탐색 폴더(skills/, .claude/skills/, .agents/skills/)에
+// 링크나 보관 원문과 같은 bytes의 복사본이 없는지,
+// 그리고 위 위반이 임시 사본에서 실패로 잡히는지.
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIELD = 'design';
 const BASE = `external-sources/${FIELD}`;
+const DISCOVERY_DIRS = ['skills', '.claude/skills', '.agents/skills'];
+const REQUIRED_NOTICE = { impeccable: 'NOTICE.md' }; // 원문이 NOTICE를 가진 출처는 그 파일을 필수로 둔다
 const ADOPTION_STATES = new Set(['proposed', 'held', 'pinned', 'connected', 'verified', 'retired']);
 const ADOPTION_TYPES = new Set(['preserved-skill', 'knowledge-reference', 'code-library', 'cli-tool', 'agent-workflow', 'external-service']);
 const EXCLUDED_KINDS = new Set(['referenced', 'excluded-group']);
@@ -42,7 +46,16 @@ export function checkRoot(repo) {
   if (!Array.isArray(m.sources)) return [...errors, 'sources가 배열이 아니다'];
   if (!Array.isArray(m.ours)) errors.push('ours가 배열이 아니다');
 
-  const listed = new Set();
+  // 우리 기록 파일(ours)은 존재해야 하고 여기 등록돼야 한다.
+  const oursPaths = new Set();
+  for (const o of m.ours ?? []) {
+    if (!o.path || !o.purpose) errors.push('ours 항목에 path 또는 purpose가 없다');
+    if (!existsSync(join(repo, o.path ?? ''))) errors.push(`충돌 기록 파일 없음(ours): ${o.path}`);
+    oursPaths.add(o.path);
+  }
+
+  const listed = new Set(oursPaths);
+  const storedSha = new Set();
   const seen = new Set();
   let originals = 0;
   for (const src of m.sources) {
@@ -54,18 +67,26 @@ export function checkRoot(repo) {
     if (!ADOPTION_TYPES.has(src.adoption_type)) errors.push(`${id}: adoption_type 값이 허용 목록에 없다`);
     if (!Array.isArray(src.excluded)) errors.push(`${id}: excluded가 배열이 아니다`);
     for (const x of src.excluded ?? []) if (!EXCLUDED_KINDS.has(x.kind)) errors.push(`${id}: excluded kind가 허용 값이 아니다(${x.kind})`);
+    if (src.conflicts !== 'none') {
+      if (!oursPaths.has(src.conflicts)) errors.push(`${id}: conflicts가 등록된 ours 기록을 가리키지 않는다: ${src.conflicts}`);
+    }
     if (src.adoption_state === 'held') {
       if ((src.files ?? []).length || (src.license_files ?? []).length) errors.push(`${id}: held 출처에 원문 파일이 있다`);
       if (src.attribution !== 'none') errors.push(`${id}: held 출처 attribution이 none이 아니다`);
       continue;
     }
-    if (src.adoption_state === 'pinned' && (src.integration !== 'none' || src.conflicts !== 'none')) errors.push(`${id}: 연결 전 pinned인데 integration 또는 conflicts가 none이 아니다`);
+    if (src.adoption_state === 'pinned' && src.integration !== 'none') errors.push(`${id}: 연결 전 pinned인데 integration이 none이 아니다`);
     for (const lf of src.license_files ?? []) {
       const entry = (src.files ?? []).find((f) => f.path === lf);
       if (!entry) errors.push(`${id}: license_files 항목이 files에 없다: ${lf}`);
       if (!existsSync(join(repo, lf))) errors.push(`라이선스 파일 없음: ${lf}`);
     }
     if (!(src.license_files ?? []).some((p) => p.endsWith('/LICENSE'))) errors.push(`${id}: LICENSE 항목이 없다`);
+    if (REQUIRED_NOTICE[id]) {
+      const np = `${BASE}/${id}/${REQUIRED_NOTICE[id]}`;
+      if (!(src.files ?? []).some((f) => f.path === np)) errors.push(`${id}: 필수 고지 파일 ${REQUIRED_NOTICE[id]}가 files에 없다`);
+      if (!(src.license_files ?? []).includes(np)) errors.push(`${id}: 필수 고지 파일 ${REQUIRED_NOTICE[id]}가 license_files에 없다`);
+    }
     const storedUp = new Set((src.files ?? []).map((f) => f.upstream_path));
     for (const x of src.excluded ?? []) if (x.kind === 'referenced' && storedUp.has(x.path)) errors.push(`${id}: referenced 항목이 실제로 보관돼 있다: ${x.path}`);
     for (const f of src.files ?? []) {
@@ -77,7 +98,9 @@ export function checkRoot(repo) {
       listed.add(f.path);
       const p = join(repo, f.path);
       if (!existsSync(p)) { errors.push(`빠진 파일: ${f.path}`); continue; }
-      if (sha256(readFileSync(p)) !== f.sha256) errors.push(`해시 불일치: ${f.path}`);
+      const sum = sha256(readFileSync(p));
+      if (sum !== f.sha256) errors.push(`해시 불일치: ${f.path}`);
+      storedSha.add(f.sha256);
       if (!/(^|\/)(LICENSE|NOTICE\.md)$/.test(f.path)) originals++;
     }
   }
@@ -95,17 +118,18 @@ export function checkRoot(repo) {
   }
   for (const f of listed) if (!existsSync(join(repo, f))) errors.push(`목록에만 있는 파일: ${f}`);
 
-  // 스킬 탐색 폴더에 들어온 링크나 원문 참조가 없는지 확인한다.
-  for (const dir of ['skills', '.claude/skills', '.agents/skills']) {
+  // 탐색 폴더: 링크, 원문 참조, 보관 원문과 같은 bytes의 복사본이 없어야 한다.
+  for (const dir of DISCOVERY_DIRS) {
     const d = join(repo, dir);
     if (!existsSync(d)) continue;
     for (const p of walk(d)) {
       const rel = relative(repo, p);
       if (lstatSync(p).isSymbolicLink()) {
         if (readlinkSync(p).includes('external-sources')) errors.push(`탐색 폴더 링크가 원문을 가리킨다: ${rel}`);
-      } else if (p.endsWith('/SKILL.md') && readFileSync(p, 'utf8').includes('external-sources')) {
-        errors.push(`탐색 폴더 SKILL.md가 원문 경로를 가리킨다: ${rel}`);
+        continue;
       }
+      if (p.endsWith('/SKILL.md') && readFileSync(p, 'utf8').includes('external-sources')) errors.push(`탐색 폴더 SKILL.md가 원문 경로를 가리킨다: ${rel}`);
+      if (storedSha.has(sha256(readFileSync(p)))) errors.push(`탐색 폴더에 보관 원문과 같은 bytes의 복사본이 있다: ${rel}`);
     }
   }
   return errors;
@@ -116,29 +140,39 @@ const real = checkRoot(ROOT);
 let failed = real.length;
 for (const e of real) console.error('FAIL', e);
 
-// 변경·누락·목록 밖 파일·지침 이름·탐색 폴더 링크는 실패해야 한다(임시 사본에서만 한다)
+// 위반은 임시 사본에서만 만들고, 각각 기대한 사유로 실패해야 한다.
 const tmp = mkdtempSync(join(tmpdir(), 'ext-src-'));
 try {
-  const firstOriginal = (copy) => walk(join(copy, BASE)).find((p) => p.endsWith('.md') && !/(NOTICE\.md|manifest\.json)$/.test(p) && !p.endsWith('/LICENSE'));
+  const firstOriginal = (copy) => walk(join(copy, BASE)).find((p) => p.endsWith('.md') && !/(NOTICE\.md|manifest\.json|conflicts\.md)$/.test(p) && !p.endsWith('/LICENSE'));
+  const editManifest = (copy, fn) => { const p = join(copy, BASE, 'manifest.json'); const m = JSON.parse(readFileSync(p, 'utf8')); fn(m); writeFileSync(p, JSON.stringify(m, null, 1)); };
   const cases = [
     ['한 바이트 변경', (c) => { const f = firstOriginal(c); const b = readFileSync(f); b[0] = b[0] ^ 0x01; writeFileSync(f, b); }, '해시 불일치'],
     ['파일 누락', (c) => rmSync(firstOriginal(c)), '빠진 파일'],
     ['목록 밖 파일 추가', (c) => writeFileSync(join(c, BASE, 'extra.md'), 'x\n'), '목록에 없는 파일'],
     ['중첩 지침 파일 추가', (c) => { mkdirSync(join(c, BASE, 'impeccable/skill'), { recursive: true }); writeFileSync(join(c, BASE, 'impeccable/skill/CLAUDE.md'), 'x\n'); }, '실행·자동 로딩'],
     ['탐색 폴더 링크', (c) => { mkdirSync(join(c, 'skills', 'zz-link'), { recursive: true }); writeFileSync(join(c, 'skills', 'zz-link', 'SKILL.md'), '---\nname: zz\n---\nexternal-sources/design/unslop/skills/unslop/SKILL.md\n'); }, '탐색 폴더'],
+    ['원문을 탐색 폴더로 복사', (c) => { mkdirSync(join(c, 'skills', 'zz-copy'), { recursive: true }); cpSync(firstOriginal(c), join(c, 'skills', 'zz-copy', 'SKILL.md')); }, '보관 원문과 같은 bytes의 복사본'],
+    ['Impeccable NOTICE 제거(목록과 manifest 일관)', (c) => {
+      rmSync(join(c, BASE, 'impeccable/NOTICE.md'));
+      editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'impeccable') { s.files = s.files.filter((f) => !f.path.endsWith('NOTICE.md')); s.license_files = s.license_files.filter((x) => !x.endsWith('NOTICE.md')); } });
+    }, 'NOTICE.md'],
+    ['충돌 기록 파일 삭제', (c) => rmSync(join(c, BASE, 'conflicts.md')), '충돌 기록 파일 없음(ours)'],
+    ['충돌 기록이 ours에 등록되지 않음', (c) => editManifest(c, (m) => { m.ours = []; }), '등록된 ours 기록을 가리키지 않는다'],
+    ['conflicts가 등록되지 않은 경로를 가리킴', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'emil-skills') s.conflicts = 'external-sources/design/none.md'; }), '등록된 ours 기록을 가리키지 않는다'],
   ];
   for (const [i, [label, mutate, want]] of cases.entries()) {
     const copy = join(tmp, `case-${i}`);
     cpSync(join(ROOT, 'external-sources'), join(copy, 'external-sources'), { recursive: true });
-    mkdirSync(join(copy, 'skills'), { recursive: true });
+    for (const d of DISCOVERY_DIRS) mkdirSync(join(copy, d), { recursive: true });
     try { mutate(copy); } catch (e) { console.error('mutation setup failed', label, e.message); failed++; continue; }
     const errs = checkRoot(copy);
-    if (!errs.some((e) => e.includes(want))) { console.error(`FAIL ${label}: 기대 사유(${want})로 실패하지 않았다`, errs[0] ?? '(통과)'); failed++; }
-    else console.log(`ok: ${label}은 실패로 잡힘 (${errs.find((e) => e.includes(want))})`);
+    const hit = errs.find((e) => e.includes(want));
+    if (!hit) { console.error(`FAIL ${label}: 기대 사유(${want})로 실패하지 않았다`, errs[0] ?? '(통과)'); failed++; }
+    else console.log(`ok: ${label}은 실패로 잡힘 (${hit})`);
   }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
 
-if (failed === 0) console.log('ok: external-sources 원문 27개 해시·경로 규칙·manifest 형식·라이선스·비노출 확인 통과');
+if (failed === 0) console.log('ok: external-sources 원문 27개 해시·경로 규칙·고지·충돌 기록·탐색 폴더 비노출 확인 통과');
 process.exitCode = failed === 0 ? 0 : 1;

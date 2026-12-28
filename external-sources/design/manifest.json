@@ -30,7 +30,7 @@
     {
      "path": "skill/reference/ (위 목록 외 파일)",
      "kind": "excluded-group",
-     "reason": "명령 무효화·범위 밖(plan DEFER)"
+     "reason": "명령 무효화·범위 밖(이번 범위 밖)"
     },
     {
      "path": "skill/reference/android.md",
@@ -110,7 +110,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "unslop",
@@ -134,7 +134,7 @@
     {
      "path": "(저장소 영상·rtl·그림 자료)",
      "kind": "excluded-group",
-     "reason": "범위 밖(plan DEFER), 그림은 권리 미확인으로 제외"
+     "reason": "범위 밖(이번 범위 밖), 그림은 권리 미확인으로 제외"
     },
     {
      "path": "skills/unslop/references/effects.md",
@@ -165,6 +165,16 @@
      "path": "skills/unslop/references/visuals.md",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/scripts/snapshot.mjs",
+     "kind": "referenced",
+     "reason": "원문 SKILL.md가 이름으로 부르는 실행 스크립트. 실행 파일이라 보관하지 않음 (참조 위치: skills/unslop/SKILL.md)"
+    },
+    {
+     "path": "skills/unslop/scripts/story.mjs",
+     "kind": "referenced",
+     "reason": "원문 SKILL.md가 이름으로 부르는 실행 스크립트. 실행 파일이라 보관하지 않음 (참조 위치: skills/unslop/SKILL.md)"
     }
    ],
    "files": [
@@ -194,7 +204,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "make-interfaces-feel-better",
@@ -217,12 +227,12 @@
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "skills/make-interfaces-feel-better 전체 7개 파일",
+   "scope": "skills/make-interfaces-feel-better 9개 중 7개 파일(performance.md, review.md 제외)",
    "excluded": [
     {
      "path": "(저장소 나머지 절·파일)",
      "kind": "excluded-group",
-     "reason": "performance·review 등 범위 밖(plan DEFER)"
+     "reason": "performance·review 등 범위 밖(이번 범위 밖)"
     },
     {
      "path": "skills/make-interfaces-feel-better/performance.md",
@@ -286,7 +296,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "taste-skill",
@@ -311,7 +321,7 @@
     {
      "path": "skills/taste-skill/subskills/ (위 2개 외)",
      "kind": "excluded-group",
-     "reason": "story·copy 계열(plan DEFER)"
+     "reason": "story·copy 계열(이번 범위 밖)"
     },
     {
      "path": "(사진·글꼴·그림·3D 자산, 스크립트)",
@@ -512,6 +522,11 @@
      "path": "skills/taste-skill/tools/device.mjs",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/ (compose.md가 이름을 부르지 않는 나머지 파일)",
+     "kind": "excluded-group",
+     "reason": "예시 화면 파일 묶음. 원문이 이름으로 부르는 파일은 위에 참조로 각각 적었고, 나머지는 쓰지 않음 (이번 범위 밖)"
     }
    ],
    "files": [
@@ -566,7 +581,7 @@
     {
      "path": "skills/ (위 4개 외)",
      "kind": "excluded-group",
-     "reason": "animate·choreograph·손동작 등 범위 밖(plan DEFER)"
+     "reason": "animate·choreograph·손동작 등 범위 밖(이번 범위 밖)"
     },
     {
      "path": "skills/choreograph/SKILL.md",
@@ -607,7 +622,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "vercel-web-interface-guidelines",
@@ -666,7 +681,7 @@
     {
      "path": ".claude/skills/ui-ux-pro-max/ (위 파일 외)",
      "kind": "excluded-group",
-     "reason": "색·업종 추천 표, 검색 코드(plan DEFER)"
+     "reason": "색·업종 추천 표, 검색 코드(이번 범위 밖)"
     },
     {
      "path": "src/ui-ux-pro-max/data/ (ux-guidelines.csv 외)",
@@ -700,7 +715,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "deslop-ui",
@@ -708,12 +723,10 @@
    "source_revision": "cf18a3126f4f20687a6a667b62dd0fbf161a2667",
    "retrieved_at": "2026-12-28",
    "reviewed_at": "2026-12-28",
-   "license": "UNCLEAR",
+   "license": "NONE",
    "license_files": [],
    "attribution": "none",
-   "capabilities": [
-    "(보류)"
-   ],
+   "capabilities": [],
    "adoption_type": "preserved-skill",
    "adoption_state": "held",
    "scope": "원문 복사 없음. 라이선스 허가 전까지 링크와 우리 설명만 허용",
@@ -723,5 +736,10 @@
    "conflicts": "none"
   }
  ],
- "ours": []
+ "ours": [
+  {
+   "path": "external-sources/design/conflicts.md",
+   "purpose": "원문과 우리 정본의 충돌 기록. 원문은 고치지 않고, 쓰는 쪽과 이유를 적는다"
+  }
+ ]
 }
