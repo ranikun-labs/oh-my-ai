@@ -39,6 +39,7 @@ import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload, limitJudgingBy } from "./lib/jira-tracking-guard.mjs";
 import { evaluateAgentModelGuard } from "./lib/agent-model-guard.mjs";
+import { evaluateReadonlyAgentBashGuard } from "./lib/readonly-agent-bash-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
@@ -254,6 +255,12 @@ function runHook(args) {
     const agentModelDeny = evaluateAgentModelGuard(hookEvent, process.env);
     if (agentModelDeny) {
       process.stdout.write(`${JSON.stringify(agentModelDeny)}\n`);
+      process.exit(0);
+    }
+    // RPL-160: 조회·검수 Agent(ops-runner, independent-reviewer)의 Bash는 승인된 명령 목록 밖이면 실행 전에 거부한다. 다른 호출은 통과한다.
+    const readonlyAgentDeny = evaluateReadonlyAgentBashGuard(hookEvent);
+    if (readonlyAgentDeny) {
+      process.stdout.write(`${JSON.stringify(readonlyAgentDeny)}\n`);
       process.exit(0);
     }
     try {
