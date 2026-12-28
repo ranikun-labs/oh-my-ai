@@ -244,6 +244,7 @@ source가 기록되지 않아 이후 Handoff 재사용 판정은 `checkpoint_sou
 ## Expected Output
 - <작업 완료 시 기대하는 산출물>
 - <사용자가 확인해야 할 결과>
+- <반영 단계별 실제 효과: dev 병합 뒤, main 승격 뒤, 재설치·배포 뒤 각각 무엇이 달라지는가. 해당 없으면 N/A>
 
 ## Completion Criteria
 - <완료 판정 기준>
