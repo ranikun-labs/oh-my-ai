@@ -216,6 +216,79 @@ test("무시 확인에 실패한 레포는 후보를 내지 않고 이유를 알
   assert.match(run(root, ["--topic", "고래상어", "--format", "text"], { env }).out, /무시 규칙 확인 실패, 후보 없음/);
 });
 
+// 호출한 쪽 git 의 저장소 환경이 임시 트리의 무시 확인에 섞이면 안 된다(훅·별칭에서 실행하는 경우).
+const envRoot = path.join(base, "env");
+const E = makeRepo(envRoot, "docs-e", {
+  ".gitignore": "private/\n",
+  "open.md": "# open\n\n고래상어\n",
+  "private/note.md": "# 메모\n\n고래상어\n",
+});
+// 무시된 문서에 id 가 있으면 목록이 달라져 drift 로 빠졌다. 이제 평소처럼 판정한다.
+const envIdRoot = path.join(base, "env-id");
+const EID = makeRepo(envIdRoot, "docs-e", {
+  ".gitignore": "private/\n",
+  "open.md": "# open\n\n고래상어\n",
+  "private/note.md": "---\nid: PRIV-0001\ntype: adr\nstatus: accepted\n---\n고래상어\n",
+});
+
+test("상속된 GIT_* 환경에서도 무시 규칙을 지킨다", () => {
+  for (const [at, clone] of [[envRoot, E.clone], [envIdRoot, EID.clone]]) {
+    const dir = path.join(clone, ".git");
+    const all = { GIT_DIR: dir, GIT_WORK_TREE: clone, GIT_INDEX_FILE: path.join(dir, "index"), GIT_COMMON_DIR: dir, GIT_OBJECT_DIRECTORY: path.join(dir, "objects") };
+    for (const env of [{ GIT_DIR: all.GIT_DIR }, { GIT_INDEX_FILE: all.GIT_INDEX_FILE }, { GIT_DIR: all.GIT_DIR, GIT_INDEX_FILE: all.GIT_INDEX_FILE }, all]) {
+      const d = json(at, ["--topic", "고래상어"], { env });
+      assert.deepEqual([d.coverage["docs-e"].state, paths(d)], ["offline", ["open.md"]], `${Object.keys(env)}: ${d.err}`);
+      assert.equal(run(at, ["--topic", "고래상어"], { sub: "resolve", env }).out, run(at, ["--topic", "고래상어"], { sub: "resolve" }).out);
+    }
+  }
+});
+
+test("linked worktree의 git 별칭에서 실행해도 무시 규칙을 지킨다", () => {
+  const linked = path.join(base, "linked");
+  git(E.clone, ["worktree", "add", "-q", "--detach", linked]);
+  const q = v => `'${v}'`;
+  const alias = `alias.kc=!${q(process.execPath)} ${q(CLI)} knowledge candidates --topic 고래상어 --offline --root ${q(envRoot)}`;
+  const r = spawnSync("git", ["-C", linked, "-c", alias, "kc"], { encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_CANDIDATES: "on", OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(envRoot) } });
+  assert.equal(r.status, 0, r.stderr);
+  const d = JSON.parse(r.stdout);
+  assert.deepEqual([d.coverage["docs-e"].state, paths(d)], ["offline", ["open.md"]], r.stderr);
+});
+
+test("internal 표기가 변형돼도 후보와 점수에서 빼고, 명확한 거짓만 남긴다", () => {
+  const front = (...l) => ["---", ...l, "---", "돌고래", ""].join("\n");
+  const hide = {
+    comment: front("internal: true # 주석"),
+    bom: `\uFEFF${front("internal: true")}`,
+    "bom-crlf": `\uFEFF${front("internal: true").replace(/\n/g, "\r\n")}`,
+    quoted: front('internal: "True" # 주석'),
+    upper: front("Internal: YES"),
+    "key-quoted": front('"internal": true'),
+    "key-space": front("internal : true"),
+    unknown: front("internal: 확인 필요"),
+    "next-line": front("internal:", "  true"),
+    flow: front("{title: x, internal: true}"),
+    repeated: front("internal: false", "internal: true"),
+    unclosed: "---\ninternal: true\n돌고래\n",
+    "fence-space": "--- \ninternal: true\n--- \n돌고래\n",
+  };
+  const keep = {
+    false: front("internal: false # 공개"),
+    no: front("internal: 'No'"),
+    empty: front("internal:", "owner: x"),
+    commented: front("# internal: true"),
+    body: "# x\n\ninternal: true\n돌고래\n",
+  };
+  const files = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [`${k}.md`, v]));
+  const r = path.join(base, "internal");
+  const only = path.join(base, "internal-none");
+  const extra = { "b.md": "# b\n\n범고래\n" };
+  makeRepo(r, "docs-i", { ...extra, ...files(keep), ...files(hide) });
+  makeRepo(only, "docs-i", { ...extra, ...files(keep) });
+  const d = json(r, ["--topic", "돌고래 범고래"]);
+  assert.deepEqual(paths(d).filter(p => p !== "b.md").sort(), Object.keys(files(keep)).sort());
+  assert.deepEqual(d.candidates, json(only, ["--topic", "돌고래 범고래"]).candidates);
+});
+
 test("manifest 없음·drift·클론 없음 레포에서는 후보가 없고 나머지는 계속한다", () => {
   const r = path.join(base, "states");
   const word = { "x.md": "# x\n\n고래상어\n" };
