@@ -114,8 +114,15 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
   let channel = null;
   if (detached) {
-    if (!before.ok || !managesHead(state, before.stdout)) return NONE;
-    if (!startup) return statusNote(state, now);
+    if (!before.ok) return NONE;
+    // 관리 기록이 없는 분리 HEAD 는 사람이 고정했을 수 있어 옮기지 않는다. 채널을 정했으면 이유와 다음 명령을 한 줄로 알린다.
+    if (!managesHead(state, before.stdout)) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
+    // 재개된 세션은 실행 중인 작업을 바꾸지 않는다. 옮기지 않은 이유를 알린다(파일 상태는 건드리지 않는다).
+    if (!startup) {
+      const status = statusNote(state, now).message;
+      const resume = `oh-my-ai 자동 갱신 미룸: 재개된 세션은 분리된 HEAD(${before.stdout.slice(0, 7)})를 옮기지 않음. 다음 새 세션에서 다시 본다`;
+      return note(status ? `${status}. ${resume}` : resume);
+    }
     channel = channelOf(repo, env);
     const refused = (reason) => recordResult(stateDir, state, updateResult("channel_blocked", { now, from: before.stdout, to: before.stdout, reason }));
     if (channel.configError) {
@@ -371,14 +378,31 @@ function skipReasons(repo, env, timeoutMs, state) {
   const head = run(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   const branch = head.ok ? head.stdout : "";
   if (!branch) {
-    // 1 = detached. 사람이 고정한 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
-    if (head.status !== 1 || !state) return [];
+    // 1 = detached. 채널을 정하지 않은 사람 고정 HEAD는 원래 갱신 대상이 아니므로 알리지 않는다.
+    if (head.status !== 1) return [];
     const oid = run(["rev-parse", "HEAD"]);
-    if (!oid.ok || !managesHead(state, oid.stdout)) return [];
+    if (!oid.ok) return [];
+    if (!managesHead(state, oid.stdout)) {
+      const channel = channelOf(repo, env);
+      if (!channel.channel) return [];
+      const sha = oid.stdout.slice(0, 7);
+      reasons.push({ id: "unmanaged", text: `분리된 HEAD(${sha})는 하네스 관리 기록이 없어 자동 갱신 안 함. ${channel.channel} 기준으로 옮기려면 git switch --detach origin/${channel.branch} 후 make install-shared` });
+      return reasons;
+    }
   } else {
     const originHead = run(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
     if (originHead.ok) {
-      if (originHead.stdout !== `origin/${branch}`) return [];
+      if (originHead.stdout !== `origin/${branch}`) {
+        // 기본 브랜치가 아닌 작업 브랜치: 자동으로 바꾸지 않는다. 현재 SHA·뒤처진 정도(마지막으로 받은 기준 기준)·다음 명령을 알린다.
+        const sha = run(["rev-parse", "--short=7", "HEAD"]);
+        const channel = channelOf(repo, env);
+        const target = channel.channel ? channel.branch : null;
+        const lag = target ? run(["rev-list", "--count", `HEAD..origin/${target}`]) : null;
+        const behind = !target ? "채널 미설정" : lag?.ok ? `origin/${target}보다 ${lag.stdout}커밋 뒤(마지막으로 받은 기준 기준)` : `origin/${target} 뒤처진 정도 확인 못 함(기준을 아직 받지 않음)`;
+        const next = target ? `git switch ${target}` : `ohmyai config set update.channel dev 또는 prod 로 기준을 정한 뒤 해당 브랜치로 옮긴다`;
+        reasons.push({ id: "branch", text: `기본 브랜치가 아닌 ${branch}에 있음(현재 ${sha.ok ? sha.stdout : "SHA 확인 못 함"}, ${behind}). 다음 명령: ${next}` });
+        return reasons;
+      }
     } else {
       // 1 = origin/HEAD 없음. 시간 초과 등 다른 실패는 원인을 단정하지 않는다.
       if (originHead.status !== 1 || !DEFAULT_BRANCH_NAMES.includes(branch)) return [];
