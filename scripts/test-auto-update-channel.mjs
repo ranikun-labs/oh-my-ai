@@ -225,7 +225,9 @@ test("받지 못했으면(오프라인) 설치본을 옮기지 않는다", () =>
   f.commit("dev", { VERSION: "next\n" });
   fs.renameSync(f.remote, `${f.remote}.off`);
   const out = session(f, { now: NOW + 7 * HOUR });
-  assert.deepEqual([out.message, out.installs, f.head()], ["", 0, before]);
+  assert.deepEqual([out.installs, f.head()], [0, before]);
+  assert.match(out.message, /자동 갱신 건너뜀: 원격에서 새 버전 정보를 받지 못함.*다음 명령: git fetch origin dev/);
+  assert.equal(session(f, { now: NOW + 14 * HOUR }).message, "", "하루 1회만 알린다");
 });
 
 // 전환한 뒤 설치가 강제 종료된 상태로 만든다.
@@ -290,6 +292,12 @@ test("미설정인 dev 설치본: 옮기지 않고, 채널을 추측하지 않�
 
 const last = (f) => f.state().last_update_result;
 const runAt = (f, source = "startup") => runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source, listProcesses: processes, startApply: () => assert.fail("건너뛰는 경우 백그라운드를 쓰지 않는다") });
+
+const shown = (f, now = NOW) => autoUpdateResultLine({ env: f.env, headSha: f.head(), now });
+const view = (f, env = {}, now = NOW) => {
+  const e = { ...f.env, XDG_CONFIG_HOME: path.join(f.home, ".config"), ...env };
+  return autoUpdateStatus({ env: e, now, channel: resolveUpdateChannel({ repoRoot: f.clone, env: e }) });
+};
 
 // ---- 브랜치를 체크아웃한 설치본. 고정 설치본과 같은 백그라운드로 옮기고 설치한다. ----
 function branchFixture(label, branch = "dev") {
@@ -436,7 +444,7 @@ test("RPL-481 브랜치 설치본: 재개된 세션은 옮기지 않고 상태 �
   const before = f.head();
   assert.match(runAt(f, "resume").message, /재개된 세션은 설치본\([0-9a-f]{7}\)를 옮기지 않음/);
   assert.equal(f.head(), before);
-  assert.deepEqual(fs.readdirSync(path.dirname(f.stateFile)), []);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.stateFile)), ["auto-update-skip-notice"], "안내 기록만 남긴다");
 });
 
 test("RPL-481 브랜치 설치본: 이전 버전이 코드만 옮기고 남긴 설치본은 지금 버전을 설치한다", () => {
@@ -448,10 +456,78 @@ test("RPL-481 브랜치 설치본: 이전 버전이 코드만 옮기고 남긴 �
   assert.deepEqual([out.status, out.installs, f.state().installed_sha], ["succeeded", 1, f.next]);
 });
 
-const view = (f, env = {}) => {
-  const e = { ...f.env, XDG_CONFIG_HOME: path.join(f.home, ".config"), ...env };
-  return autoUpdateStatus({ env: e, channel: resolveUpdateChannel({ repoRoot: f.clone, env: e }) });
-};
+test("RPL-481 F1 채널과 같은 브랜치인데 로컬의 원격 기본 브랜치가 다르면, 안내한 명령으로 풀린다", () => {
+  const f = branchFixture("f1");
+  f.channel("dev");
+  git(f.remote, "symbolic-ref", "HEAD", "refs/heads/dev");
+  git(f.clone, "remote", "set-head", "origin", "master");
+  const { message } = f.run();
+  assert.match(message, /원격 기본 브랜치\(origin\/master\)가 채널 브랜치 dev와 다름\. 다음 명령: git remote set-head origin -a/);
+  assert.doesNotMatch(message, /git switch/);
+  git(f.clone, "remote", "set-head", "origin", "-a");
+  assert.equal(f.run().status, "succeeded");
+});
+
+test("RPL-481 F2 브랜치 설치본: 채널 미설정의 로컬 커밋과 원격 실패를 하루 1회 이유와 명령으로 알린다", () => {
+  const local = branchFixture("f2-local");
+  git(local.clone, "commit", "-q", "--allow-empty", "-m", "local");
+  assert.match(local.run().message, /이력에 없음\. .*git log --oneline origin\/dev\.\.HEAD/);
+  assert.equal(local.run(NOW + 7 * HOUR).message, "");
+  for (const channel of [null, "dev"]) {
+    const f = branchFixture("f2-remote");
+    if (channel) f.channel(channel);
+    fs.renameSync(f.remote, `${f.remote}.off`);
+    assert.match(f.run().message, /원격에서 새 버전 정보를 받지 못함.*git fetch origin dev/);
+    assert.equal(f.run(NOW + 7 * HOUR).message, "");
+  }
+});
+
+test("RPL-481 F3 코드만 옮겨진 설치본: 중간에 막히거나 원격이 끊겨도 설치가 끝날 때까지 표시가 남는다", () => {
+  const f = branchFixture("f3");
+  git(f.clone, "pull", "-q", "--ff-only", f.origin, "dev");
+  fs.writeFileSync(f.stateFile, JSON.stringify({ last_update_result: { result: "updated", at: new Date(NOW).toISOString(), to_sha: f.next } }));
+  assert.match(shown(f), /WARN .*설치가 확정되지 않음\(코드만 옮겨짐\)/);
+  f.channel("prod");
+  f.run(NOW + 7 * HOUR);
+  assert.equal(last(f).result, "channel_blocked");
+  f.write("{broken");
+  f.run(NOW + 14 * HOUR);
+  f.channel("dev");
+  const out = f.run(NOW + 21 * HOUR);
+  assert.deepEqual([out.status, out.installs, f.state().installed_sha], ["succeeded", 1, f.next]);
+  assert.equal(f.run(NOW + 28 * HOUR).installs, 0);
+  assert.equal(view(f).install_state, "confirmed");
+});
+
+test("RPL-481 F4 상태 표시: 설치 진행 중·미확정과 두 SHA 가 다른 경우를 글로 밝힌다", () => {
+  const f = branchFixture("f4");
+  f.channel("dev");
+  const text = (now) => autoUpdateStatusLines(view(f, {}, now)).join("\n");
+  assert.match(text(NOW), /설치 SHA +확인 안 됨 .* · 설치 미확정/);
+  f.run(NOW, { stage: () => { assert.match(text(NOW), /설치 SHA .* · 설치 진행 중/); assert.match(text(NOW + HOUR), / · 설치 미확정/); return ""; } });
+  assert.doesNotMatch(text(NOW), /미확정|진행 중/);
+  f.commit("dev", { VERSION: "manual\n" });
+  git(f.clone, "pull", "-q", "--ff-only", f.origin, "dev");
+  f.run(NOW + 7 * HOUR);
+  assert.match(text(NOW + 7 * HOUR), /설치 SHA .* · 설치 미확정/);
+  assert.match(text(NOW + 7 * HOUR), /마지막 결과 +성공 · 이미 최신 · 설치 미확정/);
+});
+
+test("RPL-481 F6 재개된 세션: 하루 1회만 알리고, 새 버전이 확인됐을 때만 미뤘다고 한다", () => {
+  const f = branchFixture("f6");
+  f.channel("dev");
+  const at = (now) => runSessionStartAutoUpdate({ env: f.env, now, canonicalOrigin: f.origin, source: "compact", listProcesses: processes, startApply: () => assert.fail("옮기면 안 된다") }).message;
+  const first = at(NOW);
+  assert.match(first, /새 버전 확인 안 함: 재개된 세션은 설치본/);
+  assert.doesNotMatch(first, /미룸/);
+  assert.equal(at(NOW + HOUR), "");
+  git(f.clone, "fetch", "-q", f.origin, "+refs/heads/dev:refs/remotes/origin/dev");
+  assert.match(at(NOW + 2 * HOUR), /자동 갱신 미룸: .*받아 둔 origin\/dev 에 새 버전이 있음/);
+  assert.equal(at(NOW + 3 * HOUR), "");
+  assert.match(at(NOW + 27 * HOUR), /미룸/);
+});
+
+
 
 test("RPL-481 상태 표시: 성공·실패·건너뜀·미룸과 이유, 설치·대상 SHA, 마지막 확인 시각", () => {
   const f = branchFixture("status");
@@ -495,7 +571,6 @@ test("RPL-481 상태 표시: 방식은 정책과 실행 스위치로 정하고, 
 });
 
 // ---- 마지막 갱신 결과(last_update_result)와 doctor 한 줄 ----
-const shown = (f, now = NOW) => autoUpdateResultLine({ env: f.env, headSha: f.head(), now });
 
 test("결과 구분: 재설치 → 갱신 → 이미 최신 → 원격 확인 불가 → 채널 막힘 → 실패 순서로 바뀐다", () => {
   const f = fixture("result");
@@ -517,7 +592,7 @@ test("결과 구분: 재설치 → 갱신 → 이미 최신 → 원격 확인 �
   assert.doesNotMatch(shown(f), /WARN/);
 
   fs.renameSync(f.remote, `${f.remote}.off`);
-  assert.equal(session(f, { now: NOW + 21 * HOUR }).message, "", "안내 문구는 전과 같다");
+  assert.match(session(f, { now: NOW + 21 * HOUR }).message, /원격에서 새 버전 정보를 받지 못함/);
   assert.equal(last(f).result, "remote_unknown");
   assert.match(shown(f), /WARN 원격을 확인하지 못함 .*설치 SHA .*원인: /);
   fs.renameSync(`${f.remote}.off`, f.remote);

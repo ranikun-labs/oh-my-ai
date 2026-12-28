@@ -1397,7 +1397,7 @@ function cmdUpdate(repoRoot, env, args, { out, err }) {
   out(`  ref     ${ref} (fetched from ${remote})`);
   out(`  basis   ${basis}`);
   out(`  ahead ${ahead} · behind ${behind} · dirty ${dirty ? `yes (${g.dirtyFiles} files)` : "no"} → ${state}`);
-  out(`  policy  update.policy=${policy} (AUTO is stored only; nothing runs automatically)`);
+  out(`  policy  update.policy=${policy} (새 세션의 자동 갱신: ${autoUpdateModeText(autoUpdateStatus({ env, channel: resolveUpdateChannel({ repoRoot, env }) }).mode)})`);
   if (nonDefaultBranch && !refFromUpstream) out(`  branch  ${g.branch} is not ${DEFAULT_BRANCH}; --apply needs --ref origin/${g.branch}`);
   if (otherDirty.length) {
     out(`  worktrees  ${otherDirty.length} other worktree(s) have uncommitted changes; --apply refuses unless --force-worktrees`);

@@ -126,14 +126,18 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   if (!before.ok) return NONE;
   // 관리 기록이 없는 분리 HEAD 는 사람이 고정했을 수 있어 옮기지 않는다. 채널을 정했으면 이유와 다음 명령을 한 줄로 알린다.
   if (detached && !managesHead(state, before.stdout)) return skipped();
-  // 재개된 세션은 실행 중인 작업을 바꾸지 않는다. 옮기지 않은 이유를 알린다(파일 상태는 건드리지 않는다).
+  const channel = channelOf(repo, env);
+  // 재개된 세션은 실행 중인 작업을 바꾸지 않는다. 이유는 하루 1회만 알린다(상태 파일은 건드리지 않는다).
   if (!startup) {
-    const status = statusNote(state, now).message;
-    const resume = `oh-my-ai 자동 갱신 미룸: 재개된 세션은 ${detached ? "분리된 HEAD" : "설치본"}(${before.stdout.slice(0, 7)})를 옮기지 않음. 다음 새 세션에서 다시 본다`;
-    return note(status ? `${status}. ${resume}` : resume);
+    const ref = `origin/${branch || (channel.branch ?? targetBranch)}`;
+    const kept = `재개된 세션은 ${detached ? "분리된 HEAD" : "설치본"}(${before.stdout.slice(0, 7)})를 옮기지 않음`;
+    // 원격은 보지 않는다. 이미 받아 둔 기준에 새 버전이 있을 때만 미뤘다고 말한다.
+    const [id, text] = hasNewer(repo, before.stdout, ref, env, timeoutMs)
+      ? ["resume-newer", `oh-my-ai 자동 갱신 미룸: ${kept}(받아 둔 ${ref} 에 새 버전이 있음). 다음 새 세션에서 갱신한다`]
+      : ["resume", `oh-my-ai 새 버전 확인 안 함: ${kept}. 다음 새 세션에서 확인한다`];
+    return note([statusNote(state, now).message, throttledNote(stateDir, id, text, now).message].filter(Boolean).join(". "));
   }
 
-  const channel = channelOf(repo, env);
   const refused = (reason) => {
     // 브랜치 설치본은 막힌 이유를 6시간에 한 번만 알린다.
     if (branch && !throttled) writeStamp(stampPath, now);
@@ -163,6 +167,11 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
     return note(`oh-my-ai 자동 갱신 미룸: ${sessions.reason}. 다른 세션을 닫고 새로 시작하거나 ohmyai update 를 쓴다`);
   }
   return prepareUpdate({ repo, target, env, timeoutMs, chosen: channel.channel, branch, targetBranch: branch || (channel.branch ?? targetBranch), stateDir, stampPath, throttled, state, head: before.stdout, self: sessions.self, startApply, now });
+}
+
+function hasNewer(repo, head, ref, env, timeoutMs) {
+  const tip = git(repo, ["rev-parse", "--verify", "--quiet", `refs/remotes/${ref}^{commit}`], env, timeoutMs);
+  return tip.ok && tip.stdout !== head && git(repo, ["merge-base", "--is-ancestor", head, tip.stdout], env, timeoutMs).ok;
 }
 
 const SET_CHANNEL = "기준을 정하려면 ohmyai config set update.channel dev 또는 prod";
@@ -267,10 +276,9 @@ function prepareUpdate({ repo, target, env, timeoutMs, chosen, branch, targetBra
     const fresh = Boolean(branch) && (!state || (state.install_branch !== branch && state.install_status !== "running"));
     if (fresh) state = { checkout_sha: head, installed_sha: null, install_status: "unknown" };
     // 이전 버전의 하네스가 코드만 옮기고 설치하지 않은 채 남긴 설치본이면 지금 버전을 설치한다.
-    const last = file?.last_update_result;
-    const codeOnly = fresh && !file?.checkout_sha && last?.result === "updated" && last.to_sha === head;
+    const codeOnly = fresh && codeOnlySha(file) !== null;
     // 새로 설치하기 전에는 결과만 덧붙인다. 관리 기록을 만들지 않는다.
-    const recordHere = (result, reason) => file && writeState(stateDir, { ...file, last_update_result: updateResult(result, { now, from: head, to: head, channel: chosen, reason }) });
+    const recordHere = (result, reason) => file && writeState(stateDir, { ...file, last_update_result: keepCodeOnly(file, updateResult(result, { now, from: head, to: head, channel: chosen, reason })) });
     const crashed = state.install_status === "running";
     // 전환 뒤 끊긴 설치. 이미 시험을 통과한 버전이므로 설치만 다시 한다.
     const resume = crashed && targetOf(state) === head;
@@ -313,6 +321,11 @@ function prepareUpdate({ repo, target, env, timeoutMs, chosen, branch, targetBra
     if (!next || (next === head && !reinstall)) {
       if (checked) recordHere(...checked);
       const { message } = fresh ? NONE : statusNote(state, now);
+      if (!message && !unsetNote && checked && checked[0] !== "already_latest") {
+        const [result, reason] = checked;
+        const command = result === "remote_unknown" ? `git fetch origin ${targetBranch}` : `git log --oneline origin/${targetBranch}..HEAD 로 로컬 커밋 확인`;
+        return throttledNote(stateDir, result === "remote_unknown" ? "remote-unknown" : "local-commits", `oh-my-ai 자동 갱신 건너뜀: ${reason}. 설치 저장소에서 다음 명령: ${command}`, now);
+      }
       return message || unsetNote ? note(`${message || "oh-my-ai 자동 갱신 안 함"}${unsetNote}`) : NONE;
     }
 
@@ -426,6 +439,11 @@ function skipReasons(repo, env, timeoutMs, state) {
         const sha = run(["rev-parse", "--short=7", "HEAD"]);
         const channel = channelOf(repo, env);
         const target = channel.channel ? channel.branch : null;
+        // 채널의 브랜치에 이미 있으면 틀린 것은 로컬에 적힌 원격 기본 브랜치다. 브랜치를 옮기라고 하지 않는다.
+        if (target === branch) {
+          reasons.push({ id: "origin-head-other", text: `로컬에 적힌 원격 기본 브랜치(${originHead.stdout})가 채널 브랜치 ${branch}와 다름. 다음 명령: git remote set-head origin -a (그래도 같으면 git remote set-head origin ${branch})` });
+          return reasons;
+        }
         const lag = target ? run(["rev-list", "--count", `HEAD..origin/${target}`]) : null;
         const behind = !target ? "채널 미설정" : lag?.ok ? `origin/${target}보다 ${lag.stdout}커밋 뒤(마지막으로 받은 기준 기준)` : `origin/${target} 뒤처진 정도 확인 못 함(기준을 아직 받지 않음)`;
         const next = target ? `git switch ${target}` : `ohmyai config set update.channel dev 또는 prod 로 기준을 정한 뒤 해당 브랜치로 옮긴다`;
@@ -1028,6 +1046,20 @@ function updateResult(result, { now, from, to, channel, reason, reinstalled = fa
   return { result, at: iso(now), from_sha: from ?? null, to_sha: to ?? null, channel: channel ?? null, reinstalled, reason: reason || null };
 }
 
+// 이전 버전의 하네스가 코드만 옮기고 설치하지 않은 버전. 없으면 null. 설치를 시작하면 checkout_sha 가 생기고 그때부터는 install_status 를 본다.
+function codeOnlySha(file) {
+  const last = file?.last_update_result;
+  if (!last || isSha(file.checkout_sha)) return null;
+  const sha = last.code_only_sha ?? (last.result === "updated" ? last.to_sha : null);
+  return isSha(sha) ? sha : null;
+}
+
+// 막힘·원격 실패 같은 다른 결과가 "코드만 옮겨짐" 을 지우지 않게 이어 적는다.
+function keepCodeOnly(file, result) {
+  const sha = codeOnlySha(file);
+  return sha ? { ...result, code_only_sha: sha } : result;
+}
+
 // 조상이 아니라고 확인된 것(1)과 확인하지 못한 것을 나눈다.
 function notAncestor({ status }, branch, hint = "") {
   return status === 1
@@ -1070,7 +1102,7 @@ function recordResult(stateDir, state, last_update_result) {
     try {
       const current = readStateFile(stateDir);
       const untouched = state ? sameState(current, state) : current && Object.keys(current).every((key) => key === "last_update_result");
-      if (untouched) writeState(stateDir, { ...current, last_update_result });
+      if (untouched) writeState(stateDir, { ...current, last_update_result: keepCodeOnly(current, last_update_result) });
     } finally {
       releaseLock(stateDir, token);
     }
@@ -1098,11 +1130,12 @@ export function autoUpdateResultLine({ env = process.env, headSha = null, now = 
     return line(`${status === "succeeded" ? "" : "WARN "}판정 기록 없음(설치 상태 ${status})${installed}`);
   }
   const good = ["updated", "already_latest"].includes(last.result);
-  const unsettled = good && managed && !(status === "succeeded" && file.installed_sha === file.checkout_sha);
+  const codeOnly = codeOnlySha(file) !== null;
+  const unsettled = good && (codeOnly || (managed && !(status === "succeeded" && file.installed_sha === file.checkout_sha)));
   const moved = good && headSha && last.to_sha !== headSha;
   const what = `${RESULT_TEXT[last.result]}${last.reinstalled ? "(같은 버전을 다시 설치함)" : ""}${last.result === "updated" ? ` ${short(last.from_sha)}→${short(last.to_sha)}` : ""}`;
   const reason = last.reason ? ` · ${good ? "참고" : "원인"}: ${String(last.reason).replace(/\s+/g, " ").slice(0, 300)}` : "";
-  const extra = `${unsettled ? ` · 설치가 확정되지 않음(상태 ${status})` : ""}${moved ? ` · 그 뒤 설치본이 바뀜(현재 ${short(headSha)})` : ""}`;
+  const extra = `${unsettled ? ` · 설치가 확정되지 않음(${codeOnly ? "코드만 옮겨짐" : `상태 ${status}`})` : ""}${moved ? ` · 그 뒤 설치본이 바뀜(현재 ${short(headSha)})` : ""}`;
   return line(`${good && !unsettled && !moved ? "" : "WARN "}${what} · ${last.at}${installed}${reason}${extra}`);
 }
 
@@ -1111,7 +1144,7 @@ export function autoUpdateResultLine({ env = process.env, headSha = null, now = 
  * @param {{env?: Record<string, string|undefined>, channel: ReturnType<typeof resolveUpdateChannel>}} options
  *   channel 은 로컬에 받아 둔 ref 로 판정한 값이다. 대상 SHA 를 모르면 null 이고 target_note 가 "확인 안 됨" 이다.
  */
-export function autoUpdateStatus({ env = process.env, channel }) {
+export function autoUpdateStatus({ env = process.env, channel, now = Date.now() }) {
   const stateDir = stateDirFor(env, env.HOME || os.homedir());
   const file = readStateFile(stateDir);
   const managed = isSha(file?.checkout_sha);
@@ -1124,6 +1157,8 @@ export function autoUpdateStatus({ env = process.env, channel }) {
       : ["updated", "already_latest"].includes(last.result) ? "success"
         : last.result === "channel_blocked" ? "skipped" : "failed";
   const stamp = readStamp(path.join(stateDir, STAMP_FILE));
+  const confirmed = managed && file.install_status === "succeeded" && isSha(file.installed_sha) && file.installed_sha === channel.headSha;
+  const running = managed && file.install_status === "running" && !isStale(file.started_at, now);
   return {
     installed_sha: managed && isSha(file.installed_sha) ? file.installed_sha : null,
     checkout_sha: channel.headSha,
@@ -1134,6 +1169,8 @@ export function autoUpdateStatus({ env = process.env, channel }) {
     mode: updateMode(env, managed && file.install_status === "halted"),
     last_checked_at: stamp !== null ? iso(stamp) : result?.at ?? null,
     last_result: last && { outcome, result: last.result, at: last.at, reason: last.reason ?? null },
+    // 지금 체크아웃된 버전이 설치까지 확인됐는지: confirmed | running | unconfirmed
+    install_state: running ? "running" : confirmed ? "confirmed" : "unconfirmed",
   };
 }
 
@@ -1160,9 +1197,10 @@ export function autoUpdateModeText({ value, active, reason }) {
 export function autoUpdateStatusLines(s) {
   const short = (sha) => sha?.slice(0, 12) ?? "확인 안 됨";
   const last = s.last_result;
-  const what = last && [OUTCOME_TEXT[last.outcome], RESULT_TEXT[last.result], last.at, last.reason].filter(Boolean).join(" · ");
+  const install = { running: "설치 진행 중", unconfirmed: "설치 미확정" }[s.install_state];
+  const what = last && [OUTCOME_TEXT[last.outcome], RESULT_TEXT[last.result], last.outcome === "success" && install, last.at, last.reason].filter(Boolean).join(" · ");
   return [
-    `  설치 SHA         ${short(s.installed_sha)} (체크아웃 ${short(s.checkout_sha)})`,
+    `  설치 SHA         ${short(s.installed_sha)} (체크아웃 ${short(s.checkout_sha)})${install ? ` · ${install}` : ""}`,
     `  대상 SHA         ${short(s.target_sha)}${s.target_sha ? ` (${s.target_note})` : ""}`,
     `  채널             ${s.channel ?? "미설정"}`,
     `  방식             ${autoUpdateModeText(s.mode)}`,

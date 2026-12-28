@@ -21,6 +21,15 @@ test("update: behind is reported; clean fast-forward applies", () => {
   assert.ok(fs.existsSync(path.join(sb.clone, "peer-behind.txt")));
 });
 
+test("update: the policy line shows whether automatic update really runs", () => {
+  const sb = makeFixture("update-policy-line");
+  assert.equal(cli(sb, ["config", "set", "update.policy", "AUTO"]).status, 0);
+  const noCi = { CI: "", GITHUB_ACTIONS: "", GITLAB_CI: "", BUILDKITE: "", JENKINS_URL: "" };
+  const off = cli(sb, ["update"], { OH_MY_AI_AUTO_UPDATE: "", ...noCi }).stdout;
+  assert.match(off, /update\.policy=AUTO \(새 세션의 자동 갱신: 자동 · 자동 실행 동작 안 함\(실행 스위치/);
+  assert.match(cli(sb, ["update"], { OH_MY_AI_AUTO_UPDATE: "1", ...noCi }).stdout, /update\.policy=AUTO \(새 세션의 자동 갱신: 자동 · 자동 실행 동작함\)/);
+});
+
 test("update: dirty refuses --apply and keeps HEAD", () => {
   const sb = makeFixture("update-dirty");
   pushPeerCommit(sb, "peer-dirty.txt", "x\n");
