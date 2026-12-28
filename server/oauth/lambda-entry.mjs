@@ -15,7 +15,7 @@
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
-import { disconnectPageResponse } from "./disconnect-page.mjs";
+import { disconnectPageResponse, startRefusedHtmlResponse, wantsHtmlNavigation } from "./disconnect-page.mjs";
 import { reconnectHtmlResponse, wantsHtml } from "./user-guide.mjs";
 import { buildProtectedResourceMetadata } from "./protected-resource.mjs";
 
@@ -203,7 +203,11 @@ export function createOAuthLambdaHandler(options) {
     }
     if (path === DISCONNECT_START_PATH) {
       // 해제 시작: 해제 interaction과 bind 쿠키를 만들고 bindingHash·interactionUid만 낸다. 기능이 꺼져 있으면 503이다.
-      if (typeof disconnectStart !== "function") return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작이 아직 열려 있지 않다." });
+      if (typeof disconnectStart !== "function") {
+        // 기능이 꺼진 503도 최상위 이동이면 안내 HTML을 낸다(RPL-644). 그 밖은 JSON 그대로다.
+        if (wantsHtmlNavigation(headers)) return { ...startRefusedHtmlResponse({ returnUrl: disconnectReturnUrl }), isBase64Encoded: false };
+        return jsonResult(503, { error: "DisconnectUnavailable", error_description: "연결 해제 시작이 아직 열려 있지 않다." });
+      }
       const r = await withDeadline(Promise.resolve(disconnectStart({ method, query, headers })), deadlineMs, () => storageUnavailable());
       return { statusCode: r.statusCode, headers: r.headers, cookies: r.cookies ?? [], body: r.body, isBase64Encoded: false };
     }
