@@ -684,19 +684,13 @@ ensure_log_group() {
     days="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
       --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)" \
       || die "로그 그룹 보관 기간을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
-    if [ -n "$days" ] && [ "$days" != "None" ]; then
-      # 보관 기간이 이미 있으면 배포마다 다시 쓰지 않는다 (기존 값이 정본이다).
+    # 기존 그룹은 보관 기간을 읽기만 한다. 이 도구의 소유 태그는 Terraform이 만든 그룹에도 붙어 있어 소유로 구분할 수 없으므로,
+    # 보관 기간이 없어도 바꾸지 않고 경고만 한다 (인프라에서 정한다).
+    if [ -z "$days" ] || [ "$days" = "None" ]; then
+      warn "로그 그룹 $LOG_GROUP 의 보관 기간이 없습니다(무기한). 이 스크립트는 바꾸지 않습니다. 인프라에서 정합니다."
+    else
       log "로그 그룹 존재: $LOG_GROUP (보관 ${days}일, 바꾸지 않음)"
-      return 0
     fi
-    # 보관 기간이 없는 그룹은 자기 소유일 때만 설정한다. 만들다 설정이 실패한 뒤 다시 배포하면 이 경로로 복구된다.
-    if ! log_group_owned; then
-      warn "로그 그룹 $LOG_GROUP 의 보관 기간이 없습니다(무기한). 소유가 달라 이 스크립트는 바꾸지 않습니다. 인프라에서 정합니다."
-      return 0
-    fi
-    log "로그 그룹 $LOG_GROUP 의 보관 기간이 없어 ${LOG_RETENTION_DAYS}일로 설정합니다 (자기 소유 그룹)"
-    aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null \
-      || die "로그 그룹 $LOG_GROUP 의 보관 기간 ${LOG_RETENTION_DAYS}일 설정이 실패했습니다. 함수 코드·설정은 아직 쓰지 않았다. 다시 실행하면 이 설정을 재시도한다."
     return 0
   fi
   aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
