@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MANIFEST_FILE, buildManifestFromSource, judgeRepo, readHeadings, readTitle } from "./knowledge-core.mjs";
-import { IgnoreCheckError, createSnapshotSource } from "./knowledge-local.mjs";
+import { IgnoreCheckError, createSnapshotSource, gitRunFailure } from "./knowledge-local.mjs";
 import { extractTree, git, gitError, normalizeRemote } from "./knowledge-resolve.mjs";
 import { UPDATE_CHANNEL_BRANCHES, resolveUpdateChannel } from "./update-channel.mjs";
 
@@ -91,8 +91,14 @@ function compareDev(repo, clone, opts, keys, main, entry) {
   // --offline 에서는 일부만 받은(partial) 클론이 빠진 객체를 몰래 받지 않게 한다.
   const env = { GIT_TERMINAL_PROMPT: "0", ...(opts.offline ? { GIT_NO_LAZY_FETCH: "1" } : {}) };
   const run = (args, timeout) => git(clone, args, env, timeout);
-  const must = (args, what) => {
+  // 0 이 아닌 종료 코드에 뜻이 있는 명령용. 실행 자체가 실패한 것은 그 뜻(없음 등)으로 읽지 않는다.
+  const ask = (args, what) => {
     const r = run(args);
+    if (r.status === null) throw new Unknown(`${what} 읽기 실패: ${gitRunFailure(r)}`);
+    return r;
+  };
+  const must = (args, what) => {
+    const r = ask(args, what);
     if (r.status !== 0) throw new Unknown(`${what} 읽기 실패`);
     return r.stdout;
   };
@@ -109,13 +115,13 @@ function compareDev(repo, clone, opts, keys, main, entry) {
     entry.fetched = true;
     entry.state = "ok";
   }
-  const dev = run(["rev-parse", "--verify", "--quiet", `${DEV_REF}^{commit}`]);
+  const dev = ask(["rev-parse", "--verify", "--quiet", `${DEV_REF}^{commit}`], `origin/${DEV}`);
   if (dev.status !== 0) throw new Unknown(`로컬에 origin/${DEV} 없음`);
   const devSha = dev.stdout.trim();
   entry.dev_sha = devSha;
 
   // 공통 조상. main 만 앞서 나간 변경을 "dev 에서 바뀜"으로 세지 않기 위해 쓴다. 이력이 잘린 클론에서는 없을 수 있다.
-  const mb = run(["merge-base", mainSha, devSha]);
+  const mb = ask(["merge-base", mainSha, devSha], "공통 조상");
   const baseSha = mb.status === 0 ? mb.stdout.trim() : null;
   if (devSha === mainSha || devSha === baseSha) return [];
 

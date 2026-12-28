@@ -3,9 +3,9 @@
 // git 객체로 본문을 읽는다. 로컬 작업 트리 파일은 읽지 않는다. 경로 인자는 받지 않는다(id 만).
 // 조회에서 보이지 않는 문서(초안·제외·drift·레포 실패)는 본문을 내지 않고 같은 사유를 보고한다(종료 1).
 // 긴 본문은 --offset(글자 = 그래핌 단위)으로 이어 읽는다. 자른 자리는 항상 글자 경계다.
-import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, SHOW_ID_RE, TmpDirError, loadRepoConfig, missingCloneGuide, processRepo, shellQuote } from "./knowledge-resolve.mjs";
+import { gitRunFailure } from "./knowledge-local.mjs";
+import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, SHOW_ID_RE, TmpDirError, git, loadRepoConfig, missingCloneGuide, processRepo, shellQuote } from "./knowledge-resolve.mjs";
 import { TYPES } from "./knowledge-core.mjs";
 
 export const SHOW_MAX_CHARS = 20000;
@@ -58,10 +58,11 @@ function parseShowArgs(args) {
 }
 
 // 고정 커밋의 본문을 git 객체에서 읽는다. 실패하면 null(지어내지 않는다). 테스트는 readBody 로 이 읽기만 바꾼다.
-export function readBlob(clone, sha, rel) {
-  const env = { ...process.env };
-  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[k];
-  const r = spawnSync("git", ["-C", clone, "show", `${sha}:${rel}`], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
+// onFailure(선택): git 이 끝까지 실행되지 못했을 때 그 사유를 받는다.
+export function readBlob(clone, sha, rel, onFailure = null) {
+  const r = git(clone, ["show", `${sha}:${rel}`]);
+  const failure = gitRunFailure(r);
+  if (failure) onFailure?.(failure);
   return r.status === 0 ? r.stdout : null;
 }
 
@@ -227,9 +228,10 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     return finish(blank({ ...meta, errors: [`조회에서 보이지 않는 문서: ${visibleReason(c)}${c.superseded_by?.length ? ` (대체자: ${c.superseded_by.join(", ")})` : ""}`] }), EXIT_NOT_VISIBLE);
   }
 
-  const text = readBody(path.join(root, c.repo), c.commit, c.path);
+  let failure = null;
+  const text = readBody(path.join(root, c.repo), c.commit, c.path, reason => { failure = reason; });
   if (text === null || text === undefined) {
-    return finish(blank({ ...meta, read_failed: true, errors: [`고정 커밋 ${c.commit.slice(0, 12)}에서 본문을 읽지 못했다(git 객체 읽기 실패). 내용을 추정하지 않는다.`] }), EXIT_NOT_VISIBLE);
+    return finish(blank({ ...meta, read_failed: true, errors: [`고정 커밋 ${c.commit.slice(0, 12)}에서 본문을 읽지 못했다(git 객체 읽기 실패${failure ? `: ${failure}` : ""}). 내용을 추정하지 않는다.`] }), EXIT_NOT_VISIBLE);
   }
   const graphemes = graphemesOf(text);
   const total = graphemes.length;

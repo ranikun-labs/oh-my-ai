@@ -7,9 +7,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createLocalSource } from "./lib/knowledge-local.mjs";
-import { judge, normalizeRemote, processRepo, redactText } from "./lib/knowledge-resolve.mjs";
+import { git as runGitCommand, judge, normalizeRemote, processRepo, redactText } from "./lib/knowledge-resolve.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repoRoot, "scripts", "oh-my-ai.mjs");
@@ -668,6 +668,122 @@ test("임시 파일을 만들 수 없으면 기존 방식으로 거르고, 그�
   });
   assert.deepEqual(ignoredOf(process.env.PATH), ["local.md"]);
   assert.throws(() => ignoredOf(PIPE_HANG, { ignoreTimeoutMs: 1000 }), { code: "IGNORE_CHECK_TIMEOUT" });
+});
+
+// ---------- git 실행 실패 (RPL-608) ----------
+// 실행 자체가 실패했거나 출력이 잘린 git 은 "없음"이나 정상으로 읽지 않는다. docs-bad 만 실패시키고 docs-good 은 그대로 둔다.
+const failRoot = path.join(base, "root-git-fail");
+const bad = makeRepo(failRoot, "docs-bad", { ".gitignore": "hidden/\n", "docs/adr/ADR-0001-x.md": doc({ id: "ADR-0001", status: "accepted" }, "Bad repo") });
+// 무시 문서의 잘못된 id 는 목록에 오르지 않지만, 거르지 못하면 경고에 경로가 나온다.
+fs.mkdirSync(path.join(bad.work, "hidden"));
+fs.writeFileSync(path.join(bad.work, "hidden/note.md"), doc({ id: "bad id", status: "accepted" }, "Hidden"));
+git(bad.work, ["add", "-f", "hidden/note.md"]);
+commitAndPush(bad.work, "ignored but tracked");
+git(bad.clone, ["fetch", "-q", "origin", "main"]);
+makeRepo(failRoot, "docs-good", { "docs/adr/ADR-0002-y.md": doc({ id: "ADR-0002", status: "accepted" }, "Good repo") });
+// 출력 상한을 4KiB 로 줄여 큰 출력을 만들지 않고 넘친 상황을 만든다. 제품 코드에는 상한을 바꾸는 입구를 두지 않는다.
+const SMALL_BUFFER = path.join(base, "small-buffer.mjs");
+fs.writeFileSync(SMALL_BUFFER, `import cp from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const real = cp.spawnSync;
+cp.spawnSync = (file, args, o) => real(file, args, file === "git" ? { ...o, maxBuffer: 4096 } : o);
+syncBuiltinESMExports();
+`);
+// 앞 프로세스는 0 으로 먼저 끝나고 뒤에서 넘치게 쓴다. 이때 Node 는 error(ENOBUFS)와 함께 status 0 을 준다.
+const OVERFLOW = "{ sleep 0.2; head -c 20000 /dev/zero | tr '\\0' x; } & exit 0";
+const KILLED = "kill -9 $$";
+let fakeSeq = 0;
+// when: 셸 조건. $2 는 -C 로 받은 폴더, $3 부터 하위 명령이다.
+function failingGit(when, action) {
+  const dir = path.join(base, `failing-git-${fakeSeq += 1}`);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "git"), `#!/bin/sh\nif ${when}; then ${action}; fi\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  return `${dir}${path.delimiter}${process.env.PATH}`;
+}
+function runFail(args, PATH, { small = false } = {}) {
+  const r = spawnSync(process.execPath, [...(small ? ["--import", pathToFileURL(SMALL_BUFFER).href] : []), CLI, "knowledge", ...args, "--root", failRoot], {
+    encoding: "utf8", env: { ...process.env, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(failRoot), PATH },
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+const BAD_CLONE = '[ "${2##*/}" = docs-bad ]';
+const IN_BAD_TREE = '[ -e "$2/hidden/note.md" ]';
+
+test("git 단계마다 실행 실패·잘린 출력이면 그 저장소만 unreachable 로 빼고 코드별 사유를 낸다", () => {
+  const steps = {
+    "최상위 확인": `${BAD_CLONE} && [ "$4" = --show-toplevel ]`,
+    "원격 주소": `${BAD_CLONE} && [ "$3" = remote ]`,
+    "커밋 확인": `${BAD_CLONE} && [ "$4" = --verify ]`,
+    "트리 읽기": `${BAD_CLONE} && [ "$3" = read-tree ]`,
+    "트리 풀기": `${BAD_CLONE} && [ "$3" = checkout-index ]`,
+    "작업 트리 확인": `${IN_BAD_TREE} && [ "$4" = --is-inside-work-tree ]`,
+    "무시 확인": `${IN_BAD_TREE} && [ "$3" = check-ignore ]`,
+  };
+  const actions = [[KILLED, /신호로 중단됨 \(SIGKILL\)/, false], [OVERFLOW, /상한을 넘어 잘림 \(ENOBUFS\)/, true]];
+  const problems = [];
+  for (const [step, when] of Object.entries(steps)) {
+    for (const [action, reason, small] of actions) {
+      const r = runFail(["resolve", "--offline"], failingGit(when, action), { small });
+      const d = r.out ? JSON.parse(r.out) : null;
+      const message = d?.warnings.filter(w => w.repo === "docs-bad").at(-1)?.message ?? r.err;
+      const ok = r.code === 0 && d.coverage["docs-bad"].state === "unreachable" && d.coverage["docs-good"].state === "offline"
+        && JSON.stringify(d.results.map(x => x.id)) === '["ADR-0002"]' && reason.test(message) && !/hidden\//.test(r.out + r.err);
+      if (!ok) problems.push(`${step} / ${reason.source}: ${r.code} ${d?.coverage["docs-bad"].state} ${message}`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test("git 을 실행할 수 없으면 '클론이 아님'이 아니라 실행 실패로 알린다", () => {
+  const empty = path.join(base, "no-git");
+  const denied = path.join(base, "denied-git");
+  for (const dir of [empty, denied]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(denied, "git"), "#!/bin/sh\n", { mode: 0o644 });
+  for (const [PATH, code] of [[empty, "ENOENT"], [denied, "EACCES"]]) {
+    const d = JSON.parse(runFail(["resolve", "--offline"], PATH).out);
+    assert.deepEqual(Object.values(d.coverage).map(c => c.state), ["unreachable", "unreachable"]);
+    for (const w of d.warnings) {
+      assert.match(w.message, new RegExp(`git 실행 실패.*\\(${code}\\)`));
+      assert.doesNotMatch(w.message, /클론이 아님/);
+    }
+  }
+});
+
+test("fetch 가 실행에 실패하면 로컬 기준(stale_clone)으로 두고 최신으로 표시하지 않는다", () => {
+  for (const [action, small, reason] of [[KILLED, false, /SIGKILL/], [OVERFLOW, true, /ENOBUFS/]]) {
+    const d = JSON.parse(runFail(["resolve"], failingGit(`${BAD_CLONE} && [ "$3" = fetch ]`, action), { small }).out);
+    assert.deepEqual([d.coverage["docs-bad"].state, d.coverage["docs-bad"].fetched, d.coverage["docs-good"].state], ["stale_clone", false, "ok"]);
+    assert.equal(d.results.find(r => r.repo === "docs-bad").verified, false);
+    assert.match(d.warnings.find(w => w.code === "stale_clone").message, reason);
+  }
+});
+
+test("시간 초과 신호를 무시하고 0 으로 끝난 git 도 성공으로 보지 않는다", () => {
+  const PATH = failingGit('[ "$3" = slow ]', "trap 'exit 0' TERM; echo partial; sleep 1 & wait");
+  const r = withEnv({ PATH }, () => runGitCommand(base, ["slow"], undefined, 200));
+  assert.equal(r.error?.code, "ETIMEDOUT");
+  assert.equal(r.status, null);
+});
+
+test("show 는 잘린 본문을 전체 본문처럼 내지 않고 사유를 알린다", () => {
+  const isShow = `${BAD_CLONE} && [ "$3" = show ]`;
+  for (const [action, small, reason] of [[OVERFLOW, true, /ENOBUFS/], [KILLED, false, /SIGKILL/]]) {
+    const r = runFail(["show", "ADR-0001", "--offline", "--format", "json"], failingGit(isShow, action), { small });
+    const d = JSON.parse(r.out);
+    assert.deepEqual([r.code, d.read_failed, d.body], [1, true, null]);
+    assert.match(d.errors[0], /git 객체 읽기 실패/);
+    assert.match(d.errors[0], reason);
+  }
+});
+
+test("작업 폴더의 manifest 는 무시 확인 출력이 잘리면 조용히 넘기지 않고 경고한다", () => {
+  const work = path.join(base, "work-overflow");
+  fs.mkdirSync(work);
+  git(work, ["init", "-q"]);
+  fs.writeFileSync(path.join(work, "ADR-0001-x.md"), doc({ id: "ADR-0001", status: "accepted" }, "x"));
+  const r = spawnSync(process.execPath, ["--import", pathToFileURL(SMALL_BUFFER).href, CLI, "knowledge", "manifest", work], { encoding: "utf8", env: { ...process.env, PATH: failingGit('[ "$3" = check-ignore ]', OVERFLOW) } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout + r.stderr, /ENOBUFS.*: \.gitignore filtering skipped/);
 });
 
 fs.rmSync(base, { recursive: true, force: true });

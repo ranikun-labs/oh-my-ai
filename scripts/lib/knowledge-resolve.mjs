@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
-import { IgnoreCheckError, createSnapshotSource, withoutGitRepoEnv } from "./knowledge-local.mjs";
+import { IgnoreCheckError, createSnapshotSource, gitRunFailure, withoutGitRepoEnv } from "./knowledge-local.mjs";
 import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
@@ -80,13 +80,15 @@ export function parseArgs(args) {
   return o;
 }
 
+// 끝까지 실행되지 못하면 status 는 항상 null 이다. 잘린 출력을 status 0 으로 읽지 않게 한다. 사유는 gitRunFailure 로 본다.
 export function git(cwd, args, env, timeout = 120000) {
-  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024, env: { ...withoutGitRepoEnv(), ...env } });
+  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, maxBuffer: 64 * 1024 * 1024, env: { ...withoutGitRepoEnv(), ...env } });
+  return r.error ? { ...r, status: null } : r;
 }
 
 const firstLine = s => String(s ?? "").split("\n").find(Boolean) ?? "";
 // 줄을 자르기 전에 지운다. 먼저 자르면 줄바꿈이 든 비밀번호의 앞부분이 남는다.
-export const gitError = (r, remote) => firstLine(redactGitError(r.stderr, remote, r.status));
+export const gitError = (r, remote) => gitRunFailure(r) ?? firstLine(redactGitError(r.stderr, remote, r.status));
 
 const AMBIGUOUS_KEY = randomBytes(32);
 
@@ -215,13 +217,14 @@ export function processRepo(repo, root, opts, keys, inspect = null) {
   if (!fs.existsSync(clone)) return { ...stop("unreachable", `클론 없음: ${clone}`), missingClone: true };
   // 클론 경로의 최상위가 그 경로 자체인지 확인한다. 하위 디렉터리면 상위 레포의 origin 을 읽게 되므로 제외한다(fail-closed).
   const top = git(clone, ["rev-parse", "--show-toplevel"]);
-  if (top.status !== 0) return stop("unreachable", `git 클론이 아님: ${clone}`);
+  if (top.status !== 0) return stop("unreachable", gitRunFailure(top) ?? `git 클론이 아님: ${clone}`);
   if (fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(clone)) {
     return stop("unreachable", `클론 경로가 레포 최상위가 아님(상위 레포를 가리킬 수 있어 제외): ${clone}`);
   }
 
   // fetch 전에 origin 이 config 의 레포인지 확인한다(fail-closed). 다른 레포를 가리키는 클론을 읽지 않는다.
   const origin = git(clone, ["remote", "get-url", "origin"]);
+  if (origin.status === null) return stop("unreachable", `origin 조회 실패: ${gitRunFailure(origin)}`);
   if (origin.status !== 0) {
     return stop("remote_mismatch", `origin 조회 실패 (기대: ${sanitizeUrl(repo.remote)} / 실제: 없음). 제외`);
   }
@@ -237,6 +240,7 @@ export function processRepo(repo, root, opts, keys, inspect = null) {
     else fetchErr = gitError(f, actualRemote) || `exit ${f.status}`;
   }
   const sha = git(clone, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (sha.status === null) return stop("unreachable", `${ref} 확인 실패: ${gitRunFailure(sha)}`);
   if (sha.status !== 0) return stop("unreachable", `${ref} 없음${fetchErr ? ` (fetch 실패: ${fetchErr})` : ""}`);
   coverage.manifest_sha = sha.stdout.trim();
   if (fetchErr) {
