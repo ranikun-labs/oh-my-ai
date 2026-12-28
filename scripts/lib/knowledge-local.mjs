@@ -102,9 +102,9 @@ function gitIgnored(root, rels, warn, timeout, env) {
   return new Set(r.stdout.split("\0").filter(Boolean));
 }
 
-// isolateGitEnv: 임시 트리처럼 root 가 독립 저장소일 때 켠다. 기본(manifest·check)은 부모 환경을 그대로 쓴다.
+// 작업 폴더용(manifest·check·init). 무시 판정은 부모 git 환경을 그대로 쓴다. 고정 커밋을 푼 임시 트리는 아래 createSnapshotSource 로 읽는다.
 // 디렉터리 하나를 knowledge-core 의 파일 원천으로 감싼다. 무시 판정은 목록 전체를 check-ignore 에 한 번에 넘긴다.
-export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, isolateGitEnv = false } = {}) {
+export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, env = process.env } = {}) {
   let all = [];
   let ignored = null;
   return {
@@ -119,8 +119,14 @@ export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, i
       return fs.existsSync(path.join(root, rel));
     },
     isIgnored(rel, report) {
-      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs, isolateGitEnv ? withoutGitRepoEnv() : process.env);
+      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs, env);
       return ignored.has(rel);
     },
   };
+}
+
+// 고정 커밋을 푼 임시 트리용. 임시 트리는 독립 저장소이므로 부모 git 환경을 항상 끊는다.
+// 끊지 않으면 다른 저장소의 추적 목록으로 무시 여부를 판정해 무시 문서가 결과에 나온다.
+export function createSnapshotSource(root, { ignoreTimeoutMs } = {}) {
+  return createLocalSource(root, { ignoreTimeoutMs, env: withoutGitRepoEnv() });
 }

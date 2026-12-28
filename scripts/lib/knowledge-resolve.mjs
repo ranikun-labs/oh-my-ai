@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
-import { IgnoreCheckTimeoutError, createLocalSource, withoutGitRepoEnv } from "./knowledge-local.mjs";
+import { IgnoreCheckTimeoutError, createSnapshotSource, withoutGitRepoEnv } from "./knowledge-local.mjs";
 import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
@@ -257,7 +257,7 @@ export function processRepo(repo, root, opts, keys, inspect = null) {
     if (!ex.ok) return stop("unreachable", ex.error);
     // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
     // opts.ignoreTimeoutMs 는 시험에서만 줄인다. CLI 인자로는 받지 않는다.
-    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp, { ignoreTimeoutMs: opts.ignoreTimeoutMs, isolateGitEnv: true }), opts, keys, inspect });
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createSnapshotSource(tmp, { ignoreTimeoutMs: opts.ignoreTimeoutMs }), opts, keys, inspect });
     for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
     if (snap.state !== "ok") {
       coverage.state = snap.state;
