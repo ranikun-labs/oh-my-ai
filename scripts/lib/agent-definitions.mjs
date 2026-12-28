@@ -100,7 +100,7 @@ export function checkDefinition(source, { fileName, skillNames }) {
     for (const tool of WRITE_TOOLS) {
       if (tools.includes(tool)) errors.push(`읽기 전용이라고 선언했는데 쓰기 도구가 있습니다: ${tool}`);
     }
-    if (tools.includes('Bash')) notices.push('읽기 전용은 지시 수준입니다(Bash가 있어 런타임이 쓰기 명령을 막지 않음)');
+    if (tools.includes('Bash')) notices.push('읽기 전용 Bash 제한은 PreToolUse 가드가 맡습니다. 시험·재현 실행은 할 수 없으니 결과는 CI와 Writer 기록으로 확인하고, 부족하면 UNKNOWN 또는 BLOCKED로 보고합니다');
   }
 
   if (meta.has('skills')) {
