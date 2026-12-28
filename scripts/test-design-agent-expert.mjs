@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, locateRule, motionFacts } from "./design-agent/context.mjs";
 import { expertRulesValid } from "./design-agent/evidence.mjs";
 import { expertProduceBlock } from "./design-agent/prompts.mjs";
-import { fakeAi, go, good, pass, withRules, REQUEST } from "./fixtures/design-agent/kit.mjs";
+import { claimed, fakeAi, go, good, goal, pass, verdict, withRules, REQUEST } from "./fixtures/design-agent/kit.mjs";
 
 const CHECKLIST = "| ID | 구분 | 항목 | 방법 | 기준 |\n|---|---|---|---|---|\n| D4 | 장식 | 장식 항목-9001 | 방법 | 기준 |\n| X1 | 접근성 | 텍스트 대비 X1본문-8101 | 렌더 | 미달 0 |\n| X2 | 접근성 | 비텍스트 X2본문-8102 | 토큰 | 미달 0 |\n| M2 | 모드 | 가로 넘침 M2본문-8103 | 측정 | 0 |\n";
 const MOTION = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n### 1.4 다음\n다음 본문-7104\n### 1.11 불러오는 화면의 배치\n배치 본문-7111\n### 1.12 다음\n다음 본문-7112\n";
@@ -45,7 +45,7 @@ test("조건 낱말: promotion·emotion·공개 전환에는 걸리지 않고 �
 });
 
 test("움직임 사실: 없음, all 두 표기, 1회성 긴 전환, infinite, 지연만 긴 것, var, 감소 모드", () => {
-  assert.equal(motionFacts("<p>x</p>").line, "움직임 코드 없음");
+  assert.equal(motionFacts("<p>x</p>").line, "CSS에서 움직임 선언을 찾지 못함");
   assert.equal(motionFacts("<style>.a{transition: all .2s}</style>").transitionAll, 1);
   assert.equal(motionFacts("<style>.a{transition-property: all}</style>").transitionAll, 1);
   assert.equal(motionFacts("<style>.a{transition: opacity 500ms ease}</style>").longOneShot, 1);
@@ -97,4 +97,63 @@ test("정본 문장은 실행기 코드에 복사되지 않는다", () => {
     const code = fs.readFileSync(path.join(import.meta.dirname, "design-agent", file), "utf8");
     for (const marker of ["시간 본문-7101", "감소 본문-7102", "배치 본문-7111", "숫자 본문-6301", "X1본문-8101"]) assert.ok(!code.includes(marker), `${file}: ${marker}`);
   }
+});
+
+// ---- 2차 수정 시험(고치기 전에는 실패해야 함) ----
+
+test("움직임 사실 2차: 주석은 빼고, 쉼표 항목마다 따로 세며, 없으면 '선언을 찾지 못함'이라고 적는다", () => {
+  assert.equal(motionFacts("<style>/* transition: all 900ms */</style>").line, "CSS에서 움직임 선언을 찾지 못함");
+  assert.equal(motionFacts("<p>x</p>").line, "CSS에서 움직임 선언을 찾지 못함");
+  const list = motionFacts("<style>.a{transition: opacity 1s, all 100ms}</style>");
+  assert.deepEqual([list.transitionAll, list.longOneShot], [1, 1]);
+  const mixed = motionFacts("<style>.a{animation: f 900ms, s 1s infinite}</style>");
+  assert.deepEqual([mixed.longOneShot, mixed.infinite], [1, 1]);
+  assert.equal(motionFacts("<style>.a{transition-property: all}</style>").transitionAll, 1);
+});
+
+test("한국어 낱말: 프로모션·이모션은 걸리지 않고 애니메이트·페이드·슬라이드로는 걸린다", () => {
+  for (const text of ["프로모션 배너", "이모션 아이콘"]) assert.equal(MOTION_ASK.test(text) || MOTION_CODE.test(text), false, text);
+  for (const text of ["애니메이트 효과", "페이드 인", "슬라이드로 보여 주세요"]) assert.equal(MOTION_ASK.test(text), true, text);
+});
+
+test("숫자 조건 2차: 설정 칸이 없어도 요청문에 숫자·금액·날짜 표기가 있으면 넣는다", async () => {
+  const w = withRules({ "docs/06-qa-checklist.md": CHECKLIST, "docs/rules/motion.md": MOTION, "docs/04-guidelines.md": GUIDE });
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w, request: "금액 표기를 고쳐 주세요" });
+  assert.equal(r.run.expert_rules.find(row => row.id === "number-format").status, "PASS");
+});
+
+test("평가 직전 움직임 2차: 제작 AI가 넣은 움직임을 평가·수정 요청문에 §1.2·1.3 원문으로 싣고 단계·버전을 남긴다", async () => {
+  const w = withRules({ "docs/06-qa-checklist.md": CHECKLIST, "docs/rules/motion.md": MOTION, "docs/04-guidelines.md": GUIDE });
+  const ai = fakeAi(claimed({}, "<style>.a{transition: all 900ms}</style>"), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, "<p>고침</p>"), pass);
+  const r = await go(ai, { w });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.ok(!ai.calls[0].prompt.includes("감소 본문-7102"), "제작 요청문에는 넣지 않는다");
+  assert.ok(ai.calls[1].prompt.includes("감소 본문-7102") && ai.calls[1].prompt.includes("금지 본문-7103"), "평가 요청문");
+  assert.equal(ai.calls.length, 4, "제작, 평가, 수정, 재평가");
+  assert.ok(ai.calls[2].prompt.includes("감소 본문-7102") && ai.calls[2].prompt.includes("금지 본문-7103"), "수정 요청문");
+  assert.ok(ai.calls[3].prompt.includes("감소 본문-7102"), "재평가 요청문");
+  const late = r.run.expert_rules.filter(row => row.stage === "evaluate");
+  assert.deepEqual(late.map(row => [row.id, row.status, row.version]), [["motion-reduced", "PASS", 1], ["motion-forbidden", "PASS", 1]]);
+});
+
+test("평가 직전 움직임 2차: 상한을 넘으면 받지 못한 전문 기준으로 알린다", async () => {
+  const big = MOTION.replace("감소 본문-7102", "감소 본문-7102" + "가".repeat(130000));
+  const w = withRules({ "docs/06-qa-checklist.md": CHECKLIST, "docs/rules/motion.md": big, "docs/04-guidelines.md": GUIDE });
+  const ai = fakeAi(claimed({}, "<style>.a{transition: all 900ms}</style>"), pass);
+  const r = await go(ai, { w });
+  const row = r.run.expert_rules.find(item => item.id === "motion-reduced" && item.stage === "evaluate");
+  assert.deepEqual([row.status, row.reason], ["NOT_RUN", "글자 수 상한을 넘어 넣지 못함"]);
+  assert.ok(ai.calls[1].prompt.includes("받지 못한 전문 기준: 감소 모드"));
+});
+
+test("로딩 조건 끝까지: 화면 상태에 loading이 있으면 §1.11을 제작 요청문에 넣는다", async () => {
+  const w = withRules({ "docs/06-qa-checklist.md": CHECKLIST, "docs/rules/motion.md": MOTION, "docs/04-guidelines.md": GUIDE }, (config) => {
+    config.products.sample.screens.list.states = ["default", "loading"];
+  });
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.expert_rules.find(row => row.id === "loading-layout").status, "PASS");
+  assert.ok(ai.calls[0].prompt.includes("배치 본문-7111"));
 });

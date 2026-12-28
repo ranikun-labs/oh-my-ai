@@ -626,11 +626,13 @@ export const EXPERT_RULES = [
   { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
   { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
   { id: "motion-timing", label: "시간과 이징", ...MOTION, heading: "### 1.1 ", contains: "시간과 이징", when: facts => facts.motionAsked, whenLabel: "요청문에 움직임 언급이 없음" },
-  { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "숫자·금액·날짜 칸이 없음" },
+  { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "설정에 숫자 칸이 적혀 있지 않고 요청문에도 숫자·금액·날짜 표기 언급이 없음" },
 ];
 // 낱말 경계로 잡아 promotion·emotion·공개 전환 같은 말에 걸리지 않게 한다.
 export const MOTION_CODE = /\btransition\b|\banimation\b|\banimate-[\w-]+|@keyframes|\bframer-motion\b|<motion\.|\bmotion-(?:safe|reduce)\b|\bmotion\/react\b/i;
-export const MOTION_ASK = /움직|애니메이션|모션|화면 전환|전환 효과|전환 시간|전환 애니메이션|\btransition\b|\banimat|\bframer\b|\bmotion\b/i;
+// 한국어 "모션"은 앞 글자가 한글이면 프로모션·이모션이므로 걸리지 않게 한다.
+export const MOTION_ASK = /움직|애니메이션|(?<![가-힣A-Za-z])모션|애니메이트|페이드|슬라이드로|화면 전환|전환 효과|전환 시간|전환 애니메이션|\btransition\b|\banimat|\bframer\b|\bmotion\b/i;
+const NUMBER_ASK = /숫자|금액|날짜|시각|시간 표기|표기|통화/;
 
 /** 움직임·로딩·숫자 여부를 한 번만 계산한다. 화면 원본과 앱 틀의 글, 요청문, 화면 설정만 본다. */
 export function expertFacts({ bundle, context, request }) {
@@ -638,7 +640,7 @@ export function expertFacts({ bundle, context, request }) {
   return {
     motionCode: code, motionAsked: MOTION_ASK.test(request),
     loading: context.screen.states.includes("loading") || context.content.states.some(item => item.outcome === "progress"),
-    numbers: (context.screen.dataFields ?? []).some(item => ["number", "amount", "date"].includes(item.kind)),
+    numbers: (context.screen.dataFields ?? []).some(item => ["number", "amount", "date"].includes(item.kind)) || NUMBER_ASK.test(request),
   };
 }
 
@@ -659,21 +661,23 @@ export function addExpertRules({ config, context, request }) {
  */
 export function motionFacts(html) {
   if (typeof html !== "string") return { status: "unknown", note: "시안 HTML을 읽지 못함" };
-  const css = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(match => match[1]).join("\n")
-    + "\n" + [...html.matchAll(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/gi)].map(match => match[2] ?? match[3]).join("\n")
-    + "\n" + [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(match => match[1]).join("\n");
-  const transitionAll = (css.match(/(?:^|[\s{;"'])transition(?:-property)?\s*:\s*all\b/gi) ?? []).length;
-  const declarations = [...css.matchAll(/(?:^|[\s{;"'])(transition|animation)(-duration|-iteration-count)?\s*:\s*([^;}{"']*)/gi)];
-  let longOneShot = 0, infinite = 0, unreadable = 0;
-  for (const [, , suffix = "", value] of declarations) {
-    if (/\binfinite\b/i.test(value)) { infinite += 1; continue; }
-    if (suffix === "-iteration-count") continue;
-    const times = [...value.matchAll(/(\d*\.?\d+)\s*(ms|s)\b/gi)];
-    if (times.length === 0) { if (/var\(/i.test(value)) unreadable += 1; continue; }
-    // 쉼표로 나눈 각 전환의 첫 시간 값이 1회 길이다. 두 번째 값은 지연이다.
+  // 스타일과 인라인 style, 스크립트 글에서 CSS 주석을 뺀 뒤 쉼표로 나뉜 항목마다 따로 센다.
+  const css = ([...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(match => match[1])
+    .concat([...html.matchAll(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/gi)].map(match => match[2] ?? match[3]))
+    .concat([...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(match => match[1]))).join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
+  const declarations = [...css.matchAll(/(?:^|[\s{;"'])(transition|animation)(-property|-duration|-iteration-count)?\s*:\s*([^;}{"']*)/gi)];
+  let transitionAll = 0, longOneShot = 0, infinite = 0, unreadable = 0;
+  for (const [, name, suffix = "", value] of declarations) {
+    const kind = suffix.toLowerCase();
     for (const part of value.split(",")) {
-      const first = part.match(/(\d*\.?\d+)\s*(ms|s)\b/i);
-      if (!first) { if (/var\(/i.test(part)) unreadable += 1; continue; }
+      const text = part.trim();
+      if (kind === "-property") { if (/^all\b/i.test(text)) transitionAll += 1; continue; }
+      if (kind === "-iteration-count") { if (/\binfinite\b/i.test(text)) infinite += 1; continue; }
+      if (/\binfinite\b/i.test(text)) { infinite += 1; continue; }
+      if (name.toLowerCase() === "transition" && /^all\b/i.test(text)) transitionAll += 1;
+      const first = text.match(/(\d*\.?\d+)\s*(ms|s)\b/i);
+      if (!first) { if (/var\(/i.test(text)) unreadable += 1; continue; }
+      // 첫 시간 값이 1회 길이다. 두 번째 값은 지연이라 세지 않는다.
       if ((first[2].toLowerCase() === "s" ? Number(first[1]) * 1000 : Number(first[1])) > 400) longOneShot += 1;
     }
   }
@@ -681,9 +685,30 @@ export function motionFacts(html) {
   const none = declarations.length === 0 && transitionAll === 0;
   return {
     status: "measured", none, transitionAll, longOneShot, infinite, unreadable, reducedRule,
-    line: none ? "움직임 코드 없음" : `transition: all ${transitionAll}곳, 400ms 넘는 1회성 전환 ${longOneShot}곳, infinite 반복 ${infinite}곳, 시간을 변수로만 적어 읽지 못함 ${unreadable}곳, prefers-reduced-motion 규칙 ${reducedRule ? "있음" : "없음"}`,
-    note: "CSS에서 정규식으로 읽은 사실이며 완전하지 않다. 판정이 아니다.",
+    line: none ? "CSS에서 움직임 선언을 찾지 못함" : `transition: all ${transitionAll}곳, 400ms 넘는 1회성 전환 ${longOneShot}곳, infinite 반복 ${infinite}곳, 시간을 변수로만 적어 읽지 못함 ${unreadable}곳, prefers-reduced-motion 규칙 ${reducedRule ? "있음" : "없음"}`,
+    note: "CSS에서 정규식으로 읽은 사실이며 완전하지 않다. 스크립트 animate()와 SVG 움직임은 읽지 않는다. 판정이 아니다.",
   };
+}
+
+/**
+ * 평가 직전에 시안을 다시 읽어, 제작 AI가 넣은 움직임이 있으면 §1.2·1.3 원문을 평가·수정 요청문에 더한다.
+ * 제작 요청문에 넣은 기준과 섞이지 않게 별도 기록(stage, version)으로 남긴다. 이미 넣은 기준은 다시 넣지 않는다.
+ */
+export function addLateMotionRules({ config, context, request, html, version }) {
+  const facts = motionFacts(html);
+  if (facts.status !== "unknown" && facts.none) return [];
+  const rows = [];
+  for (const id of ["motion-reduced", "motion-forbidden"]) {
+    const rule = EXPERT_RULES.find(item => item.id === id);
+    if ((context.expert ?? []).some(row => row.id === id && row.status === "PASS")) continue;
+    if ((context.expertLate ?? []).some(row => row.id === id && row.status === "PASS")) continue;
+    const stamp = { stage: "evaluate", version };
+    if (facts.status === "unknown") { rows.push({ id, label: rule.label, status: "NOT_RUN", reason: "시안 HTML을 읽지 못함", sha: null, ...stamp }); continue; }
+    const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
+    rows.push({ id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}), ...stamp });
+  }
+  context.expertLate = [...(context.expertLate ?? []).filter(row => !rows.some(item => item.id === row.id)), ...rows];
+  return rows;
 }
 
 // ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
