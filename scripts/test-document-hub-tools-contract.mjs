@@ -116,6 +116,8 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
     for (const code of ["RESULT_UNKNOWN", "IDEMPOTENCY_KEY_REUSED"]) assert.equal(t.error_codes.includes(code), creates, `${t.name} ${code}`);
     // 생성 도구가 "일시 오류"라고만 하면 저장되지 않은 것으로 읽힌다. RESULT_UNKNOWN만 쓴다.
     assert.equal(t.error_codes.includes("TEMPORARILY_UNAVAILABLE"), !creates, t.name);
+    // 쓰기 중단은 생성 도구만 받는다. 읽기 도구는 일시 오류로 거른다(RPL-633 WRITES_PAUSED).
+    assert.equal(t.error_codes.includes("WRITES_PAUSED"), creates, `${t.name} WRITES_PAUSED`);
   }
 });
 
