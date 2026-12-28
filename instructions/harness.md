@@ -230,6 +230,7 @@
   - `source: born-here` — 처음부터 이 레포에서 만든 것
   - `source: <origin>` — 외부 베이스 (예: `planetscale/postgres`). 재동기화·출처표시용.
 - 외부를 승격하거나 새로 만들면 `MINE.md` 에도 등록한다.
+- 외부 스킬·훅 원본의 보존, 라이선스, 선택적 로딩은 `docs/external-skill-hook-source-policy.md`를 따른다.
 
 ## 스킬 사용 로그 — 원칙
 사용 로그는 oh-my-ai의 XDG application state directory에 모은다: `${XDG_STATE_HOME:-$HOME/.local/state}/oh-my-ai/harness-usage.log`.
