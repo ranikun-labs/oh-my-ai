@@ -185,7 +185,13 @@ const squeeze = value => String(value).replace(/\s+/g, " ").trim();
 const compact = value => String(value).replace(/\s+/g, "");
 // 이름 비교: 앞뒤 기호·공백을 뺀다(기존 문구 검사와 같은 정규화). {{이름}} 자리표시는 아무 글자나 맞는다.
 // 앞뒤 기호를 빼되 {{이름}} 자리표시의 중괄호는 남긴다. 기호만 있는 이름("×")은 빈 값이 아니라 원문으로 비교한다.
-const nameOf = value => squeeze(value).replace(/^(?:(?!\{\{)[\s\p{P}\p{S}])+/u, "").replace(/(?:(?!\}\})[\s\p{P}\p{S}])+$/u, "");
+const nameOf = value => {
+  // {{이름}} 자리표시 안의 중괄호는 건드리지 않고, 자리표시 바깥의 앞뒤 기호만 뺀다.
+  const parts = squeeze(value).split(/(\{\{[^{}]*\}\})/);
+  parts[0] = parts[0].replace(/^[\s\p{P}\p{S}]+/u, "");
+  parts[parts.length - 1] = parts[parts.length - 1].replace(/[\s\p{P}\p{S}]+$/u, "");
+  return parts.join("");
+};
 const labelOf = value => nameOf(value) || squeeze(value);
 const sameText = (actual, wanted) => {
   if (!/\{\{[^{}]*\}\}/.test(wanted)) return compact(actual) === compact(wanted);
@@ -217,6 +223,12 @@ function linkGroupChecks(view, key, group, defects, notRun) {
       ? `필수 링크 목적지가 다름. 기대 ${group[0].href}, 실제 ${rows[0].href ?? "주소 없음"}`
       : `필수 링크 목적지가 없음. 기대 ${missing.map(item => item.href).join(", ")}, 이 이름의 실제 링크 ${shown}`;
     defects.push({ check: "contract-link", view: view.id, selector: `"${group[0].text}"`, text: shown, detail });
+    return;
+  }
+  // 같은 이름 링크가 목적지만 바꿔 서로 자리를 바꾼 것과 순서만 바뀐 재배치는 이름·주소만으로 구분되지 않는다. 결함으로 단정하지 않고 확인 필요로 남긴다.
+  const extras = rows.filter(row => !listed.includes(actualHref(row)));
+  if (extras.length === 0 && new Set(listed).size > 1 && rows.map(actualHref).join("|") !== listed.join("|")) {
+    notRun.push(`link-ambiguous:${ids}: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${key}"`);
     return;
   }
   for (const row of rows) {

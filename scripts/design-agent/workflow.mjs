@@ -30,7 +30,7 @@ const executed = step => Boolean(step) && (step.status === "PASS" || (step.statu
  */
 const isDesign = key => /^must\|/.test(key) && !/^must\|\d+\|\s*회귀/.test(key);
 /** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)와 수정으로 풀 수 없는 결함(carry)은 판 비교에 넣지 않는다. 판 고르기에 쓰는 값만 남긴다. 기록에 그대로 저장해 나중에 같은 함수로 다시 계산한다. */
-export const comparable = defects => [...new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key))];
+export const comparable = defects => [...new Set(defects.filter(defect => defect.status !== "NOTICE" && defect.status !== "UNKNOWN" && !defect.carry).map(defect => defect.key))];
 /**
  * 고친 판을 쓸지 정한다. 아래 순서로 보고 처음 갈리는 곳에서 정한다. 이름이 같은 지적인지는 보지 않고 수만 센다.
  * 1 지켜지던 뜻·필수 안내의 회귀, 2 필수 결함 수, 3 디자인 지적 수, 4 근거가 있는 품질 저하.

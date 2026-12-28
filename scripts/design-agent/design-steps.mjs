@@ -257,7 +257,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const { measured, exitCode, proposals } = versions[version];
         const { defects, notices, notRun, required, limits = [] } = judgeMeasurement({ ...measured, exitCode });
         // 못 잰 링크·제목은 완료를 막지 않고 남은 한계로 남긴다(내용 결정과 같은 방식).
-        const limitDefects = limits.map(reason => ({ id: "content", status: "NOTICE", area: "확인하지 못한 필수 링크·제목", reason, evidence: [], key: `contract-limit|${reason}`, fixable: false, carry: false }));
+        const limitDefects = limits.map(reason => ({ id: "content", status: "UNKNOWN", area: "확인하지 못한 필수 링크·제목", reason, evidence: [], key: `contract-limit|${reason}`, fixable: false, carry: false }));
         // 한계는 매 판의 측정으로 다시 정한다. 앞 판의 한계를 이어 붙이면 다시 잰 결과가 가려진다.
         if (notRun.length > 0) return { status: "NOT_RUN", reason: `required_check_not_run:${notRun.slice(0, 5).join(",")}`, detail: { not_run: notRun } };
         const exceptions = matchExceptions(proposals, defects);
