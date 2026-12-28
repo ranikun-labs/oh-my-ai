@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // RPL-632: 디자인 작업 실행기 시험 — 실행, 예산, 전달, 호출기, CLI. 모델·브라우저·네트워크를 쓰지 않는다.
 // 파일마다 시간이 고르게 들도록 주제로 나눴다. 준비 코드는 fixtures/design-agent/kit.mjs에 있다.
+import { expectedStatus, fakeVerify } from "./fixtures/design-agent/kit.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -26,7 +27,7 @@ test("정상 전 경로: 순서대로 실행하고 증거와 함께 완료된다
   assert.deepEqual(r.run.steps.map(step => step.id), ["context", "knowledge", "produce", "render", "checks", "evaluate", "deliver"]);
   assert.ok(r.run.steps.every(step => step.status === "PASS"));
   assert.deepEqual(verifyRun(r.runDir).reasons, []);
-  assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+  assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
   assert.equal(r.run.product_applied, false);
   assert.deepEqual(ai.calls.map(call => call.allowedTools), [["Read", "Write", "Edit"], ["Read"]]);
   assert.ok(ai.calls.every(call => !call.workDir.startsWith(r.runDir) && !fs.existsSync(call.workDir)), "AI 폴더는 실행 폴더 밖이고 끝나면 지운다");
@@ -128,7 +129,7 @@ test("AI 호출 실패는 성공이 되지 않고, 형식 오류만 새 폴더�
     assert.equal(r.run.result, result, JSON.stringify(r.run.halt));
     assert.equal(ai.calls.length, calls);
     assert.equal(new Set(ai.calls.map(call => call.workDir)).size, calls);
-    assert.equal(verifyRun(r.runDir).status, result);
+    assert.equal(verifyRun(r.runDir).status, expectedStatus(result));
   }
   const unknown = await go(fakeAi(failed("UNKNOWN", { costUsd: null })));
   assert.equal(unknown.run.cost_usd, 1, "비용을 모르면 상한 전액으로 센다");
@@ -208,7 +209,7 @@ test("예산: 크게 넘친 호출이 있으면 다음 호출 전에 멈추고, 
   const limits = { totalUsd: 3, produceUsd: 0.98, evaluateUsd: 0.58, reviseUsd: 0.78 };
   const early = await costs(limits, 1.1, 0.58);
   assert.deepEqual([early.run.result, early.calls.length, early.run.revision_note, early.run.revisions], ["DELIVERED_WITH_LIMITS", 2, "revision_budget_short", 0], "평가를 마친 판은 남은 결함과 함께 전달한다");
-  assert.equal(verifyRun(early.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(fakeVerify(early.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
   const late = await costs(limits, 0.98, 0.58, 0.95);
   assert.deepEqual([late.run.result, late.calls.length, late.run.ai_calls.at(-1).reason], ["INCOMPLETE", 3, "budget_insufficient"]);
   const first = await costs(limits, 2.5);
@@ -325,7 +326,7 @@ test("예외는 잘림에만, 평가가 채택했을 때만 적용한다", async
   const adopted = await go(fakeAi(make(one, [clip]), adopt(true)));
   assert.equal(adopted.run.result, "DELIVERED");
   assert.equal(adopted.step("checks").reason, "exceptions_adopted_by_evaluator");
-  assert.equal(verifyRun(adopted.runDir).status, "DELIVERED");
+  assert.deepEqual(fakeVerify(adopted.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
   // 제안에 adopted를 적어도, 평가가 거절하거나 말하지 않으면 결함으로 남는다.
   for (const answer of [adopt(false), pass]) {
     const r = await go(fakeAi(make(one, [{ ...clip, adopted: true, adopt: true }]), answer, make(`${one}2`, [clip]), answer));
@@ -352,7 +353,7 @@ test("수정은 최대 1회이고, 나빠지면 이전 판을 유지한다", asy
   assert.equal(worse.run.final_version, 1);
   assert.equal(worse.run.revision_note, "revision_worse_previous_kept");
   assert.equal(worse.run.open_defects.length, 1);
-  assert.equal(verifyRun(worse.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(fakeVerify(worse.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
   const unchanged = await go(fakeAi(bad(1), pass, bad(1)));
   assert.equal(unchanged.run.revision_note, "revision_unchanged");
   const broken = await go(fakeAi(bad(1), pass, { result: { status: "UNKNOWN", costUsd: null } }));
@@ -532,11 +533,11 @@ test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNK
 test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   const w = world(), request = path.join(fresh("request"), "r.txt"), stateRoot = fresh("state");
   fs.writeFileSync(request, REQUEST);
-  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({})}`);
+  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({modelUsage:{"claude-opus-5-6":{}},structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({modelUsage:{"claude-opus-5-6":{}},})}`);
   const env = { ...process.env, OH_MY_AI_CLAUDE_BIN: file, OH_MY_AI_DESIGN_MODEL: "" };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath];
-  const done = run("run", ...base, "--model", "m", "--out", stateRoot, "--json");
+  const done = run("run", ...base, "--model", "claude-opus-5-6", "--out", stateRoot, "--json");
   assert.equal(done.status, 0, done.stderr);
   const { run_dir: runDir, product_application: application } = JSON.parse(done.stdout);
   assert.equal(application.status, "NOT_RUN");
@@ -562,7 +563,7 @@ test("제품 적용: 디자인 상태와 별개로 항상 NOT_RUN으로 보이�
       assert.deepEqual([shown, application.status, application.record.length], [status, "NOT_RUN", 5]);
     }
   };
-  for (const [ai, w, status, code] of [[fakeAi(good, pass), world(), "DELIVERED", 0], [fakeAi(good, pass), world({ files: { "strategy.md": "# 제목만\n" } }), "DELIVERED_WITH_LIMITS", 3]]) {
+  for (const [ai, w, status, code] of [[fakeAi(good, pass), world(), "INCOMPLETE", 4], [fakeAi(good, pass), world({ files: { "strategy.md": "# 제목만\n" } }), "INCOMPLETE", 4]]) {
     const { runDir } = await go(ai, { w });
     check(runDir, status, code);
     const file = path.join(runDir, "run.json"), run = JSON.parse(fs.readFileSync(file, "utf8"));

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // RPL-616: 제작 판단 지식과 승인 화면 그림 선택 시험. 모델·네트워크를 쓰지 않는다. 가짜 저장소와 가짜 그림만 쓴다.
+import { expectedStatus, fakeVerify } from "./fixtures/design-agent/kit.mjs";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -228,7 +229,7 @@ test("흐름: 제작 요청문에 지식과 그림 안내가 들어가고, 그�
   assert.equal(r.run.references.delivered.length, 1);
   assert.equal(r.run.reference_use[0].images[0].delivered, true);
   assert.ok(r.run.craft.some(item => item.mode === "produce" && item.keys.includes("common")));
-  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED", JSON.stringify(verifyRun(r.runDir).reasons));
+  assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" }, JSON.stringify(verifyRun(r.runDir).reasons));
 });
 
 test("흐름: 부분 수정은 지식도 그림도 넣지 않는다", async () => {

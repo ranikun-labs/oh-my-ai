@@ -9,13 +9,13 @@ import { cli, fakeAi, forge, go, good, pass, shownBy } from "./fixtures/design-a
 const executed = (step, runtime, served = ["model-x"]) => ({ step, status: "PASS", runtime, served_models: served });
 
 test("실행 종류: 실제 Claude 실행, 가짜 AI, 평가만 한 실행, 기록 없음을 나눈다", () => {
-  assert.equal(runKind({ ai_calls: [executed("produce-v1", "claude-cli"), executed("evaluate-v1", "claude-cli")] }), "production");
+  assert.equal(runKind({ ai_calls: [executed("produce-v1", "claude-cli", ["claude-opus-5-6"]), executed("evaluate-v1", "claude-cli", ["claude-opus-5-6"])] }), "production");
   assert.equal(runKind({ ai_calls: [executed("produce-v1", "fake", ["fake-model"])] }), "test");
-  assert.equal(runKind({ ai_calls: [executed("evaluate-v1", "claude-cli")] }), "evaluation_only");
+  assert.equal(runKind({ ai_calls: [executed("evaluate-v1", "claude-cli", ["claude-opus-5-6"])] }), "evaluation_only");
   assert.equal(runKind({ ai_calls: [{ step: "produce-v1", status: "PASS" }] }), "unknown", "옛 기록은 실행 도구를 알 수 없다");
-  assert.equal(runKind({ ai_calls: [] }), "unknown");
+  assert.equal(runKind({ ai_calls: [] }), "none", "호출이 없으면 종류 줄을 내지 않는다");
   // 실행하지 않은 호출(NOT_RUN)은 종류 판단에 넣지 않는다.
-  assert.equal(runKind({ ai_calls: [{ step: "produce-v1", status: "NOT_RUN" }, executed("produce-v1", "claude-cli")] }), "production");
+  assert.equal(runKind({ ai_calls: [{ step: "produce-v1", status: "NOT_RUN" }, executed("produce-v1", "claude-cli", ["claude-opus-5-6"])] }), "production");
 });
 
 test("가짜 AI로 끝난 완료 실행은 검증 상태가 완료가 아니고 종료 코드가 4다", async () => {
@@ -34,7 +34,7 @@ test("가짜 AI로 끝난 완료 실행은 검증 상태가 완료가 아니고 
 
 test("실제 Claude 실행의 완료는 그대로 완료이고, 시각 품질은 사람 확인 전이라고 적는다", async () => {
   const r = await go(fakeAi(good, pass));
-  forge(r.runDir, run => { for (const call of run.ai_calls) Object.assign(call, { runtime: "claude-cli", served_models: ["model-x"] }); });
+  forge(r.runDir, run => { for (const call of run.ai_calls) Object.assign(call, { runtime: "claude-cli", served_models: ["claude-opus-5-6"] }); });
   assert.equal(verifyRun(r.runDir).status, "DELIVERED");
   const shown = shownBy("verify", r.runDir);
   assert.equal(shown.status, 0);

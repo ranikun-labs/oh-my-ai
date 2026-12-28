@@ -158,7 +158,7 @@ export async function unverified(body, answer, calls) {
   assert.equal(ai.calls.length, calls, label);
   assert.deepEqual(r.run.open_defects.map(defect => [defect.id, defect.status, defect.key]), [["G1", "UNKNOWN", `required|${answer.id}`]], label);
   assert.equal(r.step("evaluate").required_judgement[0].verified, false);
-  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
   assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /확인하지 못함\(결함\)/);
 }
 
@@ -278,3 +278,7 @@ export const dataWorld = (edit = () => {}) => world({
   },
 });
 export const valued = `<h2>${LONG_NAME}</h2><b>${BIG}</b><i>문 앞에 두고 문자 남겨 주세요</i>`;
+
+// 가짜 AI 실행은 완료로 세지 않는다. 검증 상태, 사유, 파이프라인 결과를 함께 본다.
+export const fakeVerify = runDir => { const v = verifyRun(runDir); return { status: v.status, reasons: v.reasons, result: v.run.result }; };
+export const expectedStatus = result => (result === "DELIVERED" || result === "DELIVERED_WITH_LIMITS" ? "INCOMPLETE" : result);

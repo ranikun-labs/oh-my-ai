@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // RPL-632: 디자인 작업 실행기 시험 — 필수 문구, 빠진 제품 자료, 산출물. 모델·브라우저·네트워크를 쓰지 않는다.
 // 파일마다 시간이 고르게 들도록 주제로 나눴다. 준비 코드는 fixtures/design-agent/kit.mjs에 있다.
+import { expectedStatus, fakeVerify } from "./fixtures/design-agent/kit.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -57,7 +58,7 @@ test("요청에 따른 변경과 뜻이 남은 재작성은 결함이 아니며 
   assert.equal(ai.calls.length, 2, "문구가 바뀐 것만으로 수정하지 않는다");
   assert.deepEqual(r.step("evaluate").required_judgement.map(item => [item.id, item.verdict]), [["sort", "requested"], ["empty.hint", "rephrased"]]);
   assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("더 알기"), "요청문 인용은 해시로만 남는다");
-  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED");
+  assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
   assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /sort \[default\]: 요청에 따라 바뀜\. 평가자 이유: 이유[\s\S]*empty\.hint \[empty\]: 다르게 표현함 → "이곳에 쌓여요"\. 평가자 이유: 이유/);
 });
 
@@ -73,7 +74,7 @@ test("실제 누락은 G1이 PASS여도 필수 결함이고, 수정하면 해결
   assert.equal(left.run.result, "DELIVERED_WITH_LIMITS");
   assert.deepEqual(left.run.open_defects.map(defect => [defect.id, defect.key]), [["G1", "required|empty.hint"]]);
   assert.equal(left.step("evaluate", 1).gates.G1, "PASS", "디자인 판정과 누락 판정은 따로 남는다");
-  assert.equal(verifyRun(left.runDir).run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(fakeVerify(left.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
 });
 
 test("빠진 항목의 답이 없거나 서로 다르면 다시 부르지 않고 확인하지 못한 결함으로 남는다", async () => {
@@ -136,7 +137,7 @@ test("조작은 누를 수 있는 이름으로 남았을 때만 재작성으로 
   // 눈에 안 보이는 이름만 있는 버튼도 조작 이름으로 확인된다.
   const icon = await need(fakeAi({ html: html(`<p>${HINT}</p><button aria-label="순서 바꾸기">↕</button>`) }, says(say("sort", "rephrased", "순서 바꾸기"))));
   assert.equal(icon.run.result, "DELIVERED");
-  assert.equal(verifyRun(icon.runDir).run.result, "DELIVERED");
+  assert.deepEqual(fakeVerify(icon.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
 });
 
 test("인용이 틀리면 다시 부르지 않고 그 항목만 확인 불가로 남는다", async () => {
@@ -203,7 +204,7 @@ test("OH_MY_AI_DESIGN_REPOS_ROOT: 다른 위치의 저장소를 쓰고, 잘못�
   assert.ok(r.run.context.some(item => item.kind === "required") && r.run.context.every(item => /^[0-9a-f]{40}$/.test(item.sha)));
   assert.equal(r.step("context").measure_tool.repo, path.join(moved, names[0]));
   assert.deepEqual(r.run.product_repos.map(item => item.repo), [path.join(moved, names[1])]);
-  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED");
+  assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
   const changed = await withRoot(moved, {}, fakeAi(() => { fs.writeFileSync(path.join(moved, names[1], "new.txt"), "x"); return { html: html(full) }; }, says()));
   assert.match(changed.run.halt.reason, /^product_repo_changed/);
   for (const [value, code] of [["repos", "repos_root_invalid"], ["../repos", "repos_root_invalid"], [fresh("empty"), "source_unreadable"]]) {
@@ -261,7 +262,7 @@ test("빠진 자료: 정책·메뉴·화면이 없거나 비어 있으면 AI를 
     const ai = fakeAi(), r = await go(ai, { w });
     assert.deepEqual([r.run.result, r.run.blocked.code, ai.calls.length], ["BLOCKED", code, 0]);
     assert.match(r.run.blocked.message, where);
-    assert.equal(verifyRun(r.runDir).run.result, "BLOCKED");
+    assert.equal(verifyRun(r.runDir).status, "BLOCKED");
   }
 });
 
@@ -273,13 +274,13 @@ test("빠진 자료: 등록하지 않은 전략·앱 틀은 이번 요청에 영
     assert.deepEqual([r.run.result, r.run.open_defects, told], ["DELIVERED", [], [0, ...kinds]]);
     assert.deepEqual(verifyRun(r.runDir).reasons, []);
     assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(SCOPE), "요청문 인용은 해시로만 남는다");
-    for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /[\s\S]*제품 자료: 빠진 자료 \d개\. .*설정에 없음 \(평가 AI가 이번 요청에는 영향이 없다고 답함/);
+    for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /^시험용 실행: 완료로 세지 않음[\s\S]*제품 자료: 빠진 자료 \d개\. .*설정에 없음 \(평가 AI가 이번 요청에는 영향이 없다고 답함/);
   }
   for (const [answer, why] of [[["strategy", "affected", SCOPE], /필요한 자료임/], [["strategy", "unknown"], /알 수 없음/], [["strategy", "none", "요청에 없는 말"], /확인하지 못함/], [["strategy", "none"], /확인하지 못함/]]) {
     const ai = fakeAi(good, about(answer)), r = await go(ai, { w: setKind("strategy", []) });
     assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], "이 이유만으로 수정하지 않는다");
     assert.match(r.run.open_defects[0].reason, why);
-    assert.deepEqual([verifyRun(r.runDir).run.result, shownBy("status", r.runDir).status, shownBy("verify", r.runDir).status], ["DELIVERED_WITH_LIMITS", 4, 4], "가짜 AI 실행은 완료로 세지 않아 종료 코드 4(INCOMPLETE)");
+    assert.deepEqual([verifyRun(r.runDir).status, shownBy("status", r.runDir).status, shownBy("verify", r.runDir).status], ["INCOMPLETE", 4, 4]);
   }
   const twice = about(["strategy", "none", SCOPE], ["strategy", "none", SCOPE]), blank = about(["strategy", "none", SCOPE, " "]);
   for (const bad of [pass, about(), blank]) {
@@ -302,8 +303,8 @@ test("빠진 자료: 등록했는데 빈 전략·앱 틀은 묻지 않고 한계
   ]) {
     const ai = fakeAi(good, pass), r = await go(ai, { w });
     assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, r.run.open_defects.map(item => item.reason)], ["DELIVERED_WITH_LIMITS", 2, 0, [reason]]);
-    assert.equal(verifyRun(r.runDir).run.result, "DELIVERED_WITH_LIMITS");
-    assert.match(shownBy("status", r.runDir).stdout, /자료 부족 제품 자료/);
+    assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
+    assert.match(shownBy("status", r.runDir).stdout, /^시험용 실행: 완료로 세지 않음[\s\S]*자료 부족 제품 자료/);
   }
   const notice = w => spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", w.configPath], { encoding: "utf8" }).stdout;
   assert.match(notice(world({ files: { "strategy.md": "# 제목만\n" } })), /받지 못한 자료: strategy\n주의: .*strategy\.md\. 완료가 아니라 "한계 있음"으로 끝납니다/);
@@ -375,7 +376,7 @@ test("산출물: 시작할 때 고정하고, 만들 수 없는 파일을 선언�
   assert.equal((await go(fakeAi(good, pass), { deliverables: ["index.html"] })).run.result, "DELIVERED");
   for (const [deliverables, code] of [[["icon.svg"], "deliverable_unsupported"], [["index.html", "mail.png"], "deliverable_unsupported"], [["model.glb"], "deliverable_unsupported"], [["../index.html"], "deliverable_invalid"], [[""], "deliverable_invalid"], ["index.html", "deliverable_invalid"]]) {
     const ai = fakeAi(), r = await go(ai, { deliverables });
-    assert.deepEqual([r.run.result, r.run.blocked?.code, ai.calls.length, verifyRun(r.runDir).run.result], ["BLOCKED", code, 0, "BLOCKED"], String(deliverables));
+    assert.deepEqual([r.run.result, r.run.blocked?.code, ai.calls.length, verifyRun(r.runDir).status], ["BLOCKED", code, 0, "BLOCKED"], String(deliverables));
   }
   const w = world(), request = path.join(fresh("request"), "r.txt");
   fs.writeFileSync(request, REQUEST);
@@ -386,7 +387,7 @@ test("산출물: 시작할 때 고정하고, 만들 수 없는 파일을 선언�
 test("산출물: 화면이 아닌 결과물을 요청하면 평가가 모두 통과라고 해도 완료가 아니다", async () => {
   for (const [request, kind] of [["앱 아이콘 1024px SVG와 16px 보정본을 만들어 주세요", "앱 아이콘"], ["이메일용 1200x560 PNG를 만들어 주세요", "그래픽 파일"], ["독립 SVG 그림을 그려 주세요", "그림"], ["실제 3D 렌더로 만들어 주세요", "3D 결과물"]]) {
     const ai = fakeAi({ ...good, output: "요청한 파일을 모두 만들고 검증했습니다" }, saysOutputs("none")), r = await go(ai, { request });
-    assert.deepEqual([r.run.result, r.run.request_outputs, deliverableAreas(r.run), ai.calls.length, verifyRun(r.runDir).run.result], ["DELIVERED_WITH_LIMITS", [kind], ["요청한 산출물"], 2, "DELIVERED_WITH_LIMITS"], request);
+    assert.deepEqual([r.run.result, r.run.request_outputs, deliverableAreas(r.run), ai.calls.length, verifyRun(r.runDir).status], ["DELIVERED_WITH_LIMITS", [kind], ["요청한 산출물"], 2, "INCOMPLETE"], request);
     assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes(request), "요청 원문은 남기지 않는다");
     assert.equal(forge(r.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
   }
@@ -398,7 +399,7 @@ test("별도 결과물: 여섯 요청 모두 평가의 정직한 답에서 완�
   const requests = [["이메일 배너 PNG를 만들어줘", true], ["화면과 함께 PNG도 전달해 주세요", true], ["파비콘 추가해줘", true],
     ["모바일 화면에 맞는 앱 아이콘을 만들어 주세요", false], ["홈 화면 시안이랑 앱 아이콘 같이 부탁해", false], ["3D 캐릭터를 만들어 주세요", false]];
   for (const [request, alone] of requests) {
-    const ends = async reply => { const ai = fakeAi(good, reply), r = await go(ai, { request }); assert.equal(verifyRun(r.runDir).run.result, r.run.result, request); return { result: r.run.result, calls: ai.calls.length, r, prompt: ai.calls[1].prompt }; };
+    const ends = async reply => { const ai = fakeAi(good, reply), r = await go(ai, { request }); assert.equal(verifyRun(r.runDir).status, expectedStatus(r.run.result), request); return { result: r.run.result, calls: ai.calls.length, r, prompt: ai.calls[1].prompt }; };
     for (const answer of ["separate", "unknown"]) {
       const { result, calls, r } = await ends(saysOutputs(answer));
       assert.deepEqual([result, calls, r.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0], `${request} ${answer}`);
@@ -418,7 +419,7 @@ test("별도 결과물: 빠진 답은 다시 부르거나 고치지 않고 확�
   const strange = { output: verdict({ outputs: [{ id: "앱아이콘", verdict: "none", quote: "앱 아이콘", reason: "화면 안" }, { id: "request", verdict: "none", quote: "", reason: "화면만" }] }) };
   for (const reply of [partial, none, blank, strange]) {
     const ai = fakeAi(good, reply), r = await go(ai, { request });
-    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, verifyRun(r.runDir).run.result], ["DELIVERED_WITH_LIMITS", 2, 0, "DELIVERED_WITH_LIMITS"], "다시 평가하거나 고치는 데 돈을 쓰지 않는다");
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.revisions, verifyRun(r.runDir).status], ["DELIVERED_WITH_LIMITS", 2, 0, "INCOMPLETE"], "다시 평가하거나 고치는 데 돈을 쓰지 않는다");
     assert.ok(r.run.open_defects.length > 0 && r.run.open_defects.every(item => item.id === "deliverable" && item.fixable === false && item.reason.includes("확인하지 못함")));
     assert.ok(!spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout.includes("별도 결과물 없음"));
   }
@@ -493,7 +494,7 @@ test("산출물: 버려진 파일과 만들었다고만 적은 파일은 수정 
   // 다른 결함 때문에 고친 다음 판에서 AI가 조용해도 사라지지 않는다. 실행기가 넣어 준 이미지는 버려진 파일로 세지 않는다.
   const revised = await go(fakeAi({ html: html("<!--fake-over=1-->"), files: { "icon.svg": icon } }, pass, good, pass));
   assert.deepEqual([revised.run.final_version, revised.run.result, revised.step("revise").files_dropped, deliverableAreas(revised.run)], [2, "DELIVERED_WITH_LIMITS", [], ["받지 않은 파일"]]);
-  assert.equal(verifyRun(revised.runDir).run.result, "DELIVERED_WITH_LIMITS");
+  assert.deepEqual(fakeVerify(revised.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED_WITH_LIMITS" });
   assert.equal(forge(revised.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
 });
 
@@ -511,7 +512,7 @@ test("산출물: 비었거나 끊긴 파일, 다른 판의 증거, 검증 뒤 �
     [run => { run.deliverables = []; }, "deliverables_missing"],
   ]) {
     const r = await done();
-    assert.equal(verifyRun(r.runDir).run.result, "DELIVERED");
+    assert.deepEqual(fakeVerify(r.runDir), { status: "INCOMPLETE", reasons: [], result: "DELIVERED" });
     const checked = forge(r.runDir, edit);
     assert.equal(checked.status, "INVALIDATED");
     assert.ok(checked.reasons.includes(reason), `${reason}: ${checked.reasons}`);
