@@ -6,7 +6,7 @@
 
 - 외부 스킬을 통째로 설치한 것은 없다.
 - 대조한 범위(아래 "원문 대조 방법")에서 외부 원문 문장을 그대로 옮긴 흔적은 찾지 못했다. 겹친 것은 표준 주소 2건과 코드 토큰 2건뿐이다.
-- 반영한 방법은 네 가지다. 이 저장소에는 세 가지(짧은 한국어 제목 줄 고르기, 지킬 것과 고침별 판정, 나쁜 값으로 다시 재기)가 있고, 불러오는 화면 규칙은 design-system 저장소 `docs/rules/motion.md` §1.11에 있다.
+- 반영한 방법은 네 가지다. 이 저장소에는 세 가지(짧은 한국어 제목 줄 고르기, 지킬 것 전달, 나쁜 값으로 다시 재기)가 있고, 불러오는 화면 규칙은 design-system 저장소 `docs/rules/motion.md` §1.11에 있다.
 - 네 방법 모두 원문 문단을 직접 읽어 비교했다. 어느 것도 원문 문장의 직역이 아니다. 같은 아이디어를 우리 말로 다시 썼다.
 - "나쁜 값으로 다시 재기"는 원문에도 같은 방법이 있다(emilkowalski/skills `break-ui`, Vercel의 웹 인터페이스 지침, impeccable `harden.md`). 다만 어느 글을 보고 우리 규칙을 만들었는지는 증명되지 않는다.
 - "고침별 판정(해결·일부·미해결)"은 원문에 없는 우리 구현이다.
@@ -23,7 +23,7 @@
 
 | 원본 (저장소, 확인한 고정 커밋) | 저작권자 | 라이선스와 확인한 파일 | 우리에게 반영된 것과 위치 | 반영하지 않은 것 |
 |---|---|---|---|---|
-| [pbakaus/impeccable](https://github.com/pbakaus/impeccable), `a80f04681feabc9dc5da8b0658a6abe35dc14d3d` | Paul Bakaus (`LICENSE` 179행 "Copyright 2025 Paul Bakaus") | Apache License 2.0 (`LICENSE`). 고지 파일 `NOTICE.md`: 플랫폼 디자인 스킬(MIT, ehmo), 브라우저 확장의 글꼴(SIL OFL 1.1), 자동 동의 규칙(MPL-2.0, DuckDuckGo). 우리가 옮긴 파일은 없음 지킬 것 전달: 원문 `skill/reference/quieter.md` 28~29행("What's working? (Don't throw away good ideas)", "What's the core message? (Preserve what matters)")과 같은 아이디어를 우리 문장으로 다시 씀 (`scripts/design-agent/prompts.mjs` 지킬 것 블록). 고침별 판정(해결·일부·미해결)은 이 원문 줄에 없으며 우리 구현이다. 나쁜 값으로 다시 재기도 원문 `skill/reference/harden.md` 7행과 329행("Test with extreme inputs", "very long, very short, empty")에 같은 방법이 있다 | 먼저 볼 것 하나를 뚜렷하게. 제품다운 요소 고르기 |
+| [pbakaus/impeccable](https://github.com/pbakaus/impeccable), `a80f04681feabc9dc5da8b0658a6abe35dc14d3d` | Paul Bakaus (`LICENSE` 179행 "Copyright 2025 Paul Bakaus") | Apache License 2.0 (`LICENSE`). 고지 파일 `NOTICE.md`: 플랫폼 디자인 스킬(MIT, ehmo), 브라우저 확장의 글꼴(SIL OFL 1.1), 자동 동의 규칙(MPL-2.0, DuckDuckGo). 우리가 옮긴 파일은 없음 | 지킬 것 전달: 원문 `skill/reference/quieter.md` 28~29행("What's working? (Don't throw away good ideas)", "What's the core message? (Preserve what matters)")과 같은 아이디어를 우리 문장으로 다시 씀 (`scripts/design-agent/prompts.mjs` 지킬 것 블록). 고침별 판정(해결·일부·미해결)은 이 원문 줄에 없으며 우리 구현이다. 나쁜 값으로 다시 재기도 원문 `skill/reference/harden.md` 7행과 329행("Test with extreme inputs", "very long, very short, empty")에 같은 방법이 있다 | 먼저 볼 것 하나를 뚜렷하게. 제품다운 요소 고르기 |
 | [emilkowalski/skills](https://github.com/emilkowalski/skills), `82d613b20ae1ef6e8c1951232d8f8edabf784f95` | Emil Kowalski | MIT (`LICENSE`) | 나쁜 값으로 다시 재기. 원문 `skills/break-ui/SKILL.md` 66~68행(빈 값·한 개·아주 많은 값)과 127행("Never truncate numbers, amounts, dates")에 같은 방법이 있다. 우리 규칙의 "숫자·금액·날짜는 줄이거나 반올림하거나 말줄임하지 않는다"(`scripts/design-agent/content.mjs`)가 127행과 같은 뜻이다. 우리 문장은 다시 쓴 것이다 | 원문의 나머지 항목(이메일·URL 긴 값 등 목록)은 가져오지 않음 |
 | [jakubkrehel/make-interfaces-feel-better](https://github.com/jakubkrehel/make-interfaces-feel-better), `9aa32c09fcc396e1bbcab01ab43eb25a7434f12d` | Jakub Krehel | MIT (`LICENSE`) | 짧은 한국어 제목 줄 고르기. 원문 `skills/make-interfaces-feel-better/typography.md`의 줄바꿈 표(짧은 제목은 `text-wrap: balance`)와 같은 아이디어 (`scripts/design-agent/prompts.mjs` 제목 규칙) | 나머지 타이포그래피 규칙 |
 | [heydamir/unslop](https://github.com/heydamir/unslop), `7b01aa91a3f0074dadc00d6d4b3d098ab12dcbfd` | Damir Sokolovsky | CC BY 4.0 (`LICENSE`). README도 같은 라이선스와 저작자 표시를 요구 | 짧은 한국어 제목 줄 고르기. 원문 `skills/unslop/references/cjk.md` 22행(`word-break: keep-all`, `overflow-wrap: anywhere`)과 24행(짧은 제목에 `text-wrap: balance`). 세 방법 모두 우리 제목 규칙에 있다 (`scripts/design-agent/prompts.mjs` 45~46행) | 제품다운 요소 고르기는 비교 시험 대기. 23행(일본어·중국어 줄바꿈)은 반영하지 않음 |
