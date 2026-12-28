@@ -257,7 +257,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const { measured, exitCode, proposals } = versions[version];
         const { defects, notices, notRun, required, limits = [] } = judgeMeasurement({ ...measured, exitCode });
         // 못 잰 링크·제목은 완료를 막지 않고 남은 한계로 남긴다(내용 결정과 같은 방식).
-        const limitDefects = limits.map(reason => ({ id: "content", status: "NOTICE", area: "확인하지 못한 필수 링크·제목", reason, evidence: [], key: `contract-limit|${reason}`, fixable: false, carry: true }));
+        const limitDefects = limits.map(reason => ({ id: "content", status: "NOTICE", area: "확인하지 못한 필수 링크·제목", reason, evidence: [], key: `contract-limit|${reason}`, fixable: false, carry: false }));
+        // 한계는 매 판의 측정으로 다시 정한다. 앞 판의 한계를 이어 붙이면 다시 잰 결과가 가려진다.
         if (notRun.length > 0) return { status: "NOT_RUN", reason: `required_check_not_run:${notRun.slice(0, 5).join(",")}`, detail: { not_run: notRun } };
         const exceptions = matchExceptions(proposals, defects);
         const { defects: claimDefects, ...claims } = judgeClaims({
@@ -273,6 +274,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
             claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
             ...(required.expected > 0 ? { required_not_found: required.missing.map(({ id, kind, states, views }) => ({ id, kind, states, views })) } : {}),
             // 링크·제목 검사가 있을 때만 남는 한계. 도구가 보는 것만 본다.
+            ...(context.contractItems?.some(item => item.href !== undefined) ? { contract_link_limit: "도구가 못 보는 링크가 있을 수 있음" } : {}),
             ...(context.contractItems?.length > 0 ? { contract_visible_only: "도구가 보이는 링크만 본다. 카드 전체 링크·스크립트 이동 링크·iframe·shadow DOM은 못 볼 수 있어 '없음'으로 결함을 만들지 않는다." } : {}) },
         };
       },

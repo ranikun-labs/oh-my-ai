@@ -25,10 +25,11 @@ test("링크 목적지: 원문 주소와 다르면 결함이고 기대 주소와
   assert.ok(ai.calls[1].prompt.includes("[기계 검사 contract-link]") && ai.calls[1].prompt.includes("기대 /orders, 실제 /orders/old"));
 });
 
-test("링크 목적지: 같은 이름이 둘이면 하나만 달라도 결함이다", async () => {
-  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a><a href="/other">${LINK}</a>`), says());
+test("링크 목적지: 같은 이름 링크가 둘이고 적은 목적지가 있으면 나머지는 결함이 아니라 한계로 남는다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a><a href="/other">${LINK}</a>`), pass);
   const r = await go(ai, { w: linkWorld(() => orders) });
-  assert.ok(ai.calls[1].prompt.includes("실제 /other"));
+  assert.ok(!ai.calls.some(call => String(call.prompt ?? "").includes("[기계 검사 contract-link]")));
+  assert.ok(r.run.open_defects.some(item => item.reason.includes("link-extra") && item.reason.includes("/other")));
 });
 
 test("링크 목적지: 끝 슬래시 하나만 다르면 같은 것으로 보고, 그 밖은 글자 그대로 비교한다", () => {
@@ -147,4 +148,44 @@ test("2차 한계: 목적지를 재지 못하면 전체가 INCOMPLETE가 아니�
   assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
   assert.ok(r.run.open_defects.some(item => item.reason.includes("link-not-listed")));
   assert.match(r.step("checks").contract_visible_only, /보이는 링크만/);
+});
+
+// ---- 3차 보완(묶음 판정·한계 표기·기호 이름·placeholder) ----
+test("3차 묶음: 같은 이름 필수 링크의 목적지가 모두 있으면 통과, 하나라도 없으면 없는 목적지를 적은 결함이다", () => {
+  const items = [{ id: "a", text: LINK, href: "/1" }, { id: "b", text: LINK, href: "/2" }];
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/1" }, { name: LINK, href: "/2" }] }, items, "default"), { defects: [], notRun: [] });
+  const r = contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/1" }] }, items, "default");
+  assert.equal(r.defects.length, 1);
+  assert.match(r.defects[0].detail, /기대 \/2, 이 이름의 실제 링크 \/1/);
+});
+
+test("3차 묶음: 목적지가 다 있고 적지 않은 같은 이름 링크가 더 있으면 결함이 아니라 이름과 주소를 적은 한계다", () => {
+  const r = contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/orders" }, { name: LINK, href: "/other" }] }, [{ id: "a", text: LINK, href: "/orders" }], "default");
+  assert.deepEqual(r.defects, []);
+  assert.deepEqual(r.notRun, [`link-extra:a: 같은 이름의 적지 않은 링크 있음 "${LINK}" → /other`]);
+});
+
+test("3차 표기: 목적지를 비교한 실행만 도구가 못 보는 링크 한계를 상태에 붙인다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.step("checks").contract_link_limit, "도구가 못 보는 링크가 있을 수 있음");
+});
+
+test("3차 재측정: 처음 못 잰 한계는 고친 판을 다시 재면 이어 붙지 않는다", async () => {
+  const ai = fakeAi(claimed({}, `<div>${LINK}</div>`), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, `<a href="/orders">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.final_version, 2);
+  assert.deepEqual(r.run.open_defects, []);
+});
+
+test("3차 자리표시: {{이름}} 자리가 있는 링크 이름도 제목과 같은 방식으로 맞춘다", () => {
+  const item = { id: "a", text: "{{name}} 보기", href: "/me" };
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "홍길동 보기", href: "/me" }] }, [item], "default"), { defects: [], notRun: [] });
+  assert.equal(contractChecks({ id: "v", visibleLinks: [{ name: "홍길동 보기", href: "/x" }] }, [item], "default").defects.length, 1);
+});
+
+test("3차 기호 이름: 기호만 있는 이름(×)은 빈 값이 되지 않고 원문으로 비교한다", () => {
+  const r = contractChecks({ id: "v", visibleLinks: [{ name: "×", href: "/close" }, { name: "✕", href: "/other" }] }, [{ id: "a", text: "×", href: "/close" }], "default");
+  assert.deepEqual(r, { defects: [], notRun: [] });
 });
