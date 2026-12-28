@@ -53,7 +53,7 @@
     {
      "path": "skill/reference/harden.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 일부 충돌, 일부 중복, 나머지는 사용처 미정",
      "sha256": "563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9"
     },
     {
@@ -254,7 +254,7 @@
     {
      "path": "skills/make-interfaces-feel-better/interactions.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정",
      "sha256": "a7cdaf1af28ebcbc93bab7b01a9cc808b8f380a8fa17cfd0c223d45318f92088"
     }
    ],
@@ -690,7 +690,7 @@
     {
      "path": ".claude/skills/ui-ux-pro-max/references/quick-reference.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 일부 충돌, 일부 중복, 나머지는 사용처 미정",
      "sha256": "96abf9945ed3f0b14a304d45a4d0a1453cce37f8130977caad0940415167eb3c"
     }
    ],
