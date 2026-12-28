@@ -16,6 +16,7 @@
 // 실행되는 gh는 보지 않는다.
 import { execFileSync } from "node:child_process";
 import { appendOwnerConfirmAudit } from "./merge-boundary-owner-confirm-audit.mjs";
+import { GUARD_RECOVERY_HINT, MERGE_SIGNAL_RE, guardRelevant } from "./guard-failure-deny.mjs";
 import { OWNER_CONFIRM_CODE, DEFAULT_POLICY_PATH, SYNC_MERGE_METHOD, budgetTimeout, checksProblem, classifyMergeBase, epicSyncProblem, harnessSnapshot, isValidRepo, listCheckRuns, loadBranchPolicy, loadDeltaPolicy, optionalCheckEntries, optionalCheckVerdict, policyLandedAtMs, ownerConfirmEpics, prefetchMergeFacts, pureSyncVerdict, requiredReviewProblem, verifyMergeBoundary } from "./merge-boundary.mjs";
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
@@ -34,7 +35,8 @@ const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "ni
 // 셸 예약어는 명령이 아니므로 건너뛴다. 그 뒤의 단어가 실제 명령 위치다.
 const SHELL_RESERVED = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "for", "select", "coproc"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SIGNAL_RE = /merge|pulls|\bpr\b|\bgh\b|\bapi\b|alias|extension|\bPUT\b|sha=|xargs|parallel|\beval\b/i;
+// 신호 글자 목록은 가드 예외 판정(guard-failure-deny.mjs)과 함께 쓴다(RPL-364: 바깥·안쪽 판정 기준을 같게 둔다).
+const SIGNAL_RE = MERGE_SIGNAL_RE;
 const GH_TOP_PASS = new Set(["run", "issue", "search", "status"]);
 const GH_PR_PASS = new Set(["view", "list", "create", "checks", "diff", "status", "comment"]);
 const API_VALUE_FLAGS = new Set(["-H", "--header", "-q", "--jq", "-p", "--preview", "-t", "--template", "--cache", "--hostname"]);
@@ -642,8 +644,9 @@ export function evaluateMergeBoundaryGuard(hookInput, env = process.env, deps = 
     }
     return null;
   } catch {
-    // fail-closed: 병합 신호가 보이는데 판정이 실패했으면 차단한다.
-    if (SIGNAL_RE.test(command)) return denyOutput("검수 기록 판정 중 오류가 나서 병합을 막았습니다");
+    // 이 가드의 분석기는 해석 실패를 던지지 않고 결과(problem)로 돌려주므로, 여기 오는 것은 모두 내부 예외다.
+    // fail-closed(RPL-364): 병합 신호가 보이거나 명령을 글자로 확정할 수 없으면 판정 실패 시 차단한다. 그 밖의 무관한 명령은 통과한다.
+    if (guardRelevant({ tool_name: "Bash", tool_input: { command } }, "merge")) return denyOutput(`검수 기록 판정 중 오류가 나서 병합을 막았습니다. ${GUARD_RECOVERY_HINT}`);
     return null;
   }
 }

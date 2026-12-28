@@ -13,6 +13,7 @@
 // 명령 해석은 jira-tracking-guard.mjs의 공용 분석기를 쓴다. 두 가드가 같은 해석으로 판정하도록 해석을 고칠 때는 그 파일 한 곳만 고친다.
 
 import { commandEvents, denyEitherReading, fullPushOption, judgeSpawn, parseShellCommands, pushBranchName } from "./jira-tracking-guard.mjs";
+import { COMMAND_PARSE_FAILED, GUARD_RECOVERY_HINT, bashOpaque, isCommandParseFailure } from "./guard-failure-deny.mjs";
 
 // RPL-264: dev 는 기본 통합 브랜치이므로 직접 push 를 막는다(PR 병합만). main 은 승격 브랜치다. master 는 호환 경로로 계속 보호한다.
 export const PROTECTED_BRANCHES = new Set(["master", "main", "dev"]);
@@ -119,7 +120,7 @@ function gitTargetDir(words, cwd) {
 
 // 셸 문자열 안의 모든 단순 명령(단어 목록)을 재귀로 모은다. 해석 실패는 예외로 올린다.
 function collectCommands(script, depth = 0, out = []) {
-  if (depth > MAX_DEPTH) throw new Error("nesting too deep");
+  if (depth > MAX_DEPTH) throw Object.assign(new Error("nesting too deep"), { code: COMMAND_PARSE_FAILED });
   // RPL-392: 입력·출력 연결은 공용 파서가 뺀다. 여기서 단어만 보고 떼면 `--force>/dev/null`·`>| o --force`의 강제 push를 놓친다.
   const parsed = parseShellCommands(script, { dropRedirects: true });
   for (const body of parsed.bodies) collectCommands(body, depth + 1, out);
@@ -231,8 +232,13 @@ function evaluateReading(command, event, { resolveBranch = currentBranch }) {
     events = commandEvents(command, cwd);
   } catch (error) {
     // push를 적지 않은 명령은 해석 실패만으로 막지 않는다. 시간이 모자라 별칭을 확인하지 못한 경우는 push일 수 있어 거부한다.
-    if (!named && error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") return null;
-    return denyOutput(`명령을 해석할 수 없어 차단합니다: ${String(error?.message ?? error).slice(0, 80)}`);
+    const detail = String(error?.message ?? error).slice(0, 80);
+    const parseFailed = isCommandParseFailure(error);
+    if (parseFailed && !named) return null;
+    if (parseFailed || error?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return denyOutput(`명령을 해석할 수 없어 차단합니다: ${detail}`);
+    // RPL-364: 그 밖은 가드 내부 예외다. push를 적었거나 글자로 확정할 수 없는 명령이면 거부한다.
+    if (!named && !bashOpaque(command)) return null;
+    return denyOutput(`push 가드 내부 오류로 차단합니다: ${detail}. ${GUARD_RECOVERY_HINT}`);
   }
 
   const branches = new Map();
