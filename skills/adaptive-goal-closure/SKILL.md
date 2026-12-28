@@ -79,6 +79,25 @@ Objective + Gate check
 
 Review timing and report unit follow the run mode (`HARNESS_RUN_MODE`, `instructions/execution-policy.md` "진행 방식"): `goal` reviews once at the end and reports once per goal; `step` reviews and reports per task. The mode never widens approval scope.
 
+## Stop record and resume
+
+Applies to every BLOCKED or OWNER_GATE Lane and to every early stop of the whole Goal. It adds no permission, scheduler or store; the record lives in the existing checkpoint.
+
+**Stop record.** For each stopped Lane write four facts: the reason with its evidence (the refusal text or result code), the resume condition as something a reader can check (for example "PR X is merged or closed", not "when ready"), who can satisfy it, and the last confirmed state (HEAD, PR, attempt). A Lane without a checkable resume condition is not recorded as stopped; write the condition as `UNKNOWN` with the missing fact.
+
+**Keep the rest moving.** Delegate work that a permitted Agent or Writer can do, and record the reason when Main does it directly (a single lookup, no dispatch permission, or no capable Runtime). One stopped Lane never holds Main: select the next independent READY item.
+
+**On resume, before any new work:**
+1. Read the results that arrived while stopped: finished background tasks, Agent returns and queued messages.
+2. Query the live HEAD, PR, CI and Jira state again. A resumed session or Writer does not remember what happened after it stopped.
+3. For an action whose result is unknown (push, merge, comment, dispatch), look up the actual state first. If it cannot be determined, keep the Lane stopped; do not repeat the action.
+4. Recheck each resume condition. Return a Lane to READY only when its condition is met and its approval still covers the same scope and revision. An unchanged condition needs no new diagnosis.
+5. Continue with the same Writer after its identity and custody are verified. Do not start a second one.
+
+A resume continues approved work only; a wake-up, notification or resumed session is not a new approval.
+
+**Model policy at dispatch and resume.** A mismatch with the active policy (a DENY) refuses the run and records its code as the stop reason; never substitute another model. When no policy is installed, or the role is not defined in it, follow `docs/contracts/model-policy.md` "No policy to follow"; paths that require a policy refuse.
+
 ## Parallel result reporting — compose the existing batch-report contract
 
 Only within an explicitly authorized F4 execution (direct or via dev-main-flow), when at least two independent agent tasks form a parallel batch, the existing Main or assigned Lead applies `skills/batch-report/SKILL.md` as a composed dependency. Read the actual source through supported discovery or an approved source reader and retain its revision; the explicit F4 invocation supplies this composition intent, not permission to dispatch or write. Do not activate it from quoted mentions, ordinary questions, or single-agent execution. Do not spawn a separate batch-report Agent.
