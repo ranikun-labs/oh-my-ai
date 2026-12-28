@@ -570,6 +570,21 @@ function sectionRanges(lines, rule) {
   return { ranges: [[top.index, endOf(top) - 1]], own, top, endOf };
 }
 
+/** 정본 글에서 규칙이 가리키는 절 또는 표 행을 찾는다. 찾지 못하면 이유만 돌려준다. */
+export function locateRule(text, rule) {
+  const lines = linesOf(text);
+  if (rule.rows) {
+    const ranges = tableRanges(lines);
+    if (!ranges) return { reason: "정본에 이 표가 없음" };
+    const body = ranges.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n");
+    return hasBody(body, "policy") ? { ranges, body } : { reason: "본문 없음" };
+  }
+  const found = sectionRanges(lines, rule);
+  if (!found) return { reason: "정본에 이 절이 없음" };
+  if (!hasBody(lines.slice(found.own.index + 1, found.endOf(found.own)).join("\n"), "policy")) return { reason: "본문 없음" };
+  return { ranges: found.ranges, body: lines.slice(found.top.index, found.endOf(found.top)).join("\n") };
+}
+
 /**
  * 정본의 절 또는 표 행을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 이유를 남긴다.
  * 결과의 모양은 기존 강약 기준과 같다. extra가 참이면 정본 파일 해시와 글자 수를 더한다.
@@ -581,21 +596,9 @@ function addSection({ config, context, request, kind, rule, extra = false }) {
   try {
     const source = { repo: "design-system", path: rule.path };
     const file = bundle.add(kind, source, { inject: false });
-    const lines = linesOf(file.text);
-    let ranges, body;
-    if (rule.rows) {
-      const table = tableRanges(lines);
-      if (!table) return absent("정본에 이 표가 없음");
-      ranges = table;
-      body = ranges.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n");
-    } else {
-      const found = sectionRanges(lines, rule);
-      if (!found) return absent("정본에 이 절이 없음");
-      if (!hasBody(lines.slice(found.own.index + 1, found.endOf(found.own)).join("\n"), "policy")) return absent("본문 없음");
-      ranges = found.ranges;
-      body = lines.slice(found.top.index, found.endOf(found.top)).join("\n");
-    }
-    if (rule.rows && !hasBody(body, "policy")) return absent("본문 없음");
+    const located = locateRule(file.text, rule);
+    if (located.reason) return absent(located.reason);
+    const { ranges, body } = located;
     // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
     const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && linesOf(doc.text).join("\n").includes(body));
     if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
@@ -617,7 +620,7 @@ function addExpressionRules({ config, context, request }) {
 
 export const EXPERT_KIND = "expert-rule";
 const MOTION = { path: "docs/rules/motion.md" };
-const EXPERT_RULES = [
+export const EXPERT_RULES = [
   { id: "accessibility", label: "접근성 기준", path: "docs/06-qa-checklist.md", rows: true, when: () => true, whenLabel: null },
   { id: "loading-layout", label: "불러오는 화면의 배치", ...MOTION, heading: "### 1.11 ", contains: "불러오는 화면", when: facts => facts.loading, whenLabel: "화면 상태에 loading이 없고 뜻이 진행 중인 상태도 없음" },
   { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
@@ -625,7 +628,9 @@ const EXPERT_RULES = [
   { id: "motion-timing", label: "시간과 이징", ...MOTION, heading: "### 1.1 ", contains: "시간과 이징", when: facts => facts.motionAsked, whenLabel: "요청문에 움직임 언급이 없음" },
   { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "숫자·금액·날짜 칸이 없음" },
 ];
-const MOTION_CODE = /transition|animation|animate-|@keyframes|motion/i, MOTION_ASK = /움직|애니메이션|모션|전환|transition|animat|motion/i;
+// 낱말 경계로 잡아 promotion·emotion·공개 전환 같은 말에 걸리지 않게 한다.
+export const MOTION_CODE = /\btransition\b|\banimation\b|\banimate-[\w-]+|@keyframes|\bframer-motion\b|<motion\.|\bmotion-(?:safe|reduce)\b|\bmotion\/react\b/i;
+export const MOTION_ASK = /움직|애니메이션|모션|화면 전환|전환 효과|전환 시간|전환 애니메이션|\btransition\b|\banimat|\bframer\b|\bmotion\b/i;
 
 /** 움직임·로딩·숫자 여부를 한 번만 계산한다. 화면 원본과 앱 틀의 글, 요청문, 화면 설정만 본다. */
 export function expertFacts({ bundle, context, request }) {
@@ -649,22 +654,34 @@ export function addExpertRules({ config, context, request }) {
 
 /**
  * 시안 HTML의 CSS에서 기계로 읽은 움직임 사실만 센다. 판정하지 않는다. 정규식으로 읽은 것이라 완전하지 않다.
- * 읽을 글이 없으면 unknown이다.
+ * 1회성 전환만 길이를 센다(infinite 반복은 따로). 지연 시간(두 번째 시간 값)은 길이로 세지 않는다.
+ * 시간을 var(...)로만 적은 것은 읽지 못함으로 센다. 글이 없으면 unknown이다.
  */
 export function motionFacts(html) {
   if (typeof html !== "string") return { status: "unknown", note: "시안 HTML을 읽지 못함" };
   const css = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(match => match[1]).join("\n")
     + "\n" + [...html.matchAll(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/gi)].map(match => match[2] ?? match[3]).join("\n")
     + "\n" + [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(match => match[1]).join("\n");
-  const declarations = [...css.matchAll(/(?:^|[{;\s"'])(transition|animation)(?:-duration|-iteration-count)?\s*:\s*([^;}"']*)/gi)];
-  const transitionAll = (css.match(/transition\s*:\s*all\b/gi) ?? []).length;
-  const longOneShot = declarations.filter(([, , value]) => [...value.matchAll(/(\d*\.?\d+)\s*(ms|s)\b/gi)].some(([, number, unit]) => (unit.toLowerCase() === "s" ? Number(number) * 1000 : Number(number)) > 400)).length;
-  const infinite = declarations.filter(([, , value]) => /infinite/i.test(value)).length;
+  const transitionAll = (css.match(/(?:^|[\s{;"'])transition(?:-property)?\s*:\s*all\b/gi) ?? []).length;
+  const declarations = [...css.matchAll(/(?:^|[\s{;"'])(transition|animation)(-duration|-iteration-count)?\s*:\s*([^;}{"']*)/gi)];
+  let longOneShot = 0, infinite = 0, unreadable = 0;
+  for (const [, , suffix = "", value] of declarations) {
+    if (/\binfinite\b/i.test(value)) { infinite += 1; continue; }
+    if (suffix === "-iteration-count") continue;
+    const times = [...value.matchAll(/(\d*\.?\d+)\s*(ms|s)\b/gi)];
+    if (times.length === 0) { if (/var\(/i.test(value)) unreadable += 1; continue; }
+    // 쉼표로 나눈 각 전환의 첫 시간 값이 1회 길이다. 두 번째 값은 지연이다.
+    for (const part of value.split(",")) {
+      const first = part.match(/(\d*\.?\d+)\s*(ms|s)\b/i);
+      if (!first) { if (/var\(/i.test(part)) unreadable += 1; continue; }
+      if ((first[2].toLowerCase() === "s" ? Number(first[1]) * 1000 : Number(first[1])) > 400) longOneShot += 1;
+    }
+  }
   const reducedRule = /prefers-reduced-motion/i.test(css);
   const none = declarations.length === 0 && transitionAll === 0;
   return {
-    status: "measured", none, transitionAll, longOneShot, infinite, reducedRule,
-    line: none ? "움직임 코드 없음" : `transition: all ${transitionAll}곳, 400ms 넘는 전환 ${longOneShot}곳, infinite 반복 ${infinite}곳, prefers-reduced-motion 규칙 ${reducedRule ? "있음" : "없음"}`,
+    status: "measured", none, transitionAll, longOneShot, infinite, unreadable, reducedRule,
+    line: none ? "움직임 코드 없음" : `transition: all ${transitionAll}곳, 400ms 넘는 1회성 전환 ${longOneShot}곳, infinite 반복 ${infinite}곳, 시간을 변수로만 적어 읽지 못함 ${unreadable}곳, prefers-reduced-motion 규칙 ${reducedRule ? "있음" : "없음"}`,
     note: "CSS에서 정규식으로 읽은 사실이며 완전하지 않다. 판정이 아니다.",
   };
 }

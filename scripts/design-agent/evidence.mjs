@@ -239,6 +239,16 @@ function claimAnswersKept(dir, run) {
   } catch { return false; }
 }
 
+/** 전문 기준 기록. 이 기록이 없던 예전 실행은 그대로 통과하고, 있으면 id·상태·이유·해시 형식만 확인한다. */
+const EXPERT_STATUS = ["PASS", "SKIPPED", "NOT_RUN"];
+export function expertRulesValid(run) {
+  if (run.expert_rules === undefined) return true;
+  return Array.isArray(run.expert_rules) && run.expert_rules.every(row => row !== null && typeof row === "object" && !Array.isArray(row)
+    && typeof row.id === "string" && typeof row.label === "string" && EXPERT_STATUS.includes(row.status)
+    && (row.reason === null || row.reason === undefined || typeof row.reason === "string")
+    && (row.sha === null || row.sha === undefined || /^[0-9a-f]{40,64}$/.test(row.sha)));
+}
+
 /** 최종 판까지의 평가에 적힌 규칙 충돌은 모두 남은 결함에 있어야 한다. 이 기준을 넣기 전의 기록은 그대로 둔다. */
 function ruleConflictsKept(dir, run) {
   if (!Array.isArray(run.expression_rules)) return true;
@@ -263,6 +273,7 @@ export function verifyRun(runDir) {
     } catch { reasons.push("seal_missing"); }
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
+    if (!expertRulesValid(run)) reasons.push("expert_rules_invalid");
     if (!claimAnswersKept(dir, run)) reasons.push("claim_answer_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
