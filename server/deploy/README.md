@@ -233,3 +233,42 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 3. OAuth 인증 없이 MCP를 호출하면 401이 나오는지 확인한다(`WWW-Authenticate`에 Protected Resource Metadata 주소가 있어야 한다). 실제 호출은 Owner 승인 뒤 DEV에서 한다.
 
 시험: `scripts/test-lambda-pilot-oauth.mjs` (가짜 aws, AWS 호출 없음). 실제 AWS 배포와 실제 URL 호출은 이 시험에 없다 (NOT_RUN).
+
+## DEV Lambda 자동 배포 (RPL-647, 기본 꺼짐)
+
+- 대상: OAuth 함수(`devai-oauth`)와 MCP 함수(`devai-mcp`). 호출자는 `.github/workflows/dev-lambda-auto-deploy.yml`이다.
+- 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `b96bfd2d`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
+- 동작: dev에 push되고 그 함수의 경로가 바뀌었을 때만 ZIP을 한 번 빌드하고 시험한 뒤 DEV에 배포를 요청한다. 두 함수는 서로 독립이다.
+- 스위치가 꺼져 있으면 배포하지 않는다. summary에 "배포 안 함"이 남고, 이는 배포 성공이 아니다.
+
+### 켜는 조건
+
+모두 충족하기 전에는 켜지 않는다.
+
+1. Owner가 켜기를 승인하고, 실계정 시험이 끝났다고 확인했다.
+2. 두 함수에 별칭 `live`가 있고 공개 API 연결이 `live`를 가리킨다. 지금은 별칭이 없어 재사용 워크플로가 쓰기 전에 멈춘다(platform-infra 문서 12.5절). 이 전환은 AWS 변경이라 Owner 승인 뒤 사람이 한다.
+3. 재사용 워크플로의 호출 역할, 신뢰 정책(환경 이름과 워크플로 커밋 고정), S3 아티팩트 버킷, 환경 검토자가 준비됐다(platform-infra 문서 5절·7절).
+4. 저장소 변수가 준비됐다. 비어 있으면 릴리스가 거절된다(fail closed).
+   - `DEV_LAMBDA_DEVAI_OAUTH_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_OAUTH_DB_APPLIED_SHA_PARAMETER`
+   - `DEV_LAMBDA_DEVAI_MCP_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_MCP_DB_APPLIED_SHA_PARAMETER`
+   - 역할·버킷·계정·리전 변수는 platform-infra 문서 5.3절 이름을 따른다.
+5. `DEV_LAMBDA_RELEASE_ENABLED`는 위 조건이 모두 끝난 뒤 마지막에 `true`로 준다.
+
+### 켜는 순서
+
+1. 담당별로 준비한다. Owner는 승인과 검토자를 정한다. 인프라 담당은 역할·버킷·신뢰 정책·환경을 만든다. 저장소 관리자는 변수를 넣는다.
+2. 두 함수의 현재 `live` 버전을 기록한다(읽기만: `aws lambda get-alias`).
+3. `DEV_LAMBDA_RELEASE_ENABLED=true`를 준다.
+4. 관련 경로를 바꾼 dev 커밋 한 개로 첫 실행을 Owner가 지켜본다. 함수별 summary 줄을 확인한다.
+
+### 되돌리기
+
+- 자동 배포를 멈추려면 `DEV_LAMBDA_RELEASE_ENABLED`를 `true`가 아닌 값으로 바꾸거나 지운다. 다음 push부터 배포하지 않는다. 이미 배포된 코드는 그대로다.
+- 이미 배포된 버전을 되돌리는 것은 이 호출자에 없다. 승인자가 platform-infra 문서 4절(`mode=rollback`, 게시된 버전 번호 지정)으로 사람이 실행한다. 되돌릴 버전이 현재 데이터 형식과 맞는지도 그때 확인한다.
+
+### 확인 방법
+
+- Actions 실행의 `DEV Lambda auto deploy summary`에서 함수별 줄이 "배포 완료"여야 성공이다. "배포 안 함"과 "실패"는 배포되지 않았거나 확인이 필요하다는 뜻이다.
+- `aws lambda get-alias`로 `live`가 새 게시 버전을 가리키는지 읽기만 한다.
+- 공개 확인은 응답 형식만 본다. 로그인 성공이나 폐기된 토큰의 거부는 증명하지 않는다. Owner가 실제 로그인으로 확인한다.
+- 시험: `node scripts/test-dev-lambda-auto-deploy-workflow.mjs`(AWS 호출 없음).
