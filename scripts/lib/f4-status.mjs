@@ -1,8 +1,10 @@
 // RPL-120: read-only F4 status list. It explains, from the STORED records only (the F4 Checkpoint, the Attempt files, the
 // run history and the input file), why each task is not running. It must never show READY when the engine would stop:
 // what it cannot confirm is UNVERIFIED ("확인 안 됨").
-// The decisions (input rules, Owner approval choice, Attempt damage, recovery rule, next-task choice) are the engine's own
-// functions from f4-execute-wiring.mjs, so the two cannot drift apart. Only the reading below is this file's.
+// The input checks (loadConfig), the Checkpoint dependsOn rule, the Owner approval choice, Attempt damage, the recovery rule
+// and the next-task pick are the engine's own functions from f4-execute-wiring.mjs. The rules this file still copies
+// (dependency check, approval HEAD and worktree comparison, objectiveId, file names, history schema) are listed in
+// docs/contracts/f4-auto-continue.md, with the reason for each.
 // It writes nothing: no lock, no mkdir, no chmod, no network. Child processes: `git rev-parse` only, and only when the
 // worktree path resolves: the failure-ledger anchor (1) and HEAD (1), otherwise none.
 // It does not call store.readCheckpoint or readUserLocalState, because they take a lock or change permissions.
@@ -12,8 +14,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isF4ScopePreservationCheckpoint } from "./f4-scope-preservation-checkpoint.mjs";
-import { attemptDamaged, attemptNeedsRecovery, chooseNextReady, distinctBranches, ownerApprovalsFor, promptText,
-  taskInputProblem, TASK_ID } from "./f4-execute-wiring.mjs";
+import { attemptDamaged, attemptNeedsRecovery, chooseNextReady, defaultTemporaryRoots, loadConfig, ownerApprovalsFor,
+  TASK_ID, wellFormedDependsOn } from "./f4-execute-wiring.mjs";
 import { resolveLedgerAnchor } from "./failure-ledger.mjs";
 import { resolveUserLocalStateLocation, resolveUserLocalStateRoot } from "./user-local-state.mjs";
 
@@ -26,7 +28,7 @@ const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,79}$/;
 const sha256 = value => createHash("sha256").update(value, "utf8").digest("hex");
 
 export const FOOTER = "저장된 기록 기준이며 Jira·GitHub의 현재 상태는 확인하지 않았습니다. 실행 승인이 아닙니다.";
-export const NOT_CHECKED = "실패 장부, 상태 폴더 바인딩, Jira, GitHub는 확인하지 않음";
+export const NOT_CHECKED = "실패 장부, 상태 폴더 바인딩, Jira, GitHub, 목표 범위 변경(scopeRevision·owner·업무 제거), 승인 기록의 scope 형식은 확인하지 않음";
 const CATEGORY_LABEL = Object.freeze({
   DONE: "완료",
   RESULT_WAIT: "결과 대기",
@@ -60,20 +62,22 @@ export function classifyF4Tasks({ items, inventory = [], attempts = new Map(), a
   for (const entry of inventory) if (!rows.has(entry.id)) rows.set(entry.id, entry);
   const context = { rows, approvals, goalApproval, history, worktree, inputProblems,
     recorded: history.status === "ok" ? history.attempts : {} };
-  const pick = pickNext(items, inventory, attempts);
+  // The Checkpoint projection (engine step 2, before any pick) refuses the whole call when a present dependsOn is malformed.
+  const refusal = items.some(item => Object.hasOwn(item, "dependsOn") && !wellFormedDependsOn(item.dependsOn))
+    ? "INVALID_CHECKPOINT_INPUT" : null;
+  const pick = refusal === null ? pickNext(items, inventory, attempts) : { next: null };
   const judged = items.map(item => {
     const c = { ...context, attempt: attempts.get(item.id) ?? { status: "missing" } };
     const verdict = judgeOne(item, c);
     const stops = inputProblems.has(item.id) || stopsOf(item.id, c, verdict.category)
-      || (pick.next === item.id && verdict.code === "DEPENDENCY_UNKNOWN");
+      || (refusal === null && pick.next === item.id && verdict.code === "DEPENDENCY_UNKNOWN");
     return { verdict, stops };
   });
-  return chain(judged, pick);
+  return chain(judged, pick, refusal);
 }
 
 // Engine step 2 on the stored Checkpoint: the first READY row in the stored order that the engine would pick. The status
-// list cannot read the source, so DONE comes from the stored rows only. A malformed dependsOn makes the engine's own step 2
-// throw: that is reported as `crash`, and no READY row is shown.
+// list cannot read the source, so DONE comes from the stored rows only.
 function pickNext(items, inventory, attempts) {
   const rank = new Map();
   inventory.forEach((entry, index) => { if (!rank.has(entry.id)) rank.set(entry.id, index); });
@@ -84,13 +88,9 @@ function pickNext(items, inventory, attempts) {
     .sort((a, b) => order(a.id) - order(b.id))
     .map(item => ({ id: item.id, dependsOn: item.dependsOn ?? [] }));
   const done = new Set(inventory.filter(entry => entry.status === "DONE").map(entry => entry.id));
-  try {
-    const { next } = chooseNextReady({ ready, done, goal: false,
-      hasAttempt: id => (attempts.get(id) ?? { status: "missing" }).status !== "missing" });
-    return { next, crash: false };
-  } catch {
-    return { next: null, crash: true };
-  }
+  const { next } = chooseNextReady({ ready, done, goal: false,
+    hasAttempt: id => (attempts.get(id) ?? { status: "missing" }).status !== "missing" });
+  return { next };
 }
 
 // Whether this task's record can make the engine stop before it picks a later READY row. Engine step 1 reads the record of
@@ -221,15 +221,19 @@ function classifyAttempt(record) {
 }
 
 // Engine step 2 has a single pick. A stopper anywhere blocks every READY verdict. Without a stopper, only the pick may stay
-// READY; every other READY row waits behind it. No pick, or a crash, shows no READY at all.
-function chain(judged, pick) {
+// READY; every other READY row waits behind it. A refused input or no pick shows no READY at all.
+function chain(judged, pick, refusal) {
   const stopper = judged.find(entry => entry.stops);
   if (stopper) {
     return judged.map(({ verdict }) => verdict.category !== "READY" ? verdict
       : row(verdict.taskId, "UNVERIFIED", "BLOCKED_BY_OTHER_TASK",
         `${stopper.verdict.taskId} 업무의 기록이 엔진을 먼저 멈추게 할 수 있음`));
   }
-  if (pick.crash || pick.next === null) {
+  if (refusal !== null) {
+    return judged.map(({ verdict }) => verdict.category !== "READY" ? verdict
+      : row(verdict.taskId, "UNVERIFIED", refusal, "업무 목록의 dependsOn 형식이 맞지 않아 엔진이 체크포인트 입력을 거부함"));
+  }
+  if (pick.next === null) {
     return judged.map(({ verdict }) => verdict.category !== "READY" ? verdict
       : row(verdict.taskId, "UNVERIFIED", "NEXT_TASK_UNKNOWN", "엔진이 다음 업무를 고르는 단계를 확인할 수 없음"));
   }
@@ -239,18 +243,19 @@ function chain(judged, pick) {
   });
 }
 
-// The engine's input refusals for each task, computed the way the engine computes them. Any refusal makes the engine stop
-// the whole call, so every task that has one is listed. Branches are checked only when every task passed.
-function inputProblemsOf(items, tasks) {
-  const problems = new Map();
-  for (const item of items) {
-    const code = taskInputProblem(item, tasks) ?? (promptText(tasks[item.id].promptFile) === null ? "PROMPT_UNREADABLE" : null);
-    if (code) problems.set(item.id, code);
+// The engine's own input check (loadConfig: no network, no lock, no write). A refusal stops the whole call, so when the
+// refusal names no task, every task is listed. If the check itself cannot run, every task is shown as NOT_READY.
+function inputProblemsOf(input, args, temporaryRoots) {
+  let config;
+  try {
+    config = loadConfig({ objective: { objectiveId: input.objectiveId, items: input.items }, execution: input.execution,
+      stateRoot: args.stateRoot, runDir: input.runDir, inputPath: path.resolve(args.input), temporaryRoots });
+  } catch {
+    config = { ok: false, code: "INPUT_CHECK_UNAVAILABLE" };
   }
-  if (problems.size === 0 && !distinctBranches(items.map(item => tasks[item.id].branch))) {
-    for (const item of items) problems.set(item.id, "EXECUTION_TASK_INVALID");
-  }
-  return problems;
+  if (config.ok) return new Map();
+  const ids = config.taskId ? [config.taskId] : input.items.map(item => item.id);
+  return new Map(ids.map(id => [id, config.code]));
 }
 
 // ---- Read-only I/O -------------------------------------------------------------------------------------------------
@@ -307,7 +312,8 @@ function validateInput(raw) {
     objectiveId,
     worktreePath,
     items: raw.objective.items,
-    tasks: isObject(raw.execution.tasks) ? raw.execution.tasks : {},
+    execution: raw.execution,
+    runDir: raw.runDir,
     approvals: raw.approvals ?? [],
     goalApproval: raw.goalApproval,
   };
@@ -466,7 +472,7 @@ export function main(argv, deps = {}) {
     goalApproval: input.goalApproval,
     history,
     worktree: { real: worktreeReal, head: headOf(worktreeReal) },
-    inputProblems: inputProblemsOf(input.items, input.tasks),
+    inputProblems: inputProblemsOf(input, args, deps.temporaryRoots ?? defaultTemporaryRoots()),
   });
   return report(args.json, checkpoint.status, tasks);
 }

@@ -59,12 +59,14 @@ const readError = status => Object.assign(new Error("SOURCE_READ_FAILED"), statu
 // is pure, or reads only the file it is given. Nothing runs at import time. The engine calls them with its own inputs;
 // the status list calls the same functions with the stored records. Keep one copy, here.
 // TASK_ID is the pattern of f4-e2e-driver.mjs (the driver is an entry point, so it keeps its own copy; the status test
-// compares the two).
+// compares the two). The same pattern also appears in f4-auto-continue.mjs, and that file is not changed here.
 export const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-export const distinctBranches = branches => new Set(branches).size === branches.length;
+// The Checkpoint projection accepts a present dependsOn only when it is a list of non-empty strings (an absent key is fine).
+export const wellFormedDependsOn = value => Array.isArray(value) && value.every(nonEmpty);
+export const defaultTemporaryRoots = () => [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])];
 
 // Per-task input rules, in the engine's order. Returns the refusal code or null.
-export function taskInputProblem(item, tasks) {
+function taskInputProblem(item, tasks) {
   const task = Object.hasOwn(tasks, item.id) ? tasks[item.id] : null;
   if (!isObject(task) || !BRANCH.test(task.branch ?? "") || !nonEmpty(task.promptFile)
     || !path.isAbsolute(task.promptFile)) return "EXECUTION_TASK_INVALID";
@@ -73,7 +75,7 @@ export function taskInputProblem(item, tasks) {
 }
 
 // The prompt text, or null when the file is missing, unreadable or empty.
-export function promptText(file) {
+function promptText(file) {
   let text;
   try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
   return nonEmpty(text) ? text : null;
@@ -98,8 +100,9 @@ export function attemptNeedsRecovery(attempt) {
 }
 
 // Engine step 2: the first READY row that has no unmet dependency, or that already has an Attempt. `ready` is in the
-// Checkpoint's order: [{id, dependsOn}] with dependsOn already defaulted to []. Throws on a malformed dependsOn, as the
-// engine does. Returns {next, waiting}; `next` is null when none qualifies.
+// Checkpoint's order: [{id, dependsOn}] with dependsOn already defaulted to []. dependsOn is well-formed here, because
+// the Checkpoint projection (step 2, before this) already refused a malformed one. Returns {next, waiting}; `next` is
+// null when none qualifies.
 export function chooseNextReady({ ready, done, goal, hasAttempt }) {
   const waiting = [];
   for (const { id, dependsOn } of ready) {
@@ -114,9 +117,8 @@ export function chooseNextReady({ ready, done, goal, hasAttempt }) {
 // The Checkpoint schema has no dependsOn, so the projection gets the scope without it, as the engine does for its own
 // saves. Only a well-formed value is removed: a malformed one stays, so the projection still rejects the scope.
 export function checkpointScope(objective) {
-  const wellFormed = value => Array.isArray(value) && value.every(nonEmpty);
   return { ...objective, items: objective.items.map(item => {
-    if (!wellFormed(item.dependsOn)) return item;
+    if (!wellFormedDependsOn(item.dependsOn)) return item;
     const { dependsOn, ...rest } = item;
     return rest;
   }) };
@@ -216,7 +218,8 @@ function physicalPath(candidate) {
 }
 
 // Validates `execution` and loads the prompts. Returns {ok:false, code} on the first problem; nothing has run by then.
-function loadConfig({ objective, execution, stateRoot, runDir, inputPath, temporaryRoots }) {
+// Input-only checks: no network, no lock, no write. The status list runs the same function before it reads any record.
+export function loadConfig({ objective, execution, stateRoot, runDir, inputPath, temporaryRoots }) {
   const bad = (code, extra = {}) => ({ ok: false, code, ...extra });
   if (!isObject(execution)) return bad("EXECUTE_WIRING_REQUIRED");
   const { worktreePath, jira, github, codex, tasks } = execution;
@@ -252,7 +255,7 @@ function loadConfig({ objective, execution, stateRoot, runDir, inputPath, tempor
     prompts[item.id] = text;
   }
   // One branch must not stand for two tasks: one merged PR would then complete both.
-  if (!distinctBranches(Object.values(branches))) return bad("EXECUTION_TASK_INVALID");
+  if (new Set(Object.values(branches)).size !== objective.items.length) return bad("EXECUTION_TASK_INVALID");
   try {
     const writable = [worktree, ...temporaryRoots.map(physicalPath)];
     if (guarded.map(physicalPath).some(file => writable.some(root => isInside(root, file)))) {
@@ -344,7 +347,7 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
   const runnerCalls = [];
   const finish = (status, code, extra = {}) => ({ mode: "EXECUTE", status, code, runnerCalls: runnerCalls.length, ...extra });
   const config = loadConfig({ objective, execution, stateRoot, runDir, inputPath,
-    temporaryRoots: deps.temporaryRoots ?? [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])] });
+    temporaryRoots: deps.temporaryRoots ?? defaultTemporaryRoots() });
   if (!config.ok) return finish("BLOCKED", config.code, config.taskId ? { taskId: config.taskId } : {});
   const { worktree, prompts, branches, guarded } = config;
   const ids = objective.items.map(item => item.id);
