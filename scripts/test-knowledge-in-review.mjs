@@ -327,6 +327,28 @@ test("무시 확인이 안 되면 검토 중 목록은 0개가 아니라 확인 
   }
 });
 
+test("git 실행이 중단되면 공통 조상 없음·dev 없음으로 읽지 않고 확인 못 함으로 둔다", () => {
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const args = ["resolve", "--repos", "docs-g", "--topic", "감마", "--include-draft"];
+  const main = json(run([...args, ...J])).results;
+  // $2 는 -C 로 받은 폴더, $3 부터 하위 명령이다.
+  const steps = {
+    "merge-base": '[ "$3" = merge-base ]',
+    "dev-ref": '[ "$3" = rev-parse ] && [ "$6" = "refs/remotes/origin/dev^{commit}" ]',
+    "ls-tree": '[ "$3" = ls-tree ]',
+  };
+  for (const [name, when] of Object.entries(steps)) {
+    const bin = path.join(base, `bin-killed-${name}`);
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "\${2##*/}" = docs-g ] && ${when}; then kill -9 $$; fi\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const d = json(run([...args, ...J], { env: { PATH: `${bin}${path.delimiter}${process.env.PATH}` } }));
+    assert.equal(d.in_review.repos["docs-g"].state, "unknown", name);
+    assert.match(d.in_review.repos["docs-g"].reason, /신호로 중단됨 \(SIGKILL\)/, name);
+    assert.equal(d.in_review.documents, null, name);
+    assert.deepEqual(d.results, main, name);
+  }
+});
+
 test("고정 커밋 스냅숏은 격리된 원천으로만 읽는다", () => {
   for (const f of ["knowledge-resolve.mjs", "knowledge-in-review.mjs"]) {
     const text = fs.readFileSync(path.join(repoRoot, "scripts", "lib", f), "utf8");

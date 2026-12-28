@@ -23,6 +23,15 @@ export function withoutGitRepoEnv(env = process.env) {
   return clean;
 }
 
+const RUN_ERRORS = { ENOBUFS: "출력이 상한을 넘어 잘림", ENOENT: "git 을 찾을 수 없음", EACCES: "git 실행 권한이 없음", ETIMEDOUT: "시간 초과" };
+// git 이 끝까지 실행되지 못했으면 그 사유, 스스로 종료 코드를 냈으면 null. 종료 코드의 뜻은 부르는 쪽이 정한다.
+// error 를 status 보다 먼저 본다. 출력이 잘리거나 시간이 넘어도 자식이 이미 0 으로 끝났으면 status 가 0 이다.
+export function gitRunFailure(r) {
+  if (r.error) return `git 실행 실패: ${RUN_ERRORS[r.error.code] ?? "알 수 없는 오류"} (${r.error.code ?? r.error.name})`;
+  if (r.status === null) return `git 이 신호로 중단됨 (${r.signal})`;
+  return null;
+}
+
 // 무시 여부를 확인하지 못했다. reason 은 git 이 실패한 모습이다.
 export class IgnoreCheckError extends Error {
   constructor(reason, message = `.gitignore 무시 여부를 확인하지 못했다 (${reason})`) {
@@ -73,6 +82,9 @@ function walkMarkdown(root) {
 function runGit(root, args, timeout, options) {
   const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", ...options });
   if (r.error?.code === "ETIMEDOUT") throw new IgnoreCheckTimeoutError(timeout);
+  // 잘린 목록을 쓰면 빠진 경로가 "무시 대상 아님"이 된다.
+  const failure = gitRunFailure(r);
+  if (failure) throw new IgnoreCheckError(`git ${args[0]} failed: ${failure}`);
   return r;
 }
 
