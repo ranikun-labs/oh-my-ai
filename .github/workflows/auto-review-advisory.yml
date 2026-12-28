@@ -19,7 +19,7 @@ jobs:
   advisory-review:
     # 기본 브랜치를 향한 PR 만 실행한다. 기본 브랜치의 워크플로 정의(github.sha)만 인증 권한과 함께 돈다.
     if: github.event.label.name == 'ai-review' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
-    # WIF 설정(Environment 변수 4개)과 모델(AI_REVIEW_MODEL)은 Environment `ai-review` 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
+    # WIF 설정(Environment 변수 4개)과 모델(AI_REVIEW_MODEL)·추론 강도(AI_REVIEW_EFFORT, 선택)는 Environment `ai-review` 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
     environment: ai-review
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -107,6 +107,7 @@ jobs:
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+          AI_REVIEW_EFFORT: ${{ vars.AI_REVIEW_EFFORT }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
