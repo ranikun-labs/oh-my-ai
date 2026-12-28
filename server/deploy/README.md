@@ -100,12 +100,12 @@ master 병합은 배포하지 않는다(RPL-459). 병합된 `server/**`, `contra
 |---|---|
 | `deploy` | git HEAD의 추적 파일로 패키지(운영 의존성, `server/`·`scripts/lib/`·`contracts/`·`config/knowledge-repos.json`)를 만든다. 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다. 먼저 기존 리소스의 소유 태그를 전부 확인하고, 올리기 전에 같은 패키지로 실행 점검(tools/list에 knowledge_resolve 포함, tech_hive_check_draft, model_policy)을 한다. 점검이 실패하면 배포하지 않는다. 역할·로그 그룹(시범 배포 기준: 새로 만들 때 보관 7일, OAuth 모드는 14일. 이미 있는 그룹의 보관 기간은 바꾸지 않고, 보관 기간이 없는 자기 소유 그룹에만 설정한다. OAuth 배포 도구(`oauth-lambda-deploy.sh`)는 기존 그룹을 바꾸지 않는다)·함수(nodejs22.x, arm64, 256MB, timeout 10초)·동시 실행 2·Function URL·공개 권한·허용 호스트·Budgets 순으로 맞춘다. 같은 명령을 다시 실행해도 결과가 같다. 토큰은 처음에만 만들고 이후에는 기존 값을 유지한다. |
 | `status` | 함수 상태, 토큰 설정 여부(값은 가림), 허용 호스트, 동시 실행, URL, 로그 보관, Budgets 존재 여부를 보여준다. |
-| `stop` / `resume` | 동시 실행을 0 / 2로 바꾸고 값을 다시 읽어 확인한다. 공개 함수(`dev-platform-mcp-resource`)는 `--reserved-concurrency 5`를 지정한다. 시범 함수가 아닌 이름은 옵션이 필수다. |
-
-`--reserved-concurrency N`은 1~10의 정수만 받는다(0·빈 값·앞자리 0·부호 불가). 최초 생성(`deploy`)과 `resume`에만 쓰며, 재배포와 `stop`에 주면 거부한다. 시범 함수의 기본값은 2다.
+| `stop` / `resume` | 동시 실행을 0으로 / 지정한 값으로 바꾸고 값을 다시 읽어 확인한다. 공개 함수는 `--reserved-concurrency 5`를 지정한다. 시범 함수가 아닌 이름은 `resume`과 최초 생성에 옵션이 필수다. |
 | `delete-url` | URL과 공개 권한을 지운다. |
 | `destroy` | 위 긴급 정지 3단계. 지우기 전에 모든 리소스의 소유 태그를 확인하고, 하나라도 맞지 않으면 아무것도 지우지 않는다. |
 | `fetch-token` | 함수 환경변수의 토큰을 `~/.config/remote-harness/pilot-token`(권한 600)에 쓴다. stdout에는 아무것도 쓰지 않는다. |
+
+`--reserved-concurrency N`은 1~10의 정수만 받는다(0·빈 값·앞자리 0·부호 불가). 최초 생성(`deploy`)과 `resume`에만 쓰며, 재배포와 `stop`에 주면 거부한다. 시범 함수의 기본값은 2다.
 
 공통 옵션: `--account`(필수, 또는 `LAMBDA_PILOT_ACCOUNT`), `--region`(기본 `ap-northeast-2`), `--profile`, `--name`(기본 `ranikun-remote-harness-pilot`).
 Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 1 USD), `--budget-high`(기본 5 USD).
