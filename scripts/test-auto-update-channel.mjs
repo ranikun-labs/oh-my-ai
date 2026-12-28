@@ -6,8 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { applyUpdate, autoUpdateResultLine, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
-import { CHANNEL_MARKER } from "./lib/update-channel.mjs";
+import { applyUpdate, autoUpdateResultLine, autoUpdateStatus, autoUpdateStatusLines, recordManagedHead, runSessionStartAutoUpdate } from "./lib/session-start-auto-update.mjs";
+import { CHANNEL_MARKER, resolveUpdateChannel } from "./lib/update-channel.mjs";
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-update-channel."));
 const NOW = Date.parse("2026-12-01T00:00:00Z");
@@ -288,14 +288,21 @@ test("미설정인 dev 설치본: 옮기지 않고, 채널을 추측하지 않�
   assert.notEqual(f.head(), f.dev);
 });
 
-// ---- 브랜치를 체크아웃한 설치본. 세션 훅이 fast-forward 까지 바로 한다. ----
+const last = (f) => f.state().last_update_result;
+const runAt = (f, source = "startup") => runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source, listProcesses: processes, startApply: () => assert.fail("건너뛰는 경우 백그라운드를 쓰지 않는다") });
+
+// ---- 브랜치를 체크아웃한 설치본. 고정 설치본과 같은 백그라운드로 옮기고 설치한다. ----
 function branchFixture(label, branch = "dev") {
   const f = fixture(label);
   fs.rmSync(f.stateFile); // 고정 설치본의 기록이다. 브랜치 설치본에는 없다.
   git(f.clone, "remote", "set-head", "origin", branch);
   git(f.clone, "checkout", "-q", "-B", branch, "--track", `origin/${branch}`);
   f.next = f.commit(branch, { VERSION: `${branch}-next\n` });
-  f.run = (now = NOW) => runSessionStartAutoUpdate({ env: f.env, now, canonicalOrigin: f.origin, source: "startup", listProcesses: processes, startApply: () => assert.fail("브랜치 설치본은 백그라운드를 쓰지 않는다") });
+  f.branch = () => git(f.clone, "symbolic-ref", "--short", "HEAD");
+  f.run = (now = NOW, finish = {}) => {
+    const out = session(f, { now, finish });
+    return { ...out, applied: out.status === "succeeded" };
+  };
   // 막힌 세션: 버전·브랜치·설정이 그대로이고 이유 한 줄을 알린다. 같은 안내를 세션마다 되풀이하지 않는다.
   f.blocked = (reason) => {
     const look = () => [f.head(), git(f.clone, "symbolic-ref", "HEAD"), fs.readFileSync(f.config, "utf8")];
@@ -350,18 +357,144 @@ test("브랜치 설치본: 설정이 깨졌거나 이력이 갈라졌으면 갱�
   diverged.blocked(/dev 채널의 이력에 없음/);
 });
 
-test("브랜치 설치본: 미설정이면 기존 동작과 안내 문구 그대로다", () => {
+test("브랜치 설치본: 미설정이면 지금 브랜치를 따라가고 기준을 밝힌다", () => {
   const f = branchFixture("branch-unset");
+  const out = f.run();
+  assert.deepEqual([out.applied, out.installs, f.head(), f.branch()], [true, 1, f.next, "dev"]);
+  assert.match(out.message, /갱신 준비 .*기준: origin\/dev\(채널 미설정\)/);
+});
+
+test("RPL-481 브랜치 설치본: 옮긴 뒤 설치까지 실행하고, 최신이면 다시 설치하지 않는다", () => {
+  const f = branchFixture("branch-install");
+  f.channel("dev");
+  const heads = [];
+  const out = f.run(NOW, { install: () => { heads.push(f.head()); return 0; } });
+  assert.equal(out.status, "succeeded");
+  assert.deepEqual(heads, [f.next], "새 버전으로 옮긴 뒤 한 번 설치한다");
+  assert.deepEqual([f.state().installed_sha, f.state().install_branch, f.branch()], [f.next, "dev", "dev"]);
+  assert.deepEqual([f.run(NOW + 7 * HOUR).installs, f.run(NOW + 14 * HOUR).message], [0, ""]);
+});
+
+test("RPL-481 브랜치 설치본: 설치가 실패하면 이전 커밋·설정·링크와 추적 브랜치로 돌아가고, 다음 세션에 다시 시도한다", () => {
+  const f = branchFixture("branch-install-fail");
+  f.channel("dev");
   const before = f.head();
-  assert.deepEqual(f.run(), {
-    applied: true,
-    message: `oh-my-ai updated ${before.slice(0, 7)}→${f.next.slice(0, 7)}; re-run make install-dev-main-flow if new skills were added`,
-  });
+  const settings = path.join(f.home, ".claude", "settings.json");
+  fs.writeFileSync(settings, "{}\n");
+  const skill = path.join(f.home, ".claude", "skills", "new-skill");
+  const install = () => {
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.symlinkSync(path.join(f.clone, "claude"), skill);
+    return 1;
+  };
+  assert.equal(f.run(NOW, { install }).status, "failed");
+  assert.deepEqual([f.head(), f.branch(), git(f.clone, "rev-parse", "--abbrev-ref", "HEAD@{u}")], [before, "dev", "origin/dev"]);
+  assert.equal(fs.lstatSync(skill, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.readFileSync(settings, "utf8"), "{}\n");
+  assert.equal(git(f.clone, "status", "--porcelain"), "");
+  assert.deepEqual([last(f).result, last(f).reason], ["failed", "설치 명령이 실패함"]);
+  assert.equal(f.run(NOW + HOUR).status, "succeeded");
   assert.equal(f.head(), f.next);
 });
 
+test("RPL-481 브랜치 설치본: 다른 프로세스가 있거나 사용자가 브랜치를 옮기거나 시험에 떨어지면 옮기지 않는다", () => {
+  const f = branchFixture("branch-defer");
+  f.channel("dev");
+  const before = f.head();
+  const never = () => assert.fail("설치하면 안 된다");
+  const other = () => `${processes()}\n990002 1 ${process.getuid()} S codex`;
+  const hook = runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source: "startup", listProcesses: other, startApply: never });
+  assert.match(hook.message, /자동 갱신 미룸: 다른 Claude·Codex 세션 1개/);
+  assert.equal(f.run(NOW, { install: never, listProcesses: other }).status, "deferred");
+  assert.equal(f.state().checkout_sha, undefined, "미루면 관리 기록을 만들지 않는다");
+  assert.equal(f.run(NOW, { install: never, stage: () => { git(f.clone, "checkout", "-q", "-b", "work"); return ""; } }).status, "deferred");
+  assert.deepEqual([f.head(), f.branch()], [before, "work"]);
+  git(f.clone, "checkout", "-q", "dev");
+  assert.equal(f.run(NOW, { install: never, stage: () => "설치 실패" }).status, "failed");
+  assert.deepEqual([f.head(), f.branch()], [before, "dev"]);
+});
+
+test("RPL-481 브랜치 설치본: 복원을 끝내지 못하면 멈추고, 사람이 다시 설치하면 풀린다", () => {
+  const f = branchFixture("branch-halted");
+  f.channel("dev");
+  const install = () => {
+    fs.writeFileSync(path.join(f.clone, "VERSION"), "mine\n");
+    return 1;
+  };
+  assert.equal(f.run(NOW, { install }).status, "halted");
+  assert.equal(fs.readFileSync(path.join(f.clone, "VERSION"), "utf8"), "mine\n");
+  assert.match(f.run(NOW + 7 * HOUR).message, /자동 갱신 멈춤/);
+  git(f.clone, "checkout", "--", "VERSION");
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+  assert.equal(f.run(NOW + 7 * HOUR).status, "succeeded");
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), false, "정상인 브랜치 설치본은 기록을 바꾸지 않는다");
+});
+
+test("RPL-481 브랜치 설치본: 재개된 세션은 옮기지 않고 상태 파일도 만들지 않는다", () => {
+  const f = branchFixture("branch-resume");
+  f.channel("dev");
+  const before = f.head();
+  assert.match(runAt(f, "resume").message, /재개된 세션은 설치본\([0-9a-f]{7}\)를 옮기지 않음/);
+  assert.equal(f.head(), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.stateFile)), []);
+});
+
+test("RPL-481 브랜치 설치본: 이전 버전이 코드만 옮기고 남긴 설치본은 지금 버전을 설치한다", () => {
+  const f = branchFixture("branch-code-only");
+  f.channel("dev");
+  git(f.clone, "pull", "-q", "--ff-only", f.origin, "dev");
+  fs.writeFileSync(f.stateFile, JSON.stringify({ last_update_result: { result: "updated", at: new Date(NOW).toISOString(), to_sha: f.next } }));
+  const out = f.run(NOW + 7 * HOUR);
+  assert.deepEqual([out.status, out.installs, f.state().installed_sha], ["succeeded", 1, f.next]);
+});
+
+const view = (f, env = {}) => {
+  const e = { ...f.env, XDG_CONFIG_HOME: path.join(f.home, ".config"), ...env };
+  return autoUpdateStatus({ env: e, channel: resolveUpdateChannel({ repoRoot: f.clone, env: e }) });
+};
+
+test("RPL-481 상태 표시: 성공·실패·건너뜀·미룸과 이유, 설치·대상 SHA, 마지막 확인 시각", () => {
+  const f = branchFixture("status");
+  f.channel("dev");
+  assert.deepEqual([view(f).last_result, view(f).last_checked_at, view(f).installed_sha], [null, null, null]);
+  f.run(NOW);
+  assert.deepEqual([view(f).installed_sha, view(f).checkout_sha, view(f).target_sha, view(f).channel], [f.next, f.next, f.next, "dev"]);
+  assert.deepEqual([view(f).last_result.outcome, view(f).last_checked_at], ["success", new Date(NOW).toISOString()]);
+  // 백그라운드가 남기는 시각은 실제 시계이므로 그 뒤의 시각으로 이어 간다.
+  const later = Date.now() + 24 * HOUR;
+  const other = () => `${processes()}\n990002 1 ${process.getuid()} S codex`;
+  runSessionStartAutoUpdate({ env: f.env, now: later, canonicalOrigin: f.origin, source: "startup", listProcesses: other });
+  assert.deepEqual([view(f).last_result.outcome, view(f).last_result.reason], ["deferred", "다른 Claude·Codex 세션 1개 실행 중"]);
+  fs.writeFileSync(path.join(f.clone, "secret-name.txt"), "x");
+  f.run(later + HOUR);
+  f.run(later + 2 * HOUR);
+  assert.deepEqual([view(f).last_result.outcome, view(f).last_result.at], ["skipped", new Date(later + 2 * HOUR).toISOString()], "안내를 되풀이하지 않아도 결과는 남는다");
+  const text = JSON.stringify(view(f)) + autoUpdateStatusLines(view(f)).join("\n");
+  for (const word of [f.root, f.home, "secret-name", "990002"]) assert.equal(text.includes(word), false, word);
+  fs.rmSync(path.join(f.clone, "secret-name.txt"));
+  fs.renameSync(f.remote, `${f.remote}.off`);
+  f.run(later + 7 * HOUR);
+  assert.deepEqual([view(f).last_result.outcome, view(f).last_result.result], ["failed", "remote_unknown"]);
+  assert.match(autoUpdateStatusLines(view(f)).join("\n"), /마지막 결과 +실패 · 원격을 확인하지 못함/);
+});
+
+test("RPL-481 상태 표시: 방식은 정책과 실행 스위치로 정하고, 대상을 모르면 null 과 확인 안 됨이다", () => {
+  const f = fixture("status-mode");
+  const mode = (policy, env) => {
+    f.write(JSON.stringify({ update: { policy } }));
+    const { value, active } = view(f, env).mode;
+    return [value, active];
+  };
+  const off = { OH_MY_AI_AUTO_UPDATE: undefined };
+  assert.deepEqual([mode("AUTO"), mode("AUTO", off), mode("AUTO", { CI: "true" }), mode("CHECK"), mode("OFF"), mode(undefined, off), mode(undefined)],
+    [["auto", true], ["auto", false], ["auto", false], ["manual", false], ["off", false], ["manual", false], ["auto", true]]);
+  assert.deepEqual([view(f).target_sha, view(f).target_note, view(f).channel], [null, "확인 안 됨", null]);
+  assert.match(autoUpdateStatusLines(view(f, off)).join("\n"), /대상 SHA +확인 안 됨/);
+  f.write("{broken");
+  assert.equal(view(f).mode.value, "unknown");
+});
+
 // ---- 마지막 갱신 결과(last_update_result)와 doctor 한 줄 ----
-const last = (f) => f.state().last_update_result;
 const shown = (f, now = NOW) => autoUpdateResultLine({ env: f.env, headSha: f.head(), now });
 
 test("결과 구분: 재설치 → 갱신 → 이미 최신 → 원격 확인 불가 → 채널 막힘 → 실패 순서로 바뀐다", () => {
@@ -496,7 +629,7 @@ test("결과 구분: 기록하지 못하거나 다른 실행이 잠금을 쥐었
   assert.equal(last(f)?.result, "channel_blocked", "막은 것을 풀면 기록된다");
 });
 
-test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 관리 대상 기록은 만들지 않는다", () => {
+test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 고정 HEAD 의 관리 기록으로 쓰이지 않는다", () => {
   const f = branchFixture("result-branch");
   f.channel("prod");
   f.run();
@@ -517,8 +650,7 @@ test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 관리 �
   assert.doesNotMatch(shown(f), /WARN/);
   f.run(NOW + 28 * HOUR);
   assert.equal(last(f).result, "already_latest");
-  assert.deepEqual(Object.keys(f.state()), ["last_update_result"]);
-  // 고정 체크아웃으로 바뀌어도 이 파일만으로는 옮기지 않는다.
+  // 고정 체크아웃으로 바뀌어도 브랜치 설치본의 기록만으로는 옮기지 않는다.
   git(f.clone, "checkout", "-q", "--detach");
   const pinned = f.head();
   f.commit("dev", { VERSION: "later\n" });
@@ -527,7 +659,6 @@ test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 관리 �
   assert.match(shown(f), /WARN 이미 최신 .*그 뒤 설치본이 바뀜/);
 });
 
-const runAt = (f, source = "startup") => runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source, listProcesses: processes, startApply: () => assert.fail("건너뛰는 경우 백그라운드를 쓰지 않는다") });
 // ---- RPL-481: 건너뛸 때 조용하지 않고 이유·현재 SHA·다음 명령을 한 줄로 알린다. 옮기거나 설치하지 않는 것은 그대로다. ----
 test("RPL-481 분리 HEAD(관리 기록 없음)+채널 dev: 옮기지 않고 이유와 다음 명령을 한 줄로 알린다", () => {
   const f = fixture("rpl481-unmanaged");

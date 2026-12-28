@@ -54,7 +54,7 @@ function fixture(label, { detached = true } = {}) {
   // after-fetch·before-move 스크립트가 있으면 그 시점에 실행해 사용자가 동시에 고친 상황을 만든다.
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
 if [ "$1" = fetch ] && [ -f '${root}/after-fetch' ]; then '${realGit}' "$@"; code=$?; sh '${root}/after-fetch'; exit $code; fi
-case " $* " in *' checkout --detach '*|*' merge --ff-only '*) ;; *) exec '${realGit}' "$@";; esac
+case " $* " in *' checkout --detach '*|*' checkout -B '*|*' merge --ff-only '*) ;; *) exec '${realGit}' "$@";; esac
 look() { echo "$1 $(ls -i '${f.entry}' | cut -d' ' -f1) $(test -x '${f.entry}' && echo x) $(cat '${f.entry}')" >> '${f.log}'; }
 look before
 if [ -f '${root}/before-move' ]; then sh '${root}/before-move'; fi
@@ -72,7 +72,8 @@ exit $code
 function session(f, finish = {}) {
   let started = null;
   const out = runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source: "startup", listProcesses: processes, startApply: (ctx) => { started = ctx; return true; } });
-  return { ...out, status: started && applyUpdate({ ...started, listProcesses: processes, stage: () => "", install: () => 0, complete: () => true, ...finish }) };
+  const status = started && applyUpdate({ ...started, listProcesses: processes, stage: () => "", install: () => 0, complete: () => true, ...finish });
+  return { ...out, status, applied: status === "succeeded" };
 }
 
 // 버전을 옮길 때마다 새 진입 파일이 먼저 온전히 놓여 있고, git 은 그 파일을 다시 쓰지 않아야 한다.
@@ -143,6 +144,16 @@ test("브랜치 설치본: fast-forward 할 때도 한 번에 바꾼다", () => 
   assert.equal(session(f).applied, true);
   assert.equal(f.head(), target);
   assertSwapped(f, ["new entry"]);
+});
+
+test("브랜치 설치본: 설치가 실패해 되돌릴 때도 한 번에 바꾸고 브랜치에 남는다", () => {
+  const f = fixture("branch-restore", { detached: false });
+  const before = f.head();
+  f.commit({ [ENTRY]: "new entry\n" });
+  assert.equal(session(f, { install: () => 1 }).status, "failed");
+  assert.equal(f.head(), before);
+  assert.equal(git(f.clone, "rev-parse", "--abbrev-ref", "HEAD@{u}"), "origin/master");
+  assertSwapped(f, ["new entry", "old entry"]);
 });
 
 // 진입 파일·인덱스·HEAD 를 함께 본다.
@@ -240,8 +251,13 @@ test("브랜치 설치본: 무시된 사용자 파일과 겹치면 옮기지 않
   const out = session(f);
   f.assertKept();
   assert.equal(out.applied, false);
-  assert.match(out.message, /자동 갱신 건너뜀: .*무시된\(ignored\) 파일/);
-  assert.equal(session(f).message, "", "6시간 안에는 되풀이하지 않는다");
+  assert.equal(out.status, "failed");
+  assert.equal(session(f).status, "failed", "한 번은 바로 다시 시도한다");
+  f.assertKept();
+  const third = session(f);
+  assert.equal(third.status, null, "같은 버전에서 두 번 실패하면 6시간 안에는 시도하지 않는다");
+  assert.match(third.message, /설치 실패.*무시된\(ignored\) 파일/);
+  f.assertKept();
 });
 
 test("수동 갱신: 무시된 사용자 파일과 겹치면 옮기지 않고 파일 이름을 보여 준다", () => {
