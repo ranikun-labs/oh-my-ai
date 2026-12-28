@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { API_URL, OAUTH_URL, exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+import { API_URL, OAUTH_URL, exitCodeFor, parseFailureLine, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -1035,7 +1035,7 @@ await t("코멘트: DELTA 는 이전·새 HEAD 와 PR 전체 통과가 아니라
   assert.match(renderComment(f.r), /- 검수 범위: PR 전체/);
 });
 
-await t("결과 JSON: scope 는 kind·prev_head·reason 세 필드를 가진다", async () => {
+await t("결과 JSON: scope 는 kind·prev_head·reason·merge_base 네 필드를 가진다", async () => {
   const { r } = await scopeRun(repoA, { head: c2, prev: c1, mb: c0, base: c0 });
   assert.deepEqual(Object.keys(r.scope).sort(), ["kind", "merge_base", "prev_head", "reason"]);
   const f = await scopeRun(repoA, { head: c2, base: c0 });
@@ -1322,6 +1322,34 @@ await t("dev 합치기 시험: merge 커밋 조건과 합류점 조건을 각각
   assert.equal(mism.r.scope.kind, "FULL");
   assert.match(mism.r.scope.reason, /합류점/);
   assert.doesNotMatch(mism.r.scope.reason, /merge 커밋/);
+});
+
+// ---- RPL-541 실패 장부 후속: 유료 호출 없이 끝난 결과는 PR 전체로 적지 않는다, 실패 분류 줄 ----
+await t("유료 호출 전에 끝난 결과(모델 미설정)는 FULL 범위가 정해졌어도 '검수하지 않음'으로 적는다", async () => {
+  const cap = captureFetch();
+  const r = await runAutoReviewCi({
+    repo: REPO, pr: 541, headSha: c2, baseSha: c0, env: { ...WIF_ENV, AI_REVIEW_MODEL: "" }, fetchImpl: cap.fetchImpl, git: realGit(repoA.dir),
+  });
+  assert.equal(r.status, "NOT_RUN");
+  assert.equal(r.api_calls, 0);
+  assert.equal(r.scope.kind, "NONE");
+  assert.equal(cap.bodies.length, 0, "모델 미설정인데 호출이 있었다");
+  const md = renderComment(r);
+  assert.match(md, /- 검수 범위: 검수하지 않음\(유료 호출 전에 막힘\)/);
+  assert.doesNotMatch(md, /PR 전체/);
+});
+
+await t("실패 분류 줄: ERROR 이고 failure 가 있을 때만 고정 형식 한 줄을 넣는다(오류 원문 없음)", async () => {
+  const failed = renderComment({ status: "ERROR", reason: "API 오류 상태 400 원문", head_sha: HEAD, scope: null,
+    failure: { failureClass: "code", kind: "REQUEST_DEFECT", invariantKey: "auto-review:request:400" } });
+  const lines = failed.split("\n").filter((l) => l.startsWith("- 실패 분류: "));
+  assert.deepEqual(lines, ["- 실패 분류: code / REQUEST_DEFECT / auto-review:request:400"]);
+  assert.equal(parseFailureLine(lines[0]).invariantKey, "auto-review:request:400");
+  const noFailure = renderComment({ status: "ERROR", reason: "응답 검증 실패", head_sha: HEAD, scope: null, failure: null });
+  assert.ok(!noFailure.includes("실패 분류"), "분류 없는 ERROR 에 줄이 생겼다");
+  const completed = renderComment({ status: "COMPLETED", reason: "ok", head_sha: HEAD, scope: null, failure: null });
+  assert.ok(!completed.includes("실패 분류"));
+  assert.equal(parseFailureLine("- 실패 분류: code / REQUEST_DEFECT / 아무거나 원문"), null);
 });
 
 console.log(`OK ${passed} tests`);
