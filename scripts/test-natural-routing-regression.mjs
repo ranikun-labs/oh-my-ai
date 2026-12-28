@@ -33,6 +33,19 @@ const hookCases = [
   ["불명확 범위 진단", "/research 하지 말고 /research 로 조사해줘", ambiguousNames, ["research"]],
   // 화면 검수는 개발 Flow로 가지 않는다 (hook에는 dev-main-flow 트리거가 없어야 함)
   ["E3 화면 검수 hook", "/design 이 화면 검수해줘", names, ["design"]],
+  // design 제안 키워드 (RPL-616 R3): 조사 하나가 끼어도 걸리고, 비슷한 글자가 든 다른 말은 걸리지 않는다.
+  ["D1 화면 디자인 9문장-1", "화면 디자인해 줘", names, ["design"]],
+  ["D2 화면 디자인 9문장-2", "ui 화면 디자인 해줘", names, ["design"]],
+  ["D3 화면을 디자인", "화면을 디자인해 줘", names, ["design"]],
+  ["D4 화면 시안 만들기", "설정 화면 시안 만들어 줘", names, ["design"]],
+  ["D5 화면을 디자인(설정)", "설정 화면을 디자인해 줘", names, ["design"]],
+  ["D6 ui 개선", "이 화면 ui 개선해줘", names, ["design"]],
+  ["D7 디자인 시안 재작성", "디자인 시안 다시 만들어 줘", names, ["design"]],
+  ["D8 리디자인", "홈 화면 리디자인", names, ["design"]],
+  ["D9 A안 B안 비교 시안", "A안 B안 비교해서 디자인 시안 줘", names, ["design"]],
+  ["D-neg 제시안은 디자인이 아님", "제시안 만들어 줘", names, []],
+  ["D-neg 표시안됨은 디자인이 아님", "표시안됨 문제 봐 줘", names, []],
+  ["D-neg 계약서 시안은 디자인이 아님", "계약서 시안 검토해 줘", names, []],
   // 고위험 Skill은 묵시 후보가 아니다
   ["H1 목표 계속 진행", "목표 계속 진행해 줘", names, []],
 ];
