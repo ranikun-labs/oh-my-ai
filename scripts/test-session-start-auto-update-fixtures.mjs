@@ -1781,6 +1781,29 @@ test("I2 the trial has a time limit and never passes the caller's directories to
   assert.match(installLog(f), /HOME .*PATH .*TMPDIR/);
 });
 
+// RPL-481: 얕은 복제에서는 원격 추적 ref(origin/<branch>)에만 있는 새 커밋을 시험용 사본이 꺼내지 못했다.
+// 일반 복제와 같은 단계까지 가야 한다(통과 기준: 설치 전 단계인 "필수 Skill 또는 doctor --strict 실패"까지 진행).
+for (const shallow of [false, true]) {
+  test(`RPL-481 ${shallow ? "shallow" : "full"} clone: the trial copy checks out a target that only the remote-tracking ref has`, () => {
+    const f = makeFixture(shallow ? "stage-shallow" : "stage-full");
+    fs.rmSync(f.clone, { recursive: true, force: true });
+    git(f.root, shallow ? ["clone", "-q", "--depth", "1", f.origin, f.clone] : ["clone", "-q", f.origin, f.clone]);
+    const target = advanceRemote(f);
+    git(f.clone, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+    const before = head(f);
+    assert.notEqual(before, target, "the target must be new to the local branch");
+    const bin = path.join(f.root, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "make"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+    fs.mkdirSync(stateDirOf(f), { recursive: true });
+    const env = { ...f.env(), PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+    const reason = stageCheck({ repo: f.clone, target, env, stateDir: stateDirOf(f), logPath: path.join(stateDirOf(f), "auto-update-install.log"), timeoutMs: 20000 });
+    assert.equal(reason, "필수 Skill 또는 doctor --strict 실패", `${shallow ? "shallow" : "full"}: ${installLog(f)}`);
+    assert.equal(head(f), before, "the source checkout must not move");
+    assert.deepEqual(stateNames(f), [], "no trial copy may be left");
+  });
+}
+
 const homeFiles = (f) => snapshot(f.home).map((line) => line.replace(/ [\d.]+ /, " ")).filter((line) => !line.endsWith(" dir"));
 
 test("I5 I6 a failed install after the move restores HEAD, both settings files and links; user items are untouched", () => {

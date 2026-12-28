@@ -690,6 +690,8 @@ export function stageCheck({ repo, target, env, stateDir, logPath, timeoutMs = S
 
     log(logPath, `stage ${target}`);
     if (!git(root, ["clone", "--quiet", "--local", "--no-checkout", repo, copy], stageEnv, left()).ok) return "시험용 사본을 만들지 못함";
+    // 얕은 원본은 --local 이 무시되고, 원격 추적 ref(origin/<branch>)에만 있는 새 커밋은 복제되지 않는다. 대상 SHA 를 원본에서 명시해 받는다(원본은 읽기만 한다).
+    if (!git(copy, ["fetch", "--quiet", "--no-tags", repo, target], stageEnv, left()).ok) return "시험용 사본에서 새 버전을 받지 못함";
     if (!git(copy, ["checkout", "--detach", "--quiet", target], stageEnv, left()).ok) return "시험용 사본에서 새 버전을 꺼내지 못함";
     if (!run(["make", ...INSTALL_STEPS])) return "설치 실패";
     if (!workingTreeIdle(copy, stageEnv, left())) return "설치가 추적 파일을 바꿈";
