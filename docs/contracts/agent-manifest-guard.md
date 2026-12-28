@@ -70,17 +70,21 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 ## 읽기 전용 Agent Bash 가드 (RPL-160)
 
 - 대상: 역할 이름 `ops-runner`, `independent-reviewer`인 Agent가 보낸 Bash 호출(PreToolUse 입력의 agent_type). 이름 비교는 `subagentRoleOf`와 같은 정규화를 쓴다(콜론 마지막 구간, 대소문자·구분자 무시). 다른 Agent·Main·작성 Agent·agent_type 없는 호출은 통과한다.
-- 구현: `scripts/lib/readonly-agent-bash-guard.mjs`. 진입점은 `scripts/oh-my-ai.mjs`의 Claude PreToolUse 훅(Agent 모델 가드 다음, 병합 경계 가드 전)이다. 허용이면 아무것도 내지 않고 거부면 deny만 낸다. allow는 내지 않는다.
-- 판정: 따옴표 밖의 연결자(`|`, `&&`, `;`)로 나눠 각 명령을 판정한다. 치환·백그라운드·glob·브레이스·서브셸·대입 접두어·예약어·줄바꿈은 거부한다. 리디렉션은 `2>&1`, `2>/dev/null`, `>/dev/null`만 허용한다. 명령 이름은 bare 이름만 허용한다(절대 경로·`command`·`env` 접두어는 거부).
-- 허용 목록(옵션까지 목록으로 본다, 모르는 옵션은 거부): git 조회(show·diff·log·status·rev-parse·ls-tree·ls-files·ls-remote·grep·merge-base·cat-file·blame·rev-list·branch 목록·worktree list·remote -v·이름 있는 remote의 fetch·merge-tree), 임시 폴더 안으로 가는 clone(원본은 임시 폴더 밖 로컬 저장소의 최상위 절대 경로만, 원격 URL 거부)과 그 안의 `checkout --detach <SHA>`(정상 `.git` 폴더인 임시 clone만), gh api GET(`decideGhApiRead` 재사용), gh pr view·pr checks·run view·run list, 파일 읽기 명령(cat·head·tail·wc·ls·stat·file·nl·cut·tr·uniq·diff·cmp·sha256sum·basename·dirname·realpath·pwd·echo·printf·true·date(+형식만)·jq(env와 달러 기호 거부)·sort·grep·rg·sed -n(주소+p)·find(exec·삭제·출력 파일 옵션 거부)), `scripts/test-*.mjs`·`.sh`와 `scripts/(validate|test)-*.py`를 `node`·`bash`·`python3 -I`로 실행하는 것은 다음 조건을 모두 맞출 때만 허용한다: 시험 파일이 추적되고 내용이 HEAD와 같다, 작업 폴더가 깨끗하다(추적 안 된 파일 포함), HEAD가 훅 입력 cwd 저장소의 origin/dev·origin/master·origin/main 중 하나의 조상이다. PR HEAD 코드는 이 조건에서 빠진다. `node --check <파일>`과 `node --version`은 허용한다.
-- 읽기 경로: realpath로 풀어 판정한다. 허용 범위는 임시 폴더 또는 정상 `.git`을 가진 저장소 안이다(홈 폴더 자체가 저장소이면 제외). 저장소 안 심볼릭 링크가 밖을 가리키면 거부하고, `/dev`는 `/dev/null`만, `/proc`·`/sys`는 전부 거부한다. 재귀 읽기(grep -r, rg, diff -r, find)는 대상 안에 비밀 후보가 있으면 거부하고, `-R`·`-L`·`--follow`는 거부한다.
-- 비밀: 토큰·정책·환경 변수·인증 노출 경로를 거부한다. `env`, `printenv`, `gh auth`, `.env*`, `.npmrc`, `.netrc`, `.git-credentials`, `.pypirc`, `id_*` 키, `*.pem`, `~/.config/gh`, `~/.config/oh-my-ai/model-policy.json`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.docker/config.json`, `.ssh`·`.gnupg`·`.aws` 계열과 `rev:.env` 형태의 git 인자.
-- 저장소 설정: 가드의 git 호출은 `safe.bareRepository=explicit`, `core.fsmonitor=false`, hook 경로 끔, pager 끔과 GIT_* 환경 정리를 쓰고, 저장소 설정은 git을 띄우지 않고 텍스트로 읽는다. 실행형 설정(fsmonitor·pager·hooksPath·외부 diff·필터·alias·include·remote의 uploadpack 등)이 있으면 그 저장소를 거부한다. `.git` 없이 HEAD·objects·refs만 있는 폴더(bare 모양)는 거부한다.
+- 구현: `scripts/lib/readonly-agent-bash-guard.mjs`. 진입점은 `scripts/oh-my-ai.mjs`의 Claude PreToolUse 훅(Agent 모델 가드 다음, 병합 경계 가드 전)이다. 통과면 아무것도 내지 않고, 거부면 deny만 낸다. allow는 내지 않는다.
+- 판정: 따옴표 밖의 연결자(`|`, `&&`, `;`)로 나눠 각 명령을 판정한다. 치환·백그라운드·glob·브레이스·서브셸·대입 접두어·예약어·줄바꿈은 거부한다. 리디렉션은 `2>&1`, `2>/dev/null`, `>/dev/null`만 허용한다. 명령 이름은 bare 이름만 허용한다. `cd`는 목록에 없다(명령마다 훅 입력 cwd 기준).
+- 허용 목록(옵션까지 목록으로 본다, 모르는 옵션은 거부): git 조회(show·diff·log·status·rev-parse·ls-tree·ls-files·grep·merge-base·cat-file·blame·rev-list·branch 목록·tag 목록·worktree list·remote 목록·check-ignore·range-diff·설정된 remote 이름의 ls-remote), gh 읽기(`gh api` GET, `gh pr view`·`checks`, `gh run view`·`list`), 파일 읽기 명령(cat·head·tail·wc·ls·stat·file·nl·cut·uniq·cmp·sha256sum·basename·dirname·realpath·pwd·printf·date·jq·sort·grep·rg·sed -n·find(실행·삭제 옵션 없이)·test -f/-d/-e·echo), 단일 파일 diff, `node --version`, `node --check <파일>`.
+- 제외(목록에 없음): clone, checkout, fetch, merge-tree(인자 두 개면 쓰기가 기본이므로 전부 제외), 시험·스크립트 실행(`node`·`bash`·`python3`), `diff -r`, `git diff --no-index`, `cd`. 상태를 바꾸는 명령과 코드를 실행하는 명령이 목록에 없으므로, 한 줄에 이어 쓴 명령도 판정 시점과 실행 시점의 상태가 같다.
+- 저장소: 대상 폴더(`-C` 또는 훅 입력 cwd)의 realpath에 `.git`이 직접 있어야 저장소다. 위로 올라가며 찾지 않는다. `.git`이 심볼릭 링크면 거부한다. `.git` 파일(worktree)이면 가리키는 폴더와 commondir까지 해석하고, 그 설정을 함께 검사한다. HEAD가 심볼릭 링크면 거부한다. 임시 폴더 안의 저장소는 거부한다.
+- 저장소 설정: 설정 파일은 git을 띄우지 않고 텍스트로만 읽는다. 해석할 수 없는 줄, 머리글과 같은 줄의 항목, 줄 이어 쓰기, include 류, 실행형 항목(명령·프로그램·도우미·드라이버·외부 도구·주소 바꿈·별칭 등)이 하나라도 있으면 그 저장소를 거부한다. 설정에 적힌 명령은 실행하지 않는다.
+- git 위치 인자: 경로로 풀리는 인자는 정규화한 뒤 저장소 밖이면 거부한다(`..`, 절대 경로, 저장소 밖을 가리키는 심볼릭 링크 포함). `rev:path`의 path 쪽도 같은 규칙을 따른다. `.git` 안의 경로는 거부한다.
+- 읽기 경로: realpath로 풀어 판정한다. 허용 범위는 임시 폴더 안, 또는 `.git`이 직접 있는 저장소 안(홈 폴더 자체가 저장소이면 제외)이다. `/dev`는 `/dev/null`만, `/proc`·`/sys`는 전부 거부한다. 저장소 안 심볼릭 링크가 밖을 가리키면 거부한다. `-R`·`-L`·`--follow`는 거부한다.
+- 재귀 읽기(rg, grep -r, find): 대상 안에 비밀 후보 이름의 파일이 있으면 거부한다. 저장소 최상위 재귀 읽기는 비밀 후보가 없을 때만 허용한다. `.git` 안으로는 내려가지 않고, `.git/config`에 자격 증명이 든 주소가 있으면 거부한다.
+- 비밀: 토큰·정책·환경 변수·인증 노출 경로를 거부한다. `env`, `printenv`, `gh auth`, `.env*`, `.npmrc`, `.netrc`, `.git-credentials`, `.pypirc`, `id_*` 키, `*.pem`·`*.key`·`*.p12`, `~/.config/gh`, `~/.config/oh-my-ai/model-policy.json`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.docker/config.json`, `.ssh`·`.gnupg`·`.aws` 계열, `.git` 안 경로, `rev:.env` 형태의 git 인자.
 - 명령 길이: 16KB 초과는 판정 없이 거부한다.
-- cd: 파이프 밖에서 `&&` 또는 단독으로만 허용하고, 대상이 실제 디렉터리여야 한다.
 - 거부 메시지: 막힌 명령 이름, 사유, 허용 대안 한 줄, "우회하지 말고 확인하지 못함(UNKNOWN/BLOCKED)으로 보고"만 쓴다. 명령 전문과 비밀은 쓰지 않는다.
-- 한계: 허용된 시험 파일 자체가 실행 중 쓰는 것, Main이 다른 종류의 Agent에게 맡긴 조회, Codex, 내장 조사 Agent, 가드 설치 전 세션은 막지 못한다. 추적된 파일 내용을 git로 읽는 것도 비밀 이름 규칙 밖이면 막지 못한다.
-- 시험: `make test-readonly-agent-bash-guard` (`scripts/test-readonly-agent-bash-guard.mjs`).
+- 시험·재현 실행 불가: 두 역할은 시험이나 스크립트를 실행하지 못한다. 결과는 CI(`scripts/ci/run-all-tests.mjs`가 `scripts/test-*` 패턴을 자동으로 찾는다)와 Writer 기록으로 확인하고, 부족하면 UNKNOWN 또는 BLOCKED로 보고한다.
+- 한계: Main이 다른 종류의 Agent에게 맡긴 조회, Codex, 내장 조사 Agent, 가드 설치 전 세션은 대상이 아니다. 재귀 읽기는 `.git` 안의 설정 외 파일 내용을 막지 못한다(추적 파일 검색은 `git grep`을 쓴다). git 조회는 상태 파일 갱신(index 등)을 할 수 있다. 비밀 이름 규칙 밖의 추적 파일 내용은 막지 못한다.
+- 시험: `make test-readonly-agent-bash-guard` (`scripts/test-readonly-agent-bash-guard.mjs`, 시험 저장소는 `/var/tmp` 아래에 만든다).
 
 ## Current evidence and remaining gate
 
