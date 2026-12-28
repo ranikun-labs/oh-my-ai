@@ -18,12 +18,12 @@ export const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", ":
 export const DEFAULT_SERVER_PER_MINUTE = 30; // 계약 §3.6 시범 전체 분당 30회
 export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 (후보, 코드 근사). 고정 토큰 모드에서만 쓴다
 // OAuth 모드(RPL-667): 인증된 계정별 분당 한도. 계약 3.6절의 "사용자당 분당 30회"를 따른다.
-// 값은 계약 3.6절 "한도 집행 위치" 행에 있던 사용자별 값 30회를 따른 것이다. Owner가 확정한 숫자가 아니다.
+// Open Beta 시범값(Owner 승인 2026-12-28, harness-foundation-docs DEC-218). 계약 3.6절의 기존 사용자별 값과 같다. 인스턴스 메모리 근사다.
 export const DEFAULT_ACCOUNT_PER_MINUTE = 30;
 // OAuth 모드 인스턴스 전체 상한. 계정 한도와 별개의 보호다. 근거(lambda-pilot.sh·verify-access.mjs):
 //   동시 실행 2(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
 //   120회/분은 인스턴스당 2 rps, 읽기 약 6/s다. 한 계정은 계정 한도 30회만 쓸 수 있어 전체의 1/4을 넘지 못한다.
-//   이 값은 제안이며 Owner 확인 전이다.
+//   Open Beta 시범값(Owner 승인 2026-12-28, harness-foundation-docs DEC-218)이다. 호출량·429 응답률·비용으로 재평가한다.
 export const DEFAULT_OAUTH_SERVER_PER_MINUTE = 120;
 // 계정 항목 수 상한(인스턴스 메모리). 상한에 닿으면 새 계정은 거절한다. 이미 세고 있는 계정은 계속 센다.
 export const DEFAULT_ACCOUNT_MAX_ENTRIES = 10_000;
