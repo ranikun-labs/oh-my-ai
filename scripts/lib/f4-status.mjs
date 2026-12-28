@@ -3,11 +3,22 @@
 // It writes nothing: no lock, no mkdir, no chmod, no network, and no child process except the git identity helper that
 // user-local-state already uses. It does not call store.readCheckpoint, because that takes a lock.
 // It does not verify Jira or GitHub. Its output is not an approval to run anything.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isF4ScopePreservationCheckpoint } from "./f4-scope-preservation-checkpoint.mjs";
-import { f4ScopePreservationCheckpointRelativePath } from "./f4-scope-preservation-checkpoint-user-local-store.mjs";
 import { resolveUserLocalStateLocation } from "./user-local-state.mjs";
+
+// The store (f4-scope-preservation-checkpoint-user-local-store.mjs) owns this rule. It is copied here only because that
+// file is an Owner-confirm path and must not change in this task. test-f4-status.mjs ("drift") fails if this copy and the
+// file the real store writes ever differ, so a change to either side cannot pass unnoticed.
+const CHECKPOINT_RELATIVE_ROOT = "f4/scope-preservation-checkpoints";
+const OBJECTIVE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
+function checkpointRelativePath(objectiveId) {
+  if (typeof objectiveId !== "string" || !OBJECTIVE_ID.test(objectiveId)) return null;
+  const digest = createHash("sha256").update(objectiveId, "utf8").digest("hex");
+  return `${CHECKPOINT_RELATIVE_ROOT}/checkpoint-${digest}.json`;
+}
 
 export const FOOTER = "저장된 기록 기준이며 Jira·GitHub의 현재 상태는 확인하지 않았습니다. 실행 승인이 아닙니다.";
 const CATEGORY_LABEL = Object.freeze({
@@ -133,7 +144,7 @@ function parseArgs(argv) {
 function validateInput(raw) {
   if (!isObject(raw) || !isObject(raw.objective) || !Array.isArray(raw.objective.items)) return null;
   const objectiveId = raw.objective.objectiveId;
-  if (f4ScopePreservationCheckpointRelativePath(objectiveId) === null) return null;
+  if (checkpointRelativePath(objectiveId) === null) return null;
   if (!isObject(raw.execution)) return null;
   const worktreePath = raw.execution.worktreePath;
   if (typeof worktreePath !== "string" || !path.isAbsolute(worktreePath)) return null;
@@ -155,11 +166,17 @@ function validateInput(raw) {
 
 // Walks down from the State Root without creating anything. "missing" when a folder or the file is absent; a file or
 // folder that is a symbolic link, of the wrong type, or readable by others makes the record "unreadable".
+// The file path the tool reads for this objective. Exported so the drift test can compare it with the real store's file.
+export function checkpointLocationFor(stateRoot, worktreePath, objectiveId) {
+  const relativePath = checkpointRelativePath(objectiveId);
+  if (relativePath === null) return null;
+  return resolveUserLocalStateLocation(worktreePath, relativePath, { stateRootOverride: stateRoot });
+}
+
 function readCheckpoint(stateRoot, worktreePath, objectiveId) {
   let location;
   try {
-    location = resolveUserLocalStateLocation(worktreePath, f4ScopePreservationCheckpointRelativePath(objectiveId),
-      { stateRootOverride: stateRoot });
+    location = checkpointLocationFor(stateRoot, worktreePath, objectiveId);
   } catch {
     return { status: "unreadable" };
   }

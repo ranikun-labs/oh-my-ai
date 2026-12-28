@@ -10,9 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { fixture, pinned, TOKEN } from "./f4-execute-fixture.mjs";
-import { classifyF4Tasks, FOOTER, main } from "./lib/f4-status.mjs";
-import { f4ScopePreservationCheckpointRelativePath } from "./lib/f4-scope-preservation-checkpoint-user-local-store.mjs";
-import { resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
+import { checkpointLocationFor, classifyF4Tasks, FOOTER, main } from "./lib/f4-status.mjs";
 
 const CLI = fileURLToPath(new URL("./f4-status.mjs", import.meta.url));
 const OBJECTIVE_ID = "RPL-120-EXECUTE-FIXTURE";
@@ -111,8 +109,7 @@ test("체크포인트가 없으면 missing으로 보이고 성공한다", () => 
 test("체크포인트 파일이 깨졌으면 빈 목록이 아니라 CHECKPOINT_UNREADABLE로 멈춘다", () => {
   const f = fixture({ approved: [] });
   const state = f.file("state");
-  const location = resolveUserLocalStateLocation(f.wt, f4ScopePreservationCheckpointRelativePath(OBJECTIVE_ID),
-    { stateRootOverride: state });
+  const location = checkpointLocationFor(state, f.wt, OBJECTIVE_ID);
   fs.mkdirSync(path.dirname(location.filePath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(location.filePath, "{not json", { mode: 0o600 });
   const result = main(["--input", f.file("input.json"), "--state-root", state]);
@@ -217,6 +214,20 @@ test("실제 엔진이 만든 상태: A는 결과 대기, B·C는 Owner 승인 �
   assert.deepEqual(byId.B, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
   assert.deepEqual(byId.C, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
   assert.deepEqual(snapshot(state), before, "실행 전후 State Root가 같아야 함");
+});
+
+// Drift guard (RPL-120): the tool's copy of the checkpoint path rule must find the file the REAL store/engine wrote.
+test("드리프트: 실제 저장소가 쓴 체크포인트를 도구가 같은 경로에서 찾는다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const state = f.file("state");
+  const realFile = f.checkpointFile();
+  const computed = checkpointLocationFor(state, f.wt, OBJECTIVE_ID);
+  assert.equal(computed.filePath, realFile, "도구가 계산한 경로와 실제 저장 파일 경로가 같아야 함");
+  assert.ok(fs.existsSync(computed.filePath));
+  const body = JSON.parse(main(["--input", f.file("input.json"), "--state-root", state, "--json"]).stdout);
+  assert.equal(body.checkpoint, "present", "실제 체크포인트를 missing으로 보면 규칙이 어긋난 것");
 });
 
 test("실제 엔진 상태의 체크포인트 권한이 넓으면 고치지 않고 멈춘다", async () => {
