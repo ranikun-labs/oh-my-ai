@@ -1,0 +1,347 @@
+{
+ "schema": 1,
+ "note": "발췌 선택표. 줄 번호는 원본 파일 줄(1부터, 양끝 포함). 원본 목록과 해시는 external-sources/design/manifest.json이 정한다.",
+ "revisions": {
+  "impeccable": "a80f04681feabc9dc5da8b0658a6abe35dc14d3d",
+  "unslop": "7b01aa91a3f0074dadc00d6d4b3d098ab12dcbfd",
+  "make-interfaces-feel-better": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+  "taste-skill": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+  "emil-skills": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+  "vercel-web-interface-guidelines": "434b7f91364665f2f733b310ec54809bf8f37937",
+  "ui-ux-pro-max-skill": "6ee57c6a2942d0ab868b022229f5a20c306e9f9a",
+  "deslop-ui": "cf18a3126f4f20687a6a667b62dd0fbf161a2667"
+ },
+ "units": {
+  "CF": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/craft-floor.md",
+   "ranges": [
+    [
+     1,
+     5
+    ],
+    [
+     9,
+     17
+    ],
+    [
+     19,
+     43
+    ],
+    [
+     53,
+     53
+    ]
+   ],
+   "first_line": "# Craft floor"
+  },
+  "CV": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/craft-floor.md",
+   "ranges": [
+    [
+     5,
+     5
+    ],
+    [
+     9,
+     17
+    ]
+   ],
+   "first_line": "## Verify"
+  },
+  "LY": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/layout.md",
+   "ranges": [
+    [
+     1,
+     24
+    ],
+    [
+     33,
+     72
+    ]
+   ],
+   "first_line": "Layout turns product priority into reading order, grouping, rhythm, and usable space. Diagnose the structural problem before moving boxes."
+  },
+  "PO": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/polish.md",
+   "ranges": [
+    [
+     3,
+     5
+    ],
+    [
+     25,
+     39
+    ]
+   ],
+   "first_line": "Polish is refinement, never concealed redesign. Preserve the incumbent visual world, content, behavior, and everything outside scope. If the concept itself is wrong, say so and recommend redesign or `bolder` instead of smuggling in a replacement."
+  },
+  "CL": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/clarify.md",
+   "ranges": [
+    [
+     20,
+     29
+    ],
+    [
+     45,
+     61
+    ]
+   ],
+   "first_line": "## Set the message hierarchy"
+  },
+  "DS": {
+   "source_id": "impeccable",
+   "path": "impeccable/skill/reference/distill.md",
+   "ranges": [
+    [
+     86,
+     92
+    ],
+    [
+     104,
+     109
+    ]
+   ],
+   "first_line": "**Avoid**:"
+  },
+  "CO": {
+   "source_id": "taste-skill",
+   "path": "taste-skill/skills/taste-skill/references/compose.md",
+   "ranges": [
+    [
+     13,
+     35
+    ],
+    [
+     46,
+     75
+    ]
+   ],
+   "first_line": "## The method"
+  },
+  "WS": {
+   "source_id": "taste-skill",
+   "path": "taste-skill/skills/taste-skill/subskills/workspace/SKILL.md",
+   "ranges": null,
+   "first_line": "---"
+  },
+  "OP": {
+   "source_id": "taste-skill",
+   "path": "taste-skill/skills/taste-skill/subskills/operations/SKILL.md",
+   "ranges": null,
+   "first_line": "---"
+  },
+  "UK": {
+   "source_id": "unslop",
+   "path": "unslop/skills/unslop/SKILL.md",
+   "ranges": [
+    [
+     40,
+     43
+    ]
+   ],
+   "first_line": "3. **Decide how much to change.** Read the audit honestly before planning anything."
+  },
+  "UD": {
+   "source_id": "unslop",
+   "path": "unslop/skills/unslop/SKILL.md",
+   "ranges": [
+    [
+     54,
+     66
+    ]
+   ],
+   "first_line": "## Direction"
+  },
+  "CJ": {
+   "source_id": "unslop",
+   "path": "unslop/skills/unslop/references/cjk.md",
+   "ranges": null,
+   "first_line": "# Korean, Japanese and Chinese"
+  },
+  "SF": {
+   "source_id": "make-interfaces-feel-better",
+   "path": "make-interfaces-feel-better/skills/make-interfaces-feel-better/surfaces.md",
+   "ranges": null,
+   "first_line": "# Surfaces"
+  },
+  "TY": {
+   "source_id": "make-interfaces-feel-better",
+   "path": "make-interfaces-feel-better/skills/make-interfaces-feel-better/typography.md",
+   "ranges": null,
+   "first_line": "# Typography"
+  },
+  "IC": {
+   "source_id": "make-interfaces-feel-better",
+   "path": "make-interfaces-feel-better/skills/make-interfaces-feel-better/icons.md",
+   "ranges": null,
+   "first_line": "# Icons"
+  },
+  "FB": {
+   "source_id": "make-interfaces-feel-better",
+   "path": "make-interfaces-feel-better/skills/make-interfaces-feel-better/feedback.md",
+   "ranges": null,
+   "first_line": "# Feedback"
+  },
+  "EM": {
+   "source_id": "emil-skills",
+   "path": "emil-skills/skills/emil-design-eng/SKILL.md",
+   "ranges": [
+    [
+     52,
+     83
+    ],
+    [
+     127,
+     135
+    ]
+   ],
+   "first_line": "## The Animation Decision Framework"
+  },
+  "IU": {
+   "source_id": "emil-skills",
+   "path": "emil-skills/skills/interrupt-ui/SKILL.md",
+   "ranges": [
+    [
+     16,
+     62
+    ]
+   ],
+   "first_line": "An animation is interruptible when you can change your mind halfway and it turns around from where it is. People close a menu while it's still opening all the time. Agents never do: they click once, wait, and take a screenshot."
+  },
+  "VF": {
+   "source_id": "vercel-web-interface-guidelines",
+   "path": "vercel-web-interface-guidelines/command.md",
+   "ranges": [
+    [
+     14,
+     49
+    ]
+   ],
+   "first_line": "### Accessibility"
+  },
+  "VD": {
+   "source_id": "vercel-web-interface-guidelines",
+   "path": "vercel-web-interface-guidelines/command.md",
+   "ranges": [
+    [
+     95,
+     95
+    ],
+    [
+     100,
+     100
+    ]
+   ],
+   "first_line": "### Navigation & State"
+  },
+  "FR": {
+   "source_id": "ui-ux-pro-max-skill",
+   "path": "ui-ux-pro-max-skill/src/ui-ux-pro-max/data/ux-guidelines.csv",
+   "ranges": [
+    [
+     1,
+     1
+    ],
+    [
+     121,
+     121
+    ],
+    [
+     132,
+     140
+    ],
+    [
+     142,
+     142
+    ]
+   ],
+   "first_line": "No,Category,Issue,Platform,Description,Do,Don't,Code Example Good,Code Example Bad,Severity"
+  }
+ },
+ "tables": {
+  "produce.task": {
+   "required": [
+    "CF",
+    "LY",
+    "WS"
+   ],
+   "help": [
+    "UK",
+    "FB",
+    "IU",
+    "CL",
+    "VD",
+    "OP",
+    "CJ",
+    "DS",
+    "IC",
+    "SF",
+    "TY"
+   ]
+  },
+  "produce.intro": {
+   "required": [
+    "CF",
+    "LY",
+    "CO"
+   ],
+   "help": [
+    "UK",
+    "UD",
+    "FB",
+    "IU",
+    "CJ",
+    "DS",
+    "SF",
+    "TY"
+   ]
+  },
+  "produce.partial": {
+   "required": [],
+   "help": [
+    "FB",
+    "IU"
+   ]
+  },
+  "revise.redesign": {
+   "required": [
+    "PO"
+   ],
+   "help": [
+    "CL",
+    "CV",
+    "FB",
+    "IU",
+    "DS",
+    "CJ"
+   ]
+  },
+  "revise.partial": {
+   "required": [],
+   "help": [
+    "FB",
+    "IU"
+   ]
+  }
+ },
+ "forms": {
+  "true": [
+   "VF",
+   "FR"
+  ],
+  "unknown": [
+   "VF"
+  ],
+  "false": []
+ },
+ "motion": [
+  "EM"
+ ]
+}
