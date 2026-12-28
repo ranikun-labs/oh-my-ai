@@ -288,13 +288,13 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 - 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다. 보류 변수는 되돌리기에 영향을 주지 않는다.
 - 되돌리기 결과 판단:
   - 대기 중인 되돌리기는 새 배포 요청에 밀려 취소될 수 있다. 취소되면 다시 실행한다.
-  - BLOCKED이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
+  - 상태가 `blocked_db_migration`이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
   - 도구 상태가 비어 있으면(빈 상태) 별칭이 옮겨지지 않았다고 단정하지 않는다. 로그와 별칭 `live`를 직접 확인한다.
 - 스위치를 끈 상태에서 되돌려야 하면 자동 절차가 없다. 되돌리기 workflow는 SKIPPED로 끝나며 되돌리지 않는다. 이때는 별칭을 수동으로 옮긴다(읽기와 쓰기 모두 `<함수 이름>`은 플랫폼 문서의 표에서 확인한다).
   1. 현재 별칭을 읽는다: `aws lambda get-alias --function-name <함수 이름> --name live`. 출력의 `FunctionVersion`과 `RevisionId`를 기록한다.
   2. 되돌릴 게시 버전으로 옮긴다: `aws lambda update-alias --function-name <함수 이름> --name live --function-version <되돌릴 버전> --revision-id <1에서 읽은 RevisionId>`.
   3. 다시 읽어 `FunctionVersion`이 되돌릴 버전인지 확인한다.
-  - 절차 원문은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/b96bfd2d94648c154b809541d82973e96e29a23d/docs/dev-lambda-release.md) 4절과 12.5절이다.
+  - 함수 이름은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/b96bfd2d94648c154b809541d82973e96e29a23d/docs/dev-lambda-release.md) 12.3절 표에서 확인한다.
 
 ### 알려진 한계
 

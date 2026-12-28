@@ -330,22 +330,122 @@ test("요약 실행: 확인 실패(deployed_unverified)는 FAILED 줄, 종료 1"
 });
 
 test("요약 실행: 스위치 꺼짐은 SKIPPED '배포 안 함', 종료 0", () => {
-  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ SWITCH: "" }));
+  // 스위치가 꺼지면 배포 작업은 if에서 건너뛰어져 결과가 skipped다.
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ SWITCH: "", OAUTH_RESULT: "skipped", MCP_RESULT: "skipped" }));
   assert.equal(r.status, 0, r.out);
   assert.match(r.summary, /devai-oauth: SKIPPED — 배포 안 함 \(스위치 꺼짐/);
 });
 
-test("요약 실행: 보류 true는 SKIPPED '보류 중', 종료 0 (되돌리기와 무관)", () => {
-  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "true", OAUTH_RESULT: "", OAUTH_STATE: "", TEST_RESULT: "skipped" }));
+const SKIPPED_ALL = { OAUTH_RESULT: "skipped", OAUTH_STATE: "", MCP_RESULT: "skipped", MCP_STATE: "", TEST_RESULT: "skipped", OAUTH_BUILD: "skipped", MCP_BUILD: "skipped" };
+test("요약 실행: 보류 true이고 배포가 건너뛰어졌으면 SKIPPED '보류 중', 종료 0 (되돌리기와 무관)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ ...SKIPPED_ALL, HOLD: "true" }));
   assert.equal(r.status, 0, r.out);
   assert.match(r.summary, /devai-mcp: SKIPPED — 보류 중 \(DEV_LAMBDA_AUTO_DEPLOY_HOLD=true\)/);
 });
 
-test("요약 실행: 보류 값이 true·false·빈 값이 아니면 안전하게 보류로 처리, 종료 0", () => {
-  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "yes", OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+test("요약 실행: 보류 값이 true·false·빈 값이 아니고 배포가 건너뛰어졌으면 안전하게 보류로 처리, 종료 0", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ ...SKIPPED_ALL, HOLD: "yes" }));
   assert.equal(r.status, 0, r.out);
   assert.match(r.summary, /devai-oauth: SKIPPED — 보류 \(DEV_LAMBDA_AUTO_DEPLOY_HOLD 값이/);
   assert.doesNotMatch(r.summary, /SUCCESS/);
+});
+
+// MAJOR-C: 배포 작업의 실제 결과가 스위치·보류 현재 값보다 먼저다.
+test("요약 실행: 보류 true + 실제 배포 deployed는 SUCCESS, 종료 0 (보류 문구로 가리지 않는다)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "true", OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SUCCESS/);
+  assert.match(r.summary, /devai-mcp: SUCCESS/);
+  assert.doesNotMatch(r.summary, /보류/);
+});
+
+test("요약 실행: 보류 true + 실제 배포 failed_manual_required는 FAILED, 종료 1", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "true", OAUTH_RESULT: "failure", OAUTH_STATE: "failed_manual_required", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /devai-oauth: FAILED/);
+  assert.doesNotMatch(r.summary, /devai-oauth: SKIPPED/);
+});
+
+test("요약 실행: 대소문자만 다른 'False' + 실제 배포 deployed는 SUCCESS (배포 조건과 같은 비교)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "False", OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SUCCESS/);
+});
+
+test("요약 실행: 스위치를 도중에 끔 + 실제 배포 deployed는 SUCCESS (스위치 꺼짐으로 가리지 않는다)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ SWITCH: "", OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SUCCESS/);
+  assert.doesNotMatch(r.summary, /스위치 꺼짐/);
+});
+
+test("요약 실행: 보류 true + 빌드 실패 + 배포 건너뜀은 FAILED, 종료 1 (보류가 실패를 가리지 않는다)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ ...SKIPPED_ALL, HOLD: "true", OAUTH_BUILD: "failure" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /devai-oauth: FAILED — ZIP 빌드 작업 결과 failure/);
+});
+
+test("요약 실행: 시험 실패 + 스위치 꺼짐 + 배포 건너뜀은 FAILED, 종료 1", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ ...SKIPPED_ALL, SWITCH: "", TEST_RESULT: "failure" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /devai-oauth: FAILED — 시험 작업 결과 failure/);
+});
+
+// 불변식(전체 조합): 배포 결과가 skipped가 아니면 스위치·보류 문구로 적지 않는다. skipped이면 성공으로 적지 않는다.
+const expectedClass = (res, st) => {
+  if (st === "") return res === "failure" ? "BLOCKED" : "FAILED";
+  if (res === "success") return st === "deployed" ? "SUCCESS" : "SKIPPED";
+  return "FAILED";
+};
+test("불변식: 스위치·보류·배포 결과·시험 결과의 전체 조합에서 분류와 종료 코드가 규칙대로 나온다", () => {
+  let n = 0;
+  for (const sw of ["true", "TRUE", ""]) {
+    for (const hold of ["", "false", "TRUE", "x"]) {
+      for (const tb of ["ok", "test-failure", "build-failure"]) {
+        const combos = tb === "ok"
+          ? ["success", "failure", "cancelled", "skipped"].flatMap((res) => (res === "skipped" ? [["skipped", ""]] : ["deployed", "already_deployed", "superseded", ""].map((st) => [res, st])))
+          : [["skipped", ""]];
+        for (const [res, st] of combos) {
+          n += 1;
+          const env = autoEnv({
+            SWITCH: sw, HOLD: hold,
+            TEST_RESULT: tb === "test-failure" ? "failure" : "success",
+            OAUTH_BUILD: tb === "build-failure" ? "failure" : "success",
+            MCP_BUILD: tb === "build-failure" ? "failure" : "success",
+            OAUTH_RESULT: res, OAUTH_STATE: st, MCP_RESULT: res, MCP_STATE: st,
+          });
+          const r = runSummaryStep(wf, "summary", "Report each function separately", env);
+          const label = `스위치=${sw} 보류=${hold} 시험·빌드=${tb} 배포=${res}/${st}`;
+          for (const name of ["devai-oauth", "devai-mcp"]) {
+            const line = r.summary.split("\n").find((l) => l.startsWith(`- ${name}: `)) ?? "";
+            const m = /: (SUCCESS|SKIPPED|BLOCKED|FAILED) —/.exec(line);
+            assert.ok(m, `${label} ${name}: 분류 줄 없음\n${r.out}`);
+            const cls = m[1];
+            if (res !== "skipped") {
+              assert.doesNotMatch(line, /보류|스위치 꺼짐/, `${label} ${name}: 실제 결과를 보류·스위치 문구로 가림`);
+              assert.equal(cls, expectedClass(res, st), `${label} ${name}`);
+            } else {
+              assert.notEqual(cls, "SUCCESS", `${label} ${name}: 건너뜀을 성공으로 적음`);
+              if (tb !== "ok") assert.equal(cls, "FAILED", `${label} ${name}`);
+              else if (sw.toLowerCase() !== "true") assert.equal(cls, "SKIPPED", `${label} ${name}`);
+              else if (hold.toLowerCase() === "true" || (hold !== "" && hold.toLowerCase() !== "false")) assert.equal(cls, "SKIPPED", `${label} ${name}`);
+              else assert.equal(cls, "FAILED", `${label} ${name}`);
+            }
+          }
+          const bad = /: (FAILED|BLOCKED) —/.test(r.summary);
+          assert.equal(r.status, bad ? 1 : 0, `${label}: 종료 코드 (${r.out})`);
+        }
+      }
+    }
+  }
+  assert.ok(n > 100, `조합 수 ${n}`);
+});
+
+// 되돌리기 요약도 실제 결과가 스위치 현재 값보다 먼저다.
+test("되돌리기 요약 실행: 스위치를 도중에 끔 + 실제 되돌리기 rolled_back은 SUCCESS, 종료 0", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({ SWITCH: "" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /결과: SUCCESS/);
 });
 
 // 되돌리기 요약 실행 시험: 값마다 한 줄씩
