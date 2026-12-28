@@ -707,6 +707,23 @@ export function motionFacts(html) {
 }
 
 /**
+ * 우리 움직임 절(§1.1~1.3)이 아직 안 들어간 몫. 평가 때 뒤늦게 더하는 절이 외부 발췌에 밀려 빠지지 않도록 미리 잡는다.
+ * 이미 제작 요청문에 PASS로 든 절은 뺀다. 원문을 읽지 못하면 0으로 두고, 그 실패는 평가 때 NOT_RUN으로 기록된다.
+ */
+export function lateMotionReserve({ config, context }) {
+  let chars = 0;
+  for (const id of ["motion-timing", "motion-reduced", "motion-forbidden"]) {
+    if ((context.expert ?? []).some(row => row.id === id && row.status === "PASS")) continue;
+    const rule = EXPERT_RULES.find(item => item.id === id);
+    try {
+      const located = locateRule(fs.readFileSync(path.join(config.designSystem.repo, rule.path), "utf8"), rule);
+      if (located.body) chars += located.body.length + 20;
+    } catch { /* 원문을 못 읽으면 평가 때 NOT_RUN으로 남는다 */ }
+  }
+  return chars;
+}
+
+/**
  * 평가 직전에 시안을 다시 읽어, 제작 AI가 넣은 움직임이 있으면 §1.2·1.3 원문을 평가·수정 요청문에 더한다.
  * 제작 요청문에 넣은 기준과 섞이지 않게 별도 기록(stage, version)으로 남긴다. 이미 넣은 기준은 다시 넣지 않는다.
  */
@@ -760,6 +777,8 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   const { bundle, omitted, blind } = context, type = context.requestType.value;
   // 외부 전문 지침은 설정을 켰을 때만 읽는다. 꺼져 있으면 원문도 설정 검사도 하지 않는다.
   context.external = null;
+  // 설정 칸이 있는데 참·거짓이 아니면(예: "true", 1) 조용히 꺼지지 않고 멈춘다.
+  if (config.externalGuidance !== undefined && typeof config.externalGuidance?.enabled !== "boolean") block("config_invalid", "externalGuidance.enabled는 true 또는 false입니다.");
   if (config.externalGuidance?.enabled === true) {
     try {
       const settings = checkExternalSettings({ config, screen: context.screen, requestType: type });

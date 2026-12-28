@@ -109,12 +109,12 @@ function dataLines(run) {
     ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
 }
 
-/** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
 /** 외부 전문 지침을 켠 실행만 한 줄씩 보여 준다. 넣은 것, 상한 때문에 뺀 것, 형식 판별을 적는다. */
 function externalLines(run) {
   return (run.external?.prompts ?? []).map(item => `외부 지침(${item.step}): 넣음 ${item.delivered.map(part => part.id).join(", ") || "없음"}${item.dropped.length > 0 ? `, 상한으로 뺌 ${item.dropped.map(part => part.id).join(", ")}` : ""}, 폼 ${item.form === "unknown" ? "확인 안 함" : item.form ? "있음" : "없음"}${item.form_conflict ? "(설정과 화면이 다름)" : ""}. 읽음·활용은 확인하지 않음`);
 }
 
+/** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
 function revisionLines(run) {
   const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
   const count = (...verdicts) => compared.compared_views.filter(item => verdicts.includes(item.verdict)).length;

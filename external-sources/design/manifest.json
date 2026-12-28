@@ -742,11 +742,13 @@
   {
    "path": "external-sources/design/external-priority.md",
    "role": "priority",
+   "sha256": "0e6e565ce11f17d47002bdee000189fe506b5bfcad8a62f1ed6251e3d9993a89",
    "purpose": "외부 원문보다 우리 정본이 먼저라는 우선 표. 원문은 고치지 않고 이 문서로 누른다"
   },
   {
    "path": "skills/design/references/external-selection.json",
    "role": "selection",
+   "sha256": "08c027439b006a039ca14643e0030d8a5ba45f6949d9c939e5be1da3054e3314",
    "purpose": "작업 유형별 발췌 선택표와 줄 범위. 원본 목록의 commit과 맞아야 한다"
   }
  ]
