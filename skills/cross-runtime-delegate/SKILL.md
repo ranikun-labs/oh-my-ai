@@ -36,6 +36,7 @@ A delegation where the Writer finishes without Main intervention still requires 
 3. Run `node scripts/cross-runtime-codex-run.mjs --request <request.json> --prompt <prompt.txt> --role <role>`. `--role` is required (no default, never inferred). Runtime capabilities come from the installed file only; `--runtime-capabilities` is refused.
 4. Report status, effective settings, thread-cumulative usage (never summed), and finalMessage as model self-report.
 5. Never automatically retry INDETERMINATE or FAILED.
+6. Before launch, the runner checks the global Codex instructions (AGENTS.md) of the child's CODEX_HOME. Missing, empty or incomplete (missing required section or line) returns `INSTRUCTIONS_MISSING` or `INSTRUCTIONS_INCOMPLETE` with no child started. Fix: run `make install-shared`. The check proves the file is present and complete, not that Codex loaded it.
 
 ## Writer mode (Owner-approved only)
 

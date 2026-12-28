@@ -8,8 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkCodexInstructions, missingSections, REQUIRED_INSTRUCTION_SECTIONS, resolveCodexHome,
-  MAX_INSTRUCTION_BYTES } from "./lib/codex-instruction-check.mjs";
+import { checkCodexInstructions, missingLinePrefixes, missingSections, REQUIRED_INSTRUCTION_LINE_PREFIXES,
+  REQUIRED_INSTRUCTION_SECTIONS, resolveCodexHome, MAX_INSTRUCTION_BYTES } from "./lib/codex-instruction-check.mjs";
 import { runCodexReadOnly, runCodexWriter, ownerApprovalDigest } from "./lib/cross-runtime-codex-runner.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "instruction-check-tests-"));
@@ -151,8 +151,27 @@ try {
     assert.equal(REQUIRED_INSTRUCTION_SECTIONS.length, 9);
     assert.ok(REQUIRED_INSTRUCTION_SECTIONS.includes("스킬 사용 로그"));
   });
-  await test("the repository AGENTS.md satisfies every required section (contract)", async () => {
+  await test("the repository AGENTS.md satisfies every required section and line (contract)", async () => {
     assert.deepEqual(missingSections(harness), []);
+    assert.deepEqual(missingLinePrefixes(harness), []);
+  });
+  await test("a removed merge-approval line is named in missing", async () => {
+    const text = harness.split("\n").filter(line => !line.startsWith("  - **보고만 하는 병합")).join("\n");
+    assert.deepEqual(missingLinePrefixes(text), ["  - **보고만 하는 병합"]);
+    assert.equal(check(dirWith(text)).code, "INSTRUCTIONS_INCOMPLETE");
+  });
+  await test("the required list agrees with the size contract MUST_KEEP (same nine names or 품질 기준·스킬 사용 로그)", async () => {
+    const sizeText = fs.readFileSync(fileURLToPath(new URL("./test-codex-agents-size.mjs", import.meta.url)), "utf8");
+    const block = /const MUST_KEEP = \[([\s\S]*?)\];/.exec(sizeText);
+    assert.ok(block, "MUST_KEEP block not found in test-codex-agents-size.mjs");
+    const mustKeep = [...block[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => match[1]);
+    for (const name of REQUIRED_INSTRUCTION_SECTIONS) {
+      const ok = mustKeep.includes(`## ${name}`) || name === "품질 기준" || name === "스킬 사용 로그";
+      assert.ok(ok, `required section ${name} is neither in MUST_KEEP nor 품질 기준·스킬 사용 로그`);
+    }
+    for (const prefix of REQUIRED_INSTRUCTION_LINE_PREFIXES) {
+      assert.ok(sizeText.includes(`"${prefix}`), `line prefix is not in test-codex-agents-size.mjs: ${prefix}`);
+    }
   });
 
   // ---- unit: override precedence (Codex uses AGENTS.override.md when it has content) ----
@@ -184,7 +203,8 @@ try {
 
   // ---- unit: user-written file with the required sections ----
   await test("a user-written AGENTS.md with every required section passes with matchesHarness false", async () => {
-    const userText = "# 내 지침\n\n" + REQUIRED_INSTRUCTION_SECTIONS.map(name => `## ${name}\n\n내용 ${name}\n`).join("\n");
+    const userText = "# 내 지침\n\n" + REQUIRED_INSTRUCTION_SECTIONS.map(name => `## ${name}\n\n내용 ${name}\n`).join("\n") +
+      "\n" + REQUIRED_INSTRUCTION_LINE_PREFIXES.map(prefix => `${prefix}내용\n`).join("");
     const r = check(dirWith(userText));
     assert.equal(r.status, "READY"); assert.equal(r.matchesHarness, false);
   });
@@ -272,7 +292,8 @@ try {
     promptText: "marker", timeoutMs: 5000, usageCeilingPercent: 80, configuredExecutablePath: node };
     const result = await runCodexWriter(f.request, f.deps);
     assert.equal(result.code, "INSTRUCTIONS_INCOMPLETE");
-    assert.deepEqual(result.instructions.missing, ["Core 플랫폼 계약"]);
+    // Core also holds the two merge-approval lines, so their prefixes are reported too.
+    assert.deepEqual(result.instructions.missing, ["Core 플랫폼 계약", "  - **보고만 하는 병합", "    - Owner 확인 대상은 "]);
     assert.equal(execSpawns(f.calls), 0);
   });
 } catch (error) {
