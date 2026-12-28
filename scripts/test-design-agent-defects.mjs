@@ -13,3 +13,18 @@ test("결함 1: 움직임 코드가 있으면 요청문에 언급이 없어도 �
   assert.equal(when({ motionCode: false, motionAsked: true }), true);
   assert.equal(when({ motionCode: false, motionAsked: false }), false, "움직임이 전혀 없으면 주지 않는다");
 });
+
+// 결함 2: 겹친 모서리 질문에 적용 조건(간격이 균일하고 가까움, 약 24px 이하), 테두리 두께, 정본 토큰 우선이 없었고,
+// 정본 값처럼 간격이 큰 경우 공식이 0 이하가 되는데 그때 따로 정한다는 말도 없었다.
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+const CRAFT = fileURLToPath(new URL("../skills/design/references/craft.md", import.meta.url));
+test("결함 2: 겹친 모서리 질문은 적용 조건, 테두리 두께, 정본 토큰 우선, 간격이 클 때의 처리를 말한다", () => {
+  const corner = readFileSync(CRAFT, "utf8").split("\n").find(line => line.includes("안쪽 반지름"));
+  assert.ok(corner, "모서리 질문이 있다");
+  assert.match(corner, /균일/);
+  assert.match(corner, /24px/);
+  assert.match(corner, /테두리/);
+  assert.match(corner, /정본/);
+  assert.match(corner, /0 이하/);
+});
