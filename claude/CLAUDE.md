@@ -70,7 +70,7 @@ This file is generated from the shared oh-my-ai instruction source.
     - DEV 자동 적용은 해당 저장소 CD에 사전 검사가 있을 때만 한다. 없으면 Owner 확인.
     - dev 병합은 PROD 적용 승인이 아니다.
     - 등급(low·standard·high·gate)은 검수 깊이만 정한다. Owner 직접 병합 여부는 위 고정 목록과 실제 변경 영향으로 정하며, 등급이 높다는 사실만으로 Owner 병합 사유가 되지 않는다. 고정 HEAD·CI·보호 규칙·권한 증거는 등급과 무관하게 그대로 요구한다(검수 결과는 required 저장소에서만 요구한다). 실제 변경 영향과 판단이 불명확하면 Owner 확인으로 본다.
-    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합을 실행하지 않고, 확인 카드 조건을 모두 통과한 PR만 Claude Code 확인 창으로 넘긴다. 카드 조건(신뢰 검수 기록 MERGE_READY, 작성자 OWNER·MEMBER·COLLABORATOR, 같은 HEAD 체크 전부 성공·건너뜀·중립(정책에 등록된 선택 검사의 취소만 예외), 표준 rebase 명령 한 개, 권한 모드 default·acceptEdits·auto, 하위 에이전트·포크 PR 아님, 정책 경고 없음)의 세부는 `docs/contracts/review-merge-responsibility.md` 7절이 정본이다. 확인 창에서 Owner가 허용하면 AI가 그 HEAD를 rebase 병합하고, 허용하지 않거나 조건 중 하나라도 어긋나면 병합하지 않는다(거부). 확인 창은 AI가 대신 누르거나 자동 허용할 수 없다. 알려진 한계: 확인 창이 떠 있는 동안 바뀐 검수·체크는 허용 뒤 다시 확인되지 않으므로, 허용하면 같은 HEAD가 병합된다(카드에 확인 시각을 적는다).
+    - 보호 목록이 바뀐 PR은 Owner 승인 병합을 켠 저장소에서 같은 HEAD의 신뢰 Owner GitHub APPROVED가 있어야 AI가 병합한다. 승인이 없거나 철회됐거나 다른 HEAD에 대한 것이면 거부한다. Owner 승인 병합이 꺼진 저장소(`owner_approval.logins`가 빈 경우 포함)에서는 AI가 병합을 실행하지 않고, 확인 카드 조건을 모두 통과한 PR만 Claude Code 확인 창으로 넘긴다. 카드 조건(같은 HEAD의 신뢰 검수 기록 MERGE_READY, 작성자 OWNER·MEMBER·COLLABORATOR, 같은 HEAD 체크 전부 성공·건너뜀·중립(정책에 등록된 선택 검사의 취소만 예외), 표준 rebase 명령 한 개, 권한 모드 default·acceptEdits·auto, 하위 에이전트·포크 PR 아님, 정책 경고 없음)의 세부는 `docs/contracts/review-merge-responsibility.md` 7절이 정본이다. 확인 창에서 Owner가 허용하면 AI가 그 HEAD를 rebase 병합하고, 허용하지 않거나 조건 중 하나라도 어긋나면 병합하지 않는다(거부). 확인 창은 AI가 대신 누르거나 자동 허용할 수 없다. 알려진 한계: 확인 창이 떠 있는 동안 바뀐 검수·체크는 허용 뒤 다시 확인되지 않으므로, 허용하면 같은 HEAD가 병합된다(카드에 확인 시각을 적는다).
     - AI는 승인을 만들거나 본인 승인으로 대체하지 않는다. 승인 판정은 병합 직전 GitHub 사실로 다시 한다.
     - 순수 동기화(main → 통합 브랜치) PR의 merge commit은 가드가 GitHub 사실(같은 저장소, head가 main 끝, 충돌 없음, 가져올 커밋 있음, 경계 파일 없음)을 모두 확인할 때만 연다. required 저장소의 검수 결과 요구와 승격(dev → main)의 Owner 확인은 그대로다.
     - 필수 체크나 보호 규칙 게이트(필수 워크플로 비활성화·삭제, rules-snapshot 승인 워크플로·스크립트 등)를 없애거나 약화하는 변경은 보호 규칙 파일처럼 Owner 확인 대상이다.
@@ -153,7 +153,6 @@ This file is generated from the shared oh-my-ai instruction source.
 
 ## 실행 참고와 Core 스킬 목록
 
-실행 참고와 Core 스킬 목록은 뒤쪽 `## 실행 참고와 Core 스킬 목록` 절을 본다.
 - **senior**: 위험에 비례해 설계·계약·리스크를 검토한다.
 - Prompt Preflight 하위 권고(Core 절에서 옮김):
   - 오케스트레이션: 메인(고비용 모델)은 계획·분배·종합·보고만 한다. 서로 독립된 작은 작업은 Claude 하이쿠·미디엄 Agent, Codex 테라로우로 병렬 처리한다. 모델·강도는 활성 모델 정책이 우선하며, 정책에 없는 조합은 쓰지 않는다.
