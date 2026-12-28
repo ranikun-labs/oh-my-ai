@@ -579,7 +579,7 @@ resolve_document_env() {
       [ -n "$DOCUMENT_NOTICE_DATE" ] \
         || die "문서 도구를 처음 켜려면 --document-notice-date YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
       document_notice_ok "$DOCUMENT_NOTICE_DATE" \
-        || die "--document-notice-date는 지난 날짜 또는 오늘의 YYYY-MM-DD 날짜여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+        || die "--document-notice-date는 지난 날짜 또는 오늘(UTC 기준 날짜)의 YYYY-MM-DD 날짜여야 합니다. 한국 시간 날짜와 하루 차이가 날 수 있습니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
     fi
   fi
 
@@ -763,7 +763,10 @@ ensure_log_group() {
       --tags "Project=$TAG_PROJECT,ManagedBy=$TAG_MANAGED"
     record "로그 그룹 $LOG_GROUP"
   fi
-  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS"
+  # OAuth 모드의 새 로그 그룹은 OAuth 배포 스크립트와 같은 14일로 만든다. MCP 모드는 기존 7일을 쓴다 (RPL-647).
+  local days="$LOG_RETENTION_DAYS"
+  if [ "$OAUTH_ON" -eq 1 ]; then days=14; fi
+  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$days"
 }
 
 # 함수 설정(환경변수 포함)을 맞춘다. ENV_FILE을 먼저 써 둬야 한다.

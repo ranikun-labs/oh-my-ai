@@ -725,3 +725,21 @@ test("개인정보 안내 날짜 확인: date -d를 거부하는 date에서도 �
   assert.equal(check("2026-02-30"), "NO");
   assert.equal(check("2026-1-1"), "NO");
 });
+
+// OAuth 모드에서 로그 그룹을 새로 만들면 보관 기간을 14일로 맞춘다 (OAuth 배포 스크립트와 같은 기준). MCP 모드는 7일 그대로다 (RPL-647 후속).
+test("로그 그룹을 새로 만들 때 OAuth 모드는 보관 14일, MCP 모드는 7일을 쓴다", () => {
+  const oauthRun = run(setup(), DEPLOY, { extraEnv: ONE });
+  assert.equal(oauthRun.status, 0, oauthRun.out);
+  assert.match(oauthRun.calls, /logs put-retention-policy .*--retention-in-days 14\b/);
+  assert.doesNotMatch(oauthRun.calls, /logs put-retention-policy .*--retention-in-days 7\b/);
+  const mcpRun = run(setup(), DEPLOY, { extraEnv: {} });
+  assert.equal(mcpRun.status, 0, mcpRun.out);
+  assert.match(mcpRun.calls, /logs put-retention-policy .*--retention-in-days 7\b/);
+});
+
+// 확인 날짜 거부 메시지는 기준이 UTC임을 밝힌다 (RPL-633 후속).
+test("문서 도구 확인 날짜가 미래이면 거부 메시지가 기준이 UTC라고 밝힌다", () => {
+  const r = run(setup(), [...DEPLOY, "--document-notice-date", todayUtc(1)], { extraEnv: { ...ONE, ...HUB } });
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /중단: .*UTC/);
+});

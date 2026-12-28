@@ -693,7 +693,8 @@ ensure_log_group() {
   aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
     --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE" >/dev/null
   record "로그 그룹 $LOG_GROUP"
-  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
+  aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null \
+    || die "로그 그룹 $LOG_GROUP 은 만들어졌고(위 목록 참고) 보관 기간 ${LOG_RETENTION_DAYS}일 설정이 실패했습니다. 함수 코드·설정은 아직 쓰지 않았다. 다음 실행은 이 그룹을 기존 것으로 보고 보관 기간을 바꾸지 않으므로, 콘솔이나 CLI로 ${LOG_RETENTION_DAYS}일을 직접 설정하세요."
 }
 
 # 환경변수 파일. 조립이 읽는 이름만 넣는다. 값은 형식 검사를 통과한 문자열이라 JSON에 그대로 넣어도 안전하다.
