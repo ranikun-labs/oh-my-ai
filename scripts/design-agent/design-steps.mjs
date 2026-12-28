@@ -15,8 +15,8 @@ import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { addLateMotionRules, motionFacts } from "./context.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, revisePrompt } from "./prompts.mjs";
+import { addLateMotionRules, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 import { limitKey } from "./human.mjs";
 
@@ -146,6 +146,19 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       adapter, budget, onRecord, prepare: () => workDir(files), accept,
       request: { step: `${step}-v${version}`, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
     });
+    // 제작·수정이 받는 전문 지식과 승인 그림. 평가에는 넘기지 않는다. 그림은 전달한 것만 적고 읽었는지는 AI가 실제로 연 기록만 본다.
+    const craftFor = (mode, version, goal = false) => {
+      const facts = expertFacts({ bundle: context.bundle, context, request });
+      context.craftFile ??= readCraft();
+      const craft = { mode, plan: craftPlan({ mode, requestType: context.requestType.value, motion: facts.motionCode || facts.motionAsked, goal }), file: context.craftFile };
+      run.craft = [...(run.craft ?? []), craftRecord(craft, { step: mode, version })];
+      return craftBlock(craft);
+    };
+    // 그림은 맥락 단계가 고른 것만 쓴다. 고르지 않았으면 빈 목록이라 요청문과 작업 폴더가 예전과 같다.
+    const refsOf = () => context.references?.delivered ?? [];
+    const noteReads = (step, version, names, readFiles) => {
+      run.reference_use = [...(run.reference_use ?? []), { step, version, images: names.map(name => ({ name, delivered: true, read: readFiles === null ? "unknown" : readFiles.includes(name) ? "read" : "not_read" })) }];
+    };
     const storeMockup = (version, { html, proposal, claims, statement, dropped, absent }) => {
       let proposals = [], proposalNote = proposal ? null : "none";
       try { if (proposal) proposals = JSON.parse(proposal.toString("utf8")); } catch { proposalNote = "exceptions_unreadable"; }
@@ -198,6 +211,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.experience = experience;
           run.expression_rules = expression;
           run.expert_rules = expert;
+          const { max, delivered, unavailable, held, skipped } = context.references;
+          run.references = { max, delivered: delivered.map(({ name, sha256: digest, case: item, path: at }) => ({ name, sha256: digest, case: item, path: at })), unavailable, held, skipped };
           const { rows, ...lenses } = context.lenses;
           run.review_lenses = { ...lenses, count: rows.length, given_as_questions: rows.length > 0 };
           run.input = measureInput({ context, request, limit: limits.contextChars });
@@ -211,7 +226,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async produce({ version }) {
         const call = await callAi({
-          step: "produce", version, prompt: producePrompt({ context, request }), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd, accept: (result, dir) => acceptMockup(dir, result.output),
+          step: "produce", version, prompt: producePrompt({ context, request, craft: craftFor("produce", version), references: referenceNote(refsOf().map(item => item.name)) }),
+          files: refsOf().map(item => [item.name, item.bytes]), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd,
+          accept: (result, dir) => { noteReads("produce", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, refsOf().map(item => item.name)); },
         });
         return call.status === "OK" ? storeMockup(version, call.value) : aiFailure(call, { hasMockup: false });
       },
@@ -220,9 +237,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const previous = versions[from];
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
-          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [] }),
-          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)])],
-          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd, accept: (result, dir) => acceptMockup(dir, result.output, images.map(image => image.file)),
+          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry)), references: referenceNote(refsOf().map(item => item.name)) }),
+          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)]), ...refsOf().map(item => [item.name, item.bytes])],
+          allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd,
+          accept: (result, dir) => { noteReads("revise", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, [...images.map(image => image.file), ...refsOf().map(item => item.name)]); },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);

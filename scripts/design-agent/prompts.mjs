@@ -114,7 +114,10 @@ const caseRule = context => (context.bundle.documents().some(doc => doc.kinds.so
 /** 제작·수정이 스스로 답할 질문. 문장은 design Skill의 표에서 읽는다. */
 const lensBlock = (context, lead) => (lensQuestions(context) === "" ? [] : [`<스스로 정할 질문>\n${lead} 답을 적어 내지 않는다. 고지와 안전 안내는 줄이지 않는다.\n${lensQuestions(context)}\n</스스로 정할 질문>`]);
 
-export function producePrompt({ context, request }) {
+/** 승인 사례 그림을 준 경우에만 붙인다. 그림의 글·숫자·로고·배치는 옮기지 않고, 사례 글의 원리만 가져온다. */
+export const referenceNote = names => (names.length === 0 ? "" : `<참고 화면>\n참고 화면(${names.join(", ")}, 작업 폴더)을 먼저 모두 열어 본다. 가져올 것과 버릴 것은 사례 글을 따르고, 그대로 베끼지 말고 원리만 쓴다. 그림의 글·숫자·로고·배치를 옮기지 않는다. 이번 요청의 확정 계약과 필수 항목이 항상 우선한다.\n</참고 화면>`);
+
+export function producePrompt({ context, request, craft = "", references = "" }) {
   return [
     "너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 시안을 만든다.",
     "먼저 사용자 목적과 정보 우선순위를 정하고, 현재 화면의 기능을 빠뜨리지 않으면서 위계·배치·문구를 개선한다.",
@@ -123,9 +126,9 @@ export function producePrompt({ context, request }) {
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
     ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."),
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
-    ...contract(context), ...badValues(context),
+    ...(craft ? [craft] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
+    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
   ].join("\n\n");
 }
 
@@ -144,7 +147,7 @@ const KEEP_RULES = `<필수 보존>
 - 지킬 것과 결함이 겹치면 결함을 고치는 쪽이 우선이다. 그때도 겹친 부분만 바꾼다.
 </필수 보존>`;
 
-export function revisePrompt({ context, request, defects, images, withoutImage = [], keep = [] }) {
+export function revisePrompt({ context, request, defects, images, withoutImage = [], keep = [], craft = "", references = "" }) {
   const required = defects.filter(defect => defect.required).map(defect => defect.required);
   // 확인하지 못한 항목은 수정 요청에 넣지 않는다. 사람용 확인 목록(확인 필요)으로 남긴다.
   return [
@@ -159,9 +162,9 @@ export function revisePrompt({ context, request, defects, images, withoutImage =
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
     ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."),
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
-    ...contract(context), ...badValues(context),
+    ...(craft ? [craft] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
+    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
   ].filter(Boolean).join("\n\n");
 }
 

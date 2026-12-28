@@ -259,6 +259,12 @@ function ruleConflictsKept(dir, run) {
 }
 
 /** 하나라도 어긋나면 INVALIDATED. 끝나지 않은 실행은 INCOMPLETE다. */
+/** 그림 열람 기록: 전달한 그림만 적고, 상태는 read·not_read·unknown 가운데 하나다. 전달하지 않은 그림을 읽었다고 적으면 깨진 기록이다. */
+function referenceUseValid(run) {
+  const states = ["read", "not_read", "unknown"];
+  return (run.reference_use ?? []).every(use => Array.isArray(use.images) && use.images.every(item => item.delivered === true && states.includes(item.read)));
+}
+
 export function verifyRun(runDir) {
   const invalid = (reasons, run = null) => ({ status: "INVALIDATED", reasons, run });
   let dir, run, bytes;
@@ -274,6 +280,7 @@ export function verifyRun(runDir) {
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
     if (!expertRulesValid(run)) reasons.push("expert_rules_invalid");
+    if (!referenceUseValid(run)) reasons.push("reference_record_invalid");
     if (!claimAnswersKept(dir, run)) reasons.push("claim_answer_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
