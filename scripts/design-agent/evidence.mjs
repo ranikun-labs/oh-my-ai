@@ -276,10 +276,10 @@ export function runKind(run) {
   if (executed.some(call => !realRuntime(call.runtime))) return "test";
   // 모델 이름이 실행기의 형식과 다르면 알 수 없는 것이므로 시험용으로 본다.
   if (executed.some(call => call.served_models.some(name => !realRuntime(call.runtime).modelPattern.test(name)))) return "test";
+  // 제작·평가 호출 모두 형식이 맞는 모델이 하나 이상 있어야 판단한다. 비었으면 종류를 알 수 없다.
+  if (executed.some(call => call.served_models.length === 0)) return "unknown";
   const produced = executed.filter(call => !String(call.step).startsWith("evaluate"));
   if (produced.length === 0) return "evaluation_only";
-  // 제작 호출마다 형식이 맞는 모델이 하나 이상 있어야 실제 실행이다. 비었으면 판단하지 않는다.
-  if (produced.some(call => call.served_models.length === 0)) return "unknown";
   return "production";
 }
 
