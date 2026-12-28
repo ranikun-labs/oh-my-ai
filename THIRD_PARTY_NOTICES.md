@@ -138,7 +138,6 @@
 
 - 저작권자: Grant Evans
 - 라이선스 파일: [LICENSE](external-sources/design/deslop-ui/LICENSE)
-- 고정 버전: gwevans/skills 저장소 `0215c2b578d84263fdcf993e3200d635beeb04e6`
 - 원문 SKILL.md는 고치지 않았다. 원문 보관은 자동 로딩·실행·규칙 채택 승인이 아니며, 현재 전달 대상이 아니다.
 
 ### 보류 (원문 미보관)
@@ -149,7 +148,7 @@
 
 ## MIT License 원문
 
-아래 MIT 라이선스 본문은 위 1~6번 항목과 디자인 원문 중 D3·D5·D6·D7·D4 항목(MIT)에만 적용된다. D1(Apache-2.0)과 D2(CC BY 4.0)는 각자의 LICENSE 파일을 따른다. 각 저작권 고지는 해당 항목을 따른다.
+아래 MIT 라이선스 본문은 위 1~6번 항목과 디자인 원문 중 D3·D4·D5·D6·D7·D8 항목(MIT)에만 적용된다. D1(Apache-2.0)과 D2(CC BY 4.0)는 각자의 LICENSE 파일을 따른다. 각 저작권 고지는 해당 항목을 따른다.
 
 ```
 MIT License
