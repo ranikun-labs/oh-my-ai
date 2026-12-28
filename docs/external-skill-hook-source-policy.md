@@ -137,7 +137,7 @@ Resolution options are explicit:
 
 Original material is kept byte-for-byte as fetched from the pinned revision.
 
-- Summaries, rewrites, examples, deleted exceptions, and length-driven trimming do not replace the original.
+- Summaries, rewrites, dropped examples or exceptions, and length-driven trimming do not replace the original.
 - If the original must be changed, leave it untouched and create a separate derived file. Record the reason,
   the diff, the meaning change, and the verification.
 - If no original text is needed, do not import it. Preservation is not an obligation to adopt.
@@ -157,67 +157,99 @@ external-sources/<field>/<source>/<upstream relative path>
   Codex CLI 0.175.0 (`codex debug prompt-input`) list `<y>` as a separate skill. The same layout did not
   appear in the Claude Code startup list. Symbolic links and discovery during a task were NOT_RUN.
 - The first PR that adds original text also adds `external-sources/.gitattributes` with `* -text`, so line
-  endings are not converted and the sha256 values stay valid. This policy PR does not create
-  `external-sources/`.
+  endings are not converted and the sha256 values stay valid.
 
 ## Manifest
 
 Each field has one `external-sources/<field>/manifest.json`. It is JSON because the repo tools are Node and
-JSON, so no new parser is needed. Its file names match the source-inputs draft in harness-foundation-docs.
+JSON, so no new parser is needed. Its field names match the source-inputs draft in harness-foundation-docs.
+The top level holds the sources of that field and the `ours` records of that field.
 
 Example (all values are placeholders, not a real source):
 
 ```json
 {
-  "source_id": "example-source",
-  "upstream_url": "https://example.com/owner/repo",
-  "source_revision": "<40-hex commit>",
-  "retrieved_at": "<YYYY-MM-DD>",
-  "reviewed_at": "<YYYY-MM-DD>",
-  "license": "<SPDX ID | NONE | UNCLEAR>",
-  "license_files": ["external-sources/<field>/<source>/<license file path>"],
-  "attribution": "<notice text or THIRD_PARTY_NOTICES.md entry location>",
-  "capabilities": ["<task type this source fits>"],
-  "adoption_type": "<one of the seven types>",
-  "adoption_state": "<proposed | held | pinned | connected | verified | retired>",
-  "scope": "<what was imported>",
-  "excluded": [
-    { "path": "<upstream path not imported, including files the original refers to>", "reason": "<why>" }
-  ],
-  "files": [
+  "schema_version": 1,
+  "field": "<field>",
+  "sources": [
     {
-      "path": "external-sources/<field>/<source>/<upstream relative path>",
-      "upstream_path": "<upstream relative path>",
-      "content_kind": "<original | derived | ours>",
-      "sha256": "<64-hex of the stored file bytes>"
+      "source_id": "example-source",
+      "upstream_url": "https://example.com/owner/repo",
+      "source_revision": "<40-hex commit>",
+      "retrieved_at": "<YYYY-MM-DD>",
+      "reviewed_at": "<YYYY-MM-DD>",
+      "license": "<SPDX ID | NONE | UNCLEAR>",
+      "license_files": ["external-sources/<field>/<source>/<license file path>"],
+      "attribution": "<THIRD_PARTY_NOTICES.md entry location>",
+      "capabilities": ["<task type this source fits>"],
+      "adoption_type": "<one of the seven types>",
+      "adoption_state": "<proposed | held | pinned | connected | verified | retired>",
+      "scope": "<what was imported>",
+      "excluded": [
+        { "path": "<upstream path not imported, including files the original refers to>", "reason": "<why>" }
+      ],
+      "files": [
+        {
+          "path": "external-sources/<field>/<source>/<upstream relative path>",
+          "upstream_path": "<upstream relative path>",
+          "content_kind": "original",
+          "sha256": "<64-hex of the stored file bytes>"
+        },
+        {
+          "path": "external-sources/<field>/<source>/<derived file path>",
+          "upstream_path": "<upstream relative path it was derived from>",
+          "content_kind": "derived",
+          "sha256": "<64-hex of the stored file bytes>",
+          "derived_from": {
+            "source_id": "example-source",
+            "source_revision": "<40-hex commit>",
+            "path": "<upstream relative path>"
+          },
+          "change_note": "<why it was made, the meaning change, and where the verification is recorded>"
+        }
+      ],
+      "integration": "<where and how pieces are selected and delivered, or none>",
+      "conflicts": "<path of the ours-kind conflict record, or none>"
     }
   ],
-  "integration": "none",
-  "conflicts": "<path of the ours-kind conflict record, or none>"
+  "ours": [
+    { "path": "external-sources/<field>/<conflict record file>", "purpose": "<what this record decides>" }
+  ]
 }
 ```
 
-Field rules:
+Source rules:
 
-- `source_revision` is the full 40-character commit. Branch names and `latest` are not allowed.
-- `retrieved_at` and `reviewed_at` are dates. The current pinned revision is `source_revision`. Earlier
-  revisions are in git history. This manifest has no `superseded_by` field.
+- `source_id` is unique within the field.
+- `source_revision` depends on where the source comes from:
+  - Git source: the full 40-character commit. Branch names and `latest` are not allowed.
+  - Non-git source: a fixed release version, plus `archive_sha256` (the sha256 of the downloaded archive).
+  - A source that only has a moving address (no fixed version or hash) is `held`.
+- Code libraries, CLI tools, external services, and research-only sources store no original: `files` is an
+  empty array. `source_revision` is the version copied from the dependency file (for example, a lockfile entry),
+  and `integration` gives that file's location. The dependency file is the only place the version is decided.
+  A mismatch fails review, and the dependency file wins.
+- `retrieved_at` and `reviewed_at` are dates. Earlier revisions are in git history. The manifest has no
+  `superseded_by` field.
 - `capabilities` lists the task types that use the source. It is the only field for when to use it.
-- `files[].sha256` is computed over the stored file bytes. The stored bytes must match the upstream bytes at
-  `source_revision`.
+- `attribution` points to the item in `THIRD_PARTY_NOTICES.md`. The notice text is kept only there, and that
+  entry records the fetched commit.
+- `files` holds only the source's `original` and `derived` files. Each `sha256` is computed over the stored
+  file bytes. Originals must match the upstream bytes at `source_revision`.
+- `ours` lists our own files (judgment, priority, conflict tables) at the top level. They are not in `files`.
 - `integration` describes where and how a piece is selected and delivered, or `none`.
-- The knowledge manifest (`knowledge-manifest.json`) is not changed. Original material is not stored in the
-  docs repo, so `knowledge resolve` results do not mix with our own canonical docs.
+- `knowledge-manifest.json` is not changed. Original material is not stored in the docs repo, so
+  `knowledge resolve` results do not mix with our own canonical docs.
 
 ## content_kind
 
-- `original`: byte-identical to upstream at `source_revision`.
-- `derived`: a translation, summary, or excerpt. It must record `derived_from` (`source_id`,
-  `source_revision`, original path). It must not be presented as the original.
-- `ours`: our judgment, priority, or conflict table.
+Values appear only in the `files` entries of the manifest. Originals are not changed to add them, because that
+would change their hash.
 
-`content_kind` appears only in the manifest. Do not write it into original files, because that would change
-their hash.
+- `original`: byte-identical to upstream at `source_revision`.
+- `derived`: a translation, summary, or excerpt. It has `derived_from` (`source_id`, `source_revision`, `path`)
+  and `change_note`. It must not be presented as the original.
+- `ours`: not a `files` entry. It is listed in the top-level `ours` array.
 
 ## License Gate
 
@@ -315,7 +347,8 @@ Update: there is no automatic refresh.
 3. Recheck the connected selection points (titles or line ranges) and the conflict record.
 4. Run an independent review.
 
-Rollback is a revert of that PR. Retire first removes the connections, then deletes the files.
+Rollback is a revert of that PR. Retire first removes the connections, then deletes the files. The manifest
+entry stays with `files` set to an empty array and the reason for retirement.
 
 ## Review Checklist
 
@@ -382,7 +415,7 @@ Manual source tracking, defined by this document.
 - Record each source in `external-sources/<field>/manifest.json` (Manifest).
 - Apply the license gate, content kinds, conflict records, lifecycle, and review checklist.
 
-This PR does not create `external-sources/`. v1.5 does not require automatic hook merging or multi-source
+v1.5 does not require automatic hook merging or multi-source
 skill index generation.
 
 ### v2 (candidates, not approved)
