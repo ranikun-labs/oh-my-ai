@@ -6,7 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { BlockedError, collectContext, collectKnowledge, createSourceReader, craftBlock, craftPlan, loadConfig, readCraft, CRAFT_CHAR_LIMIT, CRAFT_TITLES, caseTextRanges } from "./design-agent/context.mjs";
-import { CASE_HEAD, caseRow, git, REQUEST, world } from "./fixtures/design-agent/kit.mjs";
+import { CASE_HEAD, caseRow, fakeAi, go, good, git, pass, REQUEST, world } from "./fixtures/design-agent/kit.mjs";
+import { verifyRun } from "./design-agent/evidence.mjs";
 
 const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const u32 = value => { const b = Buffer.alloc(4); b.writeUInt32BE(value); return b; };
@@ -210,4 +211,67 @@ test("전문 지식: 평가 입력에는 넣지 않는다(지식은 문서 자�
   const w = caseWorld();
   const { context } = knowledgeOf(w);
   assert.ok(context.bundle.documents().every(doc => !doc.label.includes("craft.md")));
+});
+
+// ---- 가짜 AI 전체 흐름: 지식과 그림이 제작 요청문에 들어가고, 평가에는 들어가지 않는다 ----
+
+const flowCase = (over = {}) => caseWorld({ files: { "pick.md": caseText(row("assets/pick/a.png", over.bytes ?? png(375, 812, 7), over.row ?? {})), "assets/pick/a.png": over.bytes ?? png(375, 812, 7) }, ...over.world });
+const PART_REQUEST = `${REQUEST}\n요청 유형: 부분 수정`;
+
+test("흐름: 제작 요청문에 지식과 그림 안내가 들어가고, 그림은 ref-1.png로 주며, 평가 요청문에는 없다", async () => {
+  const ai = fakeAi(good, pass), r = await go(ai, { w: flowCase() });
+  const make = ai.calls[0], judge = ai.calls[1];
+  assert.ok(make.prompt.includes("<전문 제작 판단>") && make.prompt.includes("<참고 화면>") && make.prompt.includes("ref-1.png"));
+  assert.ok(make.seen.includes("ref-1.png"), "그림이 작업 폴더에 있다");
+  assert.ok(!judge.prompt.includes("<전문 제작 판단>") && !judge.prompt.includes("<참고 화면>"), "평가 요청문에는 지식도 안내도 없다");
+  assert.ok(!(judge.seen ?? []).includes("ref-1.png"), "평가 작업 폴더에는 그림이 없다");
+  assert.equal(r.run.references.delivered.length, 1);
+  assert.equal(r.run.reference_use[0].images[0].delivered, true);
+  assert.ok(r.run.craft.some(item => item.mode === "produce" && item.keys.includes("common")));
+  assert.equal(verifyRun(r.runDir).status, "DELIVERED", JSON.stringify(verifyRun(r.runDir).reasons));
+});
+
+test("흐름: 부분 수정은 지식도 그림도 넣지 않는다", async () => {
+  const ai = fakeAi(good, pass), r = await go(ai, { w: flowCase(), request: PART_REQUEST });
+  assert.ok(!ai.calls[0].prompt.includes("<전문 제작 판단>") && !ai.calls[0].prompt.includes("<참고 화면>"));
+  assert.ok(!ai.calls[0].seen.includes("ref-1.png"));
+  assert.equal(r.run.references.delivered.length, 0);
+  assert.ok(r.run.craft.every(item => item.keys.length === 0));
+});
+
+test("흐름: 그림 해시가 다르면 빼고 이유를 남기며, 조용히 성공으로 두지 않는다", async () => {
+  const bytes = png(375, 812, 7);
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: flowCase({ bytes, row: { sha: "0".repeat(64) } }) });
+  assert.ok(!ai.calls[0].seen.includes("ref-1.png"));
+  assert.deepEqual(r.run.references.unavailable.map(item => item.reason), ["sha256_mismatch"]);
+  assert.notEqual(r.run.result, "BLOCKED", "그림만 빠지고 실행은 계속된다");
+});
+
+test("흐름: 그림을 열었는지는 실제 기록만 본다(기록 없음은 unknown, 안 열었으면 not_read)", async () => {
+  const unknown = await go(fakeAi({ ...good, result: { readFiles: null } }, pass), { w: flowCase() });
+  assert.equal(unknown.run.reference_use[0].images[0].read, "unknown");
+  const notRead = await go(fakeAi({ ...good, result: { readFiles: [] } }, pass), { w: flowCase() });
+  assert.equal(notRead.run.reference_use[0].images[0].read, "not_read");
+  assert.notEqual(notRead.run.result, "BLOCKED", "안 열어도 실행 실패가 아니다");
+});
+
+test("흐름: 미노출 시험에서 나온 화면을 모르는 사례의 글은 제작 요청문에 들어가지 않는다", async () => {
+  const w = caseWorld({
+    index: caseRow("hidden", "빈 상태", "샘플", ""),
+    files: { "hidden.md": "# 숨김\n\n숨긴답안-9001 본문\n" },
+    mutate: config => { config.products.sample.screens.list.blindTest = true; },
+  });
+  const ai = fakeAi(good, pass);
+  await go(ai, { w });
+  assert.ok(!ai.calls[0].prompt.includes("숨긴답안-9001"), "답안 글이 제작 요청문에 없다");
+});
+
+test("흐름: 같은 입력이면 제작·평가 요청문이 글자 하나까지 같다", async () => {
+  const w = flowCase();
+  const first = fakeAi(good, pass), second = fakeAi(good, pass);
+  await go(first, { w });
+  await go(second, { w });
+  assert.equal(first.calls[0].prompt, second.calls[0].prompt);
+  assert.equal(first.calls[1].prompt, second.calls[1].prompt);
 });
