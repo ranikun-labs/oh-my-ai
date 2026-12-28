@@ -25,7 +25,7 @@ const REQUIRED = [
   "server/document-hub",
   "server/package.json",
   "server/package-lock.json",
-  "scripts/lib",
+  "scripts/lib/knowledge-github.mjs",
   "contracts/model-policy.schema.json",
   "contracts/tech-hive-check.schema.json",
   "contracts/knowledge-resolve.schema.json",
@@ -291,5 +291,84 @@ describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     assert.equal(JSON.parse(listed.body).result.tools.filter(t => t.name.startsWith("document_hub_")).length, 6);
+  });
+});
+
+// RPL-357: 배포 묶음 목록은 lambda-pilot.sh와 build-package.sh가 같아야 하고, 묶음에 든 서버 파일(src·oauth·document-hub)의
+// import와 읽는 데이터 파일이 모두 묶음 안에서 해결돼야 한다. 목록에 실제로 필요 없는 파일이 있으면 실패한다(정적 검사, AWS 없음).
+describe("배포 묶음 목록 일치와 전이 폐쇄 (RPL-357)", () => {
+  const readList = rel => {
+    const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    const m = /PACKAGE_PATHS=\(([\s\S]*?)\)/.exec(text);
+    return m ? m[1].replace(/\\\n/g, " ").split(/\s+/).filter(Boolean) : [];
+  };
+  const pilotList = readList(path.join("server", "deploy", "lambda-pilot.sh"));
+  const buildList = readList(path.join("scripts", "deploy", "build-package.sh"));
+  const DATA_ROOT = /^(scripts|contracts|skills|capabilities|config)\//;
+  // 설정 파일은 path.resolve 세그먼트로 읽어 문자열 리터럴 추적에 잡히지 않는다. knowledge-resolve.mjs가 읽는다.
+  const READ_BY_SEGMENTS = ["config/knowledge-repos.json"];
+  const bundleServerDirs = ["server/src", "server/oauth", "server/document-hub"];
+
+  const resolveLiteral = (fromRel, spec) => {
+    const bases = [];
+    if (spec.startsWith(".")) bases.push(path.resolve(repoRoot, path.dirname(fromRel), spec));
+    if (DATA_ROOT.test(spec)) bases.push(path.resolve(repoRoot, spec));
+    for (const base of bases) {
+      for (const cand of [base, `${base}.mjs`, `${base}.js`, `${base}.cjs`, `${base}.json`, path.join(base, "index.mjs")]) {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return path.relative(repoRoot, cand);
+      }
+    }
+    return null;
+  };
+  // 묶음의 서버 파일에서 시작해 문자열 리터럴 경로를 따라간 저장소 파일(데이터·scripts)의 집합.
+  function bundleNeeds() {
+    const serverFiles = [];
+    const walk = rel => {
+      for (const e of fs.readdirSync(path.join(repoRoot, rel), { withFileTypes: true })) {
+        const child = path.join(rel, e.name);
+        if (e.isDirectory()) { if (e.name !== "test" && e.name !== "node_modules") walk(child); }
+        else if (/\.(mjs|js|cjs)$/.test(e.name)) serverFiles.push(child);
+      }
+    };
+    for (const d of bundleServerDirs) walk(d);
+    const seen = new Set();
+    const queue = [...serverFiles];
+    while (queue.length) {
+      const rel = queue.pop();
+      const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      for (const m of text.matchAll(/"([^"\n]{1,300})"|'([^'\n]{1,300})'|`([^`\n]{1,300})`/g)) {
+        const spec = m[1] ?? m[2] ?? m[3];
+        if (!(spec.startsWith(".") || DATA_ROOT.test(spec))) continue;
+        const target = resolveLiteral(rel, spec);
+        if (!target || seen.has(target)) continue;
+        seen.add(target);
+        if (/\.(mjs|js|cjs)$/.test(target)) queue.push(target);
+      }
+    }
+    return [...seen].filter(f => !f.startsWith("server/")).sort();
+  }
+  const covered = (list, rel) => list.some(p => rel === p || rel.startsWith(`${p}/`));
+  const needs = bundleNeeds();
+
+  test("lambda-pilot.sh와 build-package.sh의 PACKAGE_PATHS가 같다", () => {
+    assert.ok(pilotList.length > 0 && buildList.length > 0, "PACKAGE_PATHS 를 읽지 못했다");
+    assert.deepEqual(buildList, pilotList);
+  });
+
+  test("묶음 목록에 scripts/ 디렉터리 통째 항목이 없다(scripts/lib 같은 항목 금지)", () => {
+    const dirs = pilotList.filter(p => DATA_ROOT.test(p) && fs.statSync(path.join(repoRoot, p)).isDirectory());
+    assert.deepEqual(dirs, []);
+  });
+
+  test("묶음의 서버 파일이 import·읽는 저장소 파일이 모두 묶음 안에 있다(빠짐 없음)", () => {
+    assert.ok(needs.length >= 20, `전이 폐쇄가 비정상적으로 작다: ${needs.length}`);
+    const missing = needs.filter(f => !covered(pilotList, f));
+    assert.deepEqual(missing, [], "묶음에서 빠진 파일");
+  });
+
+  test("묶음 목록의 scripts·contracts·skills·capabilities·config 항목은 실제로 필요한 파일뿐이다(남음 없음)", () => {
+    const allowed = new Set([...needs, ...READ_BY_SEGMENTS]);
+    const extra = pilotList.filter(p => DATA_ROOT.test(p) && !allowed.has(p));
+    assert.deepEqual(extra, [], "묶음에 불필요한 파일");
   });
 });
