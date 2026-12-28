@@ -2,6 +2,23 @@
 
 이 파일은 실행 때 AI에 넣는 자료가 아니다. 출처와 라이선스를 사람이 확인하기 위한 기록이다.
 
+## 현재 상태 (2026-12-28)
+
+- 원문 보관: 원문 27개 파일을 `external-sources/design/`에 바이트 그대로 보관했다. 목록과 해시는 `external-sources/design/manifest.json`에 있다. 상태는 "보관만, 실행에 연결 안 됨"이다.
+- 경로: `external-sources/design/<출처>/<원래 경로>`로 보관했다. 파일 이름은 `SKILL.md`를 포함해 그대로 두며, 스킬 탐색 폴더(`skills/`, `.claude/skills/`) 밖이라 색인되지 않고 링크도 없다.
+- 실행에 들어가는 것은 우리 한국어 요약(`craft.md` 등)뿐이다. 보관한 원문은 아직 Design Agent 요청문에 들어가지 않는다.
+- 9종 상태:
+  - Impeccable: 원문 보관(Apache 2.0, NOTICE.md 포함). 우리 요약에 일부 반영.
+  - Unslop: 원문 보관(CC BY 4.0, 저작자 표시). 우리 요약에 일부 반영.
+  - Jakub(make-interfaces-feel-better): 원문 보관(MIT). 우리 요약에 일부 반영.
+  - Taste: 원문 보관(MIT). 우리 요약에 반영한 것 없음.
+  - Emil: 원문 보관(MIT). 우리 요약에 일부 반영.
+  - Vercel(web-interface-guidelines command.md): 원문 보관(정본 434b7f9와 sha256 일치, LICENSE는 정본에서 받음). 우리 요약에 일부 반영.
+  - UI/UX Pro Max: 원문 보관(입력 폼·피드백 관련 2개 파일, MIT).
+  - deslop-ui: 보류. 허가 표시가 없어 원문을 복사하지 않았다.
+  - UIZZE: 보류(UNKNOWN). 원문을 확인하지 못해 복사하지 않았다. 고정된 버전과 주소를 확인하지 못해 manifest에도 항목을 두지 않았다.
+- 작업별 원문 선택과 요청문 주입은 아직 구현하지 않았다(다음 단계).
+
 ## 결론
 
 - 외부 스킬을 통째로 설치한 것은 없다.

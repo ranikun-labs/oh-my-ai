@@ -1,0 +1,142 @@
+// 외부 원문 보관(external-sources/design, 정책 v1.5)의 무결성과 비노출을 확인한다.
+// 확인: manifest.json(schema_version, field, sources[], ours[])과 실제 파일의 1:1 대응, sha256 일치,
+// 경로 규칙(<출처>/<원래 경로>, .claude·.agents·.codex 점 제거), 라이선스 파일 존재,
+// 보류 출처는 원문 0개, 실행 가능한 지침·훅·실행 파일 없음, 탐색 폴더 링크 없음,
+// 그리고 변경·누락·목록 밖 파일·탐색 폴더 링크가 실패로 잡히는지(임시 사본에서만 확인).
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const FIELD = 'design';
+const BASE = `external-sources/${FIELD}`;
+const ADOPTION_STATES = new Set(['proposed', 'held', 'pinned', 'connected', 'verified', 'retired']);
+const ADOPTION_TYPES = new Set(['preserved-skill', 'knowledge-reference', 'code-library', 'cli-tool', 'agent-workflow', 'external-service']);
+const EXCLUDED_KINDS = new Set(['referenced', 'excluded-group']);
+const SOURCE_FIELDS = ['source_id', 'upstream_url', 'source_revision', 'retrieved_at', 'reviewed_at', 'license', 'license_files', 'attribution', 'capabilities', 'adoption_type', 'adoption_state', 'scope', 'excluded', 'files', 'integration', 'conflicts'];
+const BANNED_NAMES = new Set(['CLAUDE.md', 'AGENTS.md', '.gitattributes', 'hooks.json', 'settings.json']);
+const BANNED_EXT = /\.(sh|bash|js|cjs|mjs|py|ts|rb|pl|exe)$/i;
+const DOT_SEGMENTS = new Set(['.claude', '.agents', '.codex']);
+
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+  const p = join(dir, e.name);
+  return e.isDirectory() ? walk(p) : [p];
+});
+// 원래 경로를 저장 경로로 바꾼다. 점 세그먼트는 앞 점만 뺀다.
+const storedRel = (upstream) => upstream.split('/').map((s) => (DOT_SEGMENTS.has(s) ? s.slice(1) : s)).join('/');
+
+// 실패 목록을 돌려준다. 비어 있으면 통과다.
+export function checkRoot(repo) {
+  const errors = [];
+  const gitattr = join(repo, 'external-sources/.gitattributes');
+  if (!existsSync(gitattr) || readFileSync(gitattr, 'utf8').trim() !== '* -text') errors.push('external-sources/.gitattributes가 "* -text"가 아니다');
+  const manifestPath = join(repo, BASE, 'manifest.json');
+  if (!existsSync(manifestPath)) return [...errors, 'manifest.json이 없다'];
+  let m;
+  try { m = JSON.parse(readFileSync(manifestPath, 'utf8')); } catch (e) { return [...errors, `manifest.json을 읽을 수 없다: ${e.message}`]; }
+  if (m.schema_version !== 1) errors.push('schema_version이 1이 아니다');
+  if (m.field !== FIELD) errors.push(`field가 ${FIELD}가 아니다`);
+  if (!Array.isArray(m.sources)) return [...errors, 'sources가 배열이 아니다'];
+  if (!Array.isArray(m.ours)) errors.push('ours가 배열이 아니다');
+
+  const listed = new Set();
+  const seen = new Set();
+  let originals = 0;
+  for (const src of m.sources) {
+    const id = src.source_id;
+    if (seen.has(id)) errors.push(`source_id 중복: ${id}`); seen.add(id);
+    for (const k of SOURCE_FIELDS) if (src[k] === undefined) errors.push(`${id}: 필드 ${k} 없음`);
+    if (!/^[0-9a-f]{40}$/.test(src.source_revision ?? '')) errors.push(`${id}: source_revision이 전체 40자 SHA가 아니다`);
+    if (!ADOPTION_STATES.has(src.adoption_state)) errors.push(`${id}: adoption_state 값이 허용 목록에 없다`);
+    if (!ADOPTION_TYPES.has(src.adoption_type)) errors.push(`${id}: adoption_type 값이 허용 목록에 없다`);
+    if (!Array.isArray(src.excluded)) errors.push(`${id}: excluded가 배열이 아니다`);
+    for (const x of src.excluded ?? []) if (!EXCLUDED_KINDS.has(x.kind)) errors.push(`${id}: excluded kind가 허용 값이 아니다(${x.kind})`);
+    if (src.adoption_state === 'held') {
+      if ((src.files ?? []).length || (src.license_files ?? []).length) errors.push(`${id}: held 출처에 원문 파일이 있다`);
+      if (src.attribution !== 'none') errors.push(`${id}: held 출처 attribution이 none이 아니다`);
+      continue;
+    }
+    if (src.adoption_state === 'pinned' && (src.integration !== 'none' || src.conflicts !== 'none')) errors.push(`${id}: 연결 전 pinned인데 integration 또는 conflicts가 none이 아니다`);
+    for (const lf of src.license_files ?? []) {
+      const entry = (src.files ?? []).find((f) => f.path === lf);
+      if (!entry) errors.push(`${id}: license_files 항목이 files에 없다: ${lf}`);
+      if (!existsSync(join(repo, lf))) errors.push(`라이선스 파일 없음: ${lf}`);
+    }
+    if (!(src.license_files ?? []).some((p) => p.endsWith('/LICENSE'))) errors.push(`${id}: LICENSE 항목이 없다`);
+    for (const f of src.files ?? []) {
+      if (f.content_kind !== 'original') errors.push(`content_kind가 original이 아니다: ${f.path}`);
+      if (!f.path.startsWith(`${BASE}/${id}/`)) errors.push(`${id}: 저장 경로가 출처 폴더 밖이다: ${f.path}`);
+      const expect = `${BASE}/${id}/${storedRel(f.upstream_path)}`;
+      if (f.path !== expect) errors.push(`경로 규칙 위반: ${f.path} (기대 ${expect})`);
+      if (/(^|\/)\.(claude|agents|codex)(\/|$)/.test(f.path)) errors.push(`점 세그먼트가 남아 있다: ${f.path}`);
+      listed.add(f.path);
+      const p = join(repo, f.path);
+      if (!existsSync(p)) { errors.push(`빠진 파일: ${f.path}`); continue; }
+      if (sha256(readFileSync(p)) !== f.sha256) errors.push(`해시 불일치: ${f.path}`);
+      if (!/(^|\/)(LICENSE|NOTICE\.md)$/.test(f.path)) originals++;
+    }
+  }
+  if (originals !== 27) errors.push(`원문 파일 수가 27이 아니다(${originals})`);
+
+  const base = join(repo, BASE);
+  for (const p of walk(base)) {
+    const rel = relative(repo, p).split('\\').join('/');
+    const name = p.split('/').pop();
+    if (rel === `${BASE}/manifest.json`) continue;
+    if (BANNED_NAMES.has(name)) errors.push(`실행·자동 로딩 이름이 남아 있다: ${rel}`);
+    if (BANNED_EXT.test(name)) errors.push(`실행 파일로 보이는 이름: ${rel}`);
+    if (statSync(p).mode & 0o111) errors.push(`실행 권한이 있다: ${rel}`);
+    if (!listed.has(rel)) errors.push(`목록에 없는 파일: ${rel}`);
+  }
+  for (const f of listed) if (!existsSync(join(repo, f))) errors.push(`목록에만 있는 파일: ${f}`);
+
+  // 스킬 탐색 폴더에 들어온 링크나 원문 참조가 없는지 확인한다.
+  for (const dir of ['skills', '.claude/skills', '.agents/skills']) {
+    const d = join(repo, dir);
+    if (!existsSync(d)) continue;
+    for (const p of walk(d)) {
+      const rel = relative(repo, p);
+      if (lstatSync(p).isSymbolicLink()) {
+        if (readlinkSync(p).includes('external-sources')) errors.push(`탐색 폴더 링크가 원문을 가리킨다: ${rel}`);
+      } else if (p.endsWith('/SKILL.md') && readFileSync(p, 'utf8').includes('external-sources')) {
+        errors.push(`탐색 폴더 SKILL.md가 원문 경로를 가리킨다: ${rel}`);
+      }
+    }
+  }
+  return errors;
+}
+
+// 정상 상태가 통과하는지 확인
+const real = checkRoot(ROOT);
+let failed = real.length;
+for (const e of real) console.error('FAIL', e);
+
+// 변경·누락·목록 밖 파일·지침 이름·탐색 폴더 링크는 실패해야 한다(임시 사본에서만 한다)
+const tmp = mkdtempSync(join(tmpdir(), 'ext-src-'));
+try {
+  const firstOriginal = (copy) => walk(join(copy, BASE)).find((p) => p.endsWith('.md') && !/(NOTICE\.md|manifest\.json)$/.test(p) && !p.endsWith('/LICENSE'));
+  const cases = [
+    ['한 바이트 변경', (c) => { const f = firstOriginal(c); const b = readFileSync(f); b[0] = b[0] ^ 0x01; writeFileSync(f, b); }, '해시 불일치'],
+    ['파일 누락', (c) => rmSync(firstOriginal(c)), '빠진 파일'],
+    ['목록 밖 파일 추가', (c) => writeFileSync(join(c, BASE, 'extra.md'), 'x\n'), '목록에 없는 파일'],
+    ['중첩 지침 파일 추가', (c) => { mkdirSync(join(c, BASE, 'impeccable/skill'), { recursive: true }); writeFileSync(join(c, BASE, 'impeccable/skill/CLAUDE.md'), 'x\n'); }, '실행·자동 로딩'],
+    ['탐색 폴더 링크', (c) => { mkdirSync(join(c, 'skills', 'zz-link'), { recursive: true }); writeFileSync(join(c, 'skills', 'zz-link', 'SKILL.md'), '---\nname: zz\n---\nexternal-sources/design/unslop/skills/unslop/SKILL.md\n'); }, '탐색 폴더'],
+  ];
+  for (const [i, [label, mutate, want]] of cases.entries()) {
+    const copy = join(tmp, `case-${i}`);
+    cpSync(join(ROOT, 'external-sources'), join(copy, 'external-sources'), { recursive: true });
+    mkdirSync(join(copy, 'skills'), { recursive: true });
+    try { mutate(copy); } catch (e) { console.error('mutation setup failed', label, e.message); failed++; continue; }
+    const errs = checkRoot(copy);
+    if (!errs.some((e) => e.includes(want))) { console.error(`FAIL ${label}: 기대 사유(${want})로 실패하지 않았다`, errs[0] ?? '(통과)'); failed++; }
+    else console.log(`ok: ${label}은 실패로 잡힘 (${errs.find((e) => e.includes(want))})`);
+  }
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+if (failed === 0) console.log('ok: external-sources 원문 27개 해시·경로 규칙·manifest 형식·라이선스·비노출 확인 통과');
+process.exitCode = failed === 0 ? 0 : 1;
