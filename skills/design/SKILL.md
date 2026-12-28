@@ -3,6 +3,7 @@ name: design
 description: UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거나 검수할 때 쓴다. 제작(탐색→레퍼런스→대안→제작→실제 화면 관찰→개선)과 검수(design-system 규칙 등급·검증 방법으로 위반 판정) 두 모드를 가진다. Use for /design, $design, UI 화면 디자인, 화면 카피 검수, UX 카피 검수, UX 문구 검수, 장식 그래픽, 모션 검수 requests. Do not use for backend API questions, general explanations of design terms, code review, PR review, document or typo fixes, or code-only changes without a visual or copy decision.
 metadata:
   source: born-here
+  tier: core
   summary: UI·UX 카피·장식 그래픽·모션의 제작과 규칙 기반 검수를 한 진입점으로 묶는 디자인 플레이북
   routing:
     visibility: optional
