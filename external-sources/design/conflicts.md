@@ -11,7 +11,7 @@
 - `skills/emil-design-eng/SKILL.md` 85~125행: 이징과 시간 값이 우리 움직임 정본과 충돌한다. 쓰는 쪽: 우리 정본의 시간과 이징 값. 이유: 움직임 값은 정본에서만 정한다.
 
 ## make-interfaces-feel-better
-- `skills/make-interfaces-feel-better/surfaces.md` 72행부터("Shadows for Elevation"): 카드를 그림자 링과 떠오름으로 나타내는 레시피가 우리 기준과 충돌한다. 쓰는 쪽: 우리 정본. 이유: 카드에는 테두리·그림자를 두지 않고(design-system `docs/rules/decoration.md` 55행), 그림자는 오버레이에만 쓴다(`docs/rules/motion.md` 그림자 행).
+- `skills/make-interfaces-feel-better/surfaces.md` 72행부터("Shadows for Elevation"): 카드를 그림자 링과 떠오름으로 나타내는 레시피가 우리 기준과 충돌한다. 쓰는 쪽: 우리 정본. 이유: 카드에는 테두리·그림자를 두지 않고(design-system `docs/02-foundation.md` 52행), 그림자는 오버레이에만 쓴다(`docs/02-foundation.md` 55행, `docs/rules/motion.md` 그림자 행).
 
 ## ui-ux-pro-max-skill
 - `src/ui-ux-pro-max/data/ux-guidelines.csv` 141행(항목 번호 140, "Undo for Reversible Actions"): 일상 확인 대화상자 대신 되돌리기를 권한다. 쓰는 쪽: 우리 정본. 이유: 확인이 필요한 파괴 행동은 제품 계약의 확인 대화상자를 쓴다.
