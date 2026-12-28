@@ -105,7 +105,7 @@ export function buildTools({
     // 하네스 절차 도구 3개 (읽기 전용, V0.1). 호출을 Host에 강제하지 못한다. server/README.md "한계" 참고.
     {
       name: HARNESS_ROUTE_TOOL_NAME,
-      description: "사용자의 요청에 어떤 절차가 맞는지 모호할 때 쓴다. 요청 문장과 키워드가 일치하는 절차 후보를 최대 3개 돌려준다. 일상 질문(쉬운 설명, 글 다듬기, 방법 평가, 사실 확인, 선택지 비교)과 개발 업무(보고, 설계 검토, 개발 진행)를 다룬다. 뜻을 이해하지 못하는 단순 키워드 일치이며, 등급은 질문의 위험을 판정한 것이 아니다. 요청 원문은 저장하지 않는다. Use this when it is unclear which procedure fits an everyday question or a development request. Returns up to 3 candidate procedures by keyword match (read-only).",
+      description: "사용자의 요청에 어떤 절차가 맞는지 모호할 때 쓴다. 맞는 절차가 이미 분명하면 이 도구 없이 그 절차를 바로 고를 수 있다. 요청 문장과 키워드가 일치하는 절차 후보를 최대 3개 돌려준다. 일상 질문(쉬운 설명, 글 다듬기, 방법 평가, 사실 확인, 선택지 비교)과 개발 업무(보고, 설계 검토, 개발 진행)를 다룬다. 뜻을 이해하지 못하는 단순 키워드 일치이며, 등급은 질문의 위험을 판정한 것이 아니다. 요청 원문은 저장하지 않는다. Use this when it is unclear which procedure fits an everyday question or a development request. Returns up to 3 candidate procedures by keyword match (read-only).",
       inputSchema: loadHarnessRouteContract().input,
       outputSchema: loadHarnessRouteContract().output,
       title: "Harness Procedure Route Finder",
@@ -116,7 +116,7 @@ export function buildTools({
     },
     {
       name: HARNESS_PROCEDURE_TOOL_NAME,
-      description: "사용자가 쉬운 설명이나 결론, 글 다듬기, 방법·계획의 평가, 사실 확인, 선택지 비교를 원할 때 쓴다. 도구 이름을 말하지 않은 일상 질문도 해당한다. easy_explain: '이게 무슨 뜻이야?', '핵심만 정리해 줘', '지금까지 진행 상황 정리해 줘'. polish_korean: '자연스럽게 다듬어 줘', '맞춤법 봐 줘'. method_check: '이렇게 하면 될까?', '내 계획 어때?'. fact_check: '이런 말이 있던데 사실이야?', '소문이 맞아?'. compare_options: 'A랑 B 중에 뭐가 좋아?', '할까 말까 고민이야'. 고른 유형의 답변 절차(단계, 점검표, 한계)를 돌려주며, 고르고 적용할지는 대화 중인 AI가 정한다. 개발 업무용: f1_report, korean_writing, dev_main_flow, senior_preflight, f4_goal_closure_basic, runtime_support. 인사, 잡담, 계산, 짧은 상식, 단순 번역, 창작에는 맞지 않는다. Use this when the user asks for a plain explanation or the bottom line, more natural Korean wording, whether a method or plan is OK, whether a claim is true, or which option to choose, even if no tool is named. Returns the steps, checklist, and limits for that type of answer; the assistant decides whether to apply them. Not for greetings, small talk, arithmetic, simple facts, plain translation, or creative writing (read-only).",
+      description: "사용자가 쉬운 설명이나 결론, 글 다듬기, 방법·계획의 평가, 사실 확인, 선택지 비교를 원할 때 쓴다. 도구 이름을 말하지 않은 일상 질문도 해당한다. easy_explain: '이게 무슨 뜻이야?', '핵심만 정리해 줘', '지금까지 진행 상황 정리해 줘'. polish_korean: '자연스럽게 다듬어 줘', '맞춤법 봐 줘'. method_check: '이렇게 하면 될까?', '내 계획 어때?'. fact_check: '이런 말이 있던데 사실이야?', '소문이 맞아?'. compare_options: 'A랑 B 중에 뭐가 좋아?', '할까 말까 고민이야'. 고른 유형의 답변 절차(단계, 점검표, 한계)를 돌려주며, 고르고 적용할지는 대화 중인 AI가 정한다. 한 질문에는 가장 맞는 절차 하나면 충분하다. 개발 업무용: f1_report, korean_writing, dev_main_flow, senior_preflight, f4_goal_closure_basic, runtime_support. 인사, 잡담, 계산, 짧은 상식, 단순 번역, 창작에는 맞지 않는다. Use this when the user asks for a plain explanation or the bottom line, more natural Korean wording, whether a method or plan is OK, whether a claim is true, or which option to choose, even if no tool is named. Returns the steps, checklist, and limits for that type of answer; the assistant decides whether to apply them. Not for greetings, small talk, arithmetic, simple facts, plain translation, or creative writing (read-only).",
       inputSchema: loadHarnessProcedureContract().input,
       outputSchema: loadHarnessProcedureContract().output,
       title: "Harness Procedure Summary",
