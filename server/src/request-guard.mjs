@@ -16,7 +16,15 @@ export const MCP_PATH = "/mcp";
 export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
 export const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export const DEFAULT_SERVER_PER_MINUTE = 30; // 계약 §3.6 시범 전체 분당 30회
-export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 (후보, 코드 근사)
+export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 (후보, 코드 근사). 고정 토큰 모드에서만 쓴다
+// OAuth 모드(RPL-667): 인증된 계정별 분당 한도. 값은 예전 IP별 값과 같다.
+export const DEFAULT_ACCOUNT_PER_MINUTE = 20;
+// OAuth 모드 인스턴스 전체 상한. 계정 한도와 별개의 보호다. 근거(lambda-pilot.sh·verify-access.mjs):
+//   동시 실행 2(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
+//   120회/분은 인스턴스당 2 rps, 읽기 약 6/s다. 한 계정은 계정 한도 20회만 쓸 수 있어 전체의 1/6을 넘지 못한다.
+export const DEFAULT_OAUTH_SERVER_PER_MINUTE = 120;
+// 계정 항목 수 상한(인스턴스 메모리). 상한에 닿으면 새 계정은 거절한다. 이미 세고 있는 계정은 계속 센다.
+export const DEFAULT_ACCOUNT_MAX_ENTRIES = 10_000;
 const WINDOW_MS = 60_000;
 const WWW_AUTHENTICATE = 'Bearer realm="oh-my-ai"';
 
@@ -55,20 +63,26 @@ function sha256(text) {
 }
 
 /** 한도 설정을 해석한다. false면 끈다. undefined면 시범 모드(pilotToken 있음)에서만 켠다. */
-function resolveRequestLimit(requestLimit, pilotMode) {
+function resolveRequestLimit(requestLimit, pilotMode, externalAuth) {
   if (requestLimit === false) return null;
+  const defaultServer = externalAuth ? DEFAULT_OAUTH_SERVER_PER_MINUTE : DEFAULT_SERVER_PER_MINUTE;
   if (requestLimit === undefined) {
     if (!pilotMode) return null; // 로컬 루프백 개발 구성은 기존처럼 한도 없이 동작한다.
-    return { serverPerMinute: DEFAULT_SERVER_PER_MINUTE, ipPerMinute: DEFAULT_IP_PER_MINUTE, now: Date.now };
+    return {
+      serverPerMinute: defaultServer, ipPerMinute: DEFAULT_IP_PER_MINUTE,
+      accountPerMinute: DEFAULT_ACCOUNT_PER_MINUTE, accountMaxEntries: DEFAULT_ACCOUNT_MAX_ENTRIES, now: Date.now,
+    };
   }
-  const serverPerMinute = requestLimit.serverPerMinute ?? DEFAULT_SERVER_PER_MINUTE;
+  const serverPerMinute = requestLimit.serverPerMinute ?? defaultServer;
   const ipPerMinute = requestLimit.ipPerMinute ?? DEFAULT_IP_PER_MINUTE;
+  const accountPerMinute = requestLimit.accountPerMinute ?? DEFAULT_ACCOUNT_PER_MINUTE;
+  const accountMaxEntries = requestLimit.accountMaxEntries ?? DEFAULT_ACCOUNT_MAX_ENTRIES;
   const now = requestLimit.now ?? Date.now;
-  for (const value of [serverPerMinute, ipPerMinute]) {
+  for (const value of [serverPerMinute, ipPerMinute, accountPerMinute, accountMaxEntries]) {
     if (!Number.isInteger(value) || value < 1) throw new Error("요청 한도는 1 이상의 정수여야 합니다.");
   }
   if (typeof now !== "function") throw new Error("requestLimit.now는 함수여야 합니다.");
-  return { serverPerMinute, ipPerMinute, now };
+  return { serverPerMinute, ipPerMinute, accountPerMinute, accountMaxEntries, now };
 }
 
 /**
@@ -114,11 +128,11 @@ export function createRequestGuard(config = {}) {
   // servesProtectedResource: MCP 호스트가 PRM 문서를 실제로 낼 때만 true다(RPL-446). 꺼져 있으면 well-known 경로는 기존처럼 404다.
   const servesProtectedResource = config.servesProtectedResource === true;
   const exemptTokenPaths = new Set(config.exemptTokenPaths ?? DEFAULT_EXEMPT_TOKEN_PATHS);
-  const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth);
+  const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth, externalAuth);
 
   // 실패 횟수만 센다. 요청마다 로그를 남기지 않는다.
   const stats = { authFailed: 0, rateLimited: 0 };
-  let window = { index: -1, server: 0, perIp: new Map() };
+  let window = { index: -1, server: 0, perIp: new Map(), perAccount: new Map() };
 
   function hostAllowed(host) {
     const name = hostnameOf(host);
@@ -141,7 +155,7 @@ export function createRequestGuard(config = {}) {
   function checkRateLimit(sourceIp) {
     const nowMs = limit.now();
     const index = Math.floor(nowMs / WINDOW_MS);
-    if (index !== window.index) window = { index, server: 0, perIp: new Map() };
+    if (index !== window.index) window = { index, server: 0, perIp: new Map(), perAccount: new Map() };
     const retryAfter = () => String(Math.max(1, Math.ceil(((index + 1) * WINDOW_MS - nowMs) / 1000)));
 
     window.server += 1;
@@ -157,6 +171,35 @@ export function createRequestGuard(config = {}) {
       return deny(429, -32002, "요청이 많아 잠시 후 다시 시도해 주세요.", { "Retry-After": retryAfter() });
     }
     return null;
+  }
+
+  /**
+   * OAuth 모드: 검증된 계정 한 개를 센다(RPL-667). accountId는 검증기가 돌려준 값만 쓴다.
+   * 계정 한도를 먼저 보고, 통과한 요청만 인스턴스 상한과 계정 카운터에 넣는다.
+   * 그래서 한 계정이 거절당하며 보낸 요청은 인스턴스 상한을 쓰지 않는다. 한 계정이 전체를 막지 못한다.
+   * 같은 계정의 여러 연결과 IP 변화는 모두 같은 계정 카운터로 합산한다.
+   */
+  function admitAccount({ accountId } = {}) {
+    if (typeof accountId !== "string" || accountId.trim() === "") {
+      return deny(401, -32001, "인증이 필요합니다.", { "WWW-Authenticate": WWW_AUTHENTICATE }); // fail closed
+    }
+    if (limit === null) return { ok: true };
+    const nowMs = limit.now();
+    const index = Math.floor(nowMs / WINDOW_MS);
+    if (index !== window.index) window = { index, server: 0, perIp: new Map(), perAccount: new Map() };
+    const retryAfter = () => String(Math.max(1, Math.ceil(((index + 1) * WINDOW_MS - nowMs) / 1000)));
+    const denied = () => {
+      stats.rateLimited += 1;
+      return deny(429, -32002, "요청이 많아 잠시 후 다시 시도해 주세요.", { "Retry-After": retryAfter() });
+    };
+    const used = window.perAccount.get(accountId) ?? 0;
+    if (used >= limit.accountPerMinute) return denied(); // 계정 한도: 인스턴스 상한은 쓰지 않는다
+    // 창이 바뀌면 전체 맵이 비워지므로 만료 항목은 다음 창에서 함께 사라진다. 상한에 닿으면 새 계정만 거절한다.
+    if (used === 0 && window.perAccount.size >= limit.accountMaxEntries) return denied();
+    if (window.server >= limit.serverPerMinute) return denied(); // 인스턴스 전체 보호
+    window.server += 1;
+    window.perAccount.set(accountId, used + 1);
+    return { ok: true };
   }
 
   /**
@@ -194,11 +237,11 @@ export function createRequestGuard(config = {}) {
         return deny(401, -32001, "인증이 필요합니다.", { "WWW-Authenticate": WWW_AUTHENTICATE });
       }
     }
-    if (externalAuth) return { ok: true }; // 한도는 인증 뒤 admit()에서 센다
+    if (externalAuth) return { ok: true }; // 한도는 인증 뒤 admitAccount()에서 계정별로 센다
     return admit(input);
   }
 
-  /** 인증을 통과한 요청에 한도를 적용한다. 인증 실패 요청은 카운터를 건드리지 않는다. */
+  /** 고정 토큰 모드의 한도(IP별). OAuth 모드는 admitAccount를 쓴다. 인증 실패 요청은 카운터를 건드리지 않는다. */
   function admit(input) {
     if (limit !== null) {
       const limited = checkRateLimit(input.sourceIp);
@@ -207,5 +250,5 @@ export function createRequestGuard(config = {}) {
     return { ok: true };
   }
 
-  return { check, admit, stats };
+  return { check, admit, admitAccount, stats };
 }

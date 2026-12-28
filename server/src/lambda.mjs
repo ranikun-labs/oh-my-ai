@@ -209,10 +209,10 @@ async function handleEvent(event, context, guard, serverOptions, oauth, prmBody,
 
   let requestOptions = serverOptions;
   if (oauth !== null) {
-    // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증 뒤에 한도를 센다.
+    // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증 뒤에 검증된 계정별로 한도를 센다 (RPL-667).
     const authorized = await authorizeOAuth(headers, oauth, http.sourceIp);
     if (!authorized.ok) return authorized.response;
-    const limited = guard.admit({ sourceIp: http.sourceIp });
+    const limited = guard.admitAccount({ accountId: authorized.auth.accountId });
     if (!limited.ok) return rpcError(limited.status, limited.code, limited.message, limited.headers);
     oauth.onAuthenticated?.(authorized.auth);
     requestOptions = { ...serverOptions, auth: authorized.auth };
