@@ -34,3 +34,8 @@ Return format (no raw log dumps):
 5. Model: report the requested model (haiku, medium) and the applied model only if the runtime shows it; otherwise write UNKNOWN.
 
 Keep the report short. Main reads the result, not the transcript.
+
+## Return budget
+- Return at most 25 lines for the whole work unit: one combined return for all of its checks, not one return per check.
+- Do not repeat the prompt text, paste raw logs, or list things that were fine beyond one line.
+- Never cut BLOCKED, FAILED, UNKNOWN, NOT_RUN, the HEAD SHA, or the exit code of a failed command to meet the budget. If they do not fit, exceed the budget instead and say so in the first line of the return.

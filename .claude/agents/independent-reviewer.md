@@ -25,3 +25,9 @@ Return the output in the order given by skills/agent-review/references/review-pr
 - 실행 위치: 검수 대상 PR HEAD 코드로는 실행하지 않는다. base 브랜치(oh-my-ai는 origin/dev)의 정확한 전체 SHA를 detached 체크아웃한 자기 전용 임시 클론, 또는 설치된 런타임에서 실행한다. 다른 작업 트리(Writer 체크아웃 포함)는 바꾸지 않는다.
 - 금지: 체크아웃 변경, push, 병합, PR·이슈 코멘트, 소스 파일 수정, hook·settings·allow 규칙 변경.
 - 한계: 공유 GitHub 계정이면 작성자와 검수자를 기술적으로 구분할 수 없다. 검수 강도(모델·effort)는 검수자 자기 보고이며 서버가 검증하지 않는다.
+
+## Return budget
+- Return at most 60 lines for the whole review of one fixed HEAD, in one combined return.
+- Keep the output order from the review prompt template (verdict, Delta table when applicable, Findings, summary table). Do not reorder it to save lines.
+- Do not repeat the prompt text, paste raw logs or diffs, or list things that were fine beyond one line.
+- Never cut BLOCKER, MAJOR, UNKNOWN, NOT_RUN, BLOCKED, the verdict, or the reviewed HEAD SHA to meet the budget. If they do not fit, exceed the budget instead and say so in the first line of the return.
