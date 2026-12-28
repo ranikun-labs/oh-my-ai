@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ExternalError, checkExternalSettings, loadExternal } from "./external.mjs";
 import { classOf, commonItems, commonStatus, contractBlock, dataBlock, dataPlan, hasField, readDataFields, readStateMeanings } from "./content.mjs";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
@@ -757,6 +758,17 @@ export const lensQuestions = context => (context.lenses?.rows ?? []).map(([name,
 
 export function collectKnowledge({ config, context, request }) {
   const { bundle, omitted, blind } = context, type = context.requestType.value;
+  // 외부 전문 지침은 설정을 켰을 때만 읽는다. 꺼져 있으면 원문도 설정 검사도 하지 않는다.
+  context.external = null;
+  if (config.externalGuidance?.enabled === true) {
+    try {
+      const settings = checkExternalSettings({ config, screen: context.screen, requestType: type });
+      context.external = { loaded: loadExternal(), targetChars: settings.targetChars };
+    } catch (error) {
+      if (error instanceof ExternalError) block(error.code, error.message);
+      throw error;
+    }
+  }
   // 설정 오류는 멈춘다. 그림 읽기 실패는 아래에서 글만 보내고 이유를 남긴다.
   context.references = { max: caseImageLimit(config), delivered: [], unavailable: [], held: [], skipped: [] };
   context.lenses = readReviewLenses();
