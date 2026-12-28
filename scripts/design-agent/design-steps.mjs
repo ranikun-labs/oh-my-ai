@@ -18,6 +18,7 @@ import {
 import { addLateMotionRules, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
+import { externalBlock, resolveForm, selectExternal } from "./external.mjs";
 import { limitKey } from "./human.mjs";
 
 /** 수정 AI에게 주는 그림의 상한. 넘친 상태는 기록과 요약에 남긴다. */
@@ -142,10 +143,16 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       for (const [name, bytes] of files) fs.writeFileSync(path.join(dir, name), bytes, { mode: 0o600 });
       return dir;
     };
-    const callAi = ({ step, version, prompt, files = [], allowedTools, schema, maxUsd, reserveUsd, accept }) => callWithFormatRetry({
-      adapter, budget, onRecord, prepare: () => workDir(files), accept,
-      request: { step: `${step}-v${version}`, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
-    });
+    const callAi = async ({ step, version, prompt, files = [], allowedTools, schema, maxUsd, reserveUsd, accept }) => {
+      const name = `${step}-v${version}`;
+      const call = await callWithFormatRetry({
+        adapter, budget, onRecord, prepare: () => workDir(files), accept,
+        request: { step: name, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
+      });
+      // 외부 원문 블록을 넣은 호출만 "보냄"을 적는다. 요청하지 않은 시도는 no, 알 수 없으면 unknown이다. 읽었는지·썼는지는 적지 않는다.
+      if (run.external?.prompts?.some(item => item.step === name)) for (const entry of run.ai_calls.filter(item => item.step === name)) entry.external_sent ??= entry.status === "NOT_RUN" ? "no" : entry.status === "UNKNOWN" ? "unknown" : "yes";
+      return call;
+    };
     // 제작·수정이 받는 전문 지식과 승인 그림. 평가에는 넘기지 않는다. 그림은 전달한 것만 적고 읽었는지는 AI가 실제로 연 기록만 본다.
     const craftFor = (mode, version, goal = false) => {
       const facts = expertFacts({ bundle: context.bundle, context, request });
@@ -153,6 +160,19 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const craft = { mode, plan: craftPlan({ mode, requestType: context.requestType.value, motion: facts.motionCode || facts.motionAsked, goal }), file: context.craftFile };
       run.craft = [...(run.craft ?? []), craftRecord(craft, { step: mode, version })];
       return craftBlock(craft);
+    };
+    // 외부 전문 지침. 기본은 꺼짐이라 빈 문자열이다. 켜졌을 때만 작업에 맞는 발췌를 요청문에 넣고, 고른 것·넣은 것·뺀 것을 기록한다.
+    const externalFor = (step, version, goal, html = null) => {
+      if (!context.external) return "";
+      const { loaded, targetChars } = context.external;
+      const facts = expertFacts({ bundle: context.bundle, context, request });
+      const resolved = resolveForm({ setting: context.screen.form, html });
+      const motion = Boolean(facts.motionCode || facts.motionAsked || (html !== null && motionFacts(html).none === false));
+      const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading: context.screen.states.includes("loading") });
+      if (plan.required.length === 0 && plan.help.length === 0) return "";
+      const block = externalBlock(loaded, plan, { base: measureInput({ context, request, limit: Infinity }).chars, contextChars: limits.contextChars, targetChars, runId: run.run_id });
+      run.external = { enabled: true, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, motion, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: block.chars, read: "확인 안 함", used: "확인 안 함" }] };
+      return block.text;
     };
     // 그림은 맥락 단계가 고른 것만 쓴다. 고르지 않았으면 빈 목록이라 요청문과 작업 폴더가 예전과 같다.
     const refsOf = () => context.references?.delivered ?? [];
@@ -226,7 +246,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       async produce({ version }) {
         const call = await callAi({
-          step: "produce", version, prompt: producePrompt({ context, request, craft: craftFor("produce", version), references: referenceNote(refsOf().map(item => item.name)) }),
+          step: "produce", version, prompt: producePrompt({ context, request, craft: craftFor("produce", version), external: externalFor("produce", version, false), references: referenceNote(refsOf().map(item => item.name)) }),
           files: refsOf().map(item => [item.name, item.bytes]), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd,
           accept: (result, dir) => { noteReads("produce", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, refsOf().map(item => item.name)); },
         });
@@ -237,7 +257,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const previous = versions[from];
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
-          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry)), references: referenceNote(refsOf().map(item => item.name)) }),
+          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry)), external: context.external ? externalFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry), readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8")) : "", references: referenceNote(refsOf().map(item => item.name)) }),
           files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)]), ...refsOf().map(item => [item.name, item.bytes])],
           allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd,
           accept: (result, dir) => { noteReads("revise", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, [...images.map(image => image.file), ...refsOf().map(item => item.name)]); },
