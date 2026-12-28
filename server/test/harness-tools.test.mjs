@@ -148,6 +148,17 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
       assert.equal(top(request), "easy_explain", request);
     }
   });
+  // RPL-520 복구: 이전 키워드("정리해")가 잡던 말투를 모두 다시 잡는다. "정리해고"만 뺀다.
+  test("이전에 '정리해'로 잡던 말투는 모두 easy_explain으로 연결된다", () => {
+    for (const request of ["정리해줘", "정리해봐", "정리해 보자", "정리해 주라", "정리해라", "정리해줄래", "정리해서 알려줘", "정리 좀 해줘", "정리해요"]) {
+      assert.equal(top(request), "easy_explain", request);
+    }
+  });
+  test("'정리해고'는 easy_explain으로 연결되지 않는다", () => {
+    for (const request of ["정리해고 뜻", "정리해고 뜻이 뭐야"]) {
+      assert.equal(route.runHarnessRoute({ request }).candidates.some(c => c.procedure === "easy_explain"), false, request);
+    }
+  });
   // RPL-520: 같은 글자가 들어간 다른 뜻(방 정리, 정리해고, 파일 정리 스크립트, 인사, 계산)은 일상 설명 절차로 잘못 걸리지 않는다.
   test("'정리'가 들어간 다른 뜻의 요청과 인사·계산은 easy_explain으로 연결되지 않는다", () => {
     for (const request of ["방 정리하는 법", "정리해고 뜻", "파일 정리 스크립트 짜줘", "안녕하세요", "3 더하기 5는?"]) {
