@@ -135,6 +135,85 @@ test("연쇄: 처음으로 고를 수 있는 READY 하나만 READY다", () => {
   assert.deepEqual(rows.map(entry => [entry[1], entry[2]]), [["READY", "READY"], ["UNVERIFIED", "AFTER_OTHER_TASK"]]);
 });
 
+const AB = ["A", "B"];
+const rowsOf = (items, inventory, attempts, history, approvals) => status.classifyF4Tasks({
+  items: items.map(id => ({ id, dependsOn: [] })),
+  inventory: inventory.map(([id, s]) => ({ id, status: s })),
+  attempts: new Map(attempts),
+  approvals: approvals.map(id => ({ taskId: id, revision: HEAD, worktreeReal: WT })),
+  history,
+  worktree: { real: WT, head: HEAD },
+}).map(entry => [entry.taskId, entry.category, entry.code]);
+
+test("순서: 준비된 업무는 입력 순서가 아니라 저장된 체크포인트 순서로 고른다", () => {
+  // Input [B, A]; the stored inventory has A first (the engine's order). Rows print in input order.
+  assert.deepEqual(rowsOf(["B", "A"], [["A", "READY"], ["B", "READY"]], [], HISTORY_EMPTY, AB),
+    [["B", "UNVERIFIED", "AFTER_OTHER_TASK"], ["A", "READY", "READY"]]);
+});
+
+test("차단된 Owner 승인 기록도 다른 준비 업무를 막는다 (분류가 아니라 기록 기준)", () => {
+  const attempts = [["A", ok({ state: "BLOCKED", code: "OWNER_APPROVAL_REQUIRED" })]];
+  assert.deepEqual(rowsOf(AB, [["A", "READY"], ["B", "READY"]], attempts, { status: "ok", attempts: { A: "a1" } }, AB),
+    [["A", "OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"], ["B", "UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]]);
+});
+
+test("완료된 업무의 기록이 손상되면 완료는 그대로 두되 다른 준비 업무를 막는다", () => {
+  assert.deepEqual(rowsOf(AB, [["A", "DONE"], ["B", "READY"]], [["A", { status: "damaged" }]], HISTORY_EMPTY, AB),
+    [["A", "DONE", "DONE"], ["B", "UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]]);
+});
+
+test("완료된 업무의 시작 기록(STARTING)도 다른 준비 업무를 막는다", () => {
+  assert.deepEqual(rowsOf(AB, [["A", "DONE"], ["B", "READY"]], [["A", ok({ state: "STARTING" })]],
+    { status: "ok", attempts: { A: "a1" } }, AB),
+    [["A", "DONE", "DONE"], ["B", "UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]]);
+});
+
+test("완료된 업무의 파일이 없는데 이력에는 있으면 다른 준비 업무를 막는다", () => {
+  assert.deepEqual(rowsOf(AB, [["A", "DONE"], ["B", "READY"]], [], { status: "ok", attempts: { A: "a1" } }, AB),
+    [["A", "DONE", "DONE"], ["B", "UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]]);
+});
+
+test("완료된 업무의 기록이 정상이면 다른 준비 업무를 막지 않는다", () => {
+  assert.deepEqual(rowsOf(AB, [["A", "DONE"], ["B", "READY"]], [["A", ok({ state: "COMPLETED" })]],
+    { status: "ok", attempts: { A: "a1" } }, AB),
+    [["A", "DONE", "DONE"], ["B", "READY", "READY"]]);
+});
+
+// Real engine: the task the tool calls READY must be the one the engine starts.
+test("실제 엔진: 입력 순서가 [B, A]여도 엔진이 고르는 업무가 도구의 READY와 같다", async () => {
+  const f = await pinned({});
+  f.input(value => { value.objective.items.reverse(); });
+  // Call 1 saves the Checkpoint and stops at the first task's approval (A is next in the stored order).
+  const first = await f.call();
+  assert.deepEqual([first.status, first.code, first.taskId], ["STOPPED", "OWNER_APPROVAL_REQUIRED", "A"], JSON.stringify(first));
+  f.approve("A", "B");
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const byId = Object.fromEntries(body.tasks.map(task => [task.taskId, [task.category, task.code]]));
+  assert.deepEqual(byId.A, ["READY", "READY"]);
+  assert.deepEqual(byId.B, ["UNVERIFIED", "AFTER_OTHER_TASK"]);
+  const run = await f.call();
+  assert.deepEqual([run.status, run.taskId], ["TASK_FINISHED", "A"], "엔진이 시작하는 업무가 READY 업무와 같아야 함");
+});
+
+// Real engine: a BLOCKED Owner-approval Attempt that is earlier than a READY task makes the engine refuse the retry.
+test("실제 엔진: Owner 승인 차단 기록이 있으면 엔진은 재시도 요청 없이 멈추고 도구는 다른 준비 업무를 막는다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const attemptFile = f.attempt("A");
+  const record = JSON.parse(fs.readFileSync(attemptFile, "utf8"));
+  fs.writeFileSync(attemptFile, JSON.stringify({ ...record, state: "BLOCKED", code: "OWNER_APPROVAL_REQUIRED" }), { mode: 0o600 });
+  f.approve("A", "B");
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const byId = Object.fromEntries(body.tasks.map(task => [task.taskId, [task.category, task.code]]));
+  assert.deepEqual(byId.A, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
+  assert.deepEqual(byId.B, ["UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]);
+  const engine = await f.call();
+  assert.deepEqual([engine.status, engine.code, engine.taskId], ["STOPPED", "RETRY_NOT_REQUESTED", "A"], JSON.stringify(engine));
+});
+
 // ---- Real files: damaged vs missing -------------------------------------------------------------------------------
 test("손상된 Attempt 파일과 없는 파일을 구분한다 (실제 파일)", () => {
   const f = fixture({ approved: [] });
