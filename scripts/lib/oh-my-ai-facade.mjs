@@ -1712,6 +1712,7 @@ function cmdHelp({ out }) {
   out("  pr-finish --repo <o/r> --pr <n> --sha <40-hex> [--dry-run] [--json]   CI 완료를 기다린 뒤 검수 SHA에 고정해 rebase merge (--dry-run은 대기만)");
   out("  knowledge resolve [--topic \"text\"] [--repos a,b] [--sort relevance] [--include-draft] [--no-partial] [--types ...] [--offline] [--root <dir>] [--format json|text]   작업 주제의 현재 유효 docs 문서 선택 (ADR-0009)");
   out("  knowledge show <문서 id> [--repos a,b] [--types ...] [--offset N] [--include-draft] [--no-partial] [--offline] [--root <dir>] [--format json|text]   현재 판정된 문서 본문을 고정 커밋에서 읽는다. 긴 본문은 --offset 으로 이어 읽는다 (RPL-608)");
+  out("  devai status [--json]        devai 공개 주소 3곳(웹·로그인 연결 서버·MCP) 응답 확인 (읽기 전용, GET만). 응답함은 로그인 성공이 아님. 종료 0=모두 응답, 1=아님, 2=잘못된 인자");
   out("  help                         이 도움말 (--help, -h 동일)");
   out("");
   out("내부 명령 (hook, context-checkpoint, work-start, jira-ticket, work-view)은 기존과 동일하게 동작합니다.");

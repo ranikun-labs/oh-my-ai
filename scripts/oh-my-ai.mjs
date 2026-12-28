@@ -27,6 +27,7 @@ import { formatWorkTree } from "./lib/work-tree-view.mjs";
 import { jiraObservations } from "./lib/jira-observations.mjs";
 import { FACADE_COMMANDS, runFacade } from "./lib/oh-my-ai-facade.mjs";
 import { runUsageCommand } from "./lib/claude-session-usage.mjs";
+import { runDevaiStatus } from "./lib/devai-status.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
 import { evaluateMergeBoundaryGuard, mergeTargets } from "./lib/merge-boundary-guard.mjs";
@@ -61,6 +62,11 @@ if (command === "hook") {
   process.exitCode = runUsage(args.slice(1));
 } else if (command === "decisions") {
   process.exitCode = runDecisions(args.slice(1));
+} else if (command === "devai") {
+  // RPL-661: 네트워크 확인은 비동기다. 종료 코드만 정하고 자연 종료에 맡긴다(usage 와 같은 이유: 파이프 출력이 잘리지 않게).
+  runDevaiStatus(args.slice(1)).then(code => {
+    process.exitCode = code;
+  });
 } else if (command === "pr-finish") {
   runPrFinish(args.slice(1));
 } else if (FACADE_COMMANDS.includes(command)) {
@@ -822,6 +828,7 @@ function usage(error) {
   process.stderr.write("       oh-my-ai work-view --stdin-json [--relations|--jira-observations]\n");
   process.stderr.write("       oh-my-ai usage today [--group-by model|agent] [--json] [--root <dir>] [--arm <name>]\n");
   process.stderr.write("       oh-my-ai usage session [--session <id>] [--f1] [--json] [--root <dir>] [--arm <name>]\n");
+  process.stderr.write("       oh-my-ai devai status [--json]   (devai 공개 주소 3곳 응답 확인, 읽기 전용)\n");
   process.stderr.write("       oh-my-ai pr-finish --repo <owner/repo> --pr <n> --sha <40-hex> [--dry-run] [--json]\n");
   process.stderr.write("       oh-my-ai install   (doctor → install-shared → install-dev-main-flow; 충돌 시 중단)\n");
   process.stderr.write("       oh-my-ai update    (clean + tracking branch → git pull --ff-only → install)\n");
