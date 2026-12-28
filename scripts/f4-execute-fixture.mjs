@@ -53,6 +53,9 @@ export function depsFor(dir) {
   };
   const env = { ...process.env, CODEX_HOME: path.join(dir, "codex-home"), XDG_CONFIG_HOME: path.join(dir, "config"),
     XDG_STATE_HOME: path.join(dir, "xdg-state"), [JIRA_EMAIL_ENV]: "reader@example.invalid", [JIRA_TOKEN_ENV]: TOKEN };
+  // The Codex child refuses to start without complete global instructions (RPL-120): ship the harness copy.
+  fs.mkdirSync(path.join(dir, "codex-home"), { recursive: true });
+  fs.copyFileSync(new URL("../AGENTS.md", import.meta.url), path.join(dir, "codex-home", "AGENTS.md"));
   delete env.OH_MY_AI_STATE_ROOT;
   const shim = (exe, args, options) => {
     if (exe !== NODE) return spawn(exe, args, options);
