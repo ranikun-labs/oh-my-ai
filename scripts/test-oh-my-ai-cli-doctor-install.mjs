@@ -90,6 +90,9 @@ test("install --apply: explicit-only Skill without a policy file is skipped for 
   assert.match(r.stdout, /skipped=[1-9]/);
   assert.equal(fs.existsSync(path.join(sb.agents, "skills", gap.name)), false);
   const s = JSON.parse(cli(sb, ["status", "--json"]).stdout);
+  assert.deepEqual(Object.keys(s.auto_update), ["installed_sha", "checkout_sha", "install_status", "target_sha", "target_note", "channel", "mode", "last_checked_at", "last_result"]);
+  assert.equal(JSON.stringify(s.auto_update).includes(sb.clone), false, "저장소 경로를 넣지 않는다");
+  assert.match(cli(sb, ["status"]).stdout, /-- 자동 갱신 \(원격은 부르지 않음\) --\n  설치 SHA /);
   const item = s.core_skills.codex.items.find(i => i.id === gap.name);
   assert.equal(item.state, "policy-gap");
   assert.equal(s.core_skills.codex.policy_gap >= 1, true);
