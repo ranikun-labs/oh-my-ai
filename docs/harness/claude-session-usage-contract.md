@@ -31,18 +31,25 @@
 ## 깨어난 원인과 main 도구 (RPL-141)
 
 - 메인 세션 파일(하위 에이전트 파일 제외)을 행 순서대로 읽으며 현재 원인을 들고 있다가, 뒤따르는 assistant 요청을 그 원인에 붙인다. 요청은 requestId(없으면 message.id)로 한 번만 센다.
-- 원인 판정(user 행, 위에서 아래 순서):
-  - `tool_result` 블록이 있으면 원인을 바꾸지 않는다.
+- 원인 판정(user 행, 위에서 아래 순서). queued_command 행도 같은 함수를 쓴다(아래 "도중 도착"):
+  - `tool_result` 블록이 있으면 원인을 바꾸지 않는다(user 행만).
   - `isCompactSummary` → `compaction`(압축 요약)
   - `origin.kind = human` → `owner`(사용자 입력), `peer` → `agent_message`(다른 에이전트 메시지)
   - `origin.kind = task-notification` → 본문에 `queued-remote-notifications`가 있으면 `remote_notification`, 아니면 `agent_notification`(하위 에이전트 완료 알림)
-  - `isMeta`이고 본문이 `Stop hook feedback`으로 시작 → `stop_hook`. 그 밖의 `isMeta`(스킬 본문 등)는 원인을 바꾸지 않는다.
+  - 그 밖의 `origin.kind`(예: `auto-continuation`) → `unknown`. `isMeta`보다 먼저 판정한다.
+  - origin이 없고 `isMeta`이며 본문이 `Stop hook feedback`으로 시작 → `stop_hook`. origin 없는 그 밖의 `isMeta`(스킬 본문 등)는 원인을 바꾸지 않는다.
   - 그 밖 → `unknown`. 첫 원인이 나오기 전 요청도 `unknown`.
+- 깨어남과 도중 도착(RPL-141):
+  - 깨어남 = user 행이 원인을 정한 것. 턴 수(`turns`)를 올리고 원인을 바꾼다.
+  - 도중 도착 = `attachment.type = queued_command` 행. 턴 수를 올리지 않고 원인도 바꾸지 않는다. 도착한 신호의 원인 항목에 `midTurnArrivals`를 1 올린다.
+  - `requestsAfterArrival`(참고값): 도착 뒤 다음 깨어남 또는 다음 도착 전까지 센 요청 수. 가정(도착 뒤 요청을 도착 원인 비용으로 본다)에 기댄다. 위 `requests`와 겹치므로 더하면 안 된다.
+  - 같은 신호가 queued_command와 user 행 양쪽에 남는지 실제 기록으로 확인했다(세션 1건, 도착 신호 다수. 기록이 진행 중이라 건수는 실행 때마다 달라진다). `delivery_id`는 user 행에 없고, queued 행의 본문이 user 행 본문과 전체 일치하는 경우는 0건이었다. 그래서 중복 제거 규칙은 넣지 않았다. 부분 일치 1건(도착 뒤 약 100초 차이, 길이 다름)은 제거하지 않고 그대로 둔다.
 - `isSidechain: true` 행은 원인·요청·도구 집계에서 모두 뺀다. 본문은 판정에만 쓰고 출력에 넣지 않는다.
 - 원인별 항목: 깨어난 횟수(`turns`, 그 원인으로 바뀐 user 행 수), 요청 수, 토큰(입력·출력·캐시 읽기·캐시 쓰기 1h+5m). 관측되지 않은 값은 UNKNOWN과 미확인 건수로 둔다(기존 규칙과 같다).
-- 요청이 없는 원인(깨어났지만 요청이 없었던 경우)은 `wakeCauses`에서 뺀다. 그래서 원인별 요청 합은 메인 요청 수와 같다.
+- 요청이 없는 원인도 깨어남이나 도중 도착이 있으면 `wakeCauses`에 남긴다. 메인 요청이 하나도 없는 세션은 원인 목록을 빈 배열로 두어 기존 출력을 유지한다. 원인별 요청 합은 메인 요청 수와 같다.
+- 횟수(`turns`, `midTurnArrivals`)는 신호 수이지 에이전트 수가 아니다. 한 에이전트가 메시지와 완료 알림을 둘 다 낼 수 있다.
 - 도구: assistant `tool_use`를 `id`로 중복 제거하고 이름별로 센다(같은 요청이 여러 행으로 나뉘어도 도구는 읽는다). `id`가 없으면 요청 키와 이름으로 묶는다. `mcp__서버__도구`는 `mcp__서버`까지만 묶는다.
-- 출력: `--json`의 `wakeCauses`(요청 수 내림차순)와 `mainTools`(추가 필드). F1 블록은 `- 깨어난 원인별(main): …`과 `- main 도구: …`(상위 5개) 한 줄씩이다. 메인 요청이 없으면 두 줄을 빼서 기존 출력을 그대로 둔다.
+- 출력: `--json`의 `wakeCauses`(요청 수 내림차순, 원인마다 `midTurnArrivals`·`requestsAfterArrival` 추가)와 `mainTools`(추가 필드). F1 블록은 `- 깨어난 원인별(main): …`과 `- main 도구: …`(상위 5개) 한 줄씩이다. 도착이 있으면 `- 도중 도착 신호(main, …): …` 줄을 더한다. 메인 요청이 없으면 이 줄들을 빼서 기존 출력을 그대로 둔다.
 - 한계: 원인 판정은 현재 Claude Code JSONL 형식(`origin`·`isMeta`·`isCompactSummary`)에 기대며, 형식이 바뀌면 `unknown`으로 떨어진다. 도구 이름은 출력에 나가므로 원문 입력이나 경로를 이름에 넣지 않는다는 전제를 둔다.
 
 ## 한계

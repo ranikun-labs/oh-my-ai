@@ -749,21 +749,32 @@ function messageBodyText(content) {
   return content.map((block) => (asObj(block)?.type === "text" && typeof block.text === "string" ? block.text : "")).join("");
 }
 
-// user 행 하나가 원인을 바꾸면 그 원인을, 바꾸지 않으면 null 을 돌려준다. 판정 순서는 고정이다.
-function wakeCauseOfUserRow(top) {
-  const message = asObj(top.message);
-  const content = message?.content;
-  if (Array.isArray(content) && content.some((block) => asObj(block)?.type === "tool_result")) return null;
+// 원인 판정: user 행(깨어남)과 attachment.queued_command 행(도중 도착)이 같이 쓴다. body 는 본문 텍스트(판정에만 쓴다).
+// 원인을 정하면 그 원인을, 원인을 바꾸지 않는 행이면 null 을 돌려준다. 판정 순서는 고정이다.
+function wakeCauseOfRow(top, body) {
   if (top.isCompactSummary === true) return "compaction";
-  const kind = asObj(top.origin)?.kind;
+  const kind = asStr(asObj(top.origin)?.kind);
   if (kind === "human") return "owner";
   if (kind === "peer") return "agent_message";
   if (kind === "task-notification") {
-    return messageBodyText(content).includes(REMOTE_NOTIFICATION_MARK) ? "remote_notification" : "agent_notification";
+    return body.includes(REMOTE_NOTIFICATION_MARK) ? "remote_notification" : "agent_notification";
   }
-  if (top.isMeta === true && messageBodyText(content).startsWith(STOP_HOOK_PREFIX)) return "stop_hook";
+  if (kind !== null) return WAKE_UNKNOWN; // 모르는 origin.kind 는 isMeta 보다 먼저 unknown 으로 보낸다.
+  if (top.isMeta === true && body.startsWith(STOP_HOOK_PREFIX)) return "stop_hook";
   if (top.isMeta === true) return null; // 스킬 본문 등 메타 행은 원인을 바꾸지 않는다.
   return WAKE_UNKNOWN;
+}
+
+// user 행: tool_result 는 원인을 바꾸지 않는다. 나머지는 깨어남이다.
+function wakeCauseOfUserRow(top) {
+  const content = asObj(top.message)?.content;
+  if (Array.isArray(content) && content.some((block) => asObj(block)?.type === "tool_result")) return null;
+  return wakeCauseOfRow(top, messageBodyText(content));
+}
+
+// queued_command 행: 턴을 시작하지 않고 턴 도중에 도착한 신호다. prompt 가 본문이다.
+function wakeCauseOfQueuedRow(attachment) {
+  return wakeCauseOfRow(attachment, typeof attachment.prompt === "string" ? attachment.prompt : "");
 }
 
 // 도구 이름. mcp__서버__도구 는 서버까지만 묶는다(도구 이름 조각은 출력에 넣지 않는다).
@@ -778,15 +789,16 @@ function toolGroupName(name) {
 // 메인 세션 텍스트 한 덩어리를 원인별 집계와 도구 호출 수로 바꾼다. 하위 에이전트 행(isSidechain)은 뺀다.
 // 요청은 requestId(없으면 message.id) 기준으로 한 번만 세며, 같은 요청이 여러 행으로 나뉜 경우 도구는 tool_use id 로 중복을 뺀다.
 export function analyzeMainWakeText(text) {
-  const buckets = new Map(); // cause -> { turns, records }
+  const buckets = new Map(); // cause -> { turns, records, midTurnArrivals, requestsAfterArrival }
   const bucketOf = (cause) => {
-    if (!buckets.has(cause)) buckets.set(cause, { turns: 0, records: [] });
+    if (!buckets.has(cause)) buckets.set(cause, { turns: 0, records: [], midTurnArrivals: 0, requestsAfterArrival: 0 });
     return buckets.get(cause);
   };
   const seenRequests = new Set();
   const seenTools = new Set();
   const toolCounts = new Map();
-  let cause = WAKE_UNKNOWN;
+  let cause = WAKE_UNKNOWN; // 턴을 시작한 원인. 도중 도착은 이 값을 바꾸지 않는다.
+  let arrivalCause = null; // 마지막 도착 뒤, 다음 깨어남 또는 다음 도착 전까지 열린 창의 원인
 
   for (const line of String(text ?? "").split("\n")) {
     if (line.trim() === "") continue;
@@ -804,7 +816,17 @@ export function analyzeMainWakeText(text) {
       if (next !== null) {
         cause = next;
         bucketOf(cause).turns += 1;
+        arrivalCause = null; // 깨어남은 도착 창을 닫는다.
       }
+      continue;
+    }
+    if (top.type === "attachment") {
+      const attachment = asObj(top.attachment);
+      if (attachment?.type !== "queued_command") continue;
+      const arrival = wakeCauseOfQueuedRow(attachment);
+      if (arrival === null) continue;
+      bucketOf(arrival).midTurnArrivals += 1;
+      arrivalCause = arrival; // 다음 도착 또는 깨어남 전까지 도착 뒤 요청을 참고값으로 센다.
       continue;
     }
     if (top.type !== "assistant") continue;
@@ -830,11 +852,16 @@ export function analyzeMainWakeText(text) {
     if (seenRequests.has(record.identity.requestId)) continue;
     seenRequests.add(record.identity.requestId);
     bucketOf(cause).records.push(record);
+    if (arrivalCause !== null) bucketOf(arrivalCause).requestsAfterArrival += 1; // 참고값: 위 요청과 겹치므로 더하지 않는다.
   }
 
-  // 요청이 하나도 없는 원인(깨어났지만 요청이 없었던 경우)은 뺀다. 그래야 원인별 합이 메인 요청 수와 정확히 같고, 요청이 0건인 세션은 기존 출력을 유지한다.
-  const wakeCauses = [...buckets.entries()]
-    .filter(([, bucket]) => bucket.records.length > 0)
+  // 메인 요청이 하나도 없는 세션은 기존 출력을 유지하려고 빈 목록을 낸다.
+  // 그 밖에는 요청·깨어남·도중 도착 중 하나라도 있는 원인을 남긴다. 원인별 요청 합은 메인 요청 수와 같다.
+  const totalRequests = [...buckets.values()].reduce((sum, bucket) => sum + bucket.records.length, 0);
+  const wakeCauses = totalRequests === 0
+    ? []
+    : [...buckets.entries()]
+    .filter(([, bucket]) => bucket.records.length > 0 || bucket.turns > 0 || bucket.midTurnArrivals > 0)
     .map(([key, bucket]) => {
       const group = summarizeGroup(bucket.records);
       return {
@@ -845,6 +872,8 @@ export function analyzeMainWakeText(text) {
         tokens: group.tokens,
         unknown: group.unknown,
         cacheWrite: cacheWriteOf(bucket.records),
+        midTurnArrivals: bucket.midTurnArrivals,
+        requestsAfterArrival: bucket.requestsAfterArrival,
       };
     })
     .sort((a, b) => b.requests - a.requests || b.turns - a.turns || WAKE_CAUSE_ORDER.indexOf(a.cause) - WAKE_CAUSE_ORDER.indexOf(b.cause));
@@ -884,6 +913,15 @@ function wakeCauseLine(causes) {
     (c) => `${c.label} ${c.turns}번·요청 ${c.requests}건·캐시 읽기 ${formatPartial(c.tokens.cacheRead, c.unknown.cacheRead)}`,
   );
   return `깨어난 원인별(main): ${parts.join(" / ")}`;
+}
+
+// 도중 도착 줄. 도착이 없으면 null을 돌려 줄을 뺀다. 횟수는 신호 수이지 에이전트 수가 아니다(한 에이전트가 메시지와 완료 알림을 둘 다 낼 수 있다).
+// 도착 뒤 요청 수는 참고값이며 위 요청 수와 겹치므로 더하지 않는다.
+function midTurnLine(causes) {
+  const arrived = (causes ?? []).filter((c) => c.midTurnArrivals > 0);
+  if (arrived.length === 0) return null;
+  const parts = arrived.map((c) => `${c.label} ${c.midTurnArrivals}건(도착 뒤 요청 ${c.requestsAfterArrival}건, 참고)`);
+  return `도중 도착 신호(main, 신호 수·에이전트 수 아님, 요청과 겹침): ${parts.join(" / ")}`;
 }
 
 // 도구 줄. 상위 5개만 쓴다. 기록이 없으면 null.
@@ -932,6 +970,8 @@ export function claudeSessionUsageF1Block(summary) {
   );
   const wakeLine = wakeCauseLine(summary.wakeCauses);
   if (wakeLine) lines.push(`- ${wakeLine}`);
+  const arrivalLine = midTurnLine(summary.wakeCauses);
+  if (arrivalLine) lines.push(`- ${arrivalLine}`);
   const toolsLine = mainToolsLine(summary.mainTools);
   if (toolsLine) lines.push(`- ${toolsLine}`);
   const advisor = advisorLine(totals.advisor);
