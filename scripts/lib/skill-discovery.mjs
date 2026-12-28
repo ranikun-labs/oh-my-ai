@@ -43,6 +43,7 @@ export const TRANSITIONAL_CORE_IDS = Object.freeze([
   "batch-report",
   "knowledge-resolve",
   "work-assignment",
+  "design",
 ]);
 
 // 진입점 판정. Node 는 메인 모듈의 import.meta.url 을 realpath 로 주고 argv[1] 은 호출 경로(심링크 포함)다.
