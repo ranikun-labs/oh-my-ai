@@ -209,12 +209,9 @@ async function handleEvent(event, context, guard, serverOptions, oauth, prmBody,
 
   let requestOptions = serverOptions;
   if (oauth !== null) {
-    // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증 뒤에 검증된 계정별로 한도를 센다 (RPL-667).
+    // OAuth 모드: 인증 실패는 한도 카운터를 건드리지 않는다(고정 토큰 경로와 같다). 인증된 뒤에 본문을 읽고 계정별로 센다 (RPL-667).
     const authorized = await authorizeOAuth(headers, oauth, http.sourceIp);
     if (!authorized.ok) return authorized.response;
-    const limited = guard.admitAccount({ accountId: authorized.auth.accountId });
-    if (!limited.ok) return rpcError(limited.status, limited.code, limited.message, limited.headers);
-    oauth.onAuthenticated?.(authorized.auth);
     requestOptions = { ...serverOptions, auth: authorized.auth };
   }
 
@@ -227,6 +224,14 @@ async function handleEvent(event, context, guard, serverOptions, oauth, prmBody,
     parsed = JSON.parse(bodyBytes.toString("utf8"));
   } catch {
     return rpcError(400, -32700, "JSON을 읽을 수 없습니다.");
+  }
+
+  if (oauth !== null) {
+    // 묶음(JSON 배열)은 담긴 메시지 수만큼 센다. 빈 배열과 단일 요청은 1회로 센다.
+    const count = Array.isArray(parsed) ? Math.max(1, parsed.length) : 1;
+    const limited = guard.admitAccount({ accountId: requestOptions.auth.accountId, count });
+    if (!limited.ok) return rpcError(limited.status, limited.code, limited.message, limited.headers);
+    oauth.onAuthenticated?.(requestOptions.auth);
   }
 
   const forwarded = {};

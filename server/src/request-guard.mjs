@@ -18,6 +18,7 @@ export const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", ":
 export const DEFAULT_SERVER_PER_MINUTE = 30; // 계약 §3.6 시범 전체 분당 30회
 export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 (후보, 코드 근사). 고정 토큰 모드에서만 쓴다
 // OAuth 모드(RPL-667): 인증된 계정별 분당 한도. 계약 3.6절의 "사용자당 분당 30회"를 따른다.
+// 값은 계약 3.6절 "한도 집행 위치" 행에 있던 사용자별 값 30회를 따른 것이다. Owner가 확정한 숫자가 아니다.
 export const DEFAULT_ACCOUNT_PER_MINUTE = 30;
 // OAuth 모드 인스턴스 전체 상한. 계정 한도와 별개의 보호다. 근거(lambda-pilot.sh·verify-access.mjs):
 //   동시 실행 2(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
@@ -94,7 +95,10 @@ function resolveRequestLimit(requestLimit, pilotMode, externalAuth) {
  *   pilotToken: 고정 토큰 문자열. 없으면 토큰 검사를 하지 않는다.
  *   allowedOrigins: 허용할 Origin 문자열 배열 (기본 []). Origin 헤더가 없으면 통과한다.
  *   exemptTokenPaths: 토큰 검사에서 뺄 경로 목록 (기본 []).
- *   requestLimit: { serverPerMinute, ipPerMinute, now } | false. 생략하면 pilotToken이 있을 때만 켠다.
+ *   requestLimit: { serverPerMinute, ipPerMinute, accountPerMinute, accountMaxEntries, now } | false.
+ *     생략하면 pilotToken 또는 externalAuth(OAuth 모드)일 때만 켠다. 설정 이름은 환경변수가 아니라 생성 옵션이다.
+ *     serverPerMinute·ipPerMinute는 고정 토큰 경로(check → admit)에서 쓰고, accountPerMinute·accountMaxEntries·
+ *     serverPerMinute(OAuth 기본값 120)는 인증 뒤 admitAccount에서 쓴다.
  *
  * 토큰 검사보다 뒤에 한도를 둔다. 인증 실패 요청은 한도 카운터를 건드리지 않는다.
  * 한도 카운터는 이 검사기 인스턴스 하나의 메모리에만 있다. 인스턴스마다 따로 센다.
@@ -175,14 +179,18 @@ export function createRequestGuard(config = {}) {
   }
 
   /**
-   * OAuth 모드: 검증된 계정 한 개를 센다(RPL-667). accountId는 검증기가 돌려준 값만 쓴다.
-   * 계정 한도를 먼저 보고, 통과한 요청만 인스턴스 상한과 계정 카운터에 넣는다.
-   * 그래서 한 계정이 거절당하며 보낸 요청은 인스턴스 상한을 쓰지 않는다. 한 계정이 전체를 막지 못한다.
+   * OAuth 모드: 검증된 계정의 요청을 센다(RPL-667). accountId는 검증기가 돌려준 값만 쓴다.
+   * count는 한 HTTP 요청이 담은 JSON-RPC 메시지 수다(묶음이면 원소 수, 단일 요청이면 1).
+   * 계정 한도와 인스턴스 상한을 모두 통과할 때만 count만큼 올린다. 하나라도 넘으면 전부 거절하고 아무것도 올리지 않는다.
+   * 그래서 거절된 요청은 인스턴스 상한을 쓰지 않는다. 한 계정이 인스턴스 상한의 카운터를 혼자 다 쓰지 못한다.
    * 같은 계정의 여러 연결과 IP 변화는 모두 같은 계정 카운터로 합산한다.
    */
-  function admitAccount({ accountId } = {}) {
+  function admitAccount({ accountId, count = 1 } = {}) {
     if (typeof accountId !== "string" || accountId.trim() === "") {
       return deny(401, -32001, "인증이 필요합니다.", { "WWW-Authenticate": WWW_AUTHENTICATE }); // fail closed
+    }
+    if (!Number.isSafeInteger(count) || count < 1) {
+      return deny(400, -32600, "요청 형식이 올바르지 않습니다."); // fail closed
     }
     if (limit === null) return { ok: true };
     const nowMs = limit.now();
@@ -194,12 +202,12 @@ export function createRequestGuard(config = {}) {
       return deny(429, -32002, "요청이 많아 잠시 후 다시 시도해 주세요.", { "Retry-After": retryAfter() });
     };
     const used = window.perAccount.get(accountId) ?? 0;
-    if (used >= limit.accountPerMinute) return denied(); // 계정 한도: 인스턴스 상한은 쓰지 않는다
+    if (used + count > limit.accountPerMinute) return denied(); // 계정 한도: 인스턴스 상한은 쓰지 않는다
     // 창이 바뀌면 전체 맵이 비워지므로 만료 항목은 다음 창에서 함께 사라진다. 상한에 닿으면 새 계정만 거절한다.
     if (used === 0 && window.perAccount.size >= limit.accountMaxEntries) return denied();
-    if (window.server >= limit.serverPerMinute) return denied(); // 인스턴스 전체 보호
-    window.server += 1;
-    window.perAccount.set(accountId, used + 1);
+    if (window.server + count > limit.serverPerMinute) return denied(); // 인스턴스 전체 보호
+    window.server += count;
+    window.perAccount.set(accountId, used + count);
     return { ok: true };
   }
 
