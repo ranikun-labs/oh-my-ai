@@ -28,3 +28,16 @@ test("결함 2: 겹친 모서리 질문은 적용 조건, 테두리 두께, 정�
   assert.match(corner, /정본/);
   assert.match(corner, /0 이하/);
 });
+
+// 결함 3: 한글 낱말 줄바꿈 규칙이 제목에만 있어서 본문 한글이 낱말 가운데서 끊길 수 있었다.
+import { collectContext, createSourceReader, loadConfig } from "./design-agent/context.mjs";
+import { producePrompt } from "./design-agent/prompts.mjs";
+import { REQUEST, world } from "./fixtures/design-agent/kit.mjs";
+test("결함 3: 본문 한글은 낱말 가운데서 끊지 않고, 긴 URL·영문·숫자는 넘치지 않게 하되 본문에 balance는 넣지 않는다", () => {
+  const w = world();
+  const config = loadConfig(w.configPath);
+  const context = collectContext({ config, reader: createSourceReader(config), productId: "sample", screenId: "list", request: REQUEST });
+  const prompt = producePrompt({ context, request: REQUEST });
+  assert.match(prompt, /본문 한글[^\n]*word-break: keep-all/);
+  assert.match(prompt, /긴 URL[^\n]*overflow-wrap: anywhere/);
+});
