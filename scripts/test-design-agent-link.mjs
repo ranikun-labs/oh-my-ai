@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { contractChecks } from "./design-agent/measure.mjs";
+import { verifyRun } from "./design-agent/evidence.mjs";
 import { claimed, fakeAi, go, goal, html, HINT, pass, says, SORT, verdict, world } from "./fixtures/design-agent/kit.mjs";
 
 const LINK = "주문 내역 보기", TITLE = "불러오지 못했어요";
@@ -223,4 +224,56 @@ test("4차 자리표시: 끝에 {{이름}}이 있는 링크 이름도 맞추고,
   const item = { id: "a", text: "보기 {{name}}", href: "/me" };
   assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "보기 홍길동", href: "/me" }] }, [item], "default"), { defects: [], notRun: [] });
   assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "다른 링크", href: "/x" }] }, [item], "default").notRun, ["link-not-listed:a"]);
+});
+
+// ---- 5차 보완(판 비교: 확인 못 하게 된 판은 쓰지 않음, 기록 검증, 수정 요청에서 확인 필요 빼기, 반복 메뉴) ----
+const unknownLink = `<div>${LINK}</div>`;
+test("5차 M1: 게이트가 확인 못 함(UNKNOWN)인 정상 실행은 기록 검증에서 무효가 되지 않는다", async () => {
+  const ai = fakeAi({ html: html() }, { output: verdict({ G3: "UNKNOWN", issues: [goal("여백")] }) }, { html: html("<p>a</p>") }, pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.notEqual(verifyRun(r.runDir).status, "INVALIDATED", JSON.stringify(verifyRun(r.runDir).reasons));
+});
+
+test("5차 M2: 확인하던 링크를 확인 못 하게 만든 고친 판은 쓰지 않고 이전 판을 유지한다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a>`), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, unknownLink), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.run.final_version, 1);
+  assert.equal(r.run.selection.use, "previous");
+});
+
+test("5차 M2: 틀린 주소 링크를 확인 못 하게 바꾼 고친 판은 이전 판을 유지한다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders/old">${LINK}</a>`), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, unknownLink), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.run.final_version, 1);
+  assert.equal(r.run.selection.use, "previous");
+});
+
+test("5차 M2: 확인 못 했던 링크를 실제로 되살린 고친 판은 뽑힌다", async () => {
+  const ai = fakeAi(claimed({}, unknownLink), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, `<a href="/orders">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.run.final_version, 2);
+  assert.equal(r.run.result, "DELIVERED");
+});
+
+test("5차 M3: 다른 확인된 결함으로 수정이 시작돼도 요청문에 확인 필요 항목과 '모름' 알림은 없고, 확인된 결함과 issue 알림은 있다", async () => {
+  const other = { id: "b", state: "default", kind: "action", text: "다른 링크", href: "/x" };
+  const ai = fakeAi(claimed({}, `<a href="/y">다른 링크</a>${unknownLink}`), { output: verdict({ issues: [goal("배치")], notices: [{ check: "contrast", view: "m375", verdict: "unknown", reason: "UNKNOWN대비문장" }, { check: "contrast", view: "d1440", verdict: "issue", reason: "ISSUE대비문장" }] }) }, claimed({}, `<a href="/x">다른 링크</a><a href="/orders">${LINK}</a>`), pass);
+  const w = world({
+    files: { "copy.ts": `hint: '${HINT}'\nsort: '${SORT}'\nlink: '${LINK}'\ntitle: '${TITLE}'\nother: '다른 링크'\n` },
+    mutate: (config, { product }) => { const source = { repo: product, path: "copy.ts" }; config.products.sample.screens.list.required = [{ source, id: "link.orders", state: "default", kind: "action", text: LINK, href: "/orders" }, { source, ...other }]; },
+  });
+  await go(ai, { w });
+  const revise = ai.calls[2].prompt;
+  assert.ok(revise.includes("기대 /x"), "확인된 결함은 요청문에 있어야 한다");
+  assert.ok(!revise.includes("확인하지 못한 필수 링크"), "확인 필요 항목은 요청문에 없어야 한다");
+  assert.ok(!revise.includes("UNKNOWN대비문장"), "모름 알림은 요청문에 없어야 한다");
+  assert.ok(revise.includes("ISSUE대비문장"), "issue 알림은 요청문에 있어야 한다");
+});
+
+test("5차 ⑧: 위·아래 메뉴처럼 전체 순서가 반복되거나 연속 중복인 정상 화면은 확인 필요로 띄우지 않는다", () => {
+  const items = [{ id: "a", text: LINK, href: "/1" }, { id: "b", text: LINK, href: "/2" }];
+  for (const rows of [["/1", "/2", "/1", "/2"], ["/1", "/1", "/2"]]) {
+    assert.deepEqual(contractChecks({ id: "v", visibleLinks: rows.map(href => ({ name: LINK, href })) }, items, "default"), { defects: [], notRun: [] }, rows.join(","));
+  }
+  assert.equal(contractChecks({ id: "v", visibleLinks: ["/2", "/1"].map(href => ({ name: LINK, href })) }, items, "default").notRun.length, 1, "자리 바꿈은 여전히 확인 필요");
 });

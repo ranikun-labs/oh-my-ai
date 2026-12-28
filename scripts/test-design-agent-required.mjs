@@ -110,8 +110,8 @@ test("확인하지 못한 답은 1판과 2판 모두 한 번만 평가하고, �
     assert.deepEqual([both.calls.length, second.run.final_version, second.run.result, second.run.open_defects.map(item => item.key), verifyRun(second.runDir).reasons], [4, 2, "DELIVERED_WITH_LIMITS", [key], []], `${field}: 2판에서도 틀림`);
     const solved = fakeAi(page(body), reply(must), page(field === "missing" ? full : fixed), clean), third = await go(solved, { w: w() });
     assert.deepEqual([solved.calls.length, third.run.result, third.run.open_defects], [4, "DELIVERED", []], `${field}: 2판에서 확인되면 완료`);
-    if (field === "missing") assert.match(both.calls[2].prompt, new RegExp(`<확인하지 못한 필수 항목>[\\s\\S]*${SORT}[\\s\\S]*</확인하지 못한 필수 항목>`));
-    else assert.ok(!both.calls[2].prompt.includes("확인하지 못한 필수 항목"));
+    // 5차: 확인하지 못한 필수 항목은 수정 요청에 넣지 않고 사람용 확인 목록으로 남긴다(이전에는 요청문에 넣었다).
+    assert.ok(!both.calls[2].prompt.includes("확인하지 못한 필수 항목"), `${field}: 요청문에 확인 필요 항목이 없어야 함`);
     if (field === "notices") assert.ok(both.calls[2].prompt.includes("claim C1"));
     assert.equal(forge(first.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
   }

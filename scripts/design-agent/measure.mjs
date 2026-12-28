@@ -227,7 +227,10 @@ function linkGroupChecks(view, key, group, defects, notRun) {
   }
   // 같은 이름 링크가 목적지만 바꿔 서로 자리를 바꾼 것과 순서만 바뀐 재배치는 이름·주소만으로 구분되지 않는다. 결함으로 단정하지 않고 확인 필요로 남긴다.
   const extras = rows.filter(row => !listed.includes(actualHref(row)));
-  if (extras.length === 0 && new Set(listed).size > 1 && rows.map(actualHref).join("|") !== listed.join("|")) {
+  // 위·아래 메뉴처럼 목록 전체가 반복되거나(/1,/2,/1,/2) 연속 중복(/1,/1,/2)인 정상 화면은 자리 바꿈으로 보지 않는다.
+  const seq = rows.map(actualHref), collapsed = seq.filter((href, index) => href !== seq[index - 1]);
+  const repeated = seq.length % listed.length === 0 && seq.every((href, index) => href === listed[index % listed.length]);
+  if (extras.length === 0 && new Set(listed).size > 1 && !repeated && collapsed.join("|") !== listed.join("|") && seq.join("|") !== listed.join("|")) {
     notRun.push(`link-ambiguous:${ids}: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${key}"`);
     return;
   }

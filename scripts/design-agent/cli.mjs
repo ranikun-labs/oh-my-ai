@@ -132,7 +132,7 @@ function ruleCounts(open, of, evaluationOf) {
     ...(step.notice_answers ?? []).map(item => [`notice|${item.check}|${item.view}`, item.verdict === "issue"]), ...(step.claim_answers ?? []).map(item => [`notice|claim|${item.id}`, item.verdict === "issue"]),
   ]);
   // 앞선 판에서 이어받은 결함은 이번 판이 아니라 그 결함을 적은 판의 답으로 나눈다.
-  const said = saidIn(evaluate), rows = open.filter(item => item.id !== "context"), unsure = item => item.status === "UNKNOWN" || (item.from_version ? saidIn(evaluationOf(item.from_version)) : said)[item.key] === false;
+  const said = saidIn(evaluate), rows = open.filter(item => item.id !== "context"), unsure = item => item.status === "UNKNOWN" || item.unsure === true || (item.from_version ? saidIn(evaluationOf(item.from_version)) : said)[item.key] === false;
   const count = test => rows.filter(test).length, human = item => !unsure(item) && item.carry === true && item.fixable === false;
   const seen = (of("checks")?.unmeasured ?? []).filter(row => evaluate.notice_answers?.some(item => item.check === row.check && item.view === row.view && item.verdict === "ok")).length;
   return [`필수 항목 ${gates.length}개 중 통과 ${gates.filter(gate => gate === "PASS").length}개, 불합격 ${gates.filter(gate => gate === "FAIL").length}개(평가 AI 판단), 화면 ${of("render")?.views?.length ?? 0}개 자동 측정. 고칠 결함 ${count(item => !unsure(item) && !human(item))}건`,
