@@ -203,7 +203,6 @@ const isDigits = v => /^\d+$/.test(v);
 const isSignedDigits = v => /^\+?\d+$/.test(v);
 const isName = v => /^[A-Za-z0-9._/*-]+$/.test(v);
 const isOneChar = v => v.length === 1;
-const isListRange = v => /^[0-9,-]+$/.test(v);
 const jqOk = f => !(f.includes("$") || /\benv\b/.test(f)); // gojq의 env·$ENV 읽기 차단
 const isRepo = v => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(v);
 const isJsonFields = v => /^[A-Za-z0-9_,]+$/.test(v);
@@ -275,7 +274,25 @@ function enclosingRepo(realDir) {
   }
 }
 
-// 읽기 경로 판정. 허용은 임시 폴더 안이거나, 정상 저장소 안(.git 구성 요소 제외, 홈 폴더 자체 저장소 제외)이다.
+// .git 아래에서 읽을 수 있는 것은 저장소의 HEAD 파일 하나뿐이다.
+function isRepoHeadPath(parts) {
+  const i = parts.indexOf(".git");
+  return i === parts.length - 2 && parts[i + 1] === "HEAD";
+}
+
+// 여러 파일을 받는 읽기 명령은 일반 파일만 받는다(폴더·장치 불가). /dev/null과 없는 경로는 통과한다.
+function regularFilesCode(tokens, dir) {
+  for (const t of tokens) {
+    const abs = path.resolve(dir, t);
+    if (abs === "/dev/null") continue;
+    let st = null;
+    try { st = fs.statSync(abs); } catch { st = null; }
+    if (st && !st.isFile()) return "NOT_REGULAR";
+  }
+  return null;
+}
+
+// 읽기 경로 판정. 허용 범위는 임시 폴더 안이거나, 정상 저장소 안(.git 구성 요소 제외, 홈 폴더 자체 저장소 제외)이다.
 // 반환: null(허용) | "PATH"(범위 밖) | "SECRET"(비밀 후보).
 export function readPathCode(token, dir, tmpRoots) {
   if (token === "-") return null;
@@ -284,9 +301,11 @@ export function readPathCode(token, dir, tmpRoots) {
   if (abs === "/dev" || abs.startsWith("/dev/") || abs === "/proc" || abs.startsWith("/proc/") || abs === "/sys" || abs.startsWith("/sys/")) return "PATH";
   const real = resolveExisting(abs);
   if (real === null) return "PATH";
-  if (secretName(path.basename(abs)) || secretName(path.basename(real)) || secretSegment(real) || secretSegment(abs)) return "SECRET";
+  if (secretSegment(real) || secretSegment(abs)) return "SECRET";
+  const realParts = real.split(path.sep);
+  if (realParts.some(c => secretName(c)) || abs.split(path.sep).some(c => secretName(c))) return "SECRET";
+  if (realParts.includes(".git") && !isRepoHeadPath(realParts)) return "PATH";
   if (tmpRoots.some(r => insideDir(real, r))) return null;
-  if (real.split(path.sep).includes(".git")) return "PATH";
   let isDir = false;
   try { isDir = fs.statSync(real).isDirectory(); } catch { isDir = false; }
   const root = enclosingRepo(isDir ? real : path.dirname(real));
@@ -296,7 +315,7 @@ export function readPathCode(token, dir, tmpRoots) {
 
 // 재귀 읽기 대상 폴더 안에 비밀 후보가 있는지 본다. 심볼릭 링크는 따라가지 않고, .git 폴더 안으로는 내려가지 않는다.
 // 단, .git/config에 자격 증명이 든 원격 주소가 있으면 비밀로 본다.
-export function treeCode(absDir) {
+export function treeCode(absDir, { allowGit = false } = {}) {
   let real;
   try { real = resolveExisting(absDir); } catch { return "PATH"; }
   if (real === null) return "PATH";
@@ -314,8 +333,9 @@ export function treeCode(absDir) {
       if (seen > MAX_WALK_ENTRIES) return "TREE_LIMIT";
       const full = path.join(d, e.name);
       if (secretName(e.name) || secretSegment(full)) return "SECRET";
-      if (e.name === ".git" && e.isDirectory()) {
-        if (credentialInConfig(path.join(full, "config"))) return "SECRET";
+      if (e.name === ".git") {
+        if (!allowGit) return "GIT_IN_TREE";
+        if (e.isDirectory() && credentialInConfig(path.join(full, "config"))) return "SECRET";
         continue;
       }
       if (e.isDirectory()) queue.push(full);
@@ -450,18 +470,69 @@ function remoteNamesOf(entries) {
   return names;
 }
 
-// git 위치 인자 검사. rev:path의 path 쪽과 파일 이름이 저장소 밖이거나 비밀이면 거부한다.
-function gitPositionalCode(tokens, root) {
-  for (const tok of tokens) {
-    const part = tok.includes(":") ? tok.slice(tok.lastIndexOf(":") + 1) : tok;
-    if (part === "") continue;
-    const abs = path.resolve(root, part);
-    if (!insideDir(abs, root)) return "GIT_PATH";
-    const real = resolveExisting(abs);
-    if (real === null || !insideDir(real, root)) return "GIT_PATH";
-    const rel = path.relative(root, real);
-    if (rel.split(path.sep).includes(".git")) return "SECRET";
-    if (secretName(path.basename(abs)) || secretName(path.basename(real)) || secretSegment(real)) return "SECRET";
+// git 위치 인자 검사. 명령마다 인자의 뜻이 달라서 모드별로 본다.
+// rev: 앞부분은 리비전(범위 A..B, A...B 포함), 뒤의 `--` 다음은 경로.
+// path: 모든 인자가 경로. tree: 첫 인자만 리비전, 나머지는 경로. grep은 첫 패턴을 빼고 rev 모드.
+const REV_CHARS = /^[A-Za-z0-9._/@^{}*~-]+$/;
+
+// `--`를 기준으로 옵션·앞 인자(pre)·뒤 인자(post, 경로)를 나눈다.
+function parseGitArgs(list, spec) {
+  const k = list.indexOf("--");
+  const optPart = k === -1 ? list : list.slice(0, k);
+  const post = k === -1 ? [] : list.slice(k + 1);
+  const parsed = parseArgs(optPart, spec);
+  if (!parsed) return null;
+  return { opts: parsed.opts, pre: parsed.pos, post };
+}
+
+// 경로 인자. 상대 경로만 허용하고 `..`·`~`·`.`로 시작하는 것은 거부한다(절대 경로는 여기서 막는다).
+// 정규화와 realpath가 저장소 안이어야 하고, 비밀 이름 구간이나 .git 구간이면 거부한다.
+function repoPathCode(t, root) {
+  if (t === "") return null;
+  if (path.isAbsolute(t) || /^[~.]/.test(t) || t.split("/").includes("..")) return "GIT_PATH";
+  const abs = path.resolve(root, t);
+  if (!insideDir(abs, root)) return "GIT_PATH";
+  const real = resolveExisting(abs);
+  if (real === null || !insideDir(real, root)) return "GIT_PATH";
+  const parts = path.relative(root, real).split(path.sep);
+  if (parts.some(c => c === ".git" || secretName(c))) return "SECRET";
+  if (secretSegment(real)) return "SECRET";
+  return null;
+}
+
+// 리비전 인자. 절대 경로·`~`·`.` 시작과 `..` 경로 구간은 거부한다. rev:path는 path 쪽을 경로 규칙으로 본다.
+// 범위 A..B, A...B는 양쪽을 각각 리비전으로 본다. 그 밖의 인자는 저장소 안에 같은 이름이 있으면 경로로도 풀릴 수 있어 거부한다.
+function revTokenCode(t, root) {
+  if (/^[/~.]/.test(t)) return "GIT_PATH";
+  if (t.includes(":")) {
+    const colon = t.indexOf(":");
+    const rev = t.slice(0, colon);
+    const p = t.slice(colon + 1);
+    if (rev !== "" && !REV_CHARS.test(rev)) return "GIT_REV";
+    return repoPathCode(p, root);
+  }
+  if (t.includes("..")) {
+    const parts = t.split(/\.\.\.?/);
+    if (parts.length > 2) return "GIT_REV";
+    for (const part of parts) {
+      if (part !== "" && (/^[/~.]/.test(part) || !REV_CHARS.test(part))) return "GIT_REV";
+    }
+    return null;
+  }
+  if (!REV_CHARS.test(t)) return "GIT_REV";
+  if (fs.existsSync(path.join(root, t))) return "GIT_PATH";
+  return null;
+}
+
+function gitPositionalCode(mode, pre, post, root) {
+  for (let idx = 0; idx < pre.length; idx += 1) {
+    const t = pre[idx];
+    const code = mode === "path" || (mode === "tree" && idx > 0) ? repoPathCode(t, root) : revTokenCode(t, root);
+    if (code) return code;
+  }
+  for (const t of post) {
+    const code = repoPathCode(t, root);
+    if (code) return code;
   }
   return null;
 }
@@ -487,15 +558,29 @@ const GIT_READ = {
     val: { "-n": isDigits, "--max-count": isDigits, "--since": null, "--until": null, "--author": null, "--grep": null }, attached: [/^-\d+$/] },
 };
 
+// git 위치 인자 모드(명령별). 자세한 규칙은 gitPositionalCode 주석.
+const GIT_POS_MODE = {
+  show: "rev", diff: "rev", log: "rev", "rev-list": "rev", "merge-base": "rev", "cat-file": "rev",
+  "range-diff": "rev", "rev-parse": "rev", branch: "rev", tag: "rev", grep: "rev",
+  "ls-tree": "tree", "ls-files": "path", status: "path", "check-ignore": "path", blame: "path",
+};
+
 function judgeGit(args, ctx) {
-  let i = 0;
   let dir = ctx.dir;
+  let cCount = 0;
+  let i = 0;
+  // 전역 옵션: -C는 한 번만, 절대 경로만. 붙임 형태(-C/x)와 두 번째 -C는 거부한다.
   while (i < args.length && args[i].startsWith("-")) {
-    if (args[i] === "-C") {
-      if (args[i + 1] === undefined) return "GIT_OPTION";
-      dir = path.resolve(ctx.dir, args[i + 1]);
+    const a = args[i];
+    if (a === "-C") {
+      cCount += 1;
+      const v = args[i + 1];
+      if (cCount > 1 || v === undefined || !path.isAbsolute(v)) return "GIT_OPTION";
+      dir = v;
       i += 2;
-    } else if (args[i] === "--no-pager") {
+    } else if (a.startsWith("-C")) {
+      return "GIT_OPTION";
+    } else if (a === "--no-pager") {
       i += 1;
     } else {
       return "GIT_GLOBAL";
@@ -504,14 +589,18 @@ function judgeGit(args, ctx) {
   const sub = args[i];
   if (sub === undefined) return "GIT_SUB";
   const rest = args.slice(i + 1);
+  if (rest.some(a => a === "-C" || a.startsWith("-C"))) return "GIT_OPTION";
   const info = repoAt(dir, ctx.tmpRoots);
   if (info.code) return info.code;
   const { repo } = info;
 
   if (Object.hasOwn(GIT_READ, sub)) {
-    const parsed = parseArgs(rest, GIT_READ[sub]);
-    if (!parsed) return "GIT_OPTION";
-    return gitPositionalCode(parsed.pos, repo.root);
+    const p = parseGitArgs(rest, GIT_READ[sub]);
+    if (!p) return "GIT_OPTION";
+    let pre = p.pre;
+    // git grep은 -e가 없으면 첫 인자가 패턴이다. 패턴은 경로 규칙에서 뺀다.
+    if (sub === "grep" && !p.opts.includes("-e") && pre.length > 0) pre = pre.slice(1);
+    return gitPositionalCode(GIT_POS_MODE[sub], pre, p.post, repo.root);
   }
   switch (sub) {
     case "worktree": {
@@ -523,29 +612,29 @@ function judgeGit(args, ctx) {
       return parseArgs(rest, { bool: ["-v", "--verbose"], val: {}, maxPos: 0 }) ? null : "GIT_OPTION";
     }
     case "tag": {
-      const parsed = parseArgs(rest, { bool: ["--list", "-l"], val: {} });
-      if (!parsed) return "GIT_OPTION";
-      if (parsed.pos.length > 0 && !parsed.opts.some(o => o === "--list" || o === "-l")) return "GIT_SUB";
-      return gitPositionalCode(parsed.pos, repo.root);
+      const p = parseGitArgs(rest, { bool: ["--list", "-l"], val: {} });
+      if (!p) return "GIT_OPTION";
+      if (p.pre.length + p.post.length > 0 && !p.opts.some(o => o === "--list" || o === "-l")) return "GIT_SUB";
+      return gitPositionalCode("rev", p.pre, p.post, repo.root);
     }
     case "check-ignore": {
-      const parsed = parseArgs(rest, { bool: ["-q", "--quiet", "-v", "--verbose", "-n", "--non-matching"], val: {}, minPos: 1 });
-      if (!parsed) return "GIT_OPTION";
-      return gitPositionalCode(parsed.pos, repo.root);
+      const p = parseGitArgs(rest, { bool: ["-q", "--quiet", "-v", "--verbose", "-n", "--non-matching"], val: {} });
+      if (!p || p.pre.length + p.post.length === 0) return "GIT_OPTION";
+      return gitPositionalCode("path", p.pre, p.post, repo.root);
     }
     case "range-diff": {
-      const parsed = parseArgs(rest, { bool: ["--no-color"], val: {}, minPos: 1, maxPos: 3 });
-      if (!parsed) return "GIT_OPTION";
-      return gitPositionalCode(parsed.pos, repo.root);
+      const p = parseGitArgs(rest, { bool: ["--no-color"], val: {} });
+      if (!p || p.pre.length + p.post.length < 1 || p.pre.length + p.post.length > 3) return "GIT_OPTION";
+      return gitPositionalCode("rev", p.pre, p.post, repo.root);
     }
     case "branch": {
-      const parsed = parseArgs(rest, {
+      const p = parseGitArgs(rest, {
         bool: ["-a", "--all", "-r", "--remotes", "-v", "-vv", "--list", "-l", "--show-current", "--no-color"],
         val: { "--contains": null, "--merged": null, "--no-merged": null, "--points-at": null, "--sort": null, "--format": null },
       });
-      if (!parsed) return "GIT_OPTION";
-      if (parsed.pos.length > 0 && !parsed.opts.some(o => o === "--list" || o === "-l")) return "GIT_BRANCH_WRITE";
-      return gitPositionalCode(parsed.pos, repo.root);
+      if (!p) return "GIT_OPTION";
+      if (p.pre.length + p.post.length > 0 && !p.opts.some(o => o === "--list" || o === "-l")) return "GIT_BRANCH_WRITE";
+      return gitPositionalCode("rev", p.pre, p.post, repo.root);
     }
     case "ls-remote": {
       const parsed = parseArgs(rest, { bool: ["--heads", "--tags", "--refs"], val: {}, maxPos: 2 });
@@ -585,18 +674,10 @@ const FILE_READ = {
   tail: { spec: { bool: ["-q", "-v"], val: { "-n": isSignedDigits, "-c": isSignedDigits }, attached: [/^-\d+$/] }, files: true },
   wc: { spec: { bool: ["-l", "-w", "-c", "-m", "-L"], val: {} }, files: true },
   ls: { spec: { bool: ["-l", "-a", "-A", "-1", "-d", "-h", "-t", "-S", "-r"], val: {} }, files: true },
-  stat: { spec: { bool: ["-L"], val: { "-c": null } }, files: true },
-  file: { spec: { bool: ["-b", "-i", "-L", "-s", "-n"], val: {} }, files: true },
-  nl: { spec: { bool: [], val: {} }, files: true },
-  cut: { spec: { bool: ["-s"], val: { "-d": isOneChar, "-f": isListRange, "-c": isListRange, "-b": isListRange } }, files: true },
   tr: { spec: { bool: ["-d", "-s", "-c"], val: {}, maxPos: 2 }, files: false },
-  uniq: { spec: { bool: ["-c", "-d", "-u", "-i"], val: { "-f": isDigits, "-s": isDigits, "-w": isDigits }, maxPos: 1 }, files: true },
-  diff: { spec: { bool: ["-u", "-q", "-s", "-i", "-w", "-b", "-B", "-N", "--brief"], val: { "-U": isDigits, "--unified": isDigits }, attached: [/^-U\d+$/] }, files: true, minPos: 2, maxPos: 2 },
   cmp: { spec: { bool: ["-s", "-l", "-b"], val: {}, minPos: 2, maxPos: 2 }, files: true },
-  sha256sum: { spec: { bool: ["-c"], val: {} }, files: true },
   basename: { spec: { bool: ["-a"], val: { "-s": null } }, files: false },
   dirname: { spec: { bool: [], val: {} }, files: false },
-  realpath: { spec: { bool: ["-e", "-m", "-q", "-s"], val: {} }, files: true },
   pwd: { spec: { bool: ["-L", "-P"], val: {}, maxPos: 0 }, files: false },
   printf: { spec: { bool: [], val: {} }, files: false },
   true: { spec: { bool: [], val: {}, maxPos: 0 }, files: false },
@@ -650,6 +731,10 @@ function judgeFileRead(name, args, ctx) {
   if (entry.files) {
     const bad = readPathsCode(files, ctx.dir, ctx.tmpRoots);
     if (bad) return bad;
+    if (!recursive && name !== "ls") {
+      const notRegular = regularFilesCode(files, ctx.dir);
+      if (notRegular) return notRegular;
+    }
   }
   if (recursive && (name === "grep" || name === "rg")) {
     const targets = files.length > 0 ? files : ["."];
@@ -658,7 +743,7 @@ function judgeFileRead(name, args, ctx) {
       if (code) return code;
     }
     for (const t of targets) {
-      const code = treeCode(path.resolve(ctx.dir, t));
+      const code = treeCode(path.resolve(ctx.dir, t), { allowGit: name === "rg" });
       if (code) return code;
     }
   }
@@ -748,6 +833,9 @@ const CODE_KO = Object.freeze({
   GIT_REMOTE: "git 원격은 저장소 설정에 있는 이름만 허용됩니다(URL과 경로는 불가)",
   GIT_REFSPEC: "git 참조 이름은 단순 이름만 허용됩니다",
   GIT_PATH: "git 인자의 경로가 저장소 밖을 가리킵니다",
+  GIT_IN_TREE: "재귀 읽기 대상 안에 .git이 있어 거부합니다(grep·find는 .git을 읽지 않는다)",
+  GIT_REV: "git 리비전 인자가 허용 문법(이름, 범위 A..B, rev:상대경로)이 아닙니다",
+  NOT_REGULAR: "여러 파일을 받는 읽기 명령은 일반 파일만 받습니다(폴더·장치 불가)",
   NOT_REPO: "대상 폴더에 .git이 직접 있는 저장소가 아니므로 git 조회를 거부합니다(위로 올라가며 찾지 않습니다)",
   TEMP_REPO: "임시 폴더 안의 저장소는 git 조회를 거부합니다",
   SYMLINK_GIT: ".git이 심볼릭 링크라 거부합니다",

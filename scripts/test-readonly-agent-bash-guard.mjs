@@ -224,7 +224,8 @@ check("MAJOR-3: 비밀 후보 이름, 재귀 읽기의 비밀, /proc·/sys·/dev
   assert.equal(allowed(`grep -rn x ${REPO_SECRET}/nested`, ROOT), false);
   assert.equal(allowed("cat /dev/null", REPO_OK), true);
   assert.equal(allowed("grep -rn x scripts", REPO_OK), true, "비밀 후보 없는 재귀 읽기는 통과");
-  assert.equal(allowed("grep -rn x .", REPO_OK), true, "저장소 최상위 재귀 읽기");
+  assert.equal(allowed("grep -rn x .", REPO_OK), false, "저장소 최상위 재귀 읽기는 .git 때문에 거부");
+  assert.equal(allowed("grep -rn x scripts", REPO_OK), true, "하위 폴더 재귀 읽기");
 });
 check("MAJOR-4: 원격 주소 clone·checkout·fetch는 명령 목록에서 빠져 거부된다", () => {
   assert.equal(allowed("git clone https://x.example/r.git /var/tmp/u", REPO_OK), false);
@@ -243,7 +244,7 @@ check("MINOR-1: 명령 길이 상한과 선형 처리: 20만 자 공백은 1초 
 check("MINOR-2: 짧은 옵션 묶음은 글자마다 허용 옵션일 때만 받는다", () => {
   assert.equal(allowed("ls -la scripts", REPO_OK), true);
   assert.equal(allowed("grep -rn readonly scripts/lib", REPO_OK), true);
-  assert.equal(allowed("grep -ni readonly scripts/lib", REPO_OK), true);
+  assert.equal(allowed("grep -ni readonly scripts/lib/x.mjs", REPO_OK), true);
   assert.equal(allowed("sort -rn scripts/lib/x.txt", REPO_OK), true);
   assert.equal(allowed("git status -sb", REPO_OK), true);
   assert.equal(allowed("git diff -w --word-diff --stat=80 HEAD~1 HEAD", REPO_OK), true);
@@ -254,6 +255,51 @@ check("MINOR-4: ls-remote 주소 인자와 merge-tree --write-tree는 거부, fe
   assert.equal(allowed("git ls-remote /var/tmp/x", REPO_OK), false);
   assert.equal(allowed("git ls-remote origin", REPO_OK), true);
   assert.equal(allowed("git merge-tree --write-tree HEAD HEAD~1", REPO_OK), false);
+});
+
+// ---------- 3b. 3차 재검수 지적 (E-1~E-6) ----------
+check("E-1: -C는 한 번만, 절대 경로만, 붙임 형태와 하위 명령 뒤 -C는 거부한다", () => {
+  assert.equal(allowed(`git -C ${REPO_OK} -C ${REPO_OK} status --short`, ROOT), false);
+  assert.equal(allowed(`git --no-pager -C ${REPO_OK} -C ${REPO_OK} log -1`, ROOT), false);
+  assert.equal(allowed("git -C scripts status --short", REPO_OK), false, "상대 경로");
+  assert.equal(allowed(`git -C${REPO_OK} status --short`, ROOT), false, "붙임 형태");
+  assert.equal(allowed(`git status -C ${REPO_OK}`, ROOT), false, "하위 명령 뒤");
+  assert.equal(allowed(`git -C ${REPO_OK} status --short`, ROOT), true, "정상 한 번");
+});
+check("E-2: 위치 인자 문자 규칙, 범위 표기, rev:path, git grep 첫 패턴 규칙", () => {
+  assert.equal(allowed("git show HEAD:../x", REPO_OK), false);
+  assert.equal(allowed("git show HEAD:/etc/hostname", REPO_OK), false);
+  assert.equal(allowed("git diff HEAD -- /etc/hostname", REPO_OK), false);
+  assert.equal(allowed("git diff /etc/hostname HEAD", REPO_OK), false);
+  assert.equal(allowed("git diff HEAD -- scripts/../../x", REPO_OK), false);
+  assert.equal(allowed("git grep x -- ../x", REPO_OK), false);
+  assert.equal(allowed("git grep -e ../x -- scripts", REPO_OK), true, "-e 패턴은 경로 규칙 밖");
+  assert.equal(allowed("git diff HEAD~1..HEAD", REPO_OK), true, "두 점 범위");
+  assert.equal(allowed("git diff HEAD...HEAD", REPO_OK), true, "세 점 범위");
+  assert.equal(allowed("git diff HEAD -- README.md", REPO_OK), true);
+  assert.equal(allowed("git show HEAD:README.md", REPO_OK), true);
+});
+check("E-3: 파일 diff는 목록에서 뺐고, 여러 파일을 받는 읽기 명령은 폴더 인자를 거부한다", () => {
+  assert.equal(allowed("diff scripts README.md", REPO_OK), false);
+  assert.equal(allowed("cmp scripts README.md", REPO_OK), false);
+  assert.equal(allowed("cat scripts", REPO_OK), false);
+  assert.equal(allowed("cmp README.md scripts/test-tracked.mjs", REPO_OK), true);
+  assert.equal(allowed("ls scripts", REPO_OK), true, "ls는 폴더 인자를 받는다");
+});
+check("E-5: 저장소 최상위 재귀는 .git을 읽지 않는다. .git 직접 읽기는 HEAD만 허용", () => {
+  assert.equal(allowed("grep -rn x .", REPO_OK), false);
+  assert.equal(allowed("find . -name README.md", REPO_OK), false);
+  assert.equal(allowed("cat .git/config", REPO_OK), false);
+  assert.equal(allowed("cat .git/HEAD", REPO_OK), true);
+  assert.equal(allowed("cat .git/objects/x", REPO_OK), false);
+  assert.equal(allowed("rg -n x .", REPO_OK), true, "rg는 숨김 폴더를 건너뛴다");
+  assert.equal(allowed("rg --hidden x .", REPO_OK), false);
+  assert.equal(allowed("rg -uu x .", REPO_OK), false);
+});
+check("E-6: 비밀 후보 이름은 경로의 모든 구간에서 검사한다", () => {
+  assert.equal(allowed(`cat ${REPO_SECRET}/nested/.npmrc/x.txt`, ROOT), false);
+  assert.equal(allowed(`cat ${REPO_OK}/id_dir/readme`, ROOT), false);
+  assert.equal(allowed("git show HEAD:nested/.npmrc", REPO_SECRET), false);
 });
 
 // ---------- 4. 훅 진입점 ----------
