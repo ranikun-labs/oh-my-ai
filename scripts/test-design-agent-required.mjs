@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { verifyRun } from "./design-agent/evidence.mjs";
+import { askedToFix } from "./design-agent/prompts.mjs";
 import { decideResult } from "./design-agent/workflow.mjs";
 import {
   cli, root, fresh, REQUEST, statusOf, world, html, verdict, saysOutputs, fakeAi, good, pass, go, HINT, SORT, requiredWorld, full, says, say, need, unverified,
@@ -112,7 +113,8 @@ test("확인하지 못한 답은 1판과 2판 모두 한 번만 평가하고, �
     assert.deepEqual([solved.calls.length, third.run.result, third.run.open_defects], [4, "DELIVERED", []], `${field}: 2판에서 확인되면 완료`);
     // 5차: 확인하지 못한 필수 항목은 수정 요청에 넣지 않고 사람용 확인 목록으로 남긴다(이전에는 요청문에 넣었다).
     assert.ok(!both.calls[2].prompt.includes("확인하지 못한 필수 항목"), `${field}: 요청문에 확인 필요 항목이 없어야 함`);
-    if (field === "notices") assert.ok(both.calls[2].prompt.includes("claim C1"));
+    // 6차 N2: 확인하지 못한 근거 알림(C1)은 수정 요청에 넣지 않고 확인 필요로 남긴다(이전에는 요청문에 넣었다).
+    if (field === "notices") assert.ok(!both.calls[2].prompt.includes("claim C1"), "확인 못 한 알림은 요청문에 없어야 함");
     assert.equal(forge(first.runDir, run => { run.open_defects = []; run.result = "DELIVERED"; }).status, "INVALIDATED");
   }
 });
@@ -550,4 +552,13 @@ test("5차 ⑦: 확인 필요 항목과 모름 알림은 '남은 결함'과 섞�
   const out = statusOf(r);
   assert.match(out, /확인 필요: .*UNKNOWN대비문장/);
   assert.ok(!out.split("\n").some(line => line.includes("남은 결함") && line.includes("UNKNOWN대비문장")), "모름 알림이 남은 결함 줄에 섞이면 안 된다");
+});
+
+// ---- 6차 N2: 수정 요청에 넣을 것은 확인된 것뿐이다 ----
+test("6차 N2: 수정 요청에 넣는 것은 판정 FAIL과 issue 답 알림뿐이고, unknown·답 없음·모르는 값은 빠진다", () => {
+  assert.equal(askedToFix({ status: "FAIL", id: "G3" }), true, "판정 FAIL");
+  assert.equal(askedToFix({ id: "notice", status: "NOTICE", answer: "issue" }), true, "issue 답");
+  assert.equal(askedToFix({ id: "notice", status: "NOTICE", answer: "unknown", unsure: true }), false, "unknown 답");
+  assert.equal(askedToFix({ id: "notice", status: "NOTICE" }), false, "답 없음");
+  assert.equal(askedToFix({ id: "notice", status: "NOTICE", answer: "maybe" }), false, "모르는 값");
 });

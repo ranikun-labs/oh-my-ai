@@ -41,7 +41,10 @@ export function chooseVersion({ before, after, fixes = [], worse = [], regressed
   // 고치지 못했다고 답하고 지적에는 적지 않았어도 줄어든 것으로 세지 않는다.
   const left = design => Math.max(count(after, design), count(fixes.filter(item => item.verdict !== "fixed").map(item => item.key), design));
   // 확인하지 못하게 된 링크·제목(확인 필요)은 결함과 함께 세고, 확인하던 것을 확인 못 하게 만든 판은 쓰지 않는다.
-  const unverified = [before, after].map(keys => keys.filter(key => key.startsWith("contract-limit|")).length);
+  // 순서: 지켜지던 뜻 회귀 > 확인하던 것을 못 재게 됨 > 필수 결함 수 > 디자인 지적 수 > 품질 저하.
+  // 이전 판을 우선하는 것은 확인할 수 있던 링크·제목을 못 재게 된 경우뿐이다. 같은 이름 링크의 자리 바꿈·추가는 필수 결함 수에만 센다.
+  const lost = key => /^contract-limit\|(link-not-listed|link-unmeasured|link-truncated|link-name-cut|title-|view-missing)/.test(key);
+  const unverified = [before, after].map(keys => keys.filter(lost).length);
   const counts = { required: [count(before, false), left(false)], design: [count(before, true), left(true)], worse: worse.length, ...(unverified.some(Boolean) ? { unverified } : {}) };
   const pick = (by, bad) => ({ use: bad ? "previous" : "revised", by, counts });
   if (regressed) return pick("regression", true);

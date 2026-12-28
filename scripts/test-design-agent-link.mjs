@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { contractChecks } from "./design-agent/measure.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
+import { choiceLine, keptLine, openLine } from "./design-agent/human.mjs";
 import { claimed, fakeAi, go, goal, html, HINT, pass, says, SORT, verdict, world } from "./fixtures/design-agent/kit.mjs";
 
 const LINK = "주문 내역 보기", TITLE = "불러오지 못했어요";
@@ -276,4 +277,41 @@ test("5차 ⑧: 위·아래 메뉴처럼 전체 순서가 반복되거나 연속
     assert.deepEqual(contractChecks({ id: "v", visibleLinks: rows.map(href => ({ name: LINK, href })) }, items, "default"), { defects: [], notRun: [] }, rows.join(","));
   }
   assert.equal(contractChecks({ id: "v", visibleLinks: ["/2", "/1"].map(href => ({ name: LINK, href })) }, items, "default").notRun.length, 1, "자리 바꿈은 여전히 확인 필요");
+});
+
+// ---- 6차(N1 판 선택, N3 사람용 출력) ----
+const twoLinks = source => [{ id: "a", state: "default", kind: "action", text: LINK, href: "/1", source }, { id: "b", state: "default", kind: "action", text: LINK, href: "/2", source }];
+test("6차 N1: 넘침 2건을 고치고 링크 누락이 같은 이름 자리 바꿈으로 바뀐 2판은 고른다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/1">${LINK}</a><!--fake-over=2-->`), pass, claimed({}, `<a href="/2">${LINK}</a><a href="/1">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(twoLinks) });
+  assert.equal(r.run.final_version, 2);
+  assert.notEqual(verifyRun(r.runDir).status, "INVALIDATED");
+});
+test("6차 N1: 넘침 3건을 고치고 같은 이름 링크가 하나 늘어난 2판은 고른다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/1">${LINK}</a><!--fake-over=3-->`), pass, claimed({}, `<a href="/1">${LINK}</a><a href="/9">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(source => [{ id: "a", state: "default", kind: "action", text: LINK, href: "/1", source }]) });
+  assert.equal(r.run.final_version, 2);
+  assert.notEqual(verifyRun(r.runDir).status, "INVALIDATED");
+});
+test("6차 N3: 모든 종류의 항목을 넣어도 사람용 출력에 undefined·null이 없고 확인할 이름이 나온다", () => {
+  const items = [
+    { check: "contrast", view: "m375", selector: "p", detail: "대비 낮음" },
+    { check: "text-clipped" },
+    { id: "G3", status: "FAIL", reason: "고지 빠짐" },
+    { id: "G9", reason: undefined },
+    { required: { id: "empty.hint", kind: "text", states: ["empty"], text: "힌트" }, reason: "빠짐" },
+    { id: "content", key: "contract-limit|link-not-listed:link.orders", reason: "m375:link-not-listed:link.orders", status: "UNKNOWN" },
+    { id: "notice", area: "contrast m375", reason: "잘 모름", unsure: true, answer: "unknown" },
+    { id: "content", reason: "x", area: undefined, from_version: 2 },
+    {},
+  ];
+  const lines = items.map(item => openLine(item));
+  for (const line of lines) assert.ok(!/undefined|null/.test(line), line);
+  assert.match(lines[5], /link\.orders/);
+  assert.match(lines[5], /화면 m375/);
+  assert.match(openLine(items[5], { withView: false }), /^(?!.*화면)/);
+  assert.match(choiceLine({ use: "previous", by: "unverified", counts: { required: [0, 1], design: [0, 0], worse: 0, unverified: [0, 1] } }), /확인하던 링크·제목을 확인하지 못하게 되어/);
+  assert.match(keptLine("revision_unverified_previous_kept"), /확인하지 못하게 되어 이전 판/);
+  assert.ok(keptLine("revision_worse_previous_kept").length > 0);
+  assert.equal(keptLine(undefined), "");
 });

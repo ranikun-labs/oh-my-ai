@@ -11,6 +11,7 @@ import { previewContext, removeActiveScratch, runDesign } from "./design-steps.m
 import { verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
 import { PRODUCT_APPLICATION } from "./prompts.mjs";
+import { choiceLine, keptLine, openLine } from "./human.mjs";
 
 const USAGE = `사용법
   node scripts/design-agent/cli.mjs run --product <id> --screen <id> --request-file <파일> --config <비공개 설정> [--model <모델>] [--effort <강도>] [--out <저장 위치>] [--deliver <파일,...>] [--json]
@@ -108,11 +109,6 @@ function dataLines(run) {
     ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
 }
 
-/** 고른 이유는 실제로 센 수로 말한다. */
-function choiceText({ use, by, counts }) {
-  const why = { regression: "지켜지던 뜻이나 필수 안내가 나빠짐", required: `필수 결함이 ${use === "previous" ? "늘어남" : "줄어듦"}`, design: `필수 결함 수는 같고 디자인 지적이 ${use === "previous" ? "늘어남" : "줄어듦"}`, quality: use === "previous" ? "결함 수는 같고 품질이 나빠진 화면이 있음" : "결함 수가 같고 나빠졌다고 확인된 화면이 없음" }[by];
-  return `${use === "previous" ? "이전 판을 유지함" : "고친 판을 씀"}: ${why}(필수 결함 ${counts.required.join("→")}건, 디자인 지적 ${counts.design.join("→")}건, 품질이 나빠진 화면 ${counts.worse}개)${use === "revised" && counts.worse > 0 ? ". 나빠진 품질은 한계로 남김" : ""}`;
-}
 /** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
 function revisionLines(run) {
   const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
@@ -121,7 +117,7 @@ function revisionLines(run) {
     ...unseen.map(step => `수정 AI가 그림을 받지 못한 결함 상태: ${step.states_without_image.join(", ")}(그림은 최대 ${step.image_limit}장)`),
     ...(compared ? [`수정 전후 그림 비교(${compared.version}판, 평가 AI 판단): 달라진 화면 ${compared.compared_views.length}개 중 새로 나빠짐 ${count("worse")}개, 확인하지 못함 ${count("unknown", "unanswered")}개`] : []),
     ...run.steps.filter(step => step.id === "evaluate" && step.fix_answers).map(step => { const of = (...verdicts) => step.fix_answers.filter(item => verdicts.includes(item.verdict)).length; return `고칠 항목 ${step.fix_answers.length}개(${step.version}판, 평가 AI 판단): 해결 ${of("fixed")}개, 일부 ${of("partial")}개, 미해결 ${of("unfixed")}개, 확인하지 못함 ${of("unknown", "unanswered")}개`; }),
-    ...(run.selection ? [`고른 판: ${run.final_version}판. ${choiceText(run.selection)}`] : []),
+    ...(run.selection ? [`고른 판: ${run.final_version}판. ${choiceLine(run.selection)}`] : []),
   ];
 }
 
@@ -204,12 +200,12 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
   if (run) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
-    // 확인 필요(확인 못 함·모름)는 남은 결함과 섞지 않고 따로 묶어 보여 준다. 요청문에서 뺐으니 사람이 보는 곳이 여기다.
+    // 확인 필요(확인 못 함·모름)는 남은 결함과 섞지 않고 따로 묶는다. 수정 요청에서 뺐으니 사람이 보는 곳이 여기다.
     const unsure = open.filter(item => item.unsure === true || item.status === "UNKNOWN"), groups = new Map();
-    for (const item of unsure) { const key = `${item.area} ${String(item.reason).replace(/^[^:]*:/, "")}`.replace(/\s+/g, " ").trim(); groups.set(key, (groups.get(key) ?? 0) + 1); }
-    for (const [key, count] of groups) lines.push(`  확인 필요: ${key}${count > 1 ? ` (${count}곳)` : ""}`);
+    for (const item of unsure) { const line = openLine(item, { withView: false }); groups.set(line, (groups.get(line) ?? 0) + 1); }
+    for (const [line, count] of groups) lines.push(`  확인 필요: ${line}${count > 1 ? ` (${count}곳)` : ""}`);
     for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].filter(item => !unsure.includes(item)).slice(0, 10)) {
-      lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물", content: "콘텐츠" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
+      lines.push(`  남은 결함: ${openLine(defect)}`);
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
     const judged = run.steps.find(step => step.id === "evaluate" && step.version === run.final_version)?.required_judgement;
@@ -240,8 +236,7 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
-    if (run.revision_note === "revision_regressed_previous_kept") lines.push("수정했더니 지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지했습니다.");
-    if (run.revision_note === "revision_worse_previous_kept") lines.push("수정했더니 결함이 늘어 이전 판을 유지했습니다.");
+    if (keptLine(run.revision_note)) lines.push(keptLine(run.revision_note));
     lines.push(...revisionLines(run), ...dataLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
