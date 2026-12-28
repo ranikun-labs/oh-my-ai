@@ -1,6 +1,8 @@
 // RPL-357 2단계: 로컬 파일 원천 어댑터. fs 와 git check-ignore 를 쓴다. 로컬 CLI 와 resolve 의 임시 트리가 쓴다.
-// 기존 동작 유지: .gitignore 확인이 실패하면 경고만 남기고 거르지 않는다(fail-open). 서버 어댑터는 예외를 던진다(fail-closed).
-// 예외: 제한 시간에 걸리면 IgnoreCheckTimeoutError 를 던진다. 거르지 않은 목록을 정상 결과처럼 내지 않기 위해서다(RPL-608).
+// .gitignore 확인이 실패할 때(knowledge-mcp-tools.md §3):
+//  - 작업 폴더(createLocalSource: manifest·check·init)는 경고만 남기고 거르지 않는다(fail-open).
+//  - 고정 커밋(createSnapshotSource: resolve·show·candidates·검토 중)은 IgnoreCheckError 를 던진다(fail-closed). 무시 문서가 결과에 나오지 않게 한다.
+// 작업 폴더도 제한 시간에 걸리면 IgnoreCheckTimeoutError 를 던진다. 거르지 않은 목록을 정상 결과처럼 내지 않기 위해서다(RPL-608).
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,17 +14,28 @@ const SKIP_DIRS = new Set([".git", "node_modules", "source-inputs", "templates",
 // 무시 판정 git 호출 하나의 제한 시간. 보통 1초 안에 끝난다.
 const IGNORE_TIMEOUT_MS = 30000;
 
-// 다른 저장소를 가리키게 만드는 git 환경 변수. 훅·별칭에서 실행하면 부모 git 이 물려준다.
-const GIT_REPO_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
+// 다른 저장소를 가리키거나(앞 다섯 개) 경로 해석을 바꾸는(PATHSPECS) git 환경 변수. 훅·별칭에서 실행하면 부모 git 이 물려준다.
+// check-ignore 는 PATHSPECS 변수가 있으면 거부한다. 남겨 두면 정상 저장소까지 결과에서 빠진다.
+const GIT_REPO_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"];
 export function withoutGitRepoEnv(env = process.env) {
   const clean = { ...env };
   for (const k of GIT_REPO_ENV) delete clean[k];
   return clean;
 }
 
-export class IgnoreCheckTimeoutError extends Error {
+// 무시 여부를 확인하지 못했다. reason 은 git 이 실패한 모습이다.
+export class IgnoreCheckError extends Error {
+  constructor(reason, message = `.gitignore 무시 여부를 확인하지 못했다 (${reason})`) {
+    super(message);
+    this.name = "IgnoreCheckError";
+    this.code = "IGNORE_CHECK_FAILED";
+    this.reason = reason;
+  }
+}
+
+export class IgnoreCheckTimeoutError extends IgnoreCheckError {
   constructor(ms) {
-    super(`.gitignore 확인이 ${ms / 1000}초 안에 끝나지 않아 중단했다`);
+    super("timeout", `.gitignore 확인이 ${ms / 1000}초 안에 끝나지 않아 중단했다`);
     this.name = "IgnoreCheckTimeoutError";
     this.code = "IGNORE_CHECK_TIMEOUT";
   }
@@ -85,26 +98,21 @@ function runGitWithStdin(root, args, timeout, text, env) {
   }
 }
 
-// git 이 무시하는 경로를 거른다. git 레포가 아니면 거르지 않고 경고만 남긴다.
-function gitIgnored(root, rels, warn, timeout, env) {
+// git 이 무시하는 경로를 고른다. 확인하지 못하면 IgnoreCheckError 를 던지고, 어떻게 다룰지는 원천이 정한다.
+function gitIgnored(root, rels, timeout, env) {
   if (rels.length === 0) return new Set();
   const inside = runGit(root, ["rev-parse", "--is-inside-work-tree"], timeout, { env });
-  if (inside.status !== 0) {
-    warn(null, "not a git work tree: .gitignore filtering skipped");
-    return new Set();
-  }
-  const r = runGitWithStdin(root, ["check-ignore", "--stdin", "-z"], timeout, rels.join("\0"), env);
+  if (inside.status !== 0) throw new IgnoreCheckError("not a git work tree");
+  // 앞에 ./ 를 붙인다. ':' 로 시작하는 이름을 git 이 특수 문법으로 읽지 않게 한다. 출력은 넘긴 글자 그대로 돌아온다.
+  const r = runGitWithStdin(root, ["check-ignore", "--stdin", "-z"], timeout, rels.map(rel => `./${rel}`).join("\0"), env);
   // exit 0: 일부 무시됨, 1: 무시 없음, 그 밖: 오류
-  if (r.status !== 0 && r.status !== 1) {
-    warn(null, `git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
-    return new Set();
-  }
-  return new Set(r.stdout.split("\0").filter(Boolean));
+  if (r.status !== 0 && r.status !== 1) throw new IgnoreCheckError(`git check-ignore failed (exit ${r.status})`);
+  return new Set(r.stdout.split("\0").filter(Boolean).map(p => p.slice(2)));
 }
 
 // 작업 폴더용(manifest·check·init). 무시 판정은 부모 git 환경을 그대로 쓴다. 고정 커밋을 푼 임시 트리는 아래 createSnapshotSource 로 읽는다.
 // 디렉터리 하나를 knowledge-core 의 파일 원천으로 감싼다. 무시 판정은 목록 전체를 check-ignore 에 한 번에 넘긴다.
-export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, env = process.env } = {}) {
+export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, env = process.env, failClosed = false } = {}) {
   let all = [];
   let ignored = null;
   return {
@@ -119,7 +127,15 @@ export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, e
       return fs.existsSync(path.join(root, rel));
     },
     isIgnored(rel, report) {
-      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs, env);
+      if (ignored === null) {
+        try {
+          ignored = gitIgnored(root, all, ignoreTimeoutMs, env);
+        } catch (e) {
+          if (failClosed || !(e instanceof IgnoreCheckError) || e instanceof IgnoreCheckTimeoutError) throw e;
+          report(null, `${e.reason}: .gitignore filtering skipped`);
+          ignored = new Set();
+        }
+      }
       return ignored.has(rel);
     },
   };
@@ -127,6 +143,7 @@ export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, e
 
 // 고정 커밋을 푼 임시 트리용. 임시 트리는 독립 저장소이므로 부모 git 환경을 항상 끊는다.
 // 끊지 않으면 다른 저장소의 추적 목록으로 무시 여부를 판정해 무시 문서가 결과에 나온다.
+// 무시 여부를 확인하지 못하면 예외를 던진다. 부르는 쪽은 그 저장소만 결과에서 뺀다.
 export function createSnapshotSource(root, { ignoreTimeoutMs } = {}) {
-  return createLocalSource(root, { ignoreTimeoutMs, env: withoutGitRepoEnv() });
+  return createLocalSource(root, { ignoreTimeoutMs, env: withoutGitRepoEnv(), failClosed: true });
 }

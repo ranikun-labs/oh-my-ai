@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MANIFEST_FILE, buildManifestFromSource, judgeRepo, readHeadings, readTitle } from "./knowledge-core.mjs";
-import { createSnapshotSource } from "./knowledge-local.mjs";
+import { IgnoreCheckError, createSnapshotSource } from "./knowledge-local.mjs";
 import { extractTree, git, gitError, normalizeRemote } from "./knowledge-resolve.mjs";
 import { UPDATE_CHANNEL_BRANCHES, resolveUpdateChannel } from "./update-channel.mjs";
 
@@ -39,7 +39,7 @@ export function createInReview({ repoRoot, env = process.env }) {
         documents.push(...found.map(d => ({ ...d, verified: entry.state === "ok" })));
       } catch (e) {
         entry.state = "unknown";
-        entry.reason = e instanceof Unknown ? e.message : `확인 중 오류 (${e.code ?? e.name})`;
+        entry.reason = e instanceof Unknown || e instanceof IgnoreCheckError ? e.message : `확인 중 오류 (${e.code ?? e.name})`;
       }
     },
     // only: show 처럼 문서 하나만 볼 때의 id. withDocuments 가 false 면 개수만 낸다.

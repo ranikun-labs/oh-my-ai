@@ -305,6 +305,28 @@ test("상속된 git 환경에서도 무시 문서는 검토 중에 나오지 않
   }
 });
 
+test("무시 확인이 안 되면 검토 중 목록은 0개가 아니라 확인 못 함이고 무시 문서를 내지 않는다", () => {
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const shim = (name, when) => {
+    const bin = path.join(base, `bin-${name}`);
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$3" = check-ignore ]${when}; then exit 128; fi\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    return { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  };
+  const args = ["resolve", "--repos", "docs-g", "--topic", "감마", "--include-draft"];
+  // dev 에만 있는 파일로 dev 임시 트리에서만 실패시킨다. main 결과는 그대로여야 한다.
+  const env = shim("dev", ' && [ -e "$2/private/ADR-0303-g.md" ]');
+  const r = run([...args, ...J], { env });
+  assert.equal(json(r).in_review.repos["docs-g"].state, "unknown", r.out);
+  assert.match(json(r).in_review.repos["docs-g"].reason, /무시 여부를 확인하지 못했다/);
+  assert.equal(json(r).in_review.documents, null);
+  assert.deepEqual(json(r).results, json(run([...args, ...J])).results);
+  for (const x of [r, run([...args, ...T], { env }), run(["show", "ADR-0303", "--repos", "docs-g", ...T], { env }), run([...args, ...T], { env: shim("all", "") })]) {
+    assert.doesNotMatch(x.out + x.err, /무시됨|private\/|검토 중\(승인 전\)/);
+    if (x !== r) assert.match(x.out + x.err, /검토 중 문서 확인 못 함/);
+  }
+});
+
 test("고정 커밋 스냅숏은 격리된 원천으로만 읽는다", () => {
   for (const f of ["knowledge-resolve.mjs", "knowledge-in-review.mjs"]) {
     const text = fs.readFileSync(path.join(repoRoot, "scripts", "lib", f), "utf8");

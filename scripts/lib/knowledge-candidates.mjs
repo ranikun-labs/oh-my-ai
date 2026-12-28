@@ -142,7 +142,7 @@ function collect(tally, repo, { source, docs, judged, unlisted }) {
 function renderText(doc, topic) {
   const lines = [`knowledge candidates (topic: ${topic})`, "coverage:"];
   for (const [id, c] of Object.entries(doc.coverage)) {
-    lines.push(`  ${id}: ${c.state}${c.manifest_sha ? ` ${c.manifest_sha.slice(0, 7)}` : ""}${c.fetched ? "" : " (fetch 안 함)"}${c.ignore_unverified ? " (무시 규칙 확인 실패, 후보 없음)" : ""}`);
+    lines.push(`  ${id}: ${c.state}${c.manifest_sha ? ` ${c.manifest_sha.slice(0, 7)}` : ""}${c.fetched ? "" : " (fetch 안 함)"}`);
   }
   lines.push(`candidates (${doc.candidates.length}):`);
   for (const c of doc.candidates) {
@@ -184,21 +184,16 @@ export function runKnowledgeCandidates(args, { out, err, cwd = process.cwd(), en
   const coverage = {};
   const missing = [];
   for (const repo of selected) {
-    let ignoreUnverified = false;
     let r;
     try {
-      r = processRepo(repo, root, opts, keys, snapshot => {
-        ignoreUnverified = snapshot.ignoreUnverified;
-        if (!ignoreUnverified) collect(tally, repo.id, snapshot);
-      });
+      r = processRepo(repo, root, opts, keys, snapshot => collect(tally, repo.id, snapshot));
     } catch (e) {
       err(`error: ${e.message}`);
       return e instanceof TmpDirError ? EXIT_TMP_UNWRITABLE : 1;
     }
-    coverage[repo.id] = { ...r.coverage, ...(ignoreUnverified ? { ignore_unverified: true } : {}) };
+    coverage[repo.id] = r.coverage;
     if (r.missingClone) missing.push(repo);
     for (const w of r.warnings) if (w.code !== "manifest_warning") err(`[${repo.id}] ${w.code}: ${w.message}`);
-    if (ignoreUnverified) err(`[${repo.id}] ignore_unverified: .gitignore 대상인지 확인하지 못해 이 저장소의 후보를 내지 않는다`);
   }
   // verified: 이번 실행에서 원격과 대조한 커밋의 문서만 true.
   const candidates = tally.top(LIMIT).map(c => ({ ...c, meaning: MEANING[c.status], verified: coverage[c.repo].state === "ok" }));

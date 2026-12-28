@@ -4,7 +4,7 @@
 //   source.readFile(rel): string             읽기. 실패하면 예외(그대로 전파)
 //   source.exists(rel): boolean              파일 존재 여부
 //   source.isIgnored(rel, report): boolean   .gitignore 대상 여부. 실패는 예외로 던진다(서버 fail-closed).
-//                                            report(path|null, message) 로 경고를 남길 수 있다(CLI 어댑터 fail-open 경고용).
+//                                            report(path|null, message) 로 경고를 남길 수 있다(작업 폴더 원천의 fail-open 경고용).
 // 호출 순서 계약: buildManifestFromSource 는 listMarkdown → isIgnored(목록 전체) → readFile(무시되지 않은 후보) 순으로 부른다.
 //   즉 무시 판정은 내용을 읽기 전에 끝나고, 무시된 파일은 readFile 을 받지 않는다. 원천은 이 순서를 전제로 구현해도 된다.
 // 기능 불변: 같은 입력이면 기존 knowledge.mjs·knowledge-resolve.mjs 와 같은 결과(목록·경고·오류·스냅샷 판정)를 낸다.
@@ -381,8 +381,7 @@ function findSupersedesCycles(docs, byId) {
   return out;
 }
 // 목록(manifest)에 못 올라간 .md 의 사유. 이 목록은 check 가 보여 주기만 한다(manifest JSON 에는 들어가지 않는다).
-// 반환: { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy, ignoreUnverified }
-//  - ignoreUnverified: 원천이 무시 판정 중 경고를 냈다. .gitignore 대상이 섞여 있을 수 있다는 뜻이다(RPL-608).
+// 반환: { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy }
 //  - warnItems: [{ path|null, message }] (warnings 와 같은 순서, path 는 GitHub annotation 용 문서 경로)
 //  - unlisted: [{ path, reason }] reason ∈ unlisted_no_id | index_readme | internal | ignored | invalid_id
 export const UNLISTED_REASONS = Object.freeze(["unlisted_no_id", "index_readme", "internal", "ignored", "invalid_id"]);
@@ -401,7 +400,6 @@ export function buildManifestFromSource(source) {
   // 무시 판정은 원천이 한다. 원천의 예외는 가리지 않고 그대로 전파한다.
   const ignored = new Set();
   for (const rel of all) if (source.isIgnored(rel, warn)) ignored.add(rel);
-  const ignoreUnverified = warnings.length > 0;
   for (const rel of all) if (ignored.has(rel)) unlisted.push({ path: rel, reason: "ignored" });
   const candidates = all.filter(rel => !ignored.has(rel));
   const docs = [];
@@ -522,7 +520,7 @@ export function buildManifestFromSource(source) {
     internal,
     unlisted: unlistedCounts,
   };
-  return { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy, ignoreUnverified };
+  return { manifest, errors, warnings, warnItems, unlisted, coverage, unparsedSupersededBy };
 }
 export function serializeManifest(manifest) {
   return `${JSON.stringify(manifest, null, 2)}\n`;
@@ -759,7 +757,7 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false, ins
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
   const judged = judgeRepo(repoId, docs, opts, keys);
-  inspect?.({ source, docs, judged, unlisted: built.unlisted, ignoreUnverified: built.ignoreUnverified });
+  inspect?.({ source, docs, judged, unlisted: built.unlisted });
   if (!v2) return { state: "ok", warnings, judged };
 
   for (const r of [...judged.results, ...judged.excluded]) {
