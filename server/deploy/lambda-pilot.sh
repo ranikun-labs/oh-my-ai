@@ -88,6 +88,7 @@ KNOW_ALLOWLIST=""       # 공개 베타 허용 목록(OHMYAI_KNOWLEDGE_PUBLIC_AL
 OAUTH_ON=0              # 1이면 이번 배포가 OAuth 모드를 켠다 (OAUTH_MCP_AUTH가 on·true·1)
 OAUTH_EXTRA=""          # 환경변수 JSON 조각(앞쪽 쉼표 포함). 꺼짐이면 빈 문자열
 DOCUMENT_EXTRA=""       # 문서 허브 환경변수 JSON 조각(앞쪽 쉼표 포함). 설정이 없으면 빈 문자열 (RPL-633)
+DOCUMENT_NOTICE_DATE=""  # 문서 도구를 처음 켤 때 사람이 확인했다고 적는 개인정보 안내의 시행일(YYYY-MM-DD). 값은 출력하지 않는다 (RPL-633)
 DOCUMENT_SEEN="||||"     # 이 배포가 마지막으로 확인한 문서 허브 설정(document_state 형식). 값이라 출력하지 않는다
 FUNCTION_REVISION=""    # 쓰기 직전에 읽은 함수 RevisionId. 그 뒤 함수가 바뀌었으면 AWS가 쓰기를 거부한다
 NAME_EXPLICIT=0         # 1이면 함수 이름을 --name 또는 LAMBDA_PILOT_NAME으로 직접 줬다 (OAuth 모드는 기본값을 허용하지 않는다)
@@ -136,6 +137,9 @@ usage() {
                      Function URL이 이미 있으면 중단한다 (공개 URL을 남기지 않는다. 먼저 delete-url로 지운다).
   --allowed-hosts H  허용 호스트(쉼표 목록, 또는 LAMBDA_PILOT_ALLOWED_HOSTS). 주면 Function URL 호스트 대신 이 값을 쓴다.
                      Function URL을 함께 쓰면 그 호스트도 이 목록에 넣어야 한다. 값은 출력하지 않는다.
+  --document-notice-date D  문서 도구(OHMYAI_DOCUMENT_HUB_TOOLS)를 꺼짐에서 켤 때 필수. YYYY-MM-DD, 지난 날짜 또는 오늘.
+                     문서 저장을 설명하는 개인정보 안내를 공개했고 그 시행일을 확인했다는 사람의 기록이다.
+                     법률 적합성을 보증하지 않는다. 이미 켜진 함수의 재배포, 끄기, 스위치를 쓰지 않는 배포에는 필요 없다.
 
 OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력하지 않는다.
   OAUTH_MCP_AUTH=on                        켜기 (on·true·1). off면 끈다. 없으면 함수에 있던 값을 유지한다.
@@ -153,6 +157,8 @@ OAuth MCP 설정 (RPL-545, 기본 꺼짐). 환경변수로 준다. 값은 출력
   OHMYAI_DOCUMENT_HUB_TOOLS=on|off         문서 도구 6개를 보일지. on이면 위 권한과 아래 이름이 모두 있어야 한다.
   OHMYAI_DOCUMENT_HUB_FUNCTION=<이름>      허브 함수 이름 (ARN과 별칭 없이)
   OAuth가 꺼진 채 on이 남거나, 값이 빠지거나 틀리거나, 이 스크립트가 모르는 문서 허브 설정이 있으면 AWS 쓰기 전에 중단한다.
+  OHMYAI_DOCUMENT_HUB_TOOLS를 꺼짐에서 켜면 --document-notice-date(개인정보 안내 시행일 확인 기록)가 필요하다. 없거나 형식이 틀리면 AWS 쓰기 전에 중단한다.
+  이 기록은 사람이 확인했다는 표시일 뿐이며, 안내 내용의 법률 적합성을 보증하지 않는다.
 EOF
 }
 
@@ -486,6 +492,12 @@ resolve_oauth_env() {
 DOCUMENT_ENV_NAMES="OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_TOOLS OHMYAI_DOCUMENT_HUB_FUNCTION"
 # 기준 시각: 숫자 10자리이고 아직 오지 않은 시각이 아니어야 한다 (로그인 서버 배포 스크립트와 같은 규칙).
 document_since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
+# 개인정보 안내 시행일: YYYY-MM-DD 형식이고 실제 날짜이며 오늘 UTC 이전이거나 같아야 한다 (RPL-633).
+document_notice_ok() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  [ "$(date -u -d "$1" +%F 2>/dev/null)" = "$1" ] || return 1
+  [[ "$1" < "$(date -u +%F)" || "$1" = "$(date -u +%F)" ]]
+}
 
 # 함수에 있는 문서 허브 설정을 읽는다: 이름 전체(모르는 이름 포함)와 아는 값 네 개.
 # 부모 셸에서 부른다(결과를 변수에 두고, 조회가 실패하면 배포가 멈춘다).
@@ -565,6 +577,13 @@ resolve_document_env() {
   if [ "$tools" = "on" ]; then
     [ "$scopes" = "on" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OAUTH_DOCUMENT_SCOPES도 on이어야 합니다 (없으면 모든 문서 도구가 다시 연결하라고 답한다). 아무것도 바꾸지 않았습니다."
     [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
+    # 꺼짐에서 켜는 경우에만 개인정보 안내 확인 기록을 요구한다. 이미 켜진 재배포는 요구하지 않는다 (RPL-633).
+    if [ "$CUR_DOC_TOOLS" != "on" ]; then
+      [ -n "$DOCUMENT_NOTICE_DATE" ] \
+        || die "문서 도구를 처음 켜려면 --document-notice-date YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
+      document_notice_ok "$DOCUMENT_NOTICE_DATE" \
+        || die "--document-notice-date는 지난 날짜 또는 오늘의 YYYY-MM-DD 날짜여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    fi
   fi
 
   # 넣을 값과, 쓴 뒤 함수에서 읽힐 모습(이름은 정렬 순서)을 함께 만든다.
@@ -1270,6 +1289,7 @@ parse_options() {
       --skip-role-write) SKIP_ROLE_WRITE=1; shift ;;
       --no-function-url) NO_FUNCTION_URL=1; shift ;;
       --allowed-hosts) need_value "$@"; ALLOWED_HOSTS_IN="$2"; shift 2 ;;
+      --document-notice-date) need_value "$@"; DOCUMENT_NOTICE_DATE="$2"; shift 2 ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
