@@ -110,6 +110,13 @@ jobs:
       ROLLBACK_RESULT: ${{ needs.rollback.result }}
       ROLLBACK_STATE: ${{ needs.rollback.outputs.deploy_state }}
     steps:
+      # 요약도 저장소의 분류 스크립트를 부르므로 먼저 같은 커밋을 체크아웃한다. 없으면 127로 죽는다.
+      - name: Check out the dispatched commit (for the classifier script)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Classify the rollback result
         run: |
           # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다. SKIPPED는 되돌리지 않았다는 뜻이고 실패가 아니다. BLOCKED는 실패다.

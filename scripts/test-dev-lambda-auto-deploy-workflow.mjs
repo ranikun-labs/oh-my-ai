@@ -6,6 +6,7 @@
 // 전제: 시험 실행 전에 npm ci --prefix .github/ci/yaml --ignore-scripts 가 끝나 있어야 한다(baseline과 같다).
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,7 @@ try {
 }
 const wf = YAML.parse(WF_TEXT);
 const base = YAML.parse(BASE_TEXT);
+const rb = YAML.parse(fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8"));
 
 const REUSABLE = REUSABLE_PIN;
 const SWITCH = "vars.DEV_LAMBDA_RELEASE_ENABLED == 'true'";
@@ -264,6 +266,130 @@ test("되돌리기 workflow에 배포 workflow와 같은 pin, 같은 concurrency
   }
 });
 
+// MAJOR-A: 저장소 스크립트를 부르는 작업은 그보다 앞서 같은 커밋을 checkout한다.
+test("저장소 스크립트를 부르는 모든 작업은 그보다 앞선 checkout 단계가 있다", () => {
+  for (const file of [WF_REL, ROLLBACK_REL]) {
+    const doc = YAML.parse(fs.readFileSync(path.join(ROOT, file), "utf8"));
+    for (const [name, job] of Object.entries(doc.jobs)) {
+      const steps = job.steps ?? [];
+      const callIdx = steps.findIndex((s) => /scripts\//.test(String(s.run ?? "")));
+      if (callIdx < 0) continue;
+      const coIdx = steps.findIndex((s) => String(s.uses ?? "").startsWith("actions/checkout@"));
+      assert.ok(coIdx >= 0 && coIdx < callIdx, `${file} ${name}: 스크립트 호출 앞에 checkout이 없다`);
+      const co = steps[coIdx];
+      assert.equal(co.with.ref, "${{ github.sha }}", `${file} ${name}: 같은 커밋 checkout`);
+      assert.equal(co.with["persist-credentials"], false, `${file} ${name}: 자격 증명 유지 금지`);
+    }
+  }
+});
+
+// 실제 실행 시험: 요약 본문을 저장소 분류 스크립트만 있는 임시 체크아웃에서 돌린다.
+function runSummaryStep(doc, jobName, stepName, env) {
+  const step = doc.jobs[jobName].steps.find((s) => s.name === stepName);
+  assert.ok(step, `${jobName}의 '${stepName}' 단계`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dl-summary-"));
+  fs.mkdirSync(path.join(dir, "scripts/deploy"), { recursive: true });
+  fs.copyFileSync(CLASSIFY, path.join(dir, "scripts/deploy/dev-lambda-classify.sh"));
+  const sumFile = path.join(dir, "summary.md");
+  const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: sumFile, ...env },
+  });
+  const summary = fs.existsSync(sumFile) ? fs.readFileSync(sumFile, "utf8") : "";
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { status: r.status, out: r.stdout + r.stderr, summary };
+}
+const AUTO_OK = { SWITCH: "true", HOLD: "", TEST_RESULT: "success", OAUTH_BUILD: "success", MCP_BUILD: "success" };
+const autoEnv = (over) => ({ ...AUTO_OK, OAUTH_RESULT: "success", MCP_RESULT: "success", OAUTH_STATE: "", MCP_STATE: "", ...over });
+
+test("요약 실행: 배포 완료는 SUCCESS 줄, 종료 0", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SUCCESS/);
+  assert.match(r.summary, /devai-mcp: SUCCESS/);
+});
+
+test("요약 실행: 같은 파일 이미 배포(already_deployed)는 SKIPPED 줄, 종료 0, 배포 성공이라고 적지 않는다", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ OAUTH_STATE: "already_deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SKIPPED — 같은 파일이 이미 배포돼 있어 새로 배포하지 않음/);
+  assert.doesNotMatch(r.summary, /devai-oauth: SUCCESS/);
+});
+
+test("요약 실행: 쓰기 전 거절(빈 상태, 작업 실패)은 BLOCKED 줄, 종료 1", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ OAUTH_RESULT: "failure", OAUTH_STATE: "", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /devai-oauth: BLOCKED/);
+});
+
+test("요약 실행: 확인 실패(deployed_unverified)는 FAILED 줄, 종료 1", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ OAUTH_RESULT: "failure", OAUTH_STATE: "deployed_unverified", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /devai-oauth: FAILED/);
+});
+
+test("요약 실행: 스위치 꺼짐은 SKIPPED '배포 안 함', 종료 0", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ SWITCH: "" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SKIPPED — 배포 안 함 \(스위치 꺼짐/);
+});
+
+test("요약 실행: 보류 true는 SKIPPED '보류 중', 종료 0 (되돌리기와 무관)", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "true", OAUTH_RESULT: "", OAUTH_STATE: "", TEST_RESULT: "skipped" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-mcp: SKIPPED — 보류 중 \(DEV_LAMBDA_AUTO_DEPLOY_HOLD=true\)/);
+});
+
+test("요약 실행: 보류 값이 true·false·빈 값이 아니면 안전하게 보류로 처리, 종료 0", () => {
+  const r = runSummaryStep(wf, "summary", "Report each function separately", autoEnv({ HOLD: "yes", OAUTH_STATE: "deployed", MCP_STATE: "deployed" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /devai-oauth: SKIPPED — 보류 \(DEV_LAMBDA_AUTO_DEPLOY_HOLD 값이/);
+  assert.doesNotMatch(r.summary, /SUCCESS/);
+});
+
+// 되돌리기 요약 실행 시험: 값마다 한 줄씩
+const rbEnv = (over) => ({ SWITCH: "true", VALIDATE_RESULT: "success", ROLLBACK_RESULT: "success", ROLLBACK_STATE: "rolled_back", ...over });
+test("되돌리기 요약 실행: rolled_back은 SUCCESS, 종료 0", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({}));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /결과: SUCCESS — 되돌리기 완료/);
+});
+test("되돌리기 요약 실행: already_at_target은 SKIPPED '이미 그 버전임. 되돌리지 않음', 종료 0", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({ ROLLBACK_STATE: "already_at_target" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /결과: SKIPPED — 이미 그 버전임\. 되돌리지 않음/);
+});
+test("되돌리기 요약 실행: 스위치 꺼짐은 SKIPPED '되돌리지 않았다', 종료 0", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({ SWITCH: "", ROLLBACK_RESULT: "skipped", ROLLBACK_STATE: "" }));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.summary, /결과: SKIPPED — 되돌리지 않았다 \(스위치 꺼짐\)/);
+});
+test("되돌리기 요약 실행: blocked_db_migration은 BLOCKED, 종료 1", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({ ROLLBACK_RESULT: "failure", ROLLBACK_STATE: "blocked_db_migration" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /결과: BLOCKED/);
+});
+test("되돌리기 요약 실행: reverted는 FAILED, 종료 1", () => {
+  const r = runSummaryStep(rb, "summary", "Classify the rollback result", rbEnv({ ROLLBACK_RESULT: "failure", ROLLBACK_STATE: "reverted" }));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.summary, /결과: FAILED/);
+});
+
+// 보류 변수: 실제 배포 호출 직전 조건에서도 본다(작업 시작 시 한 번이 아님).
+test("보류: 배포 관련 다섯 작업 조건이 모두 보류 변수(빈 값 또는 false)를 확인한다", () => {
+  const hold = "(vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == '' || vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD == 'false')";
+  for (const name of ["test", "build-oauth", "build-mcp", "release-oauth", "release-mcp"]) {
+    assert.ok(String(wf.jobs[name].if).includes(hold), `${name}: 보류 조건`);
+  }
+  assert.ok(!String(wf.jobs.summary.if).includes("DEV_LAMBDA_AUTO_DEPLOY_HOLD"));
+  assert.equal(wf.jobs.summary.env.HOLD, "${{ vars.DEV_LAMBDA_AUTO_DEPLOY_HOLD }}");
+});
+
+test("보류: 되돌리기 workflow는 보류 변수를 보지 않는다", () => {
+  assert.doesNotMatch(fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8"), /DEV_LAMBDA_AUTO_DEPLOY_HOLD/);
+});
+
 // 결과 분류: 값마다 하나씩
 const CLASSIFY = path.join(ROOT, "scripts/deploy/dev-lambda-classify.sh");
 const classify = (result, state) => {
@@ -286,6 +412,22 @@ test("분류: 빈 상태 + 작업 성공은 성공으로 보지 않고 FAILED", 
 test("분류: 빈 상태 + 작업 취소는 FAILED", () => assert.equal(classify("cancelled", ""), "FAILED"));
 test("분류: 모르는 상태 값은 FAILED", () => assert.equal(classify("success", "something_new"), "FAILED"));
 test("분류: 성공 상태라도 작업이 취소되면 FAILED", () => assert.equal(classify("cancelled", "deployed"), "FAILED"));
+
+test("운영 문서: 보류 변수, 되돌리기 순서, 수동 별칭 절차(스위치 꺼짐), 알려진 한계 두 항목", () => {
+  const i = DOC.indexOf("## DEV Lambda 자동 배포");
+  const sec = DOC.slice(i).split(/\n## /)[0];
+  assert.match(sec, /DEV_LAMBDA_AUTO_DEPLOY_HOLD/);
+  assert.match(sec, /해제만으로는 배포되지 않는다/);
+  assert.match(sec, /보류 켜기|보류를 켠다/);
+  assert.match(sec, /진행 중인 자동 배포 실행이 끝났는지/);
+  assert.match(sec, /aws lambda get-alias --function-name <함수 이름> --name live/);
+  assert.match(sec, /aws lambda update-alias --function-name <함수 이름> --name live --function-version <되돌릴 버전> --revision-id/);
+  assert.match(sec, /취소될 수 있다/);
+  assert.match(sec, /별칭이 옮겨지지 않았다고 단정하지 않는다/);
+  assert.match(sec, /결과는 SKIPPED/);
+  assert.match(sec, /push가 잦으면 배포가 밀린다/);
+  assert.match(sec, /무관한 시험 실패도 배포를 멈춘다/);
+});
 
 test("공개 파일에 계정 번호·역할 ARN·비밀 이름·함수 이름을 적지 않는다", () => {
   const RB_TEXT = fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8");
