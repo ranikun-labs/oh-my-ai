@@ -59,7 +59,7 @@ function fakeHub() {
 }
 
 const replying = reply => ({ calls: [], async call(request) { this.calls.push(request); return typeof reply === "function" ? reply(request) : reply; } });
-const run = (hub, name, args, caller = ALICE, options = {}) => createDocumentHubHandlers({ hub, ...options }).get(`document_hub_${name}`)(args, caller);
+const run = async (hub, name, args, caller = ALICE, options = {}) => tagged(`document_hub_${name}`, await createDocumentHubHandlers({ hub, ...options }).get(`document_hub_${name}`)(args, caller));
 const newDoc = (over = {}) => ({ title: "제목", category_id: CAT, content: "본문", request_id: "req-1", ...over });
 const ARGS = {
   category_list: {}, category_create: { name: "업무", request_id: "r" }, search: {},
@@ -69,15 +69,28 @@ const NAMES = Object.keys(ARGS);
 const CREATES = ["category_create", "create"];
 const outageCode = name => (CREATES.includes(name) ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
 
+// 결과가 어느 도구에서 나왔는지 기록한다(run·직접 호출에서 붙인다). 기대 안내 문구를 도구별로 계산하는 데 쓴다.
+const toolOf = new WeakMap();
+const tagged = (fullName, result) => { toolOf.set(result, fullName); return result; };
+
+/** 기대 안내 문구를 계약 파일에서 따로 계산한다: "코드:항목" → 도구별 코드 → 공통 문구. 제품 코드를 가져다 쓰지 않는다. */
+function expectedAction(fullName, code, field) {
+  const def = contract.tools.find(t => t.name === fullName);
+  assert.ok(def, `계약에 없는 도구 ${fullName}`);
+  const specific = field === undefined ? undefined : def.error_actions?.[`${code}:${field}`];
+  return specific ?? def.error_actions?.[code] ?? contract.error_actions[code];
+}
+
 function assertError(result, code, extra = {}) {
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent, undefined);
   const error = JSON.parse(result.content[0].text);
   assert.equal(errorValid(error).valid, true);
-  // 안내 문구는 도구별로 다를 수 있다(생성 도구 재정의). 문구 정확성은 각 테스트가 따로 확인한다.
   const { next_action, ...rest } = error;
   assert.deepEqual(rest, { tool_schema_version: 1, status: "error", code, ...extra });
-  assert.equal(typeof next_action, "string");
+  const fullName = toolOf.get(result);
+  assert.ok(fullName, "도구 이름을 알 수 없는 결과다");
+  assert.equal(next_action, expectedAction(fullName, code, extra.field), `${fullName} ${code}`);
 }
 function ok(result) {
   assert.equal(result.isError, undefined, result.content[0].text);
@@ -399,7 +412,7 @@ describe("생성 안내 문구 (RPL-633)", () => {
   test("허브에 보내기 전에 시간이 없으면(보내지 않음) 허브를 부르지 않고 저장되지 않았다고 안내한다", async () => {
     for (const [name, args] of [["create", newDoc({ title: "제목", content: "본문" })], ["category_create", ARGS.category_create]]) {
       const hub = replying({ ok: true, result: {} });
-      const result = await createDocumentHubHandlers({ hub }).get(`document_hub_${name}`)(args, ALICE, 0);
+      const result = tagged(`document_hub_${name}`, await createDocumentHubHandlers({ hub }).get(`document_hub_${name}`)(args, ALICE, 0));
       assertError(result, "TEMPORARILY_UNAVAILABLE");
       assert.equal(hub.calls.length, 0, name);
       assert.ok(text(result).startsWith(NOT_SAVED), name);
@@ -409,14 +422,14 @@ describe("생성 안내 문구 (RPL-633)", () => {
 
   test("허브에 보낸 뒤 시간이 지나면(보냄 후 시간 초과) 한 번 보낸 것이므로 RESULT_UNKNOWN이다", async () => {
     const hub = { calls: [], async call(request) { this.calls.push(request); return new Promise(() => {}); } };
-    const result = await createDocumentHubHandlers({ hub, timeoutMs: 10 }).get("document_hub_create")(newDoc({ title: "제목", content: "본문" }), ALICE);
+    const result = tagged("document_hub_create", await createDocumentHubHandlers({ hub, timeoutMs: 10 }).get("document_hub_create")(newDoc({ title: "제목", content: "본문" }), ALICE));
     assertError(result, "RESULT_UNKNOWN");
     assert.equal(hub.calls.length, 1);
     assert.equal(text(result), contract.error_actions.RESULT_UNKNOWN);
   });
 
   test("조회 도구는 시간이 없어도 저장 안내 없이 일시 오류다", async () => {
-    const result = await createDocumentHubHandlers({ hub: replying({ ok: true, result: {} }) }).get("document_hub_get")(ARGS.get, ALICE, 0);
+    const result = tagged("document_hub_get", await createDocumentHubHandlers({ hub: replying({ ok: true, result: {} }) }).get("document_hub_get")(ARGS.get, ALICE, 0));
     assertError(result, "TEMPORARILY_UNAVAILABLE");
     assert.equal(text(result).includes(NOT_SAVED), false);
   });
@@ -433,7 +446,7 @@ describe("생성 안내 문구 (RPL-633)", () => {
     const hub = fakeHub();
     const handler = createDocumentHubHandlers({ hub }).get("document_hub_create");
     assert.notEqual((await handler(newDoc({ content: "처음 글" }), ALICE)).isError, true);
-    const conflict = await handler(newDoc({ content: "고친 글" }), ALICE);
+    const conflict = tagged("document_hub_create", await handler(newDoc({ content: "고친 글" }), ALICE));
     assertError(conflict, "IDEMPOTENCY_KEY_REUSED");
     assert.ok(text(conflict).startsWith(NOT_SAVED));
   });
@@ -441,7 +454,7 @@ describe("생성 안내 문구 (RPL-633)", () => {
   test("입력 오류로 거부된 요청은 기록을 남기지 않아 같은 request_id로 고쳐 보내면 저장된다", async () => {
     const hub = fakeHub();
     const handler = createDocumentHubHandlers({ hub }).get("document_hub_create");
-    assertError(await handler(newDoc({ title: "" }), ALICE), "INVALID_REQUEST", { field: "title" });
+    assertError(tagged("document_hub_create", await handler(newDoc({ title: "" }), ALICE)), "INVALID_REQUEST", { field: "title" });
     assert.equal(hub.calls.length, 0);
     assert.notEqual((await handler(newDoc(), ALICE)).isError, true);
   });

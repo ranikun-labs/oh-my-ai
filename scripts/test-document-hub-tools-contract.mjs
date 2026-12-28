@@ -134,11 +134,19 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
         assert.equal(formatError.includes("같은 request_id로 앞서"), false, t.name);
       }
       // 확인 전에 거부되는 오류는 같은 request_id의 앞선 요청을 알 수 없다고 말하고, 새 request_id를 쓰라고 하지 않는다.
+      // 이 도구의 오류 목록에 있는 확인 전 거부 코드는 도구별 문구가 반드시 있어야 한다(빠지면 공통 문구가 나간다).
+      const beforeCheck = ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST", "DOCUMENT_TOO_LARGE", "TEMPORARILY_UNAVAILABLE"];
+      for (const code of beforeCheck.filter(c => t.error_codes.includes(c))) {
+        assert.ok(overrides[code], `${t.name} ${code} 도구별 문구 없음`);
+      }
       for (const code of ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST", "DOCUMENT_TOO_LARGE"]) {
         if (!overrides[code]) continue;
         assert.ok(overrides[code].includes("같은 request_id로 앞서"), `${t.name} ${code}`);
         assert.equal(overrides[code].includes("새 request_id"), false, `${t.name} ${code}`);
       }
+      // 재생과 확정 실패가 갈리는 찾기 실패 문구는 도구마다 있어야 한다.
+      assert.ok(overrides.CATEGORY_NOT_FOUND, `${t.name} CATEGORY_NOT_FOUND 도구별 문구 없음`);
+      if (t.name === "document_hub_create") assert.ok(overrides.DOCUMENT_NOT_FOUND, `${t.name} DOCUMENT_NOT_FOUND 도구별 문구 없음`);
     }
     // 쓰기 중단은 생성 도구만 받는다. 읽기 도구는 일시 오류로 거른다(RPL-633 WRITES_PAUSED).
     assert.equal(t.error_codes.includes("WRITES_PAUSED"), creates, `${t.name} WRITES_PAUSED`);
