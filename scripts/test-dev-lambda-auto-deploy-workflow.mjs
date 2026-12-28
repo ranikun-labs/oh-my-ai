@@ -188,6 +188,7 @@ test("summary: 분류는 classify 스크립트가 하고, 스위치 꺼짐은 SK
   const sumRun = runs(wf.jobs.summary).join("\n");
   assert.match(sumRun, /scripts\/deploy\/dev-lambda-classify\.sh "\$result" "\$state"/);
   assert.match(sumRun, /cls=SKIPPED; text="배포 안 함 \(스위치 꺼짐, 배포 성공 아님\)"/);
+  assert.match(sumRun, /같은 파일이 이미 배포돼 있어 새로 배포하지 않음/);
   assert.match(sumRun, /cls=FAILED; text="시험 작업 결과 \$TEST_RESULT 때문에 배포하지 않음"/);
   assert.match(sumRun, /cls=FAILED; text="ZIP 빌드 작업 결과 \$build 때문에 배포하지 않음"/);
   assert.match(sumRun, /\[\[ "\$cls" == "BLOCKED" \|\| "\$cls" == "FAILED" \]\] && fail=1/);
@@ -209,6 +210,10 @@ test("운영 문서 절: 켜는 조건, 순서, 되돌리기, 확인 방법, 결
   assert.match(sec, /dev-lambda-devai-oauth/);
   assert.match(sec, /dev-lambda-devai-mcp/);
   assert.match(sec, /검토자 유무는 Owner/);
+  assert.match(sec, /스위치를 끈 상태에서 되돌려야/);
+  assert.match(sec, /docs\/dev-lambda-release\.md\)/);
+  assert.match(sec, /already_deployed/);
+  assert.match(sec, /already_at_target/);
   assert.match(sec, /스위치보다 먼저 만든다/);
 });
 
@@ -224,6 +229,7 @@ test("되돌리기 workflow: dispatch 전용, dev 한정, 제품 선택 두 개,
   assert.deepEqual(rb.permissions, {});
   const v = rb.jobs.validate;
   assert.match(String(v.if), /github\.event_name == 'workflow_dispatch'/);
+  assert.match(fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8"), /되돌리지 않았다 \(스위치 꺼짐\)/);
   assert.match(String(v.if), /github\.ref == 'refs\/heads\/dev'/);
   const r = rb.jobs.rollback;
   assert.equal(r.uses, REUSABLE);
@@ -266,10 +272,10 @@ const classify = (result, state) => {
   return r.stdout.trim();
 };
 test("분류: deployed는 SUCCESS", () => assert.equal(classify("success", "deployed"), "SUCCESS"));
-test("분류: already_deployed는 SUCCESS", () => assert.equal(classify("success", "already_deployed"), "SUCCESS"));
+test("분류: already_deployed(작업 성공)는 SKIPPED, 실패가 아니고 배포 성공이라고 적지 않는다", () => assert.equal(classify("success", "already_deployed"), "SKIPPED"));
 test("분류: rolled_back은 SUCCESS", () => assert.equal(classify("success", "rolled_back"), "SUCCESS"));
-test("분류: already_at_target은 SUCCESS", () => assert.equal(classify("success", "already_at_target"), "SUCCESS"));
-test("분류: superseded(성공 결과)는 SKIPPED, 성공이 아니다", () => assert.equal(classify("success", "superseded"), "SKIPPED"));
+test("분류: already_at_target(작업 성공)은 SKIPPED", () => assert.equal(classify("success", "already_at_target"), "SKIPPED"));
+test("분류: superseded(작업 성공)는 SKIPPED, 성공이 아니다", () => assert.equal(classify("success", "superseded"), "SKIPPED"));
 test("분류: superseded라도 작업이 실패면 FAILED", () => assert.equal(classify("failure", "superseded"), "FAILED"));
 test("분류: blocked_db_migration(작업 실패)은 BLOCKED", () => assert.equal(classify("failure", "blocked_db_migration"), "BLOCKED"));
 test("분류: deployed_unverified는 FAILED", () => assert.equal(classify("failure", "deployed_unverified"), "FAILED"));
