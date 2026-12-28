@@ -1153,16 +1153,19 @@ function updateMode(env, halted) {
 const MODE_TEXT = { auto: "자동", manual: "수동", off: "끔", unknown: "확인 안 됨" };
 const OUTCOME_TEXT = { success: "성공", failed: "실패", skipped: "건너뜀", deferred: "미룸" };
 
+export function autoUpdateModeText({ value, active, reason }) {
+  return `${MODE_TEXT[value]} · 자동 실행 ${active ? "동작함" : `동작 안 함${reason ? `(${reason})` : ""}`}`;
+}
+
 export function autoUpdateStatusLines(s) {
   const short = (sha) => sha?.slice(0, 12) ?? "확인 안 됨";
   const last = s.last_result;
   const what = last && [OUTCOME_TEXT[last.outcome], RESULT_TEXT[last.result], last.at, last.reason].filter(Boolean).join(" · ");
-  const idle = s.mode.reason ? `동작 안 함(${s.mode.reason})` : "동작 안 함";
   return [
     `  설치 SHA         ${short(s.installed_sha)} (체크아웃 ${short(s.checkout_sha)})`,
     `  대상 SHA         ${short(s.target_sha)}${s.target_sha ? ` (${s.target_note})` : ""}`,
     `  채널             ${s.channel ?? "미설정"}`,
-    `  방식             ${MODE_TEXT[s.mode.value]} · 자동 실행 ${s.mode.active ? "동작함" : idle}`,
+    `  방식             ${autoUpdateModeText(s.mode)}`,
     `  마지막 확인      ${s.last_checked_at ?? "기록 없음"}`,
     `  마지막 결과      ${what ?? "기록 없음"}`,
   ];

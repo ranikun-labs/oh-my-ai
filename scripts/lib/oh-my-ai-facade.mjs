@@ -21,7 +21,7 @@ import {
 import { runKnowledge } from "./knowledge.mjs";
 import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
-import { autoUpdateResultLine, autoUpdateStatus, autoUpdateStatusLines, moveTo } from "./session-start-auto-update.mjs";
+import { autoUpdateModeText, autoUpdateResultLine, autoUpdateStatus, autoUpdateStatusLines, moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { nativeGuardState } from "../git-identity-guard.mjs";
 import { loadEffectiveMapping, resolveRule } from "./git-identity-policy.mjs";
@@ -820,7 +820,8 @@ function cmdStatus(repoRoot, env, args, { out }) {
     ...branchPolicyLines(s.branch_policy),
     `  model policy  ${modelPolicyLine(s.model_policy)}`,
     "  -- setting vs effective (저장된 값과 실제 동작은 다를 수 있음) --",
-    `  update.policy    ${h.settings["update.policy"].setting} → ${h.settings["update.policy"].effective}`,
+    // --json 의 honesty 값은 호환을 위해 그대로 두고, 사람이 읽는 줄은 실제 동작(auto_update.mode)을 보여 준다.
+    `  update.policy    ${h.settings["update.policy"].setting} → ${autoUpdateModeText(s.auto_update.mode)}`,
     `  context.inject   ${h.settings["context.inject"].setting} → ${h.settings["context.inject"].effective}`,
     `  context.preload  ${JSON.stringify(h.settings["context.preload"].setting)} → ${h.settings["context.preload"].effective}`,
     "  -- 자동 갱신 (원격은 부르지 않음) --",

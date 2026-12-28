@@ -80,7 +80,7 @@ ohmyai status
   review policy <repo>/config/review-policy.json (기준: origin/dev)
   model policy  not configured
   -- setting vs effective (저장된 값과 실제 동작은 다를 수 있음) --
-  update.policy    CHECK → manual only (no automatic run path exists)
+  update.policy    CHECK → 수동 · 자동 실행 동작 안 함
   context.inject   on → not effective: hooks not installed/other source
   context.preload  [] → not injected (empty list)
   -- 자동 갱신 (원격은 부르지 않음) --
@@ -108,7 +108,7 @@ ohmyai status
 
 - **설정 vs 실제**: `context.inject=on` 은 설치된 훅이 **이 소스**의 `oh-my-ai` 진입점을 가리킬 때만
   `effective: hook reads config (vX @ HEAD)` 가 된다. 아니면 `not effective`.
-  `update.policy=AUTO` 는 항상 `auto-run NOT IMPLEMENTED (behaves as CHECK)` 로 표시한다.
+  `update.policy` 줄은 저장된 값과 실제 방식(자동·수동·끔, 자동 실행이 동작하는지)을 함께 보여 준다. `AUTO` 만 저장하고 `OH_MY_AI_AUTO_UPDATE=1` 이 없으면 동작 안 함이다.
 - **설치 vs 이 소스**: 진입점과 Core 링크 대상이 이 체크아웃인지(`this`), 다른 체크아웃인지(`other`, 그 HEAD 포함) 보여 준다.
 - **native discovery**: Skill 파일이 소스에 있어도 런타임이 실제로 발견·호출하는지는 확인하지 않는다.
   항상 `NOT_VERIFIED (requires runtime E2E)` 로 출력한다.
@@ -126,7 +126,7 @@ ohmyai status
   - `mode.value`: `auto`(자동)·`manual`(수동)·`off`(끔)·`unknown`(설정을 읽지 못함). `mode.active` 는 이 명령을 실행한 환경의 설정으로 자동 갱신이 도는지이고, 아니면 `mode.reason` 에 이유가 있다.
   - `last_checked_at`: 마지막으로 확인을 시도한 시각.
   - `last_result.outcome`: `success`(성공)·`failed`(실패)·`skipped`(건너뜀)·`deferred`(미룸). `reason` 에 이유가 있다. 미룸과 작업 트리·브랜치 때문에 건너뛴 결과는 상태 파일이 아니라 안내 기록(`auto-update-skip-notice` 의 `last_skip`)에 남는다.
-  - `update.policy` 줄의 `auto-run NOT IMPLEMENTED` 는 설정만으로는 실행되지 않는다는 뜻이다. 실제로 도는지는 `mode.active` 로 본다.
+  - `honesty.settings` 와 `checks` 의 `auto-run NOT IMPLEMENTED` 값은 기존 소비자를 위해 그대로 둔다. 실제로 도는지는 `mode.active` 로 본다.
 
 - instruction drift: 원본 레포를 쓰지 않는다. 임시 디렉터리에 복사한 뒤 `render-instructions.sh`를 돌리고
   생성물 5개(`CLAUDE.md`, `claude/CLAUDE.md`, `AGENTS.md`, `MINE.md`, `skills/skill-index.json`)를 비교한다.
@@ -204,7 +204,7 @@ ohmyai status
 - `--force-worktrees`: 위 worktree 거부를 무시한다. **사람 전용 override다.** 에이전트나 자동화는 이 플래그를 붙이지 않는다.
   사용하면 경고를 출력하고 진행한다.
 - merge·rebase·stash는 자동으로 하지 않는다.
-- `update.policy=AUTO` 는 설정으로 저장만 된다. 자동으로 실행되는 경로는 아직 없다(status에 NOT IMPLEMENTED로 표시).
+- `update.policy` 는 새 세션의 자동 갱신 방식만 정하고 이 명령에는 영향이 없다. `AUTO` 는 `OH_MY_AI_AUTO_UPDATE=1` 이 함께 있어야 실행된다.
 
 ### update 기준 ref 선택 (RPL-612)
 

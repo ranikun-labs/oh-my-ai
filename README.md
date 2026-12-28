@@ -725,10 +725,14 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
    - 경로 가드: 실제 경로(심링크를 푼 뒤)가 `/`·`/skills`이거나 HOME 밖이면 링크하지 않는다. HOME 밖 설치는 `OWNER_SKILLS_ALLOW_OUTSIDE_HOME=1`을 명시할 때만 허용한다.
    - 교체 보장: `FORCE=1` 교체는 원자적 rename(`mv -T`, `ln -T`)을 실제로 지원하는 환경에서만 한다. 지원하지 않으면(예: macOS 기본 `mv`) 교체하지 않고 `FORCE unsupported on this platform`으로 `CONFLICT` 보고한다. 실제 파일은 지우지 않는다.
 6. (선택, 옵트인) 세션 시작 시 자동 최신화: `export OH_MY_AI_AUTO_UPDATE=1`을 셸 프로필(로컬) 또는 Cloud 개인 환경 설정에 둔다. 기본값은 꺼짐이다.
-   - 로컬 브랜치 체크아웃: 기본 브랜치가 깨끗하고 origin에서 ff-only로만 앞서 나갈 수 있을 때 `git fetch` + `git merge --ff-only`를 실행한다. `update.channel`을 정했으면 그 채널의 브랜치와 같을 때만 실행하고, 다르면 이유를 알린다.
+   - **새로 설치했다면 자동을 권장한다.** 위 환경 변수를 둔 뒤 `ohmyai config set update.policy AUTO`를 실행한다. 정책만 저장하고 환경 변수가 없으면 자동으로 돌지 않는다.
+   - 수동(알리기만): `ohmyai config set update.policy CHECK`. 확인과 적용은 `ohmyai update`로 직접 한다.
+   - 끔(확인도 알림도 없음): `ohmyai config set update.policy OFF`
+   - 이미 정한 설정은 설치나 갱신이 바꾸지 않는다. 지금 방식과 실제로 도는지는 `ohmyai status`의 `자동 갱신` 부분에서 본다.
+   - 로컬 브랜치 체크아웃: 기본 브랜치에 있고, 작업 트리가 깨끗하고, 로컬 전용 커밋이 없을 때만 원격의 같은 브랜치로 fast-forward 한 뒤 설치(`make install-shared`)까지 한다. 실패하면 이전 커밋과 설치로 되돌린다. 작업 브랜치는 옮기지 않는다. `update.channel`을 정했으면 그 채널의 브랜치와 같을 때만 실행하고, 다르면 이유를 알린다.
    - 갱신 기준 브랜치: `ohmyai config set update.channel dev|prod`로 정한다. detached 체크아웃은 `dev`면 `origin/dev`, `prod`면 준비된 `origin/main`을 따른다. 아래 설명의 `origin/master`는 채널을 정하지 않았을 때의 기준이다. 자세한 표는 `docs/harness/cli.md`의 설치 채널 절에 있다.
    - Cloud 개인 환경(detached 체크아웃): 하네스가 관리한다고 기록된 HEAD(상태 파일의 `checkout_sha`)와 현재 HEAD가 같고, 작업 트리가 깨끗하며, HEAD가 origin/master의 조상일 때만 `origin/master`로 옮긴다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다. 로컬 커밋·변경·진행 중 merge/rebase가 있으면 건너뛴다. origin URL은 `github.com/ranikun-labs/oh-my-ai` 하나여야 한다.
-   - **현재 상태:** detached 체크아웃은 세션 시작 종류가 `startup`일 때만 갱신한다. Claude·Codex 세션 훅이 입력의 `source` 값을 그대로 넘긴다. `resume`·`clear`·`compact`·`fork`이거나 값이 없거나 모르는 값이면 갱신·재설치하지 않고 상태만 알린다.
+   - **현재 상태:** 두 방식 모두 세션 시작 종류가 `startup`일 때만 갱신한다. Claude·Codex 세션 훅이 입력의 `source` 값을 그대로 넘긴다. `resume`·`clear`·`compact`·`fork`이거나 값이 없거나 모르는 값이면 갱신·재설치하지 않고 상태만 알린다.
    - 다른 세션 보호: 같은 사용자의 다른 Claude·Codex 프로세스가 있거나 확인할 수 없으면 두 방식 모두 갱신을 미루고 이유를 알린다. 미룸은 실패로 세지 않는다. 다른 세션을 닫고 새로 시작하거나 `ohmyai update`를 쓴다.
    - 관리 기록은 setup 마지막에 한 번 실행한다: `node scripts/lib/session-start-auto-update.mjs record-managed-head`. 정식 원격의 깨끗한 detached 체크아웃이 아니면 아무것도 쓰지 않는다.
    - 갱신은 백그라운드에서 한다: 새 버전을 임시 사본·임시 HOME에 설치해 시험(설치, `doctor --strict`, 훅 실행, 문서 저장소 설정 읽기) → 통과하면 체크아웃 이동 → `make install-shared` → 완전 설치 확인. 시험에 떨어진 버전은 적용하지 않는다.
@@ -739,7 +743,7 @@ AI 에이전트가 이 README를 읽고 하네스를 설치·검증할 때 따�
    - 설치가 확정되지 않았으면(실패·중단·불명확) 다음 세션 시작 때 다시 시도한다. 같은 버전에서 두 번 실패하면(강제 종료 포함) 그 뒤로는 마지막 시도에서 6시간이 지나야 다시 시도하고, 그동안 세션 시작마다 설치 실패를 알린다. 새 버전이 올라오면 기다리지 않고 시도한다.
    - 동시 갱신·설치는 잠금 파일(`auto-update.lock`, 30분 초과 시 회수)로 한 번에 하나만 실행한다.
    - 6시간에 한 번만 시도한다(확정된 상태에 한함). 실패·오프라인·분기·CI 환경에서는 조용히 건너뛴다.
-   - 로컬 브랜치 체크아웃은 적용되면 `oh-my-ai updated a→b`, detached 체크아웃은 시작할 때 `oh-my-ai 갱신 준비 a→b` 한 줄이 나온다.
+   - 두 방식 모두 갱신을 시작할 때 `oh-my-ai 갱신 준비 a→b` 한 줄이 나온다. 끝난 결과는 `ohmyai status`에서 본다.
    - Cloud 세션 설정 스크립트에 이 변수를 넣는 일은 별도 Owner 승인 단계다. 이미 재개된 장기 컨테이너는 setup script가 다시 돌지 않으므로 갱신 경로가 필요하다.
 
 **환경별 방법**
