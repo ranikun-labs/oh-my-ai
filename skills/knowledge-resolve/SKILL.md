@@ -115,6 +115,7 @@ coverage 상태(레포별, `ok`가 정상):
 1. 실패 사실을 그대로 보고한다. 명령, 종료 코드, `coverage` 상태, 빠진 레포를 적는다.
 2. 클론이 있는 docs 레포는 `knowledge-manifest.json`과 ADR·spec 목록을 직접 읽어 후보를 찾는다.
    - `drift`면 작업 트리의 `knowledge-manifest.json`도 낡았을 수 있다. 리졸버는 `origin/<branch>` 기준으로 판정하므로, `git fetch origin <branch>` 뒤 `git show origin/<branch>:knowledge-manifest.json`으로 읽는다(로컬 파일을 그대로 믿지 않는다).
+   - 이유가 `.gitignore` 확인 실패나 시간 초과이면 그 레포는 직접 읽지 않는다. 숨긴 문서가 섞일 수 있다. 이유를 없앤 뒤 다시 조회하고, 안 되면 확인 못 함으로 보고한다.
 3. 직접 읽은 결과는 "리졸버 미사용, 현재 유효성 미확인"으로 표시한다. "현재 유효하다"고 쓰지 않는다.
 4. 실패를 "문서 없음"으로 결론 내리지 않는다. 계약을 바꾸는 결정 전에는 Owner에게 확인한다.
 
