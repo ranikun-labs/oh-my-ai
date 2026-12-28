@@ -106,9 +106,9 @@ t("실제 renderComment 가 만든 실패 코멘트를 읽어 요청 결함만 �
   assert.equal(eventsOf().length, before + 1);
 });
 
-// RPL-541: 분류 함수 → 코멘트 줄 → 가져오기 경로 전체. 404·408 은 환경 문제라 장부에 쓰지 않고, 400 은 두 번째에 STOP 이다.
+// RPL-541: 분류 함수 → 코멘트 줄 → 가져오기 경로 전체. 404·408·409·425 는 환경 문제라 장부에 쓰지 않고, 400 은 두 번째에 STOP 이다.
 // 같은 시험 안의 다른 장부와 섞이지 않도록 이 시험만 새 임시 저장소·상태 폴더를 쓴다.
-t("분류 함수→코멘트→가져오기: 404 두 번·408 두 번은 기록 0건, 400 두 번은 두 번째에 STOP", () => {
+t("분류 함수→코멘트→가져오기: 404·408·409·425 각 두 번은 기록 0건, 400 두 번은 두 번째에 STOP", () => {
   const repo2 = join(root, "repo2");
   const state2 = join(root, "state2");
   const options2 = { stateRootOverride: state2 };
@@ -125,8 +125,12 @@ t("분류 함수→코멘트→가져오기: 404 두 번·408 두 번은 기록 
   };
   const r404 = run2([chain(701, 404), chain(702, 404)]);
   const r408 = run2([chain(703, 408), chain(704, 408)]);
+  const r409 = run2([chain(707, 409), chain(708, 409)]);
+  const r425 = run2([chain(709, 425), chain(710, 425)]);
   assert.deepEqual(r404.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
   assert.deepEqual(r408.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
+  assert.deepEqual(r409.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
+  assert.deepEqual(r425.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
   assert.equal(eventsOf2().length, 0);
   const r400 = run2([chain(705, 400), chain(706, 400)]);
   assert.equal(r400[0].decision, "RECORDED");

@@ -149,7 +149,7 @@ Owner 승인 전 준비 단계다. 네트워크 호출·환경 변수 읽기·AP
 - 응답 검증: `thinking`·`redacted_thinking` 블록만 무시하고, 나머지 블록은 text 1개여야 한다. tool_use 등 다른 블록은 거부한다. thinking 원문은 결과·로그·코멘트에 싣지 않는다.
 - `parseReviewResponse`: `stop_reason`이 `end_turn`일 때만 받는다(max_tokens·refusal·pause_turn·null·누락은 ERROR). 텍스트 블록 1개 안의 판정 JSON만 받는다(코드 펜스·추가 필드·도구 블록 거부). 최상위 키가 중복되면(디코드 후 비교) ERROR다. JSON.parse가 마지막 값으로 덮어써 통과시키는 것을 막는다. verdict는 MERGE_READY·CHANGES_REQUIRED·BLOCKED 중 하나다. MERGE_READY인데 blocker 또는 major가 0이 아니면 ERROR다. `reviewed_files`는 실제 변경 파일과 집합이 같아야 한다. 응답 `model`은 있으면 기록하고, 관측 강도는 항상 null(UNKNOWN)이다.
 - 지적 내용(RPL-541): 판정 JSON에 최상위 `findings` 배열이 필수다. 항목은 `{"severity":"BLOCKER|MAJOR|MINOR","file","line","problem","fix"}`다. 형식이 틀린 항목(객체 아님, 심각도 오류, 변경 파일 밖의 file, 빈 problem·fix)은 그 항목만 버린다. 심각도가 유효한 항목 수가 해당 개수 필드보다 많으면, 또는 항목 수가 개수 필드 합보다 많으면(심각도 표기 오류 포함) 모순이므로 ERROR다. 개수는 안전 정수만 받는다. 응답을 받은 뒤 처리 중 예외가 나도 ERROR로 돌려주며, 호출 1회·HEAD 마커·토큰 수는 남기고 예외 원문은 싣지 않는다. 보여 주는 항목은 심각도 순으로 최대 8개이고, 개수 필드 합에서 보여 준 수를 뺀 값을 `findingsOmitted`로 둔다. 문장은 제어 문자·줄바꿈·보이지 않는 문자를 없앤 뒤, 비밀값 형태를 `[REDACTED]`로 가리고, 멘션·링크·HTML·백틱을 무력화하고, problem·fix·경로를 200자(코드 포인트)로 자른다. 코멘트에는 "지적 내용" 절로 싣는다(심각도·파일:줄·문제·고칠 방법, 줄 모르면 `(줄 미상)`). 상태 사유와 모델 값은 무력화 후 인라인 코드로 싣고 사유 500자·모델 100자로 자른다. 지적이 없고 누락도 없으면 이 절을 넣지 않는다. 지적 문장은 AI가 쓴 글이라 확인되지 않은 내용이다.
-- `classifyApiFailure`: `environment`는 명시 목록뿐이다. 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류는 `API_OR_USAGE`다. 401·403·404는 `API_ACCESS`다(404는 모델·주소 설정 또는 접근 문제라 요청 결함이 아니다). 408(시간 초과)은 `API_OR_USAGE`다(RPL-541 수정). 404·408은 `auto-review:api:<status>`로 센다. 그 밖의 4xx(400 invalid_request, 413, 422 등)는 `code`·`REQUEST_DEFECT`이고 `auto-review:request:<status>`로 센다. 상태 코드 없는 예외(`{}` 포함)와 그 밖의 상태 코드는 `code`·`UNCLASSIFIED`이고 `auto-review:request:unclassified`로 센다. 결과에 오류 메시지 원문을 싣지 않는다.
+- `classifyApiFailure`: `environment`는 명시 목록뿐이다. 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류는 `API_OR_USAGE`다. 401·403·404는 `API_ACCESS`다(404는 모델·주소 설정 또는 접근 문제라 요청 결함이 아니다). 408(시간 초과), 409(충돌), 425(너무 이른 요청)은 `API_OR_USAGE`다(RPL-541 수정, 잠시 뒤 나아질 수 있는 일시 오류). 404·408·409·425는 `auto-review:api:<status>`로 센다. 그 밖의 4xx(400 invalid_request, 413, 422 등)는 `code`·`REQUEST_DEFECT`이고 `auto-review:request:<status>`로 센다. 상태 코드 없는 예외(`{}` 포함)와 그 밖의 상태 코드는 `code`·`UNCLASSIFIED`이고 `auto-review:request:unclassified`로 센다. 결과에 오류 메시지 원문을 싣지 않는다.
 - 보호 경로 정본: `isProtectedAutoPath(p, policy)`(§4-3). 정책 파일 로드는 `loadAutoReviewPolicy`가 한다. 실패하면 null이고 모든 경로가 보호된다.
 
 NOT_RUN (Owner 승인 전, 이번 범위 밖):
@@ -208,7 +208,7 @@ Owner 조건(지켜야 하는 경계):
 
 ## 12. 실패 장부 연결 (RPL-541 완료 조건 2)
 
-- 목적: 같은 요청 결함(HTTP 4xx 중 400·413·422 등 나머지 4xx 요청 오류, 404·408 제외)이 AI 검수 호출에서 반복되면 반복 실패 장부(RPL-534)가 정지를 판정하게 한다. 404(모델·주소 설정 또는 접근 문제)와 408(시간 초과), API 한도·장애·접근 거절은 코드 결함이 아니므로 세지 않는다.
+- 목적: 같은 요청 결함(HTTP 4xx 중 400·413·422 등 나머지 4xx 요청 오류, 404·408·409·425 제외)이 AI 검수 호출에서 반복되면 반복 실패 장부(RPL-534)가 정지를 판정하게 한다. 404(모델·주소 설정 또는 접근 문제), 408(시간 초과), 409(충돌), 425(너무 이른 요청), API 한도·장애·접근 거절은 코드 결함이 아니므로 세지 않는다.
 - 코멘트 줄: 실패(`- 상태: ERROR`)이고 분류가 있는 결과에만 `- 실패 분류: <failureClass> / <kind> / <invariantKey>` 한 줄을 넣는다. 값은 `classifyApiFailure`의 고정 목록뿐이고 오류 원문은 없다. 형식이 목록과 맞지 않으면 줄을 만들지 않는다. 분류 줄이 없는 옛 코멘트도 그대로 읽힌다(UNKNOWN).
 - 입력 신뢰: 작성자가 `github-actions[bot]`이고, 첫 줄이 정확한 마커(`<!-- auto-review-advisory head=<40자 SHA> -->`)이며, 마커가 1개이고, 상태가 `ERROR`이고, 분류 줄이 정확히 1개인 코멘트만 쓴다. 하나라도 어긋나면 기록하지 않는다.
 - 기록 규칙: `failureClass=code`만 `recordFailure`로 기록한다(scope는 실행 인자, source=ci, invariant_key=분류 키, class=code, head_sha=마커 SHA). `environment`는 기록하지 않고 `REPORT_ONLY`로 보고한다.
