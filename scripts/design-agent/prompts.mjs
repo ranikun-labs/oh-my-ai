@@ -1,12 +1,12 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
-import { EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
+import { EXPERT_KIND, EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
 const KIND_LABEL = {
-  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
+  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
 };
 
 function renderDocuments(documents) {
@@ -68,6 +68,10 @@ const TWO_LAYERS = [
   "- 표현 판단: 색 면의 수, 강조의 세기, 배치, 제목 크기. 화면 목적에 맞게 고른다. 자료의 기본 권장값은 출발점이고, 이유를 적고 다르게 고를 수 있다. 색 면의 수나 제목 크기만 다른 것은 필수 위반이 아니다.",
   "- 순서 번호, 상태, 선택, 정보를 전하는 요소는 브랜드 강조의 개수로 세지 않는다.",
 ];
+/** 넣은 전문 기준이 하나도 없으면 블록도 없다. 제작·평가가 같은 자료를 받되 쓰임만 다르다. */
+const expertPassed = context => (context.expert ?? []).some(rule => rule.status === "PASS");
+const expertProduceBlock = context => (expertPassed(context) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...(context.expert ?? []).filter(rule => rule.status !== "PASS").map(rule => `- 받지 못한 기준: ${rule.label}, ${rule.reason}. 추측해서 채우지 않는다.`), "</전문 기준>"].join("\n") : "");
+const expertEvaluateBlock = (context, motion) => (expertPassed(context) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
 const expressionBlock = (context, rules) => ["<강약·표현 강도>", ...TWO_LAYERS, ...rules, ...absentRules(context), "</강약·표현 강도>"].join("\n");
 /** 요청대로 만들었는데 정본의 필수 규칙과 부딪치는 지적. 시안을 고칠지 규칙을 넓힐지는 사람이 정하므로 자동으로 고치지 않고 남긴다. */
 const RULE_CONFLICT = "규칙 충돌";
@@ -115,6 +119,7 @@ export function producePrompt({ context, request }) {
     ROLE_LIMITS, HTML_RULES, TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
     ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."),
+    ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
@@ -241,13 +246,13 @@ const mustAnswer = notice => ANSWER_REQUIRED.includes(notice.check);
  * 정책이나 규칙으로도 쓰이는 파일은 두고, 빼면 화면 자료가 하나도 남지 않으면 그대로 넣는다.
  */
 export function evaluationDocuments(context) {
-  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND]);
+  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND]);
   const style = doc => /\.(?:css|scss|less)$/i.test(doc.label) && doc.kinds.every(kind => ["shell", "screen"].includes(kind));
   const documents = all.filter(doc => !style(doc));
   return documents.some(doc => doc.kinds.includes("screen")) ? { documents, omitted: all.filter(style) } : { documents: all, omitted: [] };
 }
 
-export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [], claimNotices = [], gaps = [], lenses = [], recheck = [], advice = [], meanings = [], changes = [], before = [], keep = [], askKeep = false, words = [] }) {
+export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [], claimNotices = [], gaps = [], lenses = [], recheck = [], advice = [], meanings = [], changes = [], before = [], keep = [], askKeep = false, words = [], motion = null }) {
   const { documents, omitted } = evaluationDocuments(context);
   const withRequired = context.required.length > 0;
   const measured = [
@@ -280,6 +285,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
     `<답할 측정 알림>\n${notices.filter(mustAnswer).map(({ check, view }) => `- ${JSON.stringify({ check, view })}`).join("\n") || "없음"}\n</답할 측정 알림>`,
     `<예외 제안>\n${exceptions.length ? JSON.stringify(exceptions.map(({ reason, ...item }) => item), null, 1) : "없음"}\n</예외 제안>`,
     `<근거 알림>\n${claimNotices.map(item => `- ${JSON.stringify({ id: item.id, 질문: item.question }).replace(/</g, "\\u003c")}`).join("\n") || "없음"}\n</근거 알림>`,
+    ...(expertEvaluateBlock(context, motion) ? [expertEvaluateBlock(context, motion)] : []),
     ...contract(context),
     ...(meanings.length > 0 ? [MEANING_RULES, `<뜻을 지킬 항목>\n${meanings.map(({ id, kind, states, text: meaning }) => `- ${JSON.stringify({ id, 종류: kind === "action" ? "조작" : "문구", 상태: states, 뜻: meaning })}`).join("\n")}\n</뜻을 지킬 항목>`] : []),
     ...(withRequired ? [MISSING_RULES, `<빠진 항목>\n${missing.map(missingLine).join("\n") || "없음. missing은 빈 목록이다."}\n</빠진 항목>`] : []),
