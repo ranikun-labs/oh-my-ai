@@ -404,7 +404,7 @@ Notice는 자동 Update·자동 설치·자동 Login이 **아니다.**
 
 ### Network Behavior
 
-기본적으로 oh-my-ai는 Network를 사용하지 않는다. 유일한 예외:
+기본적으로 oh-my-ai는 Network를 사용하지 않는다. 예외는 사용자가 명령을 직접 실행했을 때만 일어나는 두 가지다.
 
 ```text
 명시적 Work-start 실행 시
@@ -414,6 +414,14 @@ Notice는 자동 Update·자동 설치·자동 Login이 **아니다.**
 ```
 
 이 요청은 Prompt·Task·Repository 이름·경로·Candidate·Artifact·코드를 전혀 담지 않는다. 정적 Manifest에 대한 읽기 전용 요청이다.
+
+```text
+ohmyai devai status 실행 시 (RPL-661)
+→ devai 공개 주소 3곳(웹 화면, 로그인 연결 서버, MCP)에 GET 요청 한 번씩 (요청별 5초 Hard Timeout, 3개 병렬)
+→ 쿠키·토큰·계정 정보 없이, 리다이렉트를 따라가지 않고, 아무것도 저장하지 않는다
+```
+
+응답함은 연결이나 로그인 성공을 뜻하지 않는다. 주소는 코드에 고정되어 있어 설정으로 바꿀 수 없다.
 
 일반적인 HTTPS 요청 과정에서 Client IP·요청 시각 같은 Network Metadata가 요청 대상 Host에 노출될 수 있다는 점은 축소하지 않고 명시한다. 이는 oh-my-ai가 별도로 수집·전송하는 데이터가 아니라 HTTPS 요청 자체의 일반 속성이다.
 
