@@ -184,7 +184,7 @@ Owner 조건(지켜야 하는 경계):
 
 저장 위치와 연결 범위:
 - 기록은 사용자 로컬 상태 `${XDG_STATE_HOME:-~/.local/state}/oh-my-ai/auto-review-advisory/<owner>/<repo>/pr-<N>.jsonl`에만 쓴다.
-- 실패 장부(`scripts/lib/failure-ledger.mjs`)는 연결하지 않았다(NOT_RUN). 이 모듈은 저장소 안 `diagnostics/failure-ledger.json`에 쓰므로 사용자 로컬 상태 원칙과 맞지 않는다.
+- 실패 장부(`scripts/lib/failure-ledger.mjs`)는 CI 실행기가 직접 쓰지 않는다(실행기는 사라지고 로컬 장부에 닿지 못한다). 대신 사용자 로컬에서 PR 코멘트 JSON을 `scripts/auto-review-failure-ingest.mjs`로 읽어 요청 결함만 기록한다. 절차는 아래 "실패 장부 연결"을 본다. 장부 저장 위치는 `failure-ledger.mjs`가 정하는 사용자 로컬 상태 루트이고(저장소 안 파일이 아니다), 이 기능은 그 모듈과 위치를 바꾸지 않는다.
 
 정식 검수 기록 승격(영수증 체계는 RPL-401로 제거됨):
 - advisory 기록을 정식 검수 기록으로 승격하는 것은 별도 판정이다. 실제 증거(강도 관측, 예산 출처)와 기존 계약의 정합성을 검증한 뒤 Owner가 따로 결정한다. 이 절은 승격을 허용하지 않는다.
@@ -198,10 +198,20 @@ Owner 조건(지켜야 하는 경계):
 - 범위 판정(`decideScope`, `scripts/auto-review-ci.mjs`): DELTA는 아래를 모두 만족할 때만이다. (a) 이전 SHA가 40자 소문자 16진수이고 새 HEAD와 다름 (b) 로컬 git에 있음 (c) 이전 HEAD가 새 HEAD의 조상 (d) base와의 merge-base가 이전 HEAD와 새 HEAD에서 같음 (d') 기록된 이전 합류점이 40자 소문자 16진수이고 지금의 merge-base(base, 새 HEAD)와 같음 (e) 이전 HEAD 이후 merge 커밋 없음 (f) 이전 HEAD 이후 변경 파일이 있음. 하나라도 어긋나거나 git 오류면 FULL(`base...head` 전체)이고, 사유를 `scope.reason`에 적는다. DELTA의 git 오류는 BLOCKED가 아니라 FULL로 돌아간다.
 - 보호 경로: DELTA여도 보호 경로 검사는 항상 PR 전체 파일(`base...head`)로 한다. 보호 파일이 이전 커밋에만 있어도 BLOCKED다.
 - diff: DELTA와 FULL 모두 `--no-ext-diff --no-textconv --no-renames`를 쓴다. 모델 응답의 `reviewed_files`는 보낸 파일 목록과 같아야 한다.
-- 결과 기록: 결과 JSON에 `scope: { kind: "FULL"|"DELTA"|"NONE", prev_head, reason, merge_base }`를 넣는다. `NONE`은 범위 판정 전에 막힌 결과이며 코멘트에 `- 검수 범위: 검수하지 않음`으로 적는다(PR 전체가 아니다). 코멘트에는 `- 검수 범위: ...` 한 줄을 넣는다. 이 줄은 `- 상태:` 줄이 아니므로 중복 확인(`- 상태: NOT_RUN`)과 COMPLETED 검색을 바꾸지 않는다. DELTA 줄에는 이전·새 HEAD와 "이번 변경분만", "PR 전체 통과가 아니다"를 적는다.
+- 결과 기록: 결과 JSON에 `scope: { kind: "FULL"|"DELTA"|"NONE", prev_head, reason, merge_base }`를 넣는다. `NONE`은 유료 호출(Messages) 전에 막힌 결과이며(`api_calls`가 1이 아니면 워커가 NONE으로 바꾼다) 코멘트에 `- 검수 범위: 검수하지 않음(유료 호출 전에 막힘)`으로 적는다(PR 전체가 아니다). 실패(`- 상태: ERROR`) 코멘트에는 `- 실패 분류: <failureClass> / <kind> / <invariantKey>` 한 줄이 있다(고정 목록 값만, 오류 원문 없음). 이 줄을 읽어 실패 장부에 기록하는 방법은 아래 "실패 장부 연결"을 본다. 코멘트에는 `- 검수 범위: ...` 한 줄을 넣는다. 이 줄은 `- 상태:` 줄이 아니므로 중복 확인(`- 상태: NOT_RUN`)과 COMPLETED 검색을 바꾸지 않는다. DELTA 줄에는 이전·새 HEAD와 "이번 변경분만", "PR 전체 통과가 아니다"를 적는다.
 - 프롬프트: DELTA면 사용자 메시지에 "이전 검수 HEAD <SHA> 이후 변경분만이다. PR 전체가 아니다"를 넣는다. 이전 지적은 보내지 않는다.
 - 알려진 한계(후속 과제):
-  - 이전 지적이 닫혔는지는 확인하지 못한다. 이전 검수가 BLOCKED·CHANGES_REQUIRED였어도 DELTA 결과가 그 지적을 다시 보지 않는다. 그래서 DELTA 결과는 PR 전체 통과가 아니다.
+  - 이전 지적이 닫혔는지는 확인하지 못한다. 이전 검수가 CHANGES_REQUIRED였어도 DELTA 결과가 그 지적을 다시 보지 않는다(BLOCKED는 기준이 아니다). 그래서 DELTA 결과는 PR 전체 통과가 아니다.
   - 이전 지적 내용은 이번 요청에 싣지 않는다(후속).
   - 이전 검수 HEAD를 코멘트에서 읽으므로, 봇 코멘트를 사람이 지우면 기준이 한 단계 앞으로 간다. 그때는 더 넓은 범위(전체)가 보내지므로 안전 쪽이다.
 - 워크플로 변경은 보호 파일이라 병합은 Owner 몫이다.
+
+## 12. 실패 장부 연결 (RPL-541 완료 조건 2)
+
+- 목적: 같은 요청 결함(HTTP 4xx 요청 오류)이 AI 검수 호출에서 반복되면 반복 실패 장부(RPL-534)가 정지를 판정하게 한다. API 한도·장애·접근 거절은 코드 결함이 아니므로 세지 않는다.
+- 코멘트 줄: 실패(`- 상태: ERROR`)이고 분류가 있는 결과에만 `- 실패 분류: <failureClass> / <kind> / <invariantKey>` 한 줄을 넣는다. 값은 `classifyApiFailure`의 고정 목록뿐이고 오류 원문은 없다. 형식이 목록과 맞지 않으면 줄을 만들지 않는다. 분류 줄이 없는 옛 코멘트도 그대로 읽힌다(UNKNOWN).
+- 입력 신뢰: 작성자가 `github-actions[bot]`이고, 첫 줄이 정확한 마커(`<!-- auto-review-advisory head=<40자 SHA> -->`)이며, 마커가 1개이고, 상태가 `ERROR`이고, 분류 줄이 정확히 1개인 코멘트만 쓴다. 하나라도 어긋나면 기록하지 않는다.
+- 기록 규칙: `failureClass=code`만 `recordFailure`로 기록한다(scope는 실행 인자, source=ci, invariant_key=분류 키, class=code, head_sha=마커 SHA). `environment`는 기록하지 않고 `REPORT_ONLY`로 보고한다.
+- 중복: 기록 항목의 strategy를 `자동 검수 코멘트 <코멘트 id>`로 두고, 같은 scope·key·strategy가 장부에 있으면 `DUPLICATE`로 건너뛴다(횟수 증가 없음). 확인과 기록은 별도 읽기·쓰기이므로 같은 코멘트를 동시에 두 프로세스가 넣는 경우는 막지 못한다(알려진 한계, 수동 입력 전제).
+- 결과 출력: 코멘트 id·판정·분류·장부 판정(STOP 등)·횟수만 낸다. 본문과 오류 원문은 출력하지 않는다. 판정 ERROR가 있으면 종료 코드 1.
+- 네트워크·gh·API 호출 없음. 유료 호출 없음.
