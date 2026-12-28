@@ -212,18 +212,11 @@ jobs:
             if [[ "$SWITCH" == "true" ]]; then echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 켜짐"; else echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 꺼짐"; fi
           } >> "$GITHUB_STEP_SUMMARY"
           report() { # name build result state
-            local name="$1" build="$2" result="$3" state="$4" cls text
-            if [[ "$SWITCH" != "true" ]]; then
-              cls=SKIPPED; text="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
-            elif [[ "$HOLD" == "true" ]]; then
-              cls=SKIPPED; text="보류 중 (DEV_LAMBDA_AUTO_DEPLOY_HOLD=true). 배포하지 않음. 되돌리기는 영향받지 않음"
-            elif [[ -n "$HOLD" && "$HOLD" != "false" ]]; then
-              cls=SKIPPED; text="보류 (DEV_LAMBDA_AUTO_DEPLOY_HOLD 값이 true·false·빈 값이 아니어서 안전하게 배포하지 않음)"
-            elif [[ "$TEST_RESULT" != "success" ]]; then
-              cls=FAILED; text="시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"
-            elif [[ "$build" != "success" ]]; then
-              cls=FAILED; text="ZIP 빌드 작업 결과 $build 때문에 배포하지 않음"
-            else
+            local name="$1" build="$2" result="$3" state="$4" cls text sw hold
+            # 판단 순서: 배포 작업이 실제로 실행됐으면(success·failure·cancelled) 현재 스위치·보류 값과 무관하게 그 결과를 적는다.
+            # 건너뛰어졌을 때만 이유를 고른다. 소문자로 비교해 배포 조건(GitHub 문자열 비교는 대소문자를 무시한다)과 맞춘다.
+            sw="${SWITCH,,}"; hold="${HOLD,,}"
+            if [[ -n "$result" && "$result" != "skipped" ]]; then
               cls="$(bash scripts/deploy/dev-lambda-classify.sh "$result" "$state")"
               case "$cls" in
                 SUCCESS) text="새 버전 배포 완료 (상태: $state)" ;;
@@ -236,6 +229,18 @@ jobs:
                 BLOCKED) text="쓰기 전에 멈춤 (상태: ${state:-없음}). 켜기 전제나 승인을 확인한다" ;;
                 *) text="배포 작업 결과 $result, 상태 ${state:-없음}. 사람 확인 필요" ;;
               esac
+            elif [[ "$TEST_RESULT" == "failure" || "$TEST_RESULT" == "cancelled" ]]; then
+              cls=FAILED; text="시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"
+            elif [[ "$build" == "failure" || "$build" == "cancelled" ]]; then
+              cls=FAILED; text="ZIP 빌드 작업 결과 $build 때문에 배포하지 않음"
+            elif [[ "$sw" != "true" ]]; then
+              cls=SKIPPED; text="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
+            elif [[ "$hold" == "true" ]]; then
+              cls=SKIPPED; text="보류 중 (DEV_LAMBDA_AUTO_DEPLOY_HOLD=true). 배포하지 않음. 되돌리기는 영향받지 않음"
+            elif [[ -n "$hold" && "$hold" != "false" ]]; then
+              cls=SKIPPED; text="보류 (DEV_LAMBDA_AUTO_DEPLOY_HOLD 값이 true·false·빈 값이 아니어서 안전하게 배포하지 않음)"
+            else
+              cls=FAILED; text="배포 작업이 건너뛰어졌지만 이유를 알 수 없음 (시험 $TEST_RESULT, 빌드 $build). 사람 확인 필요"
             fi
             [[ "$cls" == "BLOCKED" || "$cls" == "FAILED" ]] && fail=1
             echo "- $name: $cls — $text"
