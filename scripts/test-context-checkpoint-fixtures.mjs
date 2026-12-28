@@ -190,6 +190,10 @@ try {
   runGit(scaleRepo, ["init", "-q"]);
   runGit(scaleRepo, ["config", "user.email", "fixture@example.invalid"]);
   runGit(scaleRepo, ["config", "user.name", "Fixture"]);
+  // RPL-520: commit of 60k loose objects starts a detached `git gc --auto` that races the final rmSync (ENOTEMPTY on objects/).
+  // Disable auto gc only in this throwaway repository, before the bulk add.
+  runGit(scaleRepo, ["config", "--local", "gc.auto", "0"]);
+  runGit(scaleRepo, ["config", "--local", "maintenance.auto", "false"]);
   const scaleFiles = 60000;
   for (let index = 0; index < scaleFiles; index += 1) {
     const directory = path.join(scaleRepo, `pkg-${String(index % 100).padStart(3, "0")}`, "generated-fixture-tree");
