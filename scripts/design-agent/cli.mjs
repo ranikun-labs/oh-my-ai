@@ -170,9 +170,9 @@ const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 �
 /** 요청 유형에 따라 무엇을 뺐는지 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
 
-/** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 /** 전문 기준(움직임·접근성·표기): 넣음 / 해당 없음(조건) / 없음(이유). 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const expertLines = rules => (Array.isArray(rules) ? rules.map(rule => `전문 기준: ${rule.label} ${rule.status === "PASS" ? `넣음(정본 ${rule.sha?.slice(0, 8) ?? "?"}, ${rule.chars ?? 0}자)` : rule.status === "SKIPPED" ? `해당 없음(${rule.reason})` : `없음(${rule.reason})`}`) : []);
+/** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
 
 const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `${item.id === "content" ? item.area : "규칙 충돌(사람이 정할 일)"}: ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);

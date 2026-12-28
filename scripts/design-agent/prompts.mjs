@@ -68,10 +68,12 @@ const TWO_LAYERS = [
   "- 표현 판단: 색 면의 수, 강조의 세기, 배치, 제목 크기. 화면 목적에 맞게 고른다. 자료의 기본 권장값은 출발점이고, 이유를 적고 다르게 고를 수 있다. 색 면의 수나 제목 크기만 다른 것은 필수 위반이 아니다.",
   "- 순서 번호, 상태, 선택, 정보를 전하는 요소는 브랜드 강조의 개수로 세지 않는다.",
 ];
-/** 넣은 전문 기준이 하나도 없으면 블록도 없다. 제작·평가가 같은 자료를 받되 쓰임만 다르다. */
-const expertPassed = context => (context.expert ?? []).some(rule => rule.status === "PASS");
-const expertProduceBlock = context => (expertPassed(context) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...(context.expert ?? []).filter(rule => rule.status !== "PASS").map(rule => `- 받지 못한 기준: ${rule.label}, ${rule.reason}. 추측해서 채우지 않는다.`), "</전문 기준>"].join("\n") : "");
-const expertEvaluateBlock = (context, motion) => (expertPassed(context) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
+/** 넣은 기준이나 받지 못한 기준(NOT_RUN)이 있을 때만 블록을 낸다. 조건이 안 맞아 뺀 기준(SKIPPED)은 말하지 않는다. */
+const expertShown = context => (context.expert ?? []).some(rule => rule.status === "PASS" || rule.status === "NOT_RUN");
+const expertMissing = context => (context.expert ?? []).filter(rule => rule.status === "NOT_RUN").map(rule => `- 받지 못한 전문 기준: ${rule.label}, ${rule.reason}. 추측해서 채우거나 근거로 들지 않는다.`);
+export const expertProduceBlock = context => (expertShown(context) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...expertMissing(context), "</전문 기준>"].join("\n") : "");
+const expertEvaluateBlock = (context, motion) => (expertShown(context) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", ...expertMissing(context), motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
+
 const expressionBlock = (context, rules) => ["<강약·표현 강도>", ...TWO_LAYERS, ...rules, ...absentRules(context), "</강약·표현 강도>"].join("\n");
 /** 요청대로 만들었는데 정본의 필수 규칙과 부딪치는 지적. 시안을 고칠지 규칙을 넓힐지는 사람이 정하므로 자동으로 고치지 않고 남긴다. */
 const RULE_CONFLICT = "규칙 충돌";
@@ -153,6 +155,7 @@ export function revisePrompt({ context, request, defects, images, withoutImage =
     ROLE_LIMITS, HTML_RULES, TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
     ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."),
+    ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
     DATA_NOTICE, ...caseRule(context), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
