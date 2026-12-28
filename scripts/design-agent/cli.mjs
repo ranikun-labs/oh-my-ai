@@ -8,7 +8,7 @@ import { CLASS_LABEL } from "./content.mjs";
 import { BlockedError, contextCleared } from "./context.mjs";
 import { noOtherOutputs } from "./deliverables.mjs";
 import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
-import { verifyRun } from "./evidence.mjs";
+import { runKind, verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
 import { PRODUCT_APPLICATION } from "./prompts.mjs";
 import { choiceLine, keptLine, openLine } from "./human.mjs";
@@ -28,8 +28,8 @@ const USAGE = `사용법
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
-  DELIVERED: "완료: 필수 단계와 검사를 모두 통과한 시안입니다.",
-  DELIVERED_WITH_LIMITS: "한계 있음: 남은 결함이나 빠진 제품 자료가 있는 시안입니다. 완료나 검수 통과가 아닙니다.",
+  DELIVERED: "제작·검사 완료, 시각 품질 사람 확인 전: 필수 단계와 자동 검사를 통과한 시안입니다. 시각 품질은 사람이 보지 않았습니다.",
+  DELIVERED_WITH_LIMITS: "한계 있음, 시각 품질 사람 확인 전: 남은 결함이나 빠진 제품 자료가 있는 시안입니다. 완료나 검수 통과가 아닙니다.",
   INCOMPLETE: "미검수: 필수 단계가 끝나지 않았습니다. 시안이 있어도 검수된 결과가 아닙니다.",
   BLOCKED: "멈춤: 필요한 조건이 없어 진행하지 않았습니다.",
   FAILED: "실패: 이 실행의 결과를 쓰지 마세요.",
@@ -195,7 +195,7 @@ function adviceLines(run, runDir) {
 const openedNote = files => (files === undefined ? "" : files === null ? ", 연 파일 알 수 없음" : `, 연 파일 ${new Set(files.filter(item => item.ok).map(item => item.path)).size}곳(실패 ${files.filter(item => !item.ok).length}건)`);
 
 /** record는 세 줄 요약에만 쓰는 기록이다. verify는 자세한 내용 없이 세 줄만 보여 준다. */
-function summarize({ status, run, runDir, reasons = [], record = run }) {
+function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
   const lines = [LABEL[status] ?? status, ...verdictLines({ status, run: record, runDir })];
   if (run) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
@@ -253,6 +253,9 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     lines.push(...choiceLines(run.request_type, run.omitted_sources, run.blind_test));
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }
+  // 실행 종류: 가짜 AI나 평가만 한 실행은 완료로 세지 않고, 옛 기록은 종류를 알 수 없다고 적는다.
+  if (kind === "test" || kind === "evaluation_only") lines.push(`시험용 실행(${kind === "test" ? "실제 Claude가 아닌 실행" : "평가만 한 실행"}): 완료로 세지 않습니다.`);
+  if (kind === "unknown") lines.push("실행 종류 확인 안 됨: 실행 도구와 실제 모델 기록이 없어 완료 여부를 판단할 수 없습니다.");
   if (reasons.length > 0) lines.push(`확인 결과: ${reasons.slice(0, 10).join(", ")}`);
   // 이 항목이 없던 이전 기록과 읽을 수 없는 기록에서도 같은 안내를 보여 준다.
   lines.push(`제품 적용: 확인하지 않음(NOT_RUN). ${PRODUCT_APPLICATION.reason}. 디자인 상태와 별개다.`, `  이어서 남길 것: ${PRODUCT_APPLICATION.record.join(", ")}. 틀은 skills/design/references/evidence.md의 "제품 적용 기록"`);
@@ -287,8 +290,9 @@ async function main(argv) {
   if (["verify", "status"].includes(options.command)) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir }, [summarize({ status, reasons, runDir, record: run }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
-    else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, run }, summarize({ status, reasons, run, runDir }));
+    const kind = run ? runKind(run) : "unknown";
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, kind }, [summarize({ status, reasons, runDir, record: run, kind }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
+    else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, kind, run }, summarize({ status, reasons, run, runDir, kind }));
     return EXIT[status];
   }
   const common = { configPath: options.config, productId: options.product, screenId: options.screen };
@@ -320,7 +324,8 @@ async function main(argv) {
     onProgress: step => { if (step && !options.json) process.stderr.write(`[${step.id}${step.version ? ` v${step.version}` : ""}] ${step.reason === "running" ? "시작" : step.status}\n`); },
   });
   const checked = verifyRun(runDir);
-  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: checked.reasons, run_dir: runDir, run }, summarize({ ...checked, runDir }));
+  const kind = checked.run ? runKind(checked.run) : "unknown";
+  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: checked.reasons, run_dir: runDir, kind, run: checked.run }, summarize({ ...checked, runDir, kind }));
   return EXIT[checked.status];
 }
 
