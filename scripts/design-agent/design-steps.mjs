@@ -92,7 +92,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   return {
     product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length, content_contract: contractRecord(context.content),
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
-    request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, input: measureInput({ context, request, limit: config.limits.contextChars }),
+    request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, required_rules: context.requiredRules ?? [], input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
   };
 }
@@ -235,7 +235,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           return { status: "PASS", detail: { measure_tool: { repo, sha: tool.sha, sha256: tool.sha256 } } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
-          run.blocked = { code: error.code, message: error.message };
+          run.blocked = { code: error.code, message: error.message, ...(error.details ?? {}) };
           return { status: "BLOCKED", reason: error.code };
         }
       },
@@ -255,7 +255,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           return { status: "PASS", detail: { documents_added: added, chars: run.input.chars, experience: experience.status } };
         } catch (error) {
           if (!(error instanceof BlockedError)) throw error;
-          run.blocked = { code: error.code, message: error.message };
+          run.blocked = { code: error.code, message: error.message, ...(error.details ?? {}) };
           if (error.detail) run.input = error.detail;
           return { status: "BLOCKED", reason: error.code };
         }

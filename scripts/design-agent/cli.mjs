@@ -175,6 +175,7 @@ const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[ty
 /** 전문 기준(움직임·접근성·표기): 넣음 / 해당 없음(조건) / 없음(이유). 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const expertLines = rules => (Array.isArray(rules) ? rules.map(rule => `전문 기준: ${rule.label} ${rule.status === "PASS" ? `넣음(정본 ${rule.sha?.slice(0, 8) ?? "?"}, ${rule.chars ?? 0}자)` : rule.status === "SKIPPED" ? `해당 없음(${rule.reason})` : `없음(${rule.reason})`}`) : []);
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
+const requiredLines = rules => (Array.isArray(rules) ? rules.filter(rule => rule.status === "NOT_RUN").map(rule => `필수 아닌 규칙 빠짐: ${rule.label}(${rule.reason})`) : []);
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
 
 const conflictLines = run => (Array.isArray(run?.open_defects) ? run.open_defects.filter(item => item.carry).map(item => `${item.id === "content" ? item.area : "규칙 충돌(사람이 정할 일)"}: ${item.fixable ? `${item.area} ` : ""}${item.reason}`.replace(/\s+/g, " ")) : []);
@@ -264,7 +265,7 @@ function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
       lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);
       for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초${openedNote(call.files_opened)}`);
     }
-    lines.push(...expressionLines(run.expression_rules), ...expertLines(run.expert_rules));
+    lines.push(...expressionLines(run.expression_rules), ...requiredLines(run.required_rules), ...expertLines(run.expert_rules));
     if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 ${run.review_lenses.given_as_questions ? "제작·수정에는 질문으로, 평가에는 검토 기준으로" : "평가에"} 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}${item.basis ? `(${CASE_BASIS[item.basis]})` : ""}`).join(", ") || `0건(${run.experience.reason})`}`);
     lines.push(...choiceLines(run.request_type, run.omitted_sources, run.blind_test));
@@ -293,7 +294,7 @@ function printContext(info) {
     ...(info.content_contract.items.length + info.content_contract.states.length > 0 || info.content_contract.common.status !== "unknown" ? [contractLine(info.content_contract)] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
-    ...expressionLines(info.expression_rules), ...expertLines(info.expert_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test),
+    ...expressionLines(info.expression_rules), ...requiredLines(info.required_rules), ...expertLines(info.expert_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test),
     `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${CASE_BASIS[item.basis]}${item.matched.length > 0 ? `: ${item.matched.join("; ")}` : ""})`).join(", ")}`.trimEnd(),
     "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
   ].join("\n");
