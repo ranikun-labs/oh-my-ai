@@ -389,7 +389,8 @@ test("나쁜 값: 이름을 말줄임으로 줄인 것은 알림이고, 금액�
   assert.equal(r.run.result, "DELIVERED");
   assert.match(ai.calls[1].prompt, /data-value-shortened\] 화면 m375-data-long/);
   const money = { html: html(`${valued.replace(BIG, "1,234…")}<!--fake-ellipsis=1,234…-->`) }, cut = await go(fakeAi(money, pass, { html: html(`${valued.replace(BIG, "1,234…")}<!--fake-ellipsis=1,234…--><!--고침-->`) }, pass), { w: dataWorld() });
-  assert.deepEqual(cut.run.open_defects.map(item => item.check), ["data-value-lost"]);
+  // 같은 금액 줄임을 가장 좁은 폭·글자 두 배(320)와 평소 폭(375)에서 각각 본다. 화면마다 하나씩 남는다.
+  assert.deepEqual(cut.run.open_defects.map(item => [item.check, item.view]), [["data-value-lost", "m320-data-long-text2"], ["data-value-lost", "m375-data-long"]]);
 });
 
 test("나쁜 값: 계약에 없는 상태와 빈 값은 만들지 않고 확인 안 함으로 남기고, 칸을 적지 않은 설정은 전과 같다", async () => {
