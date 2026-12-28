@@ -48,7 +48,7 @@ const sha = v => createHash("sha256").update(v).digest("hex"); const [, , , conf
 const bytes = fs.readFileSync(configPath); const cfg = JSON.parse(bytes); const html = fs.readFileSync(cfg.file, "utf8");
 const n = key => Number(html.match(new RegExp("fake-" + key + "=(\\\\d+)"))?.[1] ?? 0);
 const ids = ["page-overflow","text-clipped","js-error","state-rendered","product-name","mockup-label","sample-data-label"];
-const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.data && html.includes("fake-nodata") ? "m375" : v.id), Buffer.from(n("png") ? "판" + n("png") : "")]);
+const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from(n("same") ? v.width + "|" + v.textScale + "|" + (v.expectAttrs["data-mode"] ?? "") : v.data && html.includes("fake-nodata") ? "m" + v.width : v.id), Buffer.from(n("png") ? "판" + n("png") : "")]);
   fs.writeFileSync(path.join(out, v.id + ".png"), png);
   const checks = ids.map(id => ({ id, level: "fail", status: "PASS", findings: [] }));
   if (v.id === "m375") for (const [key, at] of [["over", 0], ["clip", 1]]) if (n(key)) Object.assign(checks[at], { status: "FAIL", findings: Array.from({ length: n(key) }, (_, i) => ({ selector: "#" + key + i, text: "글자", detail: "d" })) });

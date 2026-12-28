@@ -367,7 +367,7 @@ test("나쁜 값: 긴 값과 빈 값을 넣은 화면을 기존 측정으로 다
   const views = JSON.parse(fs.readFileSync(path.join(r.runDir, "render/v1.config.json"), "utf8")).views;
   assert.deepEqual(views.slice(-2).map(view => [view.id, view.hash, view.expectAttrs["data-values"]]), [["m375-data-long", "state=default&mode=light&data=long", "long"], ["m375-data-empty", "state=default&mode=light&data=empty", "empty"]]);
   assert.ok(ai.calls[0].prompt.includes(LONG_NAME) && ai.calls[1].seen.includes("m375-data-long.png"));
-  assert.match(statusOf(r), /나쁜 값 확인\(default 상태, 폭 375, 보통 글자 크기, 밝은 모드만\): 긴 값 3칸, 빈 값 1칸, 남은 결함 0건\. 같은 측정에서 본 상태: 0건 empty, 오류 error/);
+  assert.match(statusOf(r), /나쁜 값 확인\(default 상태, 폭 375 보통 글자, 폭 320 글자 두 배, 밝은 모드만\): 긴 값 3칸, 빈 값 1칸, 남은 결함 0건\. 같은 측정에서 본 상태: 0건 empty, 오류 error/);
   assert.match(statusOf(r), /계약에 없어 확인 안 함: 불러오는 중$/m);
   assert.deepEqual(verifyRun(r.runDir).reasons, []);
   assert.ok(!JSON.stringify(r.run.data_check).includes(LONG_NAME));

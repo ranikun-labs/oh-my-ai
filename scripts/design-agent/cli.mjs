@@ -103,8 +103,8 @@ function contentLines(run, of, { unusable, evaluated, partial }) {
 function dataLines(run) {
   const data = run.data_check;
   if (!data || data.fields.length + data.no_slot.length === 0) return [];
-  const open = (run.open_defects ?? []).filter(item => item.view?.startsWith("m375-data-")), unseen = open.filter(item => item.check === "data-no-slot"), found = open.length - unseen.length;
-  return [`나쁜 값 확인(${data.state} 상태, 폭 375, 보통 글자 크기, ${data.mode === "light" ? "밝은" : data.mode === "dark" ? "어두운" : data.mode} 모드만): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
+  const open = (run.open_defects ?? []).filter(item => /^m(375|320)-data-/.test(item.view ?? "")), unseen = open.filter(item => item.check === "data-no-slot"), found = open.length - unseen.length;
+  return [`나쁜 값 확인(${data.state} 상태, 폭 375 보통 글자, 폭 320 글자 두 배, ${data.mode === "light" ? "밝은" : data.mode === "dark" ? "어두운" : data.mode} 모드만): 긴 값 ${data.fields.length}칸, 빈 값 ${data.fields.filter(item => item.optional).length}칸, 남은 결함 ${found}건${data.states.length > 0 ? `. 같은 측정에서 본 상태: ${data.states.map(item => `${item.label} ${item.state}`).join(", ")}` : ""}`,
     ...(data.no_slot.length > 0 ? [`이 상태에 칸이 없어 확인 안 함: ${data.no_slot.join(", ")}`] : []), ...unseen.map(item => `이 상태에 칸이 없거나 값이 들어가지 않아 확인 안 함: ${item.selector === "long" ? "긴 값" : "빈 값"}`),
     ...(data.not_checked.length > 0 ? [`계약에 없어 확인 안 함: ${data.not_checked.join(", ")}`] : [])];
 }

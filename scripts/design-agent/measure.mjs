@@ -152,6 +152,8 @@ function judgeData(result, config) {
     const view = result.views.find(item => item.id === wanted.id), check = view?.checks?.find(item => item.id === "expected-text");
     if (!["PASS", "FAIL"].includes(check?.status) || typeof view.visibleText !== "string") { notRun.push(`${wanted.id}:expected-text:${check?.status ?? "missing"}`); continue; }
     const add = (id, selector, detail) => defects.push({ check: id, view: wanted.id, selector, text: "", detail });
+    // 320 화면은 평소(375) 그림과 비교할 수 없다. 같은 값의 375 화면이 칸 없음이면 이 화면도 그 판정을 따르고, 따로 결함을 만들지 않는다.
+    if (wanted.width !== 375 && shot(`m375-data-${wanted.data.case}`) === shot(usual.id)) continue;
     if (shot(wanted.id) === shot(usual.id)) {
       // data 값을 받았다고 표시했는데 그대로면 이 상태에 칸이 없는 것일 수 있다. 결함으로 고치게 하지 않고 확인하지 못했다고 남긴다.
       const received = view.checks.find(item => item.id === "state-rendered")?.status === "PASS";
