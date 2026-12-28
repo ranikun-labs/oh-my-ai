@@ -1,0 +1,462 @@
+{
+ "schema_version": 1,
+ "field": "design",
+ "sources": [
+  {
+   "source_id": "impeccable",
+   "upstream_url": "https://github.com/pbakaus/impeccable",
+   "source_revision": "a80f04681feabc9dc5da8b0658a6abe35dc14d3d",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "Apache-2.0",
+   "license_files": [
+    "external-sources/design/impeccable/LICENSE",
+    "external-sources/design/impeccable/NOTICE.md"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D1",
+   "capabilities": [
+    "layout",
+    "polish",
+    "distill",
+    "clarify",
+    "harden",
+    "craft-floor",
+    "finish-review"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "skill/reference 중 layout·polish·distill·clarify·harden·craft-floor, skill/agents/impeccable-finish-reviewer.md",
+   "excluded": [
+    {
+     "path": "skill/reference/ (위 목록 외 파일)",
+     "kind": "excluded-group",
+     "reason": "명령 무효화·범위 밖(plan DEFER)"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/impeccable/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "02bb8c3b4e70190e3986c0404ad2fd8d639b4f534252d82379cc1b502b6d1812"
+    },
+    {
+     "path": "external-sources/design/impeccable/NOTICE.md",
+     "upstream_path": "NOTICE.md",
+     "content_kind": "original",
+     "sha256": "8c71f64b2cfcfedcb927ae7e3ef2220279f5c516611d3f5487b291add8cc1308"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/layout.md",
+     "upstream_path": "skill/reference/layout.md",
+     "content_kind": "original",
+     "sha256": "5e50a900a130c3cdfb6e2380c0d7d043fdca984e61ce7b6fa2af030cd01d2daf"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/polish.md",
+     "upstream_path": "skill/reference/polish.md",
+     "content_kind": "original",
+     "sha256": "b1c8b545d5b807e1e2e28c40856877d61156121c7bdf88b8c4e2bd0d66f65ae0"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/distill.md",
+     "upstream_path": "skill/reference/distill.md",
+     "content_kind": "original",
+     "sha256": "db5d44441e3a94c3a7b8a70be23f036ac6e492e9272db0f937b57f05cc629373"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/clarify.md",
+     "upstream_path": "skill/reference/clarify.md",
+     "content_kind": "original",
+     "sha256": "4738e125835bd6c166aec2622977c9bc59bada52aaeb186585ed38b3900860b5"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/harden.md",
+     "upstream_path": "skill/reference/harden.md",
+     "content_kind": "original",
+     "sha256": "563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/reference/craft-floor.md",
+     "upstream_path": "skill/reference/craft-floor.md",
+     "content_kind": "original",
+     "sha256": "8f184179717245090e3176177011be0c43c51d0c1dae89e1b3bc1805e3e17216"
+    },
+    {
+     "path": "external-sources/design/impeccable/skill/agents/impeccable-finish-reviewer.md",
+     "upstream_path": "skill/agents/impeccable-finish-reviewer.md",
+     "content_kind": "original",
+     "sha256": "04d689e4e70ad613d6192586461cadc90b2543a1a94e8d6f5f2a77e7701c4808"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "unslop",
+   "upstream_url": "https://github.com/heydamir/unslop",
+   "source_revision": "7b01aa91a3f0074dadc00d6d4b3d098ab12dcbfd",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "CC-BY-4.0",
+   "license_files": [
+    "external-sources/design/unslop/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D2",
+   "capabilities": [
+    "ai-slop-signs",
+    "cjk"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "skills/unslop/SKILL.md, references/cjk.md, references/signs.md",
+   "excluded": [
+    {
+     "path": "(저장소 영상·rtl·그림 자료)",
+     "kind": "excluded-group",
+     "reason": "범위 밖(plan DEFER), 그림은 권리 미확인으로 제외"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/unslop/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
+    },
+    {
+     "path": "external-sources/design/unslop/skills/unslop/SKILL.md",
+     "upstream_path": "skills/unslop/SKILL.md",
+     "content_kind": "original",
+     "sha256": "fba6d17aefcc4035d883821f02766e01063b46d40ac7e5a492c1d5e97c4e3daf"
+    },
+    {
+     "path": "external-sources/design/unslop/skills/unslop/references/cjk.md",
+     "upstream_path": "skills/unslop/references/cjk.md",
+     "content_kind": "original",
+     "sha256": "065f9a4efea41580ff4ab5aebfdf591ed8b8ed66f0c266b2e354170127789bcc"
+    },
+    {
+     "path": "external-sources/design/unslop/skills/unslop/references/signs.md",
+     "upstream_path": "skills/unslop/references/signs.md",
+     "content_kind": "original",
+     "sha256": "ed051b2ed17758145ff5563a3b20fbc9203380f882130b1f25bf6c2e22b69120"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "make-interfaces-feel-better",
+   "upstream_url": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+   "source_revision": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/make-interfaces-feel-better/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D3",
+   "capabilities": [
+    "surfaces",
+    "icons",
+    "typography",
+    "feedback",
+    "interactions",
+    "animations"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "skills/make-interfaces-feel-better 전체 7개 파일",
+   "excluded": [
+    {
+     "path": "(저장소 나머지 절·파일)",
+     "kind": "excluded-group",
+     "reason": "performance·review 등 범위 밖(plan DEFER)"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "ed1dfe988fc40511b4845ccd9050a143a2002fee3bedc8064c47fa342b5d8d4f"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/SKILL.md",
+     "upstream_path": "skills/make-interfaces-feel-better/SKILL.md",
+     "content_kind": "original",
+     "sha256": "1cbabbffea98c7577c89ec51be540cb0b29b3c5ff350a213d3a735b788a2ae23"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/surfaces.md",
+     "upstream_path": "skills/make-interfaces-feel-better/surfaces.md",
+     "content_kind": "original",
+     "sha256": "6fbaabf1a1e0110a5117c3bc2addf54f03005d69cad75929f1ab556165e8dee6"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/icons.md",
+     "upstream_path": "skills/make-interfaces-feel-better/icons.md",
+     "content_kind": "original",
+     "sha256": "72dab5aad3cd6fc443d449fb95fbd427b253a93c89e66a2b1edae86a0c5ca9a7"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/typography.md",
+     "upstream_path": "skills/make-interfaces-feel-better/typography.md",
+     "content_kind": "original",
+     "sha256": "359657123e357e659db05c1a722910370c0f6b42c9e8b570a1ac7aa3e9b1af5f"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/feedback.md",
+     "upstream_path": "skills/make-interfaces-feel-better/feedback.md",
+     "content_kind": "original",
+     "sha256": "1f1906463dfed16029777a42c316b7bc5b44ad8a683112ab9dcf06028aeba16d"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/interactions.md",
+     "upstream_path": "skills/make-interfaces-feel-better/interactions.md",
+     "content_kind": "original",
+     "sha256": "a7cdaf1af28ebcbc93bab7b01a9cc808b8f380a8fa17cfd0c223d45318f92088"
+    },
+    {
+     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/animations.md",
+     "upstream_path": "skills/make-interfaces-feel-better/animations.md",
+     "content_kind": "original",
+     "sha256": "6db12a3670b3f57febff4b9d9d1af4d131b0c094f6bcb69bd27c257aa7e20b75"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "taste-skill",
+   "upstream_url": "https://github.com/leonxlnx/taste-skill",
+   "source_revision": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/taste-skill/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D4",
+   "capabilities": [
+    "composition",
+    "workspace",
+    "operations"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "skills/taste-skill/references/compose.md, subskills/workspace/SKILL.md, subskills/operations/SKILL.md",
+   "excluded": [
+    {
+     "path": "skills/taste-skill/subskills/ (위 2개 외)",
+     "kind": "excluded-group",
+     "reason": "story·copy 계열(plan DEFER)"
+    },
+    {
+     "path": "(사진·글꼴·그림·3D 자산, 스크립트)",
+     "kind": "excluded-group",
+     "reason": "별도 라이선스 또는 무효화 대상, 가져오지 않음"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/taste-skill/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "4575a543ab88dad12ccea7d97e563d0bce5b448b06072e65d3264497dad326df"
+    },
+    {
+     "path": "external-sources/design/taste-skill/skills/taste-skill/references/compose.md",
+     "upstream_path": "skills/taste-skill/references/compose.md",
+     "content_kind": "original",
+     "sha256": "8bddbdfda9bef69ba960e353f582344a13021291508efc58028df79e97462ca9"
+    },
+    {
+     "path": "external-sources/design/taste-skill/skills/taste-skill/subskills/workspace/SKILL.md",
+     "upstream_path": "skills/taste-skill/subskills/workspace/SKILL.md",
+     "content_kind": "original",
+     "sha256": "02cd2bb47142d31e552a7e36b69a36c6c13ff245f7e1bc4869d2b97ece55c5e5"
+    },
+    {
+     "path": "external-sources/design/taste-skill/skills/taste-skill/subskills/operations/SKILL.md",
+     "upstream_path": "skills/taste-skill/subskills/operations/SKILL.md",
+     "content_kind": "original",
+     "sha256": "fe91f171d7b388cdf3c5e4e7480394d66cd946d9013c8b048e2b4bc597d7e6cb"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "emil-skills",
+   "upstream_url": "https://github.com/emilkowalski/skills",
+   "source_revision": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/emil-skills/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D5",
+   "capabilities": [
+    "motion-craft",
+    "interrupt-ui",
+    "break-ui"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "skills/emil-design-eng/SKILL.md, skills/interrupt-ui/SKILL.md, skills/break-ui/SKILL.md, skills/break-ui/CATALOG.md",
+   "excluded": [
+    {
+     "path": "skills/ (위 4개 외)",
+     "kind": "excluded-group",
+     "reason": "animate·choreograph·손동작 등 범위 밖(plan DEFER)"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/emil-skills/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b"
+    },
+    {
+     "path": "external-sources/design/emil-skills/skills/emil-design-eng/SKILL.md",
+     "upstream_path": "skills/emil-design-eng/SKILL.md",
+     "content_kind": "original",
+     "sha256": "4227d85116f3aedbfaf59bead116ce21dbb7071d5134551ae8cca5dc2a52c6a8"
+    },
+    {
+     "path": "external-sources/design/emil-skills/skills/interrupt-ui/SKILL.md",
+     "upstream_path": "skills/interrupt-ui/SKILL.md",
+     "content_kind": "original",
+     "sha256": "b59edeb59f36e892500a279f3cc51f5b5ef4ed227ebfc3e63b223ac97eecc906"
+    },
+    {
+     "path": "external-sources/design/emil-skills/skills/break-ui/SKILL.md",
+     "upstream_path": "skills/break-ui/SKILL.md",
+     "content_kind": "original",
+     "sha256": "350dec2a6b65dfa36d247e2d7091cb8a9fd121254b0a9a6f11f54c04f3de0683"
+    },
+    {
+     "path": "external-sources/design/emil-skills/skills/break-ui/CATALOG.md",
+     "upstream_path": "skills/break-ui/CATALOG.md",
+     "content_kind": "original",
+     "sha256": "c1781f8966a05438e8923b589db5818fe78686ac9f6a01cda470466394da17bf"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "vercel-web-interface-guidelines",
+   "upstream_url": "https://github.com/vercel-labs/web-interface-guidelines",
+   "source_revision": "434b7f91364665f2f733b310ec54809bf8f37937",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/vercel-web-interface-guidelines/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D6",
+   "capabilities": [
+    "web-ui-review"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "pinned",
+   "scope": "command.md 전체. source_revision은 정본 434b7f91로 표시. 파일 사본은 vercel-labs/agent-skills 18e8440f에서 가져왔고 sha256은 정본 값 d246b026…와 일치. 정본 내부 경로는 접근 불가(403)로 확인하지 못해 upstream_path는 사본 경로로 기록",
+   "excluded": [],
+   "files": [
+    {
+     "path": "external-sources/design/vercel-web-interface-guidelines/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "6cd1609c9c12233507cdd2ce0d32e9a721e3c27494951be06b90090deeeb7af2"
+    },
+    {
+     "path": "external-sources/design/vercel-web-interface-guidelines/skills/web-design-guidelines/references/command.md",
+     "upstream_path": "skills/web-design-guidelines/references/command.md",
+     "content_kind": "original",
+     "sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "ui-ux-pro-max-skill",
+   "upstream_url": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+   "source_revision": "6ee57c6a2942d0ab868b022229f5a20c306e9f9a",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/ui-ux-pro-max-skill/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D7",
+   "capabilities": [
+    "forms",
+    "feedback"
+   ],
+   "adoption_type": "knowledge-reference",
+   "adoption_state": "pinned",
+   "scope": ".claude/skills/ui-ux-pro-max/references/quick-reference.md(저장 경로 claude/...), src/ui-ux-pro-max/data/ux-guidelines.csv",
+   "excluded": [
+    {
+     "path": ".claude/skills/ui-ux-pro-max/ (위 파일 외)",
+     "kind": "excluded-group",
+     "reason": "색·업종 추천 표, 검색 코드(plan DEFER)"
+    },
+    {
+     "path": "src/ui-ux-pro-max/data/ (ux-guidelines.csv 외)",
+     "kind": "excluded-group",
+     "reason": "범위 밖"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/ui-ux-pro-max-skill/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "738f69dfa83db5c347c678fb9d90e560877059f0de93a327c39001bff92dc014"
+    },
+    {
+     "path": "external-sources/design/ui-ux-pro-max-skill/claude/skills/ui-ux-pro-max/references/quick-reference.md",
+     "upstream_path": ".claude/skills/ui-ux-pro-max/references/quick-reference.md",
+     "content_kind": "original",
+     "sha256": "96abf9945ed3f0b14a304d45a4d0a1453cce37f8130977caad0940415167eb3c"
+    },
+    {
+     "path": "external-sources/design/ui-ux-pro-max-skill/src/ui-ux-pro-max/data/ux-guidelines.csv",
+     "upstream_path": "src/ui-ux-pro-max/data/ux-guidelines.csv",
+     "content_kind": "original",
+     "sha256": "03b89ae5e237ab2f23a2e9a7ecebd5d70e42776341d0d7eb7302393fbd79c26a"
+    }
+   ],
+   "integration": "none",
+   "conflicts": "none"
+  },
+  {
+   "source_id": "deslop-ui",
+   "upstream_url": "https://github.com/gwevans/skills",
+   "source_revision": "cf18a3126f4f20687a6a667b62dd0fbf161a2667",
+   "retrieved_at": "2026-12-28",
+   "reviewed_at": "2026-12-28",
+   "license": "UNCLEAR",
+   "license_files": [],
+   "attribution": "none",
+   "capabilities": [
+    "(보류)"
+   ],
+   "adoption_type": "preserved-skill",
+   "adoption_state": "held",
+   "scope": "원문 복사 없음. 라이선스 허가 전까지 링크와 우리 설명만 허용",
+   "excluded": [],
+   "files": [],
+   "integration": "none",
+   "conflicts": "none"
+  }
+ ],
+ "ours": []
+}

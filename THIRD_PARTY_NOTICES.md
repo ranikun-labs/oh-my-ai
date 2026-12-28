@@ -1,6 +1,6 @@
 # 제3자 구성 요소 고지 (THIRD_PARTY_NOTICES)
 
-이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 스킬 17개의 출처, 라이선스, 저작권 고지를 정리한다.
+이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 스킬 17개의 출처, 라이선스, 저작권 고지를 정리한다. 뒤쪽 디자인 외부 원문 보관(`external-sources/design/`)의 고지도 포함한다.
 이 고지는 저장소 근거로 MIT 표기와 저작권 문구를 확인한 결과다. 17개 전체의 출처와 재배포 권한이 확정됐다는 뜻은 아니다.
 
 ## 확인 기준
@@ -91,9 +91,56 @@
 - 해당 스킬:
   - `skills/find-skills/` (업스트림 경로 `skills/find-skills/SKILL.md`)
 
+## 디자인 외부 원문 보관 (external-sources/design)
+
+원문은 `external-sources/design/`에 바이트 그대로 보관하며, 스킬 탐색 폴더 밖이라 실행 Skill로 색인되지 않는다. 각 출처의 고정 버전과 원문 목록은 `external-sources/design/manifest.json`에 있다.
+
+### D1. Impeccable (Apache License 2.0)
+
+- 저작권자: Paul Bakaus
+- 라이선스 파일: [LICENSE](external-sources/design/impeccable/LICENSE), [NOTICE.md](external-sources/design/impeccable/NOTICE.md)
+
+### D2. Unslop (CC BY 4.0)
+
+- 저작자: Damir Sokolovsky (@heydamir)
+- 라이선스 파일: [LICENSE](external-sources/design/unslop/LICENSE) (Creative Commons Attribution 4.0 International)
+- 원문을 고치지 않았다. 변경이 생기면 출처와 함께 따로 표시해야 한다.
+
+### D3. make-interfaces-feel-better (MIT)
+
+- 저작권자: Jakub Krehel
+- 라이선스 파일: [LICENSE](external-sources/design/make-interfaces-feel-better/LICENSE)
+
+### D4. taste-skill (MIT)
+
+- 저작권자: Leonxlnx
+- 라이선스 파일: [LICENSE](external-sources/design/taste-skill/LICENSE)
+- 저장소가 밝힌 사진·글꼴 자산은 별도 라이선스이므로 가져오지 않았다.
+
+### D5. emil-skills (MIT)
+
+- 저작권자: Emil Kowalski
+- 라이선스 파일: [LICENSE](external-sources/design/emil-skills/LICENSE)
+
+### D6. vercel-web-interface-guidelines (MIT)
+
+- 저작권자: Vercel Labs
+- 라이선스 파일: [LICENSE](external-sources/design/vercel-web-interface-guidelines/LICENSE)
+- 정본 라이선스 확인 방법: 정본 저장소 파일 LICENSE. 이 저장소 사본에는 LICENSE가 없다.
+
+### D7. ui-ux-pro-max-skill (MIT)
+
+- 저작권자: Next Level Builder
+- 라이선스 파일: [LICENSE](external-sources/design/ui-ux-pro-max-skill/LICENSE)
+
+### 보류 (원문 미보관)
+
+- deslop-ui: 라이선스 허가 확인 전이라 원문을 복사하지 않았다.
+- UIZZE: 원문을 검증하지 못해 복사하지 않았다.
+
 ## MIT License 원문
 
-아래 라이선스 본문은 위 모든 업스트림에 공통으로 적용된다. 각 스킬의 저작권 고지는 위 업스트림별 항목을 따른다.
+아래 MIT 라이선스 본문은 위 1~6번 항목과 디자인 원문 중 D3·D5·D6·D7·D4 항목(MIT)에만 적용된다. D1(Apache-2.0)과 D2(CC BY 4.0)는 각자의 LICENSE 파일을 따른다. 각 저작권 고지는 해당 항목을 따른다.
 
 ```
 MIT License
