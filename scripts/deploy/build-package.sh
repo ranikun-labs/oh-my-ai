@@ -15,7 +15,7 @@
 #   BUILD_PACKAGE_SKIP_NPM=1 이면 설치를 건너뛴다. 오프라인 시험 전용이며 그 패키지에는 node_modules가 없다.
 #   이 경우 package_deps=skipped 로 표시하고, 그 digest는 운영 패키지 digest와 비교하지 않는다.
 #
-# 의도적으로 lambda-pilot.sh를 바꾸지 않는다. 그 스크립트의 패키지 생성 로직과 입력 목록을 복사해 쓴다.
+# lambda-pilot.sh는 패키지 생성 로직을 복사해 쓴다. 입력 목록(PACKAGE_PATHS)만 같은 값을 쓰며, 시험이 두 목록의 일치를 확인한다 (RPL-357).
 # 나중에 lambda-pilot.sh가 이 스크립트를 호출하도록 바꾸면 deploy 동작이 바뀌므로 별도 변경으로 다룬다.
 set -euo pipefail
 export TZ=UTC LC_ALL=C
@@ -24,9 +24,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # lambda-pilot.sh의 PACKAGE_PATHS와 같아야 한다. 바꾸면 두 스크립트를 함께 고친다.
-PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json server/package-lock.json scripts/lib \
+PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json server/package-lock.json scripts/lib/knowledge-core.mjs \
+  scripts/lib/knowledge-github.mjs \
+  scripts/lib/knowledge-init-contract.mjs \
+  scripts/lib/knowledge-init-plan.mjs \
+  scripts/lib/knowledge-local.mjs \
+  scripts/lib/knowledge-resolve.mjs \
+  scripts/lib/korean-report-guard.mjs \
+  scripts/lib/model-policy.mjs \
+  scripts/lib/pending-handoff-identity.mjs \
+  scripts/lib/remote-redaction.mjs \
+  scripts/lib/routing-clauses.mjs \
+  scripts/lib/tech-hive-publish-check.mjs \
   scripts/f1-report-advisory.mjs \
   contracts/model-policy.schema.json contracts/tech-hive-check.schema.json contracts/knowledge-resolve.schema.json \
+  contracts/knowledge-init-plan.schema.json \
   contracts/harness-route.schema.json contracts/harness-procedure.schema.json contracts/harness-check.schema.json \
   contracts/harness-procedures.v1.json contracts/document-hub-tools.schema.json \
   skills/skill-index.json capabilities/runtime-capabilities.json \
