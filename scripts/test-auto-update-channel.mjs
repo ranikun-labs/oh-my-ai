@@ -527,6 +527,52 @@ test("결과 구분: 브랜치 설치본도 다섯 결과를 적지만 관리 �
   assert.match(shown(f), /WARN 이미 최신 .*그 뒤 설치본이 바뀜/);
 });
 
+const runAt = (f, source = "startup") => runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source, listProcesses: processes, startApply: () => assert.fail("건너뛰는 경우 백그라운드를 쓰지 않는다") });
+// ---- RPL-481: 건너뛸 때 조용하지 않고 이유·현재 SHA·다음 명령을 한 줄로 알린다. 옮기거나 설치하지 않는 것은 그대로다. ----
+test("RPL-481 분리 HEAD(관리 기록 없음)+채널 dev: 옮기지 않고 이유와 다음 명령을 한 줄로 알린다", () => {
+  const f = fixture("rpl481-unmanaged");
+  fs.rmSync(f.stateFile);
+  f.channel("dev");
+  const before = f.head();
+  const out = runAt(f);
+  assert.equal(out.applied, false);
+  assert.match(out.message, /^oh-my-ai 자동 갱신 건너뜀: 분리된 HEAD\([0-9a-f]{7}\)는 하네스 관리 기록이 없어 자동 갱신 안 함\. dev 기준으로 옮기려면 git switch --detach origin\/dev 후 make install-shared/);
+  assert.equal(out.message.includes("\n"), false);
+  assert.equal(f.head(), before);
+});
+
+test("RPL-481 분리 HEAD(관리 기록 없음)+채널 미설정: 사람이 고정한 HEAD라 알리지 않는다", () => {
+  const f = fixture("rpl481-unmanaged-unset");
+  fs.rmSync(f.stateFile);
+  assert.equal(runAt(f).message, "");
+});
+
+test("RPL-481 작업 브랜치(기본 브랜치 아님)+채널 dev: 옮기지 않고 현재 SHA·뒤처진 정도·다음 명령을 알린다", () => {
+  const f = branchFixture("rpl481-feature-dev");
+  git(f.clone, "remote", "set-head", "origin", "dev");
+  git(f.clone, "checkout", "-q", "-B", "fix/x", "--track", "origin/master");
+  f.channel("dev");
+  f.blocked(/자동 갱신 건너뜀: 기본 브랜치가 아닌 fix\/x에 있음\(현재 [0-9a-f]{7}, origin\/dev보다 \d+커밋 뒤\(마지막으로 받은 기준 기준\)\)\. 다음 명령: git switch dev/);
+});
+
+test("RPL-481 작업 브랜치+채널 미설정: 옮기지 않고 기준을 정하는 명령을 알린다", () => {
+  const f = branchFixture("rpl481-feature-unset");
+  git(f.clone, "remote", "set-head", "origin", "dev");
+  git(f.clone, "checkout", "-q", "-B", "fix/x", "--track", "origin/master");
+  f.write(JSON.stringify({ context: { inject: "off" } }));
+  f.blocked(/기본 브랜치가 아닌 fix\/x에 있음\(현재 [0-9a-f]{7}, 채널 미설정\)\. 다음 명령: ohmyai config set update\.channel dev 또는 prod/);
+});
+
+test("RPL-481 재개된 세션(source=resume): 분리 HEAD를 옮기지 않고 미룬 이유를 알린다", () => {
+  const f = fixture("rpl481-resume");
+  f.channel("dev");
+  const before = f.head();
+  const out = runAt(f, "resume");
+  assert.equal(out.applied, false);
+  assert.match(out.message, /재개된 세션은 분리된 HEAD\([0-9a-f]{7}\)를 옮기지 않음/);
+  assert.equal(f.head(), before);
+});
+
 fs.rmSync(tempRoot, { recursive: true, force: true });
 console.log(failed ? `auto-update channel: ${failed} failed` : "PASS auto-update channel");
 process.exitCode = failed ? 1 : 0;
