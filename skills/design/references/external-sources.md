@@ -4,7 +4,7 @@
 
 ## 현재 상태 (2026-12-28)
 
-- 원문 보관: 실제 사용 단계가 설계된 원문 18개 파일을 `external-sources/design/`에 바이트 그대로 보관했다. 사용 단계가 없는 9개는 보관하지 않고 `external-sources/design/deferred.md`에 파일명, 고정 URL, sha256, 제외 사유를 기록했다. 목록과 해시는 `external-sources/design/manifest.json`에 있다. 상태는 "보관만, 실행에 연결 안 됨"이다.
+- 원문 보관: 실제 사용 단계가 설계된 원문 18개 파일을 `external-sources/design/`에 바이트 그대로 보관했다. 사용 단계가 없는 9개는 보관하지 않고 `external-sources/design/deferred.md`에 파일명, 고정 URL, sha256, 제외 사유를 기록했다. 목록과 해시는 `external-sources/design/manifest.json`에 있다. 상태는 "보관만, 실행에 연결 안 됨"이다. deslop-ui 원문 SKILL.md 1개는 보관만 하며 사용 단계는 설계하지 않았다. 보관 원문은 합계 19개다.
 - 경로: `external-sources/design/<출처>/<원래 경로>`로 보관했다. 파일 이름은 `SKILL.md`를 포함해 그대로 두며, 스킬 탐색 폴더(`skills/`, `.claude/skills/`) 밖이라 색인되지 않고 링크도 없다.
 - 실행에 들어가는 것은 우리 한국어 요약(`craft.md` 등)뿐이다. 보관한 원문은 아직 Design Agent 요청문에 들어가지 않는다.
 - 9종 상태:
@@ -48,7 +48,7 @@
 | [vercel-labs/web-interface-guidelines](https://github.com/vercel-labs/web-interface-guidelines), `434b7f91364665f2f733b310ec54809bf8f37937` (글자가 같음을 확인한 다른 사본: vercel-labs/agent-skills `18e8440f8e9eebe072fe1617bf19af957e942a97`. 정본은 `434b7f91`(위 고정 커밋)이다) | Vercel Labs (2025) | MIT (정본 LICENSE, raw 주소에서 직접 확인) | 나쁜 값으로 다시 재기. `skills/web-design-guidelines/references/command.md` 73~76행(긴 내용 처리, 빈 상태 처리, 짧음·보통·아주 긴 입력 예상)은 원본 `vercel-labs/web-interface-guidelines` `434b7f91364665f2f733b310ec54809bf8f37937`의 같은 줄과 글자 단위로 같다. 이 파일의 저작권자는 Vercel Labs(2025, MIT, `LICENSE`)이다 | 웹 디자인 지침의 나머지 문장 |
 | [leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill), `033b4aa63209158a6a8dd90c8a20bc2e782efbca` | Leonxlnx | MIT (`LICENSE`). README에 사진·글꼴은 별도 라이선스라는 문장이 있음(해당 파일은 확인하지 않음) | 제작 지침에 일부 반영(위 9종 상태와 같다. 줄 단위 위치는 아직 대조하지 않음) | 먼저 볼 것 하나를 뚜렷하게, 제목만 읽어도 이어지게는 비교 시험 대기. 사진·글꼴 자산은 가져오지 않음 |
 | [nextlevelbuilder/ui-ux-pro-max-skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), `6ee57c6a2942d0ab868b022229f5a20c306e9f9a` | Next Level Builder (2024) | MIT (`LICENSE`) | 없음 | 제목만 읽어도 이어지게는 비교 시험 대기 |
-| [gwevans/skills](https://github.com/gwevans/skills), `0215c2b578d84263fdcf993e3200d635beeb04e6` (`skills/deslop-ui/SKILL.md`) | Grant Evans (2026, LICENSE) | MIT (`LICENSE`, 고정 버전에서 확인). 옛 버전 `cf18a312`은 허가 표시가 없어 보관하지 않음 | 이전 검토 결과 유지(design-system 저장소 `docs/rules/motion.md` §1.11). 이번 보관과 무관 | 원문 규칙 채택 없음. 전달은 꺼짐. 원문 속 외부 디자인 도구 호출·더 지우기 지시는 실행하지 않음 |
+| [gwevans/skills](https://github.com/gwevans/skills), `0215c2b578d84263fdcf993e3200d635beeb04e6` (`skills/deslop-ui/SKILL.md`) | Grant Evans (2026, LICENSE) | MIT (`LICENSE`, 고정 버전에서 확인). 옛 버전 `cf18a312`은 허가 표시가 없어 보관하지 않음 | 옛 버전 cf18a312 50행(새 버전 58행)의 뼈대 아이디어를 우리 문장으로 다시 써 §1.11에 반영함. 원문 문장은 인용하지 않음 | 이번 보관으로 새로 채택한 규칙 없음. 원문 속 외부 디자인 도구 호출·더 지우기 지시는 실행하지 않음 |
 
 ## 출처 표시 문장
 
