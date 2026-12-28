@@ -423,7 +423,9 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 
 ## 상태 목록 (RPL-120)
 
-`scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 저장소별 실행 이력, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다. 자식 프로세스는 `git rev-parse` 두 번(저장소 기준 경로와 HEAD)뿐이다.
+`scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 저장소별 실행 이력, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다. 자식 프로세스는 작업 폴더 경로를 읽을 수 있을 때만 `git rev-parse` 두 번(저장소 공통 경로 1회, HEAD 1회)이고, 그 밖에는 없다.
+엔진과 같은 판단은 `scripts/lib/f4-execute-wiring.mjs`의 공유 함수 하나를 두 쪽이 함께 쓴다(업무 ID 규칙, 업무 입력·프롬프트 검사, Owner 승인 선택, 실행 기록 손상, 복구 필요 판정, 다음 업무 선택). 드라이버(`f4-e2e-driver.mjs`)의 업무 ID 규칙은 보호 파일이라 그대로 두고, 같은 규칙인지 테스트가 확인한다.
+이 도구는 승인 범위(scope) 변경을 확인하지 않는다. 엔진의 승인 게이트(`f4-auto-continue.mjs`의 `checkOwnerApproval`)는 내보내져 있지 않고 보호 파일이라 이번 변경에서 재사용하거나 고치지 않았다. 그래서 승인 범위가 바뀌어도 이 도구는 그 사실을 보여주지 않는다.
 
 ```
 node scripts/f4-status.mjs --input <입력 파일> --state-root <상태 폴더> [--json]
@@ -436,7 +438,9 @@ node scripts/f4-status.mjs --input <입력 파일> --state-root <상태 폴더> 
 - `확인 안 됨`(`UNVERIFIED`)은 기록만으로 "준비됨"이라고 말할 수 없을 때다. 엔진이 멈추는지 확인할 수 없으면 준비됨으로 보지 않는다.
   - `WORKTREE_HEAD_UNREADABLE`: 작업 폴더 HEAD를 읽을 수 없다.
   - `RUN_HISTORY_UNREADABLE`: 저장소별 실행 이력을 읽을 수 없다.
-  - `BLOCKED_BY_OTHER_TASK`: 다른 업무에 실행 기록(Attempt 파일 또는 실행 이력)이 있어 엔진이 그 업무에서 먼저 멈출 수 있다. 완료된 업무라도 기록이 손상되었거나, 이력과 맞지 않거나, 시작(STARTING) 상태면 같다. 엔진은 완료된 업무의 기록도 먼저 읽기 때문이다. 사유에 그 업무 ID가 나온다.
+  - `BLOCKED_BY_OTHER_TASK`: 다른 업무에 실행 기록(Attempt 파일 또는 실행 이력)이 있어 엔진이 그 업무에서 먼저 멈출 수 있다. 완료된 업무라도 기록이 손상되었거나, 이력과 맞지 않거나, 시작(STARTING) 상태이거나, 복구가 필요한 기록(UNKNOWN, 결과 없는 DISPATCHED)이면 같다. 엔진은 완료된 업무의 기록도 먼저 읽기 때문이다. 사유에 그 업무 ID가 나온다.
+  - `EXECUTION_TASK_INVALID`·`JIRA_KEY_INVALID`·`PROMPT_UNREADABLE`(`NOT_READY`): 엔진이 이 업무의 입력이나 프롬프트 파일 때문에 실행 전에 거부한다. 같은 저장소의 다른 준비 업무는 그래서 `BLOCKED_BY_OTHER_TASK`다.
+  - `NEXT_TASK_UNKNOWN`: 엔진이 다음 업무를 고르는 단계(`dependsOn` 형식이 어긋나 엔진이 멈출 수 있는 경우 포함)를 이 도구가 확정할 수 없다.
   - `AFTER_OTHER_TASK`: 저장된 체크포인트 순서로 처음 고를 수 있는 업무(준비됨 또는 승인 대기)가 엔진의 다음 순서를 차지한다. 그 뒤의 준비 업무는 준비됨이 아니다. 출력 줄은 입력 순서를 따르지만, 순서 판단은 체크포인트 순서를 따른다.
   - `WAITING_REASON_NOT_RECORDED`: `WAITING` 행인데, Owner 승인 댓글·PR·CI 중 무엇을 기다리는지 기록에 없다. `Owner 대기`로 추측하지 않는다.
 - Owner 승인은 업무마다 정확히 하나여야 하고, 같은 작업 폴더·같은 HEAD에 대한 것이어야 `준비됨`이다. 아니면 `OWNER_APPROVAL_AMBIGUOUS`, `OWNER_APPROVAL_OTHER_WORKTREE`, `OWNER_APPROVAL_STALE`로 `Owner 대기`다.
