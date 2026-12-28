@@ -720,18 +720,63 @@ test("예약 폐기 재처리 스위치: 기본 꺼짐, 켜짐은 다음 배포�
   assert.equal(/CALL /.test(bad.calls), false);
 });
 
+// 개인정보 안내 시행일 (RPL-633 후속): 문서 권한을 꺼짐→켜짐이나 새 함수 켜기로 바꿀 때만 필요하다. 이미 켜진 재배포·끄기는 필요 없다.
+const N = "OAUTH_DOCUMENT_NOTICE_DATE";
+const NOTICE_OK = "2000-01-01";
+const todayUtc = () => new Date().toISOString().slice(0, 10);
+test("문서 권한 켜기: 꺼짐→켜짐과 새 함수 켜기는 OAUTH_DOCUMENT_NOTICE_DATE가 필요하고, 틀린 날짜는 AWS를 바꾸기 전에 막는다 (RPL-633 후속)", () => {
+  const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
+  const at = (offset) => String(Math.floor(Date.now() / 1000) + offset);
+  const [old, near, recent] = [at(-9000), at(-300), at(-60)];
+  const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  // 확인 기록 없이 켜거나, 틀린 날짜로 켜면 막힌다.
+  for (const [current, input] of [
+    [{}, { [S]: "on", [T]: recent }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: "" }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: "2026-02-30" }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: "2026-1-1" }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: tomorrow }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: "secret-value" }],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.notEqual(r.status, 0, JSON.stringify([current, input]));
+    assert.match(r.stderr, /OAUTH_DOCUMENT_NOTICE_DATE/, JSON.stringify([current, input]));
+    assert.doesNotMatch(r.calls, writeCalls, JSON.stringify([current, input]));
+    assert.equal(r.stderr.includes("secret-value"), false);
+  }
+  // 형식과 날짜가 맞으면 켜고, 확인 날짜 값은 함수 환경에 넣지 않는다.
+  for (const [current, input] of [
+    [{}, { [S]: "on", [T]: recent, [N]: NOTICE_OK }],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: todayUtc() }],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.equal(r.status, 0, `${JSON.stringify([current, input])} ${r.stderr}`);
+    assert.equal(r.vars[N], undefined);
+    assert.equal(r.vars[S], "on");
+  }
+  // 이미 켜진 재배포와 끄기는 확인 날짜 없이 된다.
+  for (const [current, input] of [
+    [{ [S]: "on", [T]: old }, {}],
+    [{ [S]: "on", [T]: old }, { [S]: "off" }],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.equal(r.status, 0, `${JSON.stringify([current, input])} ${r.stderr}`);
+  }
+});
+
 test("문서 권한 스위치와 기준 시각: 입력이 없으면 유지하고, 켤 때는 기준 시각을 새로 받고, off로만 끈다 (RPL-633)", () => {
   const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
   const at = (offset) => String(Math.floor(Date.now() / 1000) + offset);
   const [old, mid, near, recent] = [at(-9000), at(-3000), at(-300), at(-60)]; // 꺼짐→켜짐은 최근 10분 안의 시각만 받는다
   for (const [current, input, expected] of [
     [null, {}, []], [{}, {}, []], [{ [S]: "ON", [T]: old }, {}, []], [{ [T]: old }, {}, []],
-    [{}, { [S]: "on", [T]: recent }, ["on", recent]],
+    [{}, { [S]: "on", [T]: recent, [N]: NOTICE_OK }, ["on", recent]],
     [{ [S]: "on", [T]: old }, {}, ["on", old]],
     [{ [S]: "on", [T]: old }, { [S]: "on" }, ["on", old]],
     [{ [S]: "on", [T]: old }, { [T]: recent }, ["on", recent]],
     [{ [S]: "on", [T]: old }, { [S]: "on", [T]: mid }, ["on", mid]],
-    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near }, ["on", near]],
+    [{ [S]: "off", [T]: old }, { [S]: "on", [T]: near, [N]: todayUtc() }, ["on", near]],
     [{ [S]: "on", [T]: old }, { [S]: "off" }, []],
     [{ [S]: "on", [T]: "broken" }, { [S]: "off" }, []],
   ]) {
@@ -966,6 +1011,8 @@ function mutantScript(ctx, transform) {
   }
   const script = path.join(repo, "server", "deploy", "oauth-lambda-deploy.sh");
   fs.writeFileSync(script, transform(fs.readFileSync(SCRIPT, "utf8")), { mode: 0o755 });
+  // 스크립트는 같은 폴더의 개인정보 안내 확인 파일을 source한다. 사본에도 실제 파일을 같이 넣는다.
+  fs.copyFileSync(path.join(ROOT, "server", "deploy", "document-notice-check.sh"), path.join(repo, "server", "deploy", "document-notice-check.sh"));
   spawnSync("git", ["-C", repo, "init", "-q"], { encoding: "utf8" });
   spawnSync("git", ["-C", repo, "add", "-A"], { encoding: "utf8" });
   spawnSync("git", ["-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "mutant base"], { encoding: "utf8" });

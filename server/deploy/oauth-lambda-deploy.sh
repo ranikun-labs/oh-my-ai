@@ -93,6 +93,7 @@ OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(h
 OAUTH_REVOKE_RETRY_ENABLED="${OAUTH_REVOKE_RETRY_ENABLED:-}"  # 예약 폐기 재처리 스위치(true|false, RPL-448 M-20). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 스위치(on|off, RPL-633, 발효 전). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES_SINCE="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"  # 문서 권한 기준 시각(epoch 초 10자리). 꺼짐→켜짐이면 필수다. 비면 함수에 있던 값을 유지한다
+OAUTH_DOCUMENT_NOTICE_DATE="${OAUTH_DOCUMENT_NOTICE_DATE:-}"    # 개인정보 안내 시행일(YYYY-MM-DD, UTC 기준). 꺼짐→켜짐과 새 함수 켜기에 필수다. 함수 환경에는 넣지 않는다
 # 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME·OAUTH_DISCONNECT_ALLOW_ENV_NAME, scheduled-event.mjs의 REVOKE_RETRY_ENV_NAME, document-scopes.mjs의 두 이름, 20개).
 # 배포는 함수 환경을 통째로 쓰므로 이 목록의 이름이 환경 파일에서 빠지면 조용히 지워진다. guard_known_names가 막는다.
 SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_RECONSENT_URL OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ENABLED OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES OAUTH_CHATGPT_CLIENT_ID OAUTH_REVOKE_RETRY_ENABLED OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE)
@@ -117,6 +118,7 @@ usage() {
 선택(주지 않으면 함수에 있던 값을 유지): OAUTH_CHATGPT_CLIENT_ID OAUTH_RECONSENT_URL OAUTH_REVOKE_RETRY_ENABLED(true 또는 false)
 ChatGPT 끄기: OAUTH_CHATGPT_CLIENT_OFF=true (ID와 함께 주면 중단. 값은 함수 환경에서 빠지고, 깨진 값도 뺄 수 있다)
 문서 권한(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_DOCUMENT_SCOPES(on 또는 off) OAUTH_DOCUMENT_SCOPES_SINCE(epoch 초). 꺼짐→켜짐이면 최근 10분 안의 시각(지금)을 함께 준다. MCP 함수에도 같은 값을 준다.
+  꺼짐→켜짐과 새 함수 켜기에는 OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD(공개한 개인정보 안내의 시행일, UTC 기준, 오늘 이전이거나 오늘)도 함께 준다. 이미 켜진 재배포와 끄기에는 필요 없다.
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
   꺼짐→켜짐과 허용 계정 변경은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
   허용 계정이 all이면 문구가 다르다: OAUTH_DISCONNECT_ACTIVATION_CONFIRM=all-accounts-p1-p4-closed-owner-approved
@@ -556,6 +558,8 @@ resolve_optional_env() {
 
 # 기준 시각 형식(서버의 documentScopesSince와 같다): epoch 초 10자리이고 아직 오지 않은 시각이 아니다.
 since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
+# 개인정보 안내 시행일 확인 함수(document_notice_ok)는 lambda-pilot.sh와 같은 파일에 둔다 (RPL-633).
+source "$(dirname "${BASH_SOURCE[0]}")/document-notice-check.sh"
 
 # 문서 권한(RPL-633, 발효 전). 서버는 스위치가 정확히 on이고 기준 시각이 올바를 때만 켜짐으로 본다. 꺼짐이면 두 이름을 모두 넣지 않는다.
 # 다시 켤 때 옛 동의가 되살아나지 않도록 꺼짐→켜짐에는 최근 10분 안의 기준 시각만 받고, 켜진 동안 기준 시각을 앞으로 되돌리지 않는다.
@@ -577,6 +581,13 @@ resolve_document_scopes() {
     die "문서 권한을 켤 때 OAUTH_DOCUMENT_SCOPES_SINCE는 최근 10분 안의 시각이어야 합니다 (값은 출력하지 않음). 오래된 시각이면 옛 문서 동의가 되살아납니다. 지금 시각을 주세요. 아무것도 바꾸지 않았습니다."
   elif [ "$on" = 1 ] && since_ok "$CUR_DOC_SINCE" && [ "$OAUTH_DOCUMENT_SCOPES_SINCE" -lt "$CUR_DOC_SINCE" ]; then
     die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
+  fi
+  # 꺼짐→켜짐과 새 함수 켜기는 개인정보 안내 시행일 확인이 필요하다. 이미 켜진 재배포는 필요 없다 (lambda-pilot.sh의 문서 도구 켜기와 같은 규칙).
+  if [ "$on" = 0 ]; then
+    [ -n "$OAUTH_DOCUMENT_NOTICE_DATE" ] \
+      || die "문서 권한을 처음 켜려면 OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
+    document_notice_ok "$OAUTH_DOCUMENT_NOTICE_DATE" \
+      || die "OAUTH_DOCUMENT_NOTICE_DATE는 지난 날짜 또는 오늘(UTC)의 YYYY-MM-DD 날짜여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
   fi
   log "문서 권한: 켜짐"
   log_change OAUTH_DOCUMENT_SCOPES_SINCE "$CUR_DOC_SINCE" "$OAUTH_DOCUMENT_SCOPES_SINCE"

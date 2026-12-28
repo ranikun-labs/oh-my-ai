@@ -202,6 +202,7 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
 - 쓰기 전 거부: 켜진 상태에서 `OAUTH_MCP_AUTH`와 위 필수 값 4개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
 - 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
 - 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`, `OHMYAI_DOCUMENT_HUB_TOOLS`(둘 다 `on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
+  - OAuth 배포는 꺼짐→켜짐과 새 함수 켜기에 `OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD`(공개한 개인정보 안내의 시행일)도 준다. 기준은 UTC 날짜이고 오늘 이전이거나 오늘이어야 한다. 이미 켜진 재배포와 끄기에는 필요 없다. 이 값은 함수 환경에 넣지 않는다.
   - 쓰기 전 거부: 도구만 켜고 권한이나 함수 이름이 없을 때, OAuth가 꺼졌는데 둘 중 하나가 켜져 있을 때, 형식이 틀릴 때, `OAUTH_DOCUMENT_*`·`OHMYAI_DOCUMENT_*` 중 스크립트가 모르는 설정이 있을 때 중단한다.
   - 기준 시각: 꺼짐에서 켤 때 필수이고 OAuth 함수와 같은 값을 준다. 켜진 동안 앞으로 되돌릴 수 없다. 권한을 끄면 함께 지운다.
   - 배포 중 변경: 코드나 설정을 쓰기 직전에 다시 읽어, 시작할 때와 다르면 덮지 않고 멈춘다. 확인과 쓰기 사이에 바뀌면 AWS가 RevisionId 조건으로 거부한다. 코드만 올라간 뒤 멈출 수 있으니 `status`로 확인하고 다시 배포한다.
