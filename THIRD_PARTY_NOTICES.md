@@ -1,7 +1,7 @@
 # 제3자 구성 요소 고지 (THIRD_PARTY_NOTICES)
 
 이 파일은 oh-my-ai 레포의 `skills/` 아래 외부 출처 후보 스킬 21개의 출처, 라이선스, 저작권 고지를 정리한다. 21개 중 17개는 2026-12-11 조사, 4개(`kubernetes-skill`, `healthcare-emr-patterns`, `healthcare-phi-compliance`, `database-migration`)는 2026-12-28 추가 확인분이다. 뒤쪽 디자인 외부 원문 보관(`external-sources/design/`)의 고지도 포함한다.
-이 고지는 저장소 근거로 MIT 표기와 저작권 문구를 확인한 결과다. 17개 전체의 출처와 재배포 권한이 확정됐다는 뜻은 아니다.
+이 고지는 저장소 근거로 MIT 표기와 저작권 문구를 확인한 결과다. 21개 전체의 출처와 재배포 권한이 확정됐다는 뜻은 아니다. 21개 모두를 MIT로 확인한 것이 아니다. 출처를 확인하지 못한 스킬 1개(`database-migration`)가 있고, 기여 원문의 라이선스 문구를 확인하지 못한 스킬 2개(`healthcare-emr-patterns`, `healthcare-phi-compliance`)가 있다.
 
 ## 확인 기준
 
