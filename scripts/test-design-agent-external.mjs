@@ -1,6 +1,7 @@
 // 외부 전문 지침 선택·전달 시험. 실제 AI는 부르지 않는다(가짜 AI의 호출 수로 확인).
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -39,7 +40,8 @@ test("선택표: 부분 수정은 폼·움직임 신호가 없으면 비고, 폼
 test("원문 전달: 블록의 원문 줄은 원본 파일의 줄과 바이트가 같다", () => {
   const L = loadExternal();
   const lines = fs.readFileSync(path.join(ROOT, CF_FILE), "utf8").split("\n");
-  const expected = [[1, 5], [9, 17], [19, 43], [53, 53]].map(([a, b]) => lines.slice(a - 1, b).join("\n")).join("\n");
+  // 떨어진 줄 범위마다 우리 머리말 "[발췌 L…]"을 붙인다(생략이 본문에 보이도록).
+  const expected = [[1, 5], [9, 17], [19, 43], [53, 53]].map(([a, b]) => `[발췌 L${a === b ? a : `${a}-${b}`}]\n${lines.slice(a - 1, b).join("\n")}`).join("\n\n");
   assert.equal(L.units.CF.text, expected);
 });
 
@@ -53,6 +55,14 @@ function copyRoot() {
 }
 const edit = (root, rel, fn) => fs.writeFileSync(path.join(root, rel), fn(fs.readFileSync(path.join(root, rel), "utf8")));
 const selectionPath = "skills/design/references/external-selection.json";
+// 선택표를 고치고 목록의 sha256도 맞춘다. 그래야 해시가 아니라 선택표 내용의 검사를 시험한다.
+const editSel = (root, fn) => {
+  edit(root, selectionPath, fn);
+  const manifest = path.join(root, "external-sources/design/manifest.json"), json = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const bytes = fs.readFileSync(path.join(root, selectionPath));
+  json.ours.find(item => item.role === "selection").sha256 = (crypto.createHash("sha256").update(bytes).digest("hex"));
+  fs.writeFileSync(manifest, JSON.stringify(json, null, 2));
+};
 const codeOf = fn => { try { fn(); return null; } catch (error) { return error.code ?? error.message; } };
 
 test("누락·변조·버전 불일치·우선 문단 없음은 각각 이름 있는 오류로 멈춘다", () => {
@@ -65,7 +75,7 @@ test("누락·변조·버전 불일치·우선 문단 없음은 각각 이름 �
   assert.equal(codeOf(() => loadExternal({ root })), "external_source_hash_mismatch");
 
   root = copyRoot();
-  edit(root, selectionPath, text => text.replace(/"impeccable": "[0-9a-f]{40}"/, `"impeccable": "${"0".repeat(40)}"`));
+  editSel(root, text => text.replace(/"impeccable": "[0-9a-f]{40}"/, `"impeccable": "${"0".repeat(40)}"`));
   assert.equal(codeOf(() => loadExternal({ root })), "external_selection_invalid", "선택표의 고정 버전이 목록과 다르다");
 
   root = copyRoot();
@@ -137,8 +147,8 @@ test("실행 전체: 원본 누락·변조·버전 불일치·선택표 깨짐·
   const cases = [
     ["external_source_missing", root => fs.rmSync(path.join(root, CF_FILE))],
     ["external_source_hash_mismatch", root => edit(root, CF_FILE, text => text + "\n변조")],
-    ["external_selection_invalid", root => edit(root, selectionPath, text => text.replace(/"impeccable": "[0-9a-f]{40}"/, `"impeccable": "${"0".repeat(40)}"`))],
-    ["external_selection_invalid", root => edit(root, selectionPath, () => "{ 깨짐")],
+    ["external_selection_invalid", root => editSel(root, text => text.replace(/"impeccable": "[0-9a-f]{40}"/, `"impeccable": "${"0".repeat(40)}"`))],
+    ["external_selection_invalid", root => editSel(root, () => "{ 깨짐")],
     ["external_priority_missing", root => edit(root, "external-sources/design/external-priority.md", () => "")],
   ];
   for (const [code, break_] of cases) {
@@ -192,4 +202,136 @@ test("폼 판별: 설정이 없으면 이미 싣는 화면 원본에서 폼을 �
   const r = await go(ai, { w: world({ files: { "screen.tsx": "export default () => <form><input name=\"a\" /></form>;\n" }, mutate: config => { config.externalGuidance = { enabled: true }; config.limits.contextChars = 120000; Object.assign(config.products.sample.screens.list, { surface: "task" }); } }) });
   assert.equal(r.run.external?.prompts[0]?.form, true, JSON.stringify(r.run.external?.prompts[0]?.form));
   assert.ok(r.run.external.prompts[0].required.includes("FR"));
+});
+
+// ---- 독립 검수 지적(M1·M2·M3, 작은 지적) 재현 시험 ----
+import { ExternalError, formSignal, resolveForm, requiredChars } from "./design-agent/external.mjs";
+import { drawn, goal, recheckOf, REQUEST, verdict, withRules } from "./fixtures/design-agent/kit.mjs";
+
+const EXPERT_IDS = ["motion-timing", "motion-reduced", "motion-forbidden"];
+const MOTION_HTML = "<style>.a{transition:opacity 1s}</style>";
+const runCode = (fn) => { try { fn(); return null; } catch (error) { return error instanceof ExternalError ? error.code : error.message; } };
+
+// M1(가): 수정 때 생길 수 있는 가장 큰 필수 목록을 제작 전에 잡아, AI를 한 번도 부르지 않고 멈춘다.
+test("M1(가): 상한을 넘을 수 있으면 첫 AI 호출 전에 멈춘다", async () => {
+  const ai = fakeAi(good, pass);
+  const limited = await go(ai, { w: world({ mutate: c => { c.externalGuidance = { enabled: true }; c.limits.contextChars = 20000; Object.assign(c.products.sample.screens.list, { surface: "task", form: true }); } }) });
+  assert.equal(limited.run.result, "BLOCKED");
+  assert.equal(ai.calls.length, 0);
+  assert.match(limited.run.halt.reason, /external_required_over_limit/);
+});
+
+test("M1(가): 첫 시안에서 새로 생긴 폼이 수정 필수를 키워도 제작 전에 예약돼 멈춘다", async () => {
+  // 첫 시안이 폼을 만들면 수정 필수에 FR이 붙는다. 그 최대치를 미리 잡아 두므로 제작 호출 전에 상한이 걸린다.
+  const L = loadExternal();
+  const worst = selectExternal(L, { step: "revise", requestType: "partial", goal: true, form: true, motion: true }).required;
+  assert.ok(worst.includes("FR") && worst.includes("EM"), "수정 최대 필수에 폼과 움직임이 있다");
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: world({ mutate: c => { c.externalGuidance = { enabled: true }; c.limits.contextChars = 12000; Object.assign(c.products.sample.screens.list, { surface: "task", requestType: "partial" }); } }) });
+  assert.equal(ai.calls.length, 0, "AI를 부르기 전에 멈춘다");
+  assert.equal(r.run.result, "BLOCKED");
+});
+
+// M1(나): 도움 자료가 우리 움직임 절을 밀어내지 않는다. 세 절 모두 평가에 들어간다.
+test("M1(나): 외부 도움 자료가 커도 우리 움직임 세 절은 모두 평가에 든다", async () => {
+  const ai = fakeAi(drawn(1, `<style>.a{transition:opacity 1s}</style>`), { output: verdict({ issues: [goal("여백")] }) }, drawn(2), recheckOf());
+  // 움직임 절은 화면 원본에 움직임이 있을 때 적용된다(정본 조건).
+  // 요청문에 움직임 말이 있어 정본 조건을 만족시킨다(MOTION_ASK).
+  const w = withRules({ "docs/06-qa-checklist.md": "| ID | 구분 | 항목 | 방법 | 기준 |\n|---|---|---|---|---|\n", "docs/rules/motion.md": "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n## 2. 끝\n끝\n", "docs/04-guidelines.md": "# 지침\n## 2. 다음\n다음 본문\n## 3. 끝\n" }, config => { config.externalGuidance = { enabled: true, targetChars: 60000 }; Object.assign(config.products.sample.screens.list, { surface: "task" }); });
+  const r = await go(ai, { w, request: `${REQUEST}\n움직임 효과를 넣는다.` });
+  const rows = r.run.expert_rules.filter(row => EXPERT_IDS.includes(row.id));
+  assert.deepEqual(rows.map(row => [row.id, row.status]).sort(), EXPERT_IDS.map(id => [id, "PASS"]).sort(), JSON.stringify(rows));
+});
+
+// M2: 선택표가 깨지면 AI 호출 전에 이름 있는 오류로 멈춘다.
+test("M2: 선택표의 표·이름·범위가 깨지면 external_selection_invalid로 멈춘다", () => {
+  const cases = [
+    ["표 없음", d => { delete d.tables["produce.task"]; }],
+    ["필수 빈 목록", d => { d.tables["produce.task"].required = []; }],
+    ["재설계 수정 표 필수 빈 목록", d => { d.tables["revise.redesign"].required = []; }],
+    ["없는 단위", d => { d.tables["produce.task"].required.push("ZZ"); }],
+    ["forms 없음", d => { delete d.forms; }],
+    ["motion 없음", d => { delete d.motion; }],
+    ["빈 줄 범위", d => { d.units.CF.ranges = []; }],
+  ];
+  for (const [name, mutate] of cases) {
+    const root = copyRoot();
+    editSel(root, text => { const d = JSON.parse(text); mutate(d); return JSON.stringify(d); });
+    assert.equal(codeOf(() => loadExternal({ root })), "external_selection_invalid", name);
+  }
+});
+
+test("M2: 선택표를 고쳤는데 목록 sha256을 안 맞추면 해시 불일치로 멈춘다", () => {
+  const root = copyRoot();
+  edit(root, selectionPath, text => text + " ");
+  assert.equal(codeOf(() => loadExternal({ root })), "external_source_hash_mismatch");
+});
+
+// M3: 경로는 저장소 안의 일반 파일만. 절대 경로·상위 경로·밖으로 나가는 링크는 거부하고 비밀 글자를 싣지 않는다.
+test("M3: 우선 문단이 절대 경로·상위 경로·밖의 링크면 읽지 않고 멈춘다", () => {
+  const secret = path.join(os.tmpdir(), `ext-secret-${process.pid}.txt`);
+  fs.writeFileSync(secret, "바깥비밀-7731");
+  try {
+    let root = copyRoot();
+    fs.rmSync(path.join(root, "external-sources/design/external-priority.md"));
+    fs.symlinkSync(secret, path.join(root, "external-sources/design/external-priority.md"));
+    assert.equal(codeOf(() => loadExternal({ root })), "external_priority_missing", "심볼릭 링크로 밖을 가리킴");
+    root = copyRoot();
+    const manifest = path.join(root, "external-sources/design/manifest.json"), json = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    json.ours.find(item => item.role === "priority").path = secret;
+    fs.writeFileSync(manifest, JSON.stringify(json));
+    assert.equal(codeOf(() => loadExternal({ root })), "external_priority_missing", "절대 경로");
+    root = copyRoot();
+    const second = path.join(root, "external-sources/design/manifest.json"), json2 = JSON.parse(fs.readFileSync(second, "utf8"));
+    json2.ours.find(item => item.role === "priority").path = "../../../../../../../../" + path.relative("/", secret);
+    fs.writeFileSync(second, JSON.stringify(json2));
+    assert.equal(codeOf(() => loadExternal({ root })), "external_priority_missing", "상위 경로");
+  } finally { fs.rmSync(secret, { force: true }); }
+});
+
+test("M3: 우선 문단 내용을 바꾸면 sha256 불일치로 멈추고 새 값을 보여 준다", () => {
+  const root = copyRoot();
+  edit(root, "external-sources/design/external-priority.md", text => text + "\n바뀜");
+  const message = (() => { try { loadExternal({ root }); return ""; } catch (error) { return error.message; } })();
+  assert.equal(codeOf(() => loadExternal({ root })), "external_source_hash_mismatch");
+  assert.match(message, /새 값: [0-9a-f]{64}/);
+});
+
+// MINOR 1: 폼 신호. 강함은 폼 태그·대화상자·조작칸 둘 이상, 약함은 조작칸 하나나 폼 이름의 컴포넌트다. 약하면 확인 안 함으로 둔다.
+test("MINOR 1: 조작칸 하나와 폼 이름 컴포넌트는 폼으로 보지 않고 확인 안 함으로 둔다", () => {
+  assert.equal(formSignal("<input type='search'/>"), "weak");
+  assert.equal(resolveForm({ setting: undefined, html: "<input type='search'/>" }).form, "unknown");
+  assert.equal(resolveForm({ setting: undefined, html: "<EventForm />" }).form, "unknown");
+  assert.equal(resolveForm({ setting: undefined, html: "<form><input/></form>" }).form, true);
+  assert.equal(resolveForm({ setting: undefined, html: "<input/><input/>" }).form, true);
+  assert.equal(resolveForm({ setting: false, html: "<form/>" }).conflict, true);
+  assert.equal(resolveForm({ setting: false, html: "<EventForm />" }).conflict, false);
+});
+
+// MINOR 2: 설정 칸이 참·거짓이 아니면 조용히 꺼지지 않고 멈춘다.
+test("MINOR 2: externalGuidance.enabled가 참·거짓이 아니면 config_invalid로 멈춘다", async () => {
+  for (const value of ["true", 1, null]) {
+    const ai = fakeAi(good, pass);
+    const r = await go(ai, { w: world({ mutate: c => { c.externalGuidance = { enabled: value }; } }) });
+    assert.equal(r.run.result, "BLOCKED", JSON.stringify(value));
+    assert.equal(ai.calls.length, 0);
+    assert.match(r.run.halt.reason, /config_invalid/);
+  }
+});
+
+// MINOR 4: 수정 단계에도 같은 발췌가 들어간다. 수정 전달을 끄면 이 시험이 실패해야 한다.
+test("MINOR 4: 수정 요청문에 외부 지침 발췌가 들어가고 기록에 남는다", async () => {
+  const ai = fakeAi(drawn(1), { output: verdict({ issues: [goal("여백")] }) }, drawn(2), recheckOf());
+  const r = await go(ai, { w: withExternal({}, { surface: "task" }) });
+  const revise = ai.calls.find(call => call.step.startsWith("revise"));
+  assert.ok(revise, "수정 호출이 있다");
+  assert.ok(revise.prompt.includes("<전문 지침 id="), "수정 요청문에 발췌가 있다");
+  assert.ok(r.run.external.prompts.some(item => item.step === "revise-v2" && item.chars > 0));
+});
+
+// 필수 목록 글자 수는 감싼 뒤 기준으로 잰다.
+test("필수 글자 수: 같은 목록이면 같은 크기다", () => {
+  const L = loadExternal();
+  assert.equal(requiredChars(L, ["CF"]), requiredChars(L, ["CF"]));
+  assert.ok(requiredChars(L, ["CF", "VF"]) > requiredChars(L, ["CF"]));
 });

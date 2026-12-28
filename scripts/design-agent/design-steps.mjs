@@ -15,10 +15,10 @@ import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { addLateMotionRules, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
+import { addLateMotionRules, lateMotionReserve, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
-import { externalBlock, resolveForm, selectExternal } from "./external.mjs";
+import { ExternalError, externalBlock, resolveForm, selectExternal } from "./external.mjs";
 import { limitKey } from "./human.mjs";
 
 /** 수정 AI에게 주는 그림의 상한. 넘친 상태는 기록과 요약에 남긴다. */
@@ -150,7 +150,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         request: { step: name, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
       });
       // 외부 원문 블록을 넣은 호출만 "보냄"을 적는다. 요청하지 않은 시도는 no, 알 수 없으면 unknown이다. 읽었는지·썼는지는 적지 않는다.
-      if (run.external?.prompts?.some(item => item.step === name)) for (const entry of run.ai_calls.filter(item => item.step === name)) entry.external_sent ??= entry.status === "NOT_RUN" ? "no" : entry.status === "UNKNOWN" ? "unknown" : "yes";
+      if (run.external?.prompts?.some(item => item.step === name && item.chars > 0)) for (const entry of run.ai_calls.filter(item => item.step === name)) entry.external_sent ??= entry.status === "NOT_RUN" ? "no" : entry.status === "UNKNOWN" ? "unknown" : "yes";
       return call;
     };
     // 제작·수정이 받는 전문 지식과 승인 그림. 평가에는 넘기지 않는다. 그림은 전달한 것만 적고 읽었는지는 AI가 실제로 연 기록만 본다.
@@ -166,17 +166,22 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       if (!context.external) return "";
       const { loaded, targetChars } = context.external;
       const facts = expertFacts({ bundle: context.bundle, context, request });
-      // 화면 설정이 없으면 이미 싣는 화면·틀 원본에서 폼 신호를 찾는다. 요청문은 보지 않는다(폼 글자는 요청에 흔해 거짓 판별이 많다).
-      const sourceText = context.bundle.wholeTexts(["screen", "shell"]).join("\n");
+      // 화면 설정이 없으면 화면 원본의 강한 신호만 본다. 앱 틀과 요청문은 보지 않는다.
+      const sourceText = context.bundle.wholeTexts(["screen"]).join("\n");
       const resolved = resolveForm({ setting: context.screen.form, html: [html ?? "", sourceText].join("\n") });
       const motion = Boolean(facts.motionCode || facts.motionAsked || (html !== null && motionFacts(html).none === false));
-      const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading: context.screen.states.includes("loading") });
-      if (plan.required.length === 0 && plan.help.length === 0) return "";
+      const loading = context.screen.states.includes("loading");
+      const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading });
+      // 수정 단계에서 생길 수 있는 가장 큰 필수 목록(폼·움직임 모두)과 우리 움직임 절 몫을 미리 잡는다. 넘으면 AI를 부르기 전에 멈춘다.
+      const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading }).required;
+      const reserve = lateMotionReserve({ config, context });
       const base = measureInput({ context, request, limit: Infinity }).chars - (context.externalChars ?? 0);
-      const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id });
-      context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
-      run.external = { enabled: true, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, motion, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: block.chars, read: "확인 안 함", used: "확인 안 함" }] };
-      return block.text;
+      // 상한·선택 오류(ExternalError)는 아래 haltOnExternal이 AI를 부르기 전 막힘(BLOCKED)으로 바꾼다.
+      const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });
+      const empty = plan.required.length === 0 && plan.help.length === 0;
+      if (!empty) context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
+      run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
+      return empty ? "" : block.text;
     };
     // 그림은 맥락 단계가 고른 것만 쓴다. 고르지 않았으면 빈 목록이라 요청문과 작업 폴더가 예전과 같다.
     const refsOf = () => context.references?.delivered ?? [];
@@ -195,6 +200,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       return { status: "PASS", detail: { out: [saved], exception_proposals: proposalNote ?? "received", producer_statement: said ? { ...said, status: "UNVERIFIED" } : null, composition_stated: versions[version].composition !== null, choice_reason_stated: choiceReason(statement) !== null, files_dropped: dropped, files_claimed_absent: absent } };
     };
 
+    // 외부 지침 상한·선택 오류는 AI를 부르기 전 막힘(BLOCKED)으로 끝낸다. 다른 오류는 그대로 둔다.
+    const haltOnExternal = fn => async args => {
+      try { return await fn(args); } catch (error) { if (error instanceof ExternalError) return { status: "NOT_RUN", halt: "BLOCKED", reason: `${error.code}: ${error.message}` }; throw error; }
+    };
     const ops = {
       async context() {
         try {
@@ -379,6 +388,8 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         return changed.length > 0 ? { ok: false, reason: `product_repo_changed:${changed.join(",")}` } : { ok: true };
       },
     };
+    ops.produce = haltOnExternal(ops.produce);
+    ops.revise = haltOnExternal(ops.revise);
 
     const save = state => {
       Object.assign(run, {
