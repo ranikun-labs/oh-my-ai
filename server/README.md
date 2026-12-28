@@ -185,7 +185,7 @@ url = "http://127.0.0.1:8787/mcp"
 - 배포: `lambda-pilot.sh`가 이 두 값과 `OAUTH_DOCUMENT_SCOPES`, `OAUTH_DOCUMENT_SCOPES_SINCE`를 받는다. 주지 않으면 함수에 있던 값을 유지한다. 빠지거나 틀린 값, 모르는 문서 허브 설정이 있으면 쓰기 전에 멈춘다. 자세한 것은 `deploy/README.md`에 있다.
 - 필요한 AWS 권한(적용하지 않음): MCP 함수 역할에 `lambda:InvokeFunction`, 대상은 `arn:aws:lambda:<리전>:111122223333:function:<허브 함수>:mcp` 하나.
 - 권한: 토큰의 `documents:read`, `documents:create`만 본다. 없으면 `RECONNECT_REQUIRED`이고 허브를 부르지 않는다. 기존 도구에는 영향이 없다.
-- 실패: 자동으로 다시 보내지 않는다. 응답을 잃은 생성은 `RESULT_UNKNOWN`이며 같은 `request_id`로 다시 보내면 된다. 허브는 최대 5초, 함수의 남은 시간이 더 짧으면 1초를 남기고 그만 기다린다.
+- 실패: 자동으로 다시 보내지 않는다. 응답을 잃은 생성은 `RESULT_UNKNOWN`이며 같은 `request_id`로 다시 보내면 된다. 쓰기가 멈춰 있으면 생성은 `WRITES_PAUSED`(저장되지 않음)를 돌려주고, 조회 도구는 일시 오류로 거른다. 정상적인 중단은 장애 기록으로 남기지 않는다. 허브는 최대 5초, 함수의 남은 시간이 더 짧으면 1초를 남기고 그만 기다린다.
 - 로그: 허브가 답을 주지 못했을 때(`document_hub_call_failed`)와 켜졌는데 도구를 준비하지 못했을 때(`document_hub_prepare_failed`)만 한 줄을 남긴다. 동작 이름, 고정 코드(`HUB_TIMEOUT`, `HUB_ACCESS_DENIED` 등), 걸린 시간뿐이다. 이용자 글, 계정, `request_id`, 요청과 응답은 남기지 않는다.
 
 ## 현재 한계

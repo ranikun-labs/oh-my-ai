@@ -297,3 +297,44 @@ describe("응답과 기록", () => {
     assert.doesNotMatch(fs.readFileSync(new URL("../document-hub/tools.mjs", import.meta.url), "utf8"), /console\.|process\.std/);
   });
 });
+
+describe("쓰기 일시 중단 (WRITES_PAUSED)", () => {
+  const SECRET = "비밀문구-일시중단";
+
+  test("생성 2개는 WRITES_PAUSED를 그대로 전달하고, 결과 모름으로 바꾸지 않으며, 장애 기록을 남기지 않는다", async () => {
+    const cases = [["category_create", ARGS.category_create], ["create", newDoc({ title: SECRET, content: SECRET })]];
+    for (const [name, args] of cases) {
+      const failures = [];
+      const result = await run(replying({ ok: false, error: "WRITES_PAUSED" }), name, args, ALICE, { onHubFailure: f => failures.push(f) });
+      assertError(result, "WRITES_PAUSED");
+      assert.equal(result.content[0].text.includes(SECRET), false, name);
+      assert.equal(result.content[0].text.includes(ALICE.accountId), false, name);
+      assert.deepEqual(failures, [], name);
+    }
+  });
+
+  test("안내는 계약 문구이고 200자 이하이며, 생성 요청의 입력값을 되돌려 쓰지 않는다", async () => {
+    const result = await run(replying({ ok: false, error: "WRITES_PAUSED" }), "create", newDoc({ title: SECRET, content: SECRET }));
+    const { next_action } = JSON.parse(result.content[0].text);
+    assert.equal(next_action, contract.error_actions.WRITES_PAUSED);
+    assert.ok([...next_action].length <= 200);
+    assert.match(next_action, /저장되지 않았습니다/);
+    assert.equal(next_action.includes(SECRET), false);
+  });
+
+  test("읽기 도구는 WRITES_PAUSED를 거르고 일시 오류로 바꾼다. 이 경우만 장애 기록이 남는다", async () => {
+    for (const name of ["category_list", "search", "get", "usage"]) {
+      const failures = [];
+      const result = await run(replying({ ok: false, error: "WRITES_PAUSED" }), name, ARGS[name], ALICE, { onHubFailure: f => failures.push(f.code) });
+      assertError(result, "TEMPORARILY_UNAVAILABLE");
+      assert.deepEqual(failures, ["HUB_UNAVAILABLE"], name);
+    }
+  });
+
+  test("쓰기 중단 뒤 같은 request_id로 보내면 허브 응답을 그대로 따른다(처리기는 재시도하지 않는다)", async () => {
+    const hub = replying({ ok: false, error: "WRITES_PAUSED" });
+    assertError(await run(hub, "create", newDoc()), "WRITES_PAUSED");
+    assert.equal(hub.calls.length, 1);
+    assert.equal(hub.calls[0].requestId, "req-1");
+  });
+});
