@@ -32,6 +32,14 @@ for (const heading of ['## Mandatory execution-role isolation', '## Goal Closure
   assert.ok(skill.includes(heading), 'existing F4 heading missing: ' + heading);
 }
 
+// 2-1) 중단·재개 절이 "No Main takeover"의 예외로 읽히지 않는다 (PR 799 검수 F1).
+const stopStart = skill.indexOf('## Stop record and resume');
+assert.ok(stopStart >= 0, 'stop/resume section missing');
+const stopSection = skill.slice(stopStart, skill.indexOf('\n## ', stopStart + 1));
+assert.ok(stopSection.includes('Writer work is never taken over'), 'stop/resume section must keep No Main takeover');
+assert.ok(stopSection.includes('record that Lane as BLOCKED with its resume condition'), 'missing dispatch permission must block the Lane');
+assert.ok(!/when Main does it directly \([^)]*no dispatch permission/.test(stopSection), 'missing dispatch permission must not allow direct Main work');
+
 // 3) 4개 권한 범주와 개발 gate 유지 문구
 const categoryTerms = [
   'Personal or sensitive data',
