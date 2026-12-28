@@ -38,6 +38,8 @@ const BANNED_EXT = /\.(sh|bash|js|cjs|mjs|py|ts|rb|pl|exe)$/i;
 const DOT_SEGMENTS = new Set(['.claude', '.agents', '.codex']);
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+// 자식 git이 상속 환경(GIT_DIR, GIT_INDEX_FILE 등)을 받으면 임시 저장소가 아니라 다른 저장소를 건드린다. GIT_* 변수를 뺀다.
+const childEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
 const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
   const p = join(dir, e.name);
   return e.isDirectory() ? walk(p) : [p];
@@ -50,7 +52,7 @@ function checkWhitespaceProbe(repo) {
   const errors = [];
   const tmpRepo = mkdtempSync(join(tmpdir(), 'ext-ws-'));
   try {
-    const run = (args) => execFileSync('git', args, { cwd: tmpRepo, stdio: ['ignore', 'pipe', 'pipe'] });
+    const run = (args) => execFileSync('git', args, { cwd: tmpRepo, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     run(['init', '-q']);
     mkdirSync(join(tmpRepo, 'external-sources/design/impeccable/skill/reference'), { recursive: true });
     cpSync(join(repo, 'external-sources/.gitattributes'), join(tmpRepo, 'external-sources/.gitattributes'));
@@ -59,7 +61,7 @@ function checkWhitespaceProbe(repo) {
     writeFileSync(join(tmpRepo, 'external-sources/design/unslop/LICENSE'), 'license \n');
     writeFileSync(join(tmpRepo, 'external-sources/design/impeccable/skill/reference/polish.md'), '원문 \n');
     run(['add', '-A']);
-    const ours = spawnSync('git', ['diff', '--cached', '--check'], { cwd: tmpRepo }).stdout.toString();
+    const ours = spawnSync('git', ['diff', '--cached', '--check'], { cwd: tmpRepo, env: childEnv }).stdout.toString();
     if (!ours.includes('conflicts.md')) errors.push('공백 검사가 우리 파일의 줄 끝 공백을 잡지 못했다');
     if (!ours.includes('polish.md')) errors.push('예외 목록 밖의 원문(polish.md)은 공백 검사가 그대로 잡아야 한다');
     if (ours.includes('unslop/LICENSE')) errors.push('예외 목록의 원문 LICENSE는 공백 검사에서 빠져야 한다');
@@ -99,6 +101,7 @@ export function checkRoot(repo) {
   // 보류 기록(deferred.md): 9개 행이 정확히 있고, 각 행에 sha256이 있으며, manifest excluded에 기록돼 있어야 한다.
   const deferredPath = `${BASE}/deferred.md`;
   const deferredSha = new Map();
+  const deferredRow = new Map();
   if (!(m.ours ?? []).some((o) => o.path === deferredPath)) errors.push('deferred.md가 ours에 등록되지 않았다');
   if (!existsSync(join(repo, deferredPath))) errors.push('보류 기록 파일 없음: deferred.md');
   else {
@@ -108,10 +111,25 @@ export function checkRoot(repo) {
       const key = cells[1].replace(/`/g, '');
       if (!/^[0-9a-f]{64}$/.test(cells[4] ?? '')) errors.push(`보류 기록에 전체 sha256이 없다: ${key}`);
       deferredSha.set(key, cells[4]);
+      deferredRow.set(key, { url: cells[2], rev: cells[3], sha: cells[4] });
     }
     for (const k of DEFERRED) if (!deferredSha.has(k)) errors.push(`보류 기록에 빠짐: ${k}`);
     for (const k of deferredSha.keys()) if (!DEFERRED.includes(k)) errors.push(`보류 기록에 목록 밖 항목: ${k}`);
     if (rows.length !== 9) errors.push(`보류 기록 행 수가 9가 아니다(${rows.length})`);
+  }
+
+  // 보류 기록의 고정 버전·URL·sha256을 manifest 기록과 대조한다. 형식만 보면 값이 틀려도 통과하므로 값까지 맞춰 본다.
+  for (const [key, row] of deferredRow) {
+    const sid = key.split('/')[0];
+    const up = key.slice(key.indexOf('/') + 1);
+    const src = m.sources.find((s) => s.source_id === sid);
+    if (!src) { errors.push(`보류 기록의 출처가 manifest에 없다: ${key}`); continue; }
+    if (!/^[0-9a-f]{40}$/.test(row.rev) || row.rev !== src.source_revision) errors.push(`보류 기록 고정 버전이 manifest source_revision과 다르다: ${key}`);
+    if (!row.url.includes(`/${src.source_revision}/`)) errors.push(`보류 기록 URL에 고정 버전이 없다: ${key}`);
+    if (/\/(main|master|HEAD)\//.test(row.url)) errors.push(`보류 기록 URL이 움직이는 가지를 가리킨다: ${key}`);
+    const x = (src.excluded ?? []).find((e) => e.path === up && /deferred\.md/.test(e.reason ?? ''));
+    if (x && !x.sha256) errors.push(`manifest 제외 기록에 sha256이 없다: ${key}`);
+    if (x && x.sha256 && x.sha256 !== row.sha) errors.push(`보류 기록 sha256이 manifest와 다르다: ${key}`);
   }
 
   // 우리 기록 파일(ours)은 존재해야 하고 여기 등록돼야 한다.
@@ -235,6 +253,8 @@ try {
     }, 'NOTICE.md'],
     ['보류 기록 행 삭제', (c) => { const f = join(c, BASE, 'deferred.md'); writeFileSync(f, readFileSync(f, 'utf8').split('\n').filter((l) => !l.includes('harden.md')).join('\n')); }, '보류 기록에 빠짐'],
     ['보류 원문을 manifest에 다시 등록', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'impeccable') s.files.push({ path: `${BASE}/impeccable/skill/reference/harden.md`, upstream_path: 'skill/reference/harden.md', content_kind: 'original', sha256: '0'.repeat(64) }); }), '보류 원문이 다시 들어왔다'],
+    ['보류 기록 sha256 한 글자 변경', (c) => { const f = join(c, BASE, 'deferred.md'); const s = readFileSync(f, 'utf8'); const t = s.replace('563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9', '563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffd'); if (t === s) throw new Error('대상 없음'); writeFileSync(f, t); }, '보류 기록 sha256이 manifest와 다르다'],
+    ['보류 기록 URL을 main으로 변경', (c) => { const f = join(c, BASE, 'deferred.md'); const s = readFileSync(f, 'utf8'); const t = s.replace('/a80f04681feabc9dc5da8b0658a6abe35dc14d3d/skill/reference/harden.md', '/main/skill/reference/harden.md'); if (t === s) throw new Error('대상 없음'); writeFileSync(f, t); }, '보류 기록 URL에 고정 버전이 없다'],
     ['충돌 기록 파일 삭제', (c) => rmSync(join(c, BASE, 'conflicts.md')), '충돌 기록 파일 없음(ours)'],
     ['충돌 기록이 ours에 등록되지 않음', (c) => editManifest(c, (m) => { m.ours = []; }), '등록된 ours 기록을 가리키지 않는다'],
     ['conflicts가 등록되지 않은 경로를 가리킴', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'emil-skills') s.conflicts = 'external-sources/design/none.md'; }), '등록된 ours 기록을 가리키지 않는다'],

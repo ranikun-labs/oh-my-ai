@@ -53,12 +53,14 @@
     {
      "path": "skill/reference/harden.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복",
+     "sha256": "563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9"
     },
     {
      "path": "skill/agents/impeccable-finish-reviewer.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌",
+     "sha256": "04d689e4e70ad613d6192586461cadc90b2543a1a94e8d6f5f2a77e7701c4808"
     }
    ],
    "files": [
@@ -173,8 +175,9 @@
     },
     {
      "path": "skills/unslop/references/signs.md",
-     "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md 39행). 보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정",
+     "sha256": "ed051b2ed17758145ff5563a3b20fbc9203380f882130b1f25bf6c2e22b69120"
     }
    ],
    "files": [
@@ -239,17 +242,20 @@
     {
      "path": "skills/make-interfaces-feel-better/SKILL.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 중복"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 중복",
+     "sha256": "1cbabbffea98c7577c89ec51be540cb0b29b3c5ff350a213d3a735b788a2ae23"
     },
     {
      "path": "skills/make-interfaces-feel-better/animations.md",
-     "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/make-interfaces-feel-better/icons.md 41행). 보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌",
+     "sha256": "6db12a3670b3f57febff4b9d9d1af4d131b0c094f6bcb69bd27c257aa7e20b75"
     },
     {
      "path": "skills/make-interfaces-feel-better/interactions.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌",
+     "sha256": "a7cdaf1af28ebcbc93bab7b01a9cc808b8f380a8fa17cfd0c223d45318f92088"
     }
    ],
    "files": [
@@ -285,7 +291,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "external-sources/design/deferred.md"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "taste-skill",
@@ -513,9 +519,9 @@
      "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
     },
     {
-     "path": "skills/taste-skill/assets/own/ (compose.md가 이름을 부르지 않는 나머지 파일)",
+     "path": "skills/taste-skill/assets/own/ (위에 적은 파일 외)",
      "kind": "excluded-group",
-     "reason": "예시 화면 파일 묶음. 원문이 이름으로 부르는 파일은 위에 참조로 각각 적었고, 나머지는 쓰지 않음 (이번 범위 밖)"
+     "reason": "compose.md가 이름으로 부르는 예시 화면 37개. 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -579,12 +585,14 @@
     {
      "path": "skills/break-ui/SKILL.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정",
+     "sha256": "350dec2a6b65dfa36d247e2d7091cb8a9fd121254b0a9a6f11f54c04f3de0683"
     },
     {
      "path": "skills/break-ui/CATALOG.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정",
+     "sha256": "c1781f8966a05438e8923b589db5818fe78686ac9f6a01cda470466394da17bf"
     }
    ],
    "files": [
@@ -682,7 +690,8 @@
     {
      "path": ".claude/skills/ui-ux-pro-max/references/quick-reference.md",
      "kind": "excluded-group",
-     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복"
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복",
+     "sha256": "96abf9945ed3f0b14a304d45a4d0a1453cce37f8130977caad0940415167eb3c"
     }
    ],
    "files": [
@@ -700,7 +709,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "external-sources/design/deferred.md"
+   "conflicts": "external-sources/design/conflicts.md"
   },
   {
    "source_id": "deslop-ui",

@@ -136,7 +136,7 @@
 
 ### 보류 (원문 미보관)
 
-- 사용 단계가 없어 보관하지 않은 원문 9개: 파일명·고정 URL·sha256·제외 사유는 `external-sources/design/deferred.md`에 있다. 이 파일들은 저장소에 없다.
+- 사용 단계가 없어 보관하지 않은 원문 9개: 파일명·고정 URL·sha256·제외 사유는 `external-sources/design/deferred.md`에 있다. 제외 사유는 사용처 미정, 기존 기준과 충돌, 중복이다(한 파일에 둘 이상 해당할 수 있다). 기존 기준과 충돌은 4개(harden.md, impeccable-finish-reviewer.md, animations.md, quick-reference.md), 중복은 3개(harden.md, make-interfaces-feel-better의 SKILL.md, quick-reference.md)다. 이 파일들은 저장소에 없다.
 - deslop-ui: 라이선스 허가 확인 전이라 원문을 복사하지 않았다.
 - UIZZE: 원문을 검증하지 못해 복사하지 않았다.
 
