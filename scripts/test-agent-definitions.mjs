@@ -67,7 +67,7 @@ assert.ok(checkDefinition('본문만', { fileName: 'sample.md', skillNames }).er
 // 읽기 전용 + Bash는 실패가 아니라 알림이다.
 const bash = check(['name: sample', 'description: d', 'tools: Read, Bash'], '읽기 전용 작업자다.');
 assert.deepEqual(bash.errors, []);
-assert.match(bash.notices.join(), /지시 수준/);
+assert.match(bash.notices.join(), /PreToolUse 가드/);
 
 // RPL-120: 반환 분량 상한. 두 Agent 모두 "## Return budget" 절과 줄 수, 상한을 넘기는 방법을 가져야 한다.
 const returnBudgets = [

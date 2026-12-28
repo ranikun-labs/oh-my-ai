@@ -1,21 +1,18 @@
-// RPL-160: 조회(ops-runner)·검수(independent-reviewer) Agent의 Bash 호출을 승인된 명령 목록으로 제한한다.
+// RPL-160: 조회(ops-runner)·검수(independent-reviewer) Agent의 Bash 호출을 승인된 조회 명령으로만 제한한다.
 // Claude Code PreToolUse(Bash)에서만 쓰인다. 입력의 agent_type이 두 역할일 때만 판정하고, 나머지는 null(통과)이다.
 //
 // 원칙
 // - 통과면 null, 거부면 deny 출력. "allow"는 내지 않는다(기존 권한 확인·다른 가드를 건너뛰지 않게).
-// - 명령은 연결자(|, &&, ;)로 나눠 각 단순 명령을 목록과 비교한다. 해석할 수 없으면 거부(fail-closed).
-// - 목록에 있는 명령도 옵션을 목록으로 본다. 모르는 옵션은 거부한다.
-// - 판정은 저장소 코드를 실행하지 않는다. 가드 자신의 git 호출은 안전 설정(hook·fsmonitor·pager 끔, bare 저장소 명시만)과
-//   GIT_* 환경 정리를 쓰고, 저장소 설정 파일은 git을 띄우지 않고 텍스트로 읽는다.
+// - 명령은 연결자(|, &&, ;)로 나눠 각 단순 명령을 목록과 비교한다. 해석할 수 없으면 거부한다.
+// - 목록에는 상태를 바꾸는 명령과 코드를 실행하는 명령이 없다. 그래서 한 줄에 이어 쓴 명령도
+//   판정 시점과 실행 시점의 상태가 같다.
+// - 판정은 파일을 읽기만 한다. 저장소 코드·설정에 적힌 실행 항목은 실행하지 않는다.
+// - 저장소는 대상 폴더에 .git이 직접 있는 폴더만 인정한다. 위로 올라가며 찾지 않는다.
 //
-// 한계(docs/contracts/agent-manifest-guard.md의 "읽기 전용 Agent Bash 가드" 절과 같다)
-// - 허용된 시험 코드가 실행 중 쓰는 것은 막지 못한다.
-// - Main이 다른 종류의 Agent에게 맡긴 조회, Codex, 내장 조사 Agent, 가드 설치 전 세션은 대상이 아니다.
-// - 추적된 파일의 내용을 git 조회로 읽는 것은 비밀 이름 규칙 밖이면 막지 못한다.
+// 한계는 docs/contracts/agent-manifest-guard.md의 "읽기 전용 Agent Bash 가드" 절에 적는다.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { agentNameKey } from "./agent-model-guard.mjs";
 import { decideGhApiRead } from "./gh-api-read-allow.mjs";
 
@@ -26,6 +23,7 @@ export const READONLY_AGENT_ROLES = Object.freeze({
 
 const MAX_COMMAND_LENGTH = 16384;
 const MAX_WALK_ENTRIES = 20000;
+const MAX_CONFIG_BYTES = 262144;
 
 // agent_type의 마지막 구간을 정규화한 이름으로 두 역할을 찾는다. 없으면 null.
 export function readonlyAgentRoleOf(hookEvent) {
@@ -73,7 +71,7 @@ export function splitReadonlyCommand(command) {
       continue;
     }
     if (ch === "&") {
-      if (next !== "&") return null; // 백그라운드·&> 거부
+      if (next !== "&") return null;
       out.push({ raw: buf, after: "&&" });
       buf = "";
       i += 1;
@@ -91,7 +89,6 @@ export function splitReadonlyCommand(command) {
       if (m) { fd = m[2]; buf = buf.slice(0, buf.length - 1); }
       let j = i + 1;
       if (command[j] === "&") {
-        // N>&M 형태: 2>&1만 허용
         if (fd !== "2" || command[j + 1] !== "1") return null;
         j += 2;
         if (!/^(?:[ \t|;&]|$)/.test(command.slice(j, j + 1))) return null;
@@ -108,7 +105,7 @@ export function splitReadonlyCommand(command) {
     if (ch === "<" || ch === "(" || ch === ")" || ch === "`" || ch === "$" || ch === "\\"
       || ch === "{" || ch === "}" || ch === "*" || ch === "?" || ch === "[" || ch === "]"
       || ch === "!" || ch === "#") return null;
-    if (ch === "~" && (buf === "" || buf.endsWith(" ") || buf.endsWith("\t"))) return null; // 틸드 확장
+    if (ch === "~" && (buf === "" || buf.endsWith(" ") || buf.endsWith("\t"))) return null;
     buf += ch;
   }
   if (quote !== null) return null;
@@ -143,8 +140,8 @@ function splitWords(raw) {
 
 // ---------- 2. 옵션 파서 ----------
 // spec.bool: 값 없는 옵션, spec.val: 값을 받는 옵션(이름 -> 값 검사 함수 또는 null), spec.attached: 붙여쓴 형태 정규식.
-// 규칙: 떨어진 값은 '-'로 시작하면 거부한다(옵션이 다음 옵션을 값으로 삼키는 것을 막는다).
-// 짧은 옵션 묶음(-la, -rn)은 글자마다 값 없는 허용 옵션일 때만 받는다. 모르는 옵션은 null.
+// 떨어진 값은 '-'로 시작하면 거부한다(옵션이 다음 옵션을 값으로 삼키는 것을 막는다).
+// 짧은 옵션 묶음은 글자마다 값 없는 허용 옵션일 때만 받는다. 모르는 옵션은 null.
 function parseArgs(args, spec) {
   const opts = [];
   const pos = [];
@@ -207,7 +204,7 @@ const isSignedDigits = v => /^\+?\d+$/.test(v);
 const isName = v => /^[A-Za-z0-9._/*-]+$/.test(v);
 const isOneChar = v => v.length === 1;
 const isListRange = v => /^[0-9,-]+$/.test(v);
-const jqOk = f => !(f.includes("$") || /\benv\b/.test(f)); // gojq의 env·$ENV 읽기 차단(gh-api-read-allow와 같은 규칙)
+const jqOk = f => !(f.includes("$") || /\benv\b/.test(f)); // gojq의 env·$ENV 읽기 차단
 const isRepo = v => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(v);
 const isJsonFields = v => /^[A-Za-z0-9_,]+$/.test(v);
 const isGitSha = v => /^[0-9a-f]{7,64}$/.test(v);
@@ -222,9 +219,10 @@ const SECRET_SEGMENTS = ["/.claude/.credentials.json", "/.codex/auth.json", "/.d
   "/.config/oh-my-ai/model-policy.json", "/.ssh", "/.gnupg", "/.aws"];
 const HOME_REAL = (() => { try { return fs.realpathSync(os.homedir()); } catch { return null; } })();
 
-// 파일 이름이 비밀 후보인지(.env*, 인증서·키·자격 증명 파일).
+// 파일 이름이 비밀 후보인지(.env*, 인증 파일, 키·인증서 파일).
 export function secretName(name) {
-  return name.startsWith(".env") || SECRET_NAMES.has(name) || /^id_[A-Za-z0-9_-]+$/.test(name) || name.endsWith(".pem");
+  return name.startsWith(".env") || SECRET_NAMES.has(name) || /^id_/.test(name)
+    || name.endsWith(".pem") || name.endsWith(".key") || name.endsWith(".p12");
 }
 // 경로 어딘가에 비밀 위치 구간이 있는지.
 export function secretSegment(p) {
@@ -263,96 +261,21 @@ export function defaultTmpRoots() {
   return [...roots];
 }
 
-// 디렉터리에서 위로 올라가 .git(폴더 또는 gitfile)을 찾는다.
-// 반환: { root, dotgit, isFile } | { bad: 코드 } | null(저장소 없음).
-// .git 없이 HEAD·objects·refs만 있는 폴더는 bare 모양이므로 bad로 본다(추적 파일로 만든 가짜 저장소 차단).
-export function findRepo(startDir) {
-  let cur = startDir;
+// 읽기 대상이 속한 저장소를 위로 올라가며 찾는다(읽기 전용 판정). 심볼릭 .git이면 판정 불가(null).
+// git 명령의 저장소 판정은 이 함수를 쓰지 않는다(repoAt만 쓴다).
+function enclosingRepo(realDir) {
+  let cur = realDir;
   for (;;) {
-    const dotgit = path.join(cur, ".git");
     let st = null;
-    try { st = fs.lstatSync(dotgit); } catch { st = null; }
-    if (st) {
-      if (st.isSymbolicLink()) return { bad: "SYMLINK_GIT" };
-      return { root: cur, dotgit, isFile: st.isFile() };
-    }
-    if (["HEAD", "objects", "refs"].every(n => fs.existsSync(path.join(cur, n)))) return { bad: "BARE_SHAPE" };
+    try { st = fs.lstatSync(path.join(cur, ".git")); } catch { st = null; }
+    if (st) return st.isSymbolicLink() ? null : cur;
     const parent = path.dirname(cur);
     if (parent === cur) return null;
     cur = parent;
   }
 }
 
-// 저장소의 공용 설정 폴더와 개별 설정 폴더. gitfile이면 gitdir과 commondir를 따라간다.
-function repoDirs(repo) {
-  if (!repo.isFile) return { gitDir: repo.dotgit, commonDir: repo.dotgit };
-  const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(repo.dotgit, "utf8"));
-  if (!m) throw new Error("gitfile without gitdir");
-  const gitDir = path.resolve(repo.root, m[1].trim());
-  let commonDir = gitDir;
-  try { commonDir = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim()); } catch { /* 일반 worktree */ }
-  return { gitDir, commonDir };
-}
-
-// 설정 파일을 텍스트로 읽는다(git 실행 없음). 없으면 빈 목록, 읽기 오류는 던진다(호출자가 거부).
-function configEntries(file) {
-  let text;
-  try { text = fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT") return []; throw e; }
-  const out = [];
-  let section = "";
-  let sub = null;
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
-    const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line);
-    if (header) { section = header[1].toLowerCase(); sub = header[2] ?? null; continue; }
-    const key = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$/.exec(line);
-    if (key) out.push({ name: `${section}${sub !== null ? `.${sub}` : ""}.${key[1].toLowerCase()}`.toLowerCase(), value: key[2] ?? "" });
-  }
-  return out;
-}
-
-// 저장소 실행형 설정(fsmonitor·pager·hooksPath·외부 diff·필터·alias·include 등). 하나라도 있으면 거부한다.
-const DANGEROUS_CONFIG = [
-  /^core\.(fsmonitor|sshcommand|pager|hookspath|askpass|worktree|gitproxy|editor)$/,
-  /^(include|includeif)(\.|$)/,
-  /^alias\./,
-  /^protocol\.ext\./,
-  /^diff\.external$/,
-  /^diff\..+\.(command|textconv)$/,
-  /^filter\..+\.(clean|smudge|process)$/,
-  /^uploadpack\./,
-  /^remote\..+\.(uploadpack|receivepack|vcs|promisor)$/,
-  /^credential(\..+)?\.helper$/,
-  /^gpg(\..+)?\.program$/,
-  /^url\..+\.insteadof$/,
-  /^url\..+\.pushinsteadof$/,
-];
-function unsafeConfig(repo) {
-  const dirs = repoDirs(repo);
-  const files = new Set([path.join(dirs.commonDir, "config"), path.join(dirs.gitDir, "config")]);
-  for (const f of files) {
-    for (const e of configEntries(f)) {
-      if (DANGEROUS_CONFIG.some(re => re.test(e.name))) return true;
-      // ext:: 전송은 명령을 실행한다. 원격 주소에 있으면 fetch·ls-remote가 명령을 띄운다.
-      if (/(^|\s)ext::/i.test(e.value ?? "")) return true;
-    }
-  }
-  return false;
-}
-// 저장소 설정의 remote 이름 목록(URL은 읽지 않는다).
-function remoteNames(repo) {
-  const dirs = repoDirs(repo);
-  const names = new Set();
-  for (const f of new Set([path.join(dirs.commonDir, "config"), path.join(dirs.gitDir, "config")])) {
-    let text;
-    try { text = fs.readFileSync(f, "utf8"); } catch { continue; }
-    for (const m of text.matchAll(/^\s*\[\s*remote\s+"([^"]+)"\s*\]/gm)) names.add(m[1]);
-  }
-  return names;
-}
-
-// 읽기 경로 판정. 허용 범위는 임시 폴더 또는 정상 저장소 안이다. 홈 폴더 자체가 저장소이면 제외한다.
+// 읽기 경로 판정. 허용은 임시 폴더 안이거나, 정상 저장소 안(.git 구성 요소 제외, 홈 폴더 자체 저장소 제외)이다.
 // 반환: null(허용) | "PATH"(범위 밖) | "SECRET"(비밀 후보).
 export function readPathCode(token, dir, tmpRoots) {
   if (token === "-") return null;
@@ -363,15 +286,16 @@ export function readPathCode(token, dir, tmpRoots) {
   if (real === null) return "PATH";
   if (secretName(path.basename(abs)) || secretName(path.basename(real)) || secretSegment(real) || secretSegment(abs)) return "SECRET";
   if (tmpRoots.some(r => insideDir(real, r))) return null;
+  if (real.split(path.sep).includes(".git")) return "PATH";
   let isDir = false;
   try { isDir = fs.statSync(real).isDirectory(); } catch { isDir = false; }
-  const repo = findRepo(isDir ? real : path.dirname(real));
-  if (!repo || repo.bad) return "PATH";
-  if (HOME_REAL !== null && repo.root === HOME_REAL) return "PATH";
+  const root = enclosingRepo(isDir ? real : path.dirname(real));
+  if (!root || root === HOME_REAL) return "PATH";
   return null;
 }
 
-// 재귀 읽기 대상 폴더 안에 비밀 후보가 있는지 본다. 심볼릭 링크는 따라가지 않고, .git 폴더는 건너뛴다.
+// 재귀 읽기 대상 폴더 안에 비밀 후보가 있는지 본다. 심볼릭 링크는 따라가지 않고, .git 폴더 안으로는 내려가지 않는다.
+// 단, .git/config에 자격 증명이 든 원격 주소가 있으면 비밀로 본다.
 export function treeCode(absDir) {
   let real;
   try { real = resolveExisting(absDir); } catch { return "PATH"; }
@@ -390,10 +314,24 @@ export function treeCode(absDir) {
       if (seen > MAX_WALK_ENTRIES) return "TREE_LIMIT";
       const full = path.join(d, e.name);
       if (secretName(e.name) || secretSegment(full)) return "SECRET";
-      if (e.isDirectory() && e.name !== ".git") queue.push(full);
+      if (e.name === ".git" && e.isDirectory()) {
+        if (credentialInConfig(path.join(full, "config"))) return "SECRET";
+        continue;
+      }
+      if (e.isDirectory()) queue.push(full);
     }
   }
   return null;
+}
+
+function credentialInConfig(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return false;
+    return /:\/\/[^\s/@]+@/.test(fs.readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
 }
 
 // 여러 경로 중 첫 번째 거부 사유.
@@ -405,29 +343,127 @@ function readPathsCode(tokens, dir, tmpRoots) {
   return null;
 }
 
-// git 인자 중 "rev:path" 형태의 path 쪽 비밀 이름을 본다.
-const gitArgSecret = t => {
-  const p = t.includes(":") ? t.slice(t.lastIndexOf(":") + 1) : t;
-  return p !== "" && (secretName(path.basename(p)) || secretSegment(p));
-};
-
-// ---------- 4. 가드 자신의 git 호출 ----------
-const SAFE_GIT_PREFIX = ["-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"];
-function guardEnv() {
-  return {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
-    HOME: process.env.HOME ?? "/",
-    LC_ALL: "C",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_TERMINAL_PROMPT: "0",
-  };
+// ---------- 4. 저장소 판정 (git 명령용) ----------
+// 대상 폴더(-C 또는 훅 입력 cwd)의 realpath에 .git이 직접 있어야 저장소다. 위로 올라가지 않는다.
+// .git 심볼릭 링크, HEAD·config 심볼릭 링크, 임시 폴더 안 저장소, 실행형 설정, 해석 못 한 설정은 거부한다.
+// 반환: { repo: { root, gitDir, commonDir, entries } } | { code }.
+export function repoAt(dirAbs, tmpRoots) {
+  let real;
+  try { real = resolveExisting(dirAbs); } catch { return { code: "NOT_REPO" }; }
+  if (real === null) return { code: "NOT_REPO" };
+  if (tmpRoots.some(r => insideDir(real, r))) return { code: "TEMP_REPO" };
+  const dotgit = path.join(real, ".git");
+  let st;
+  try { st = fs.lstatSync(dotgit); } catch { return { code: "NOT_REPO" }; }
+  if (st.isSymbolicLink()) return { code: "SYMLINK_GIT" };
+  let gitDir;
+  let commonDir;
+  if (st.isDirectory()) {
+    gitDir = dotgit;
+    commonDir = dotgit;
+  } else if (st.isFile()) {
+    if (st.size > 4096) return { code: "NOT_REPO" };
+    const lines = fs.readFileSync(dotgit, "utf8").split("\n").filter(l => l.trim() !== "");
+    if (lines.length !== 1 || !lines[0].startsWith("gitdir:")) return { code: "NOT_REPO" };
+    gitDir = path.resolve(real, lines[0].slice("gitdir:".length).trim());
+    const gst = safeLstat(gitDir);
+    if (!gst || gst.isSymbolicLink() || !gst.isDirectory()) return { code: "NOT_REPO" };
+    commonDir = gitDir;
+    const cfile = path.join(gitDir, "commondir");
+    const cst = safeLstat(cfile);
+    if (cst) {
+      if (cst.isSymbolicLink() || !cst.isFile() || cst.size > 4096) return { code: "NOT_REPO" };
+      const text = fs.readFileSync(cfile, "utf8").trim();
+      if (text === "" || text.includes("\n")) return { code: "NOT_REPO" };
+      commonDir = path.resolve(gitDir, text);
+      const kst = safeLstat(commonDir);
+      if (!kst || kst.isSymbolicLink() || !kst.isDirectory()) return { code: "NOT_REPO" };
+    }
+  } else {
+    return { code: "NOT_REPO" };
+  }
+  // 저장소 핵심 항목은 심볼릭 링크면 거부한다(git이 따라가는 위치를 바깥으로 돌릴 수 있다).
+  // HEAD는 개별 폴더에, objects·refs는 공용 폴더에 있다(worktree는 git의 배치를 따른다).
+  const layout = [[gitDir, "HEAD"], [commonDir, "objects"], [commonDir, "refs"]];
+  for (const [base, name] of layout) {
+    const s = safeLstat(path.join(base, name));
+    if (!s) return { code: "NOT_REPO" };
+    if (s.isSymbolicLink()) return { code: "SYMLINK_IN_GITDIR" };
+  }
+  const entries = [];
+  for (const file of new Set([path.join(commonDir, "config"), path.join(gitDir, "config"), path.join(gitDir, "config.worktree")])) {
+    const s = safeLstat(file);
+    if (!s) continue;
+    if (s.isSymbolicLink() || !s.isFile() || s.size > MAX_CONFIG_BYTES) return { code: "UNSAFE_CONFIG" };
+    const parsed = parseConfigStrict(fs.readFileSync(file, "utf8"));
+    if (parsed === null) return { code: "UNSAFE_CONFIG" };
+    if (parsed.some(isExecutableEntry)) return { code: "UNSAFE_CONFIG" };
+    entries.push(...parsed);
+  }
+  return { repo: { root: real, gitDir, commonDir, entries } };
 }
-// 저장소 설정 검사를 통과한 저장소에서만 부른다. 실패(예외)는 호출자가 거부로 바꾼다.
-function guardGit(dir, args) {
-  return execFileSync("git", [...SAFE_GIT_PREFIX, "-C", dir, ...args], {
-    env: guardEnv(), timeout: 3000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
-  });
+
+function safeLstat(p) {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+// 설정 파일을 텍스트로 읽는다. 해석하지 못하는 줄이 하나라도 있으면 null(거부)이다.
+// 머리글과 같은 줄의 항목, 줄 이어 쓰기(\), 이름 없는 항목은 해석 불가로 본다.
+function parseConfigStrict(text) {
+  const out = [];
+  let section = "";
+  let sub = null;
+  for (const raw of text.split("\n")) {
+    const line = trimAscii(raw.replace(/\r$/, ""));
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.endsWith("\\")) return null;
+    if (line.startsWith("[")) {
+      const m = /^\[([A-Za-z][A-Za-z0-9.-]*)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(?:[#;].*)?$/.exec(line);
+      if (!m) return null;
+      section = m[1].toLowerCase();
+      sub = m[2] ?? null;
+      out.push({ section, sub, key: "", value: "" });
+      continue;
+    }
+    if (section === "") return null;
+    const m = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \t]*=[ \t]*(.*))?$/.exec(line);
+    if (!m) return null;
+    out.push({ section, sub, key: m[1].toLowerCase(), value: m[2] ?? "" });
+  }
+  return out;
+}
+
+// 실행형 설정: 명령·프로그램·도우미·외부 도구·주소 바꿈·포함 파일·별칭 등. 하나라도 있으면 저장소를 거부한다.
+const DANGEROUS_SECTIONS = new Set(["include", "includeif", "alias", "protocol", "url", "filter", "credential",
+  "gpg", "sendemail", "difftool", "mergetool", "uploadpack", "receivepack"]);
+const DANGEROUS_KEY = /(command|program|helper|driver|textconv|hook|pager|editor|askpass|process|clean|smudge|upload|receive|insteadof|fsmonitor|sshcommand|external|exec|proxy|worktree|gitdir|commondir|include|alias)/;
+function isExecutableEntry(e) {
+  if (DANGEROUS_SECTIONS.has(e.section) || e.section.startsWith("protocol.") || e.section.startsWith("url.")) return true;
+  if (e.key !== "" && DANGEROUS_KEY.test(e.key)) return true;
+  if (e.value.includes("ext::") || e.value.startsWith("!")) return true;
+  return false;
+}
+
+function remoteNamesOf(entries) {
+  const names = new Set();
+  for (const e of entries) if (e.section === "remote" && e.sub !== null) names.add(e.sub);
+  return names;
+}
+
+// git 위치 인자 검사. rev:path의 path 쪽과 파일 이름이 저장소 밖이거나 비밀이면 거부한다.
+function gitPositionalCode(tokens, root) {
+  for (const tok of tokens) {
+    const part = tok.includes(":") ? tok.slice(tok.lastIndexOf(":") + 1) : tok;
+    if (part === "") continue;
+    const abs = path.resolve(root, part);
+    if (!insideDir(abs, root)) return "GIT_PATH";
+    const real = resolveExisting(abs);
+    if (real === null || !insideDir(real, root)) return "GIT_PATH";
+    const rel = path.relative(root, real);
+    if (rel.split(path.sep).includes(".git")) return "SECRET";
+    if (secretName(path.basename(abs)) || secretName(path.basename(real)) || secretSegment(real)) return "SECRET";
+  }
+  return null;
 }
 
 // ---------- 5. git 명령 ----------
@@ -442,27 +478,14 @@ const GIT_READ = {
   "rev-parse": { bool: ["--verify", "--quiet", "-q", "--short", "--abbrev-ref", "--show-toplevel", "--is-inside-work-tree", "--is-bare-repository", "--show-prefix", "--git-dir", "--git-common-dir", "--absolute-git-dir", "--symbolic-full-name", "--show-cdup", "--is-inside-git-dir"], val: {} },
   "ls-tree": { bool: ["-r", "-t", "-d", "-l", "--long", "--name-only", "--name-status", "--full-tree", "--full-name"], val: {} },
   "ls-files": { bool: ["-c", "--cached", "-o", "--others", "-m", "--modified", "-d", "--deleted", "-s", "--stage", "--full-name", "--exclude-standard"], val: {} },
-  grep: { bool: ["-n", "-i", "-I", "-w", "-E", "-F", "-G", "-P", "-l", "-L", "-c", "-h", "-H", "-o", "-q", "-v", "-x", "-r", "-R", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--count", "--files-with-matches", "--files-without-match", "--no-color", "--cached", "--heading", "--break", "--full-name"],
+  grep: { bool: ["-n", "-i", "-I", "-w", "-E", "-F", "-G", "-P", "-l", "-L", "-c", "-h", "-H", "-o", "-q", "-v", "-x", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--count", "--files-with-matches", "--files-without-match", "--no-color", "--cached", "--heading", "--break", "--full-name"],
     val: { "-e": null, "-A": isDigits, "-B": isDigits, "-C": isDigits }, attached: [/^-[ABC]\d+$/] },
   "merge-base": { bool: ["--is-ancestor", "--all", "--fork-point", "--octopus", "--independent"], val: {} },
   "cat-file": { bool: ["-t", "-s", "-p", "-e"], val: {}, maxPos: 1, minPos: 1 },
   blame: { bool: ["-w", "-s", "-e", "--porcelain", "--line-porcelain", "--show-email", "-f", "--root"], val: { "-L": null, "--date": null } },
   "rev-list": { bool: ["--count", "--all", "--first-parent", "--no-merges", "--merges", "--reverse", "--oneline", "--left-right", "--ancestry-path", "--branches", "--tags", "--remotes", "--topo-order", "--date-order"],
     val: { "-n": isDigits, "--max-count": isDigits, "--since": null, "--until": null, "--author": null, "--grep": null }, attached: [/^-\d+$/] },
-  "merge-tree": { bool: ["--name-only", "--no-messages"], val: {}, minPos: 2, maxPos: 3 },
 };
-
-// 가드가 판정할 때 쓰는 git 저장소 정보. repo가 없거나 위험하면 코드를 돌려준다.
-function repoOf(dir, tmpRoots) {
-  let real;
-  try { real = resolveExisting(dir); } catch { return { code: "NOT_REPO" }; }
-  if (real === null) return { code: "NOT_REPO" };
-  const repo = findRepo(real);
-  if (!repo) return { code: "NOT_REPO" };
-  if (repo.bad) return { code: repo.bad };
-  if (unsafeConfig(repo)) return { code: "UNSAFE_CONFIG" };
-  return { repo, real };
-}
 
 function judgeGit(args, ctx) {
   let i = 0;
@@ -481,39 +504,14 @@ function judgeGit(args, ctx) {
   const sub = args[i];
   if (sub === undefined) return "GIT_SUB";
   const rest = args.slice(i + 1);
-  // 작업 폴더(-C 또는 현재 폴더)도 허용 범위 안이어야 한다.
-  const dirCode = readPathCode(dir, "/", ctx.tmpRoots);
-  if (dirCode) return dirCode;
-
-  if (sub === "clone") {
-    const parsed = parseArgs(rest, {
-      bool: ["-q", "--quiet", "--no-tags", "--single-branch", "--no-checkout"],
-      val: { "--depth": isDigits, "--branch": isName, "-b": isName },
-    });
-    if (!parsed || parsed.pos.length !== 2) return "GIT_OPTION";
-    const [source, dest] = parsed.pos;
-    // 원본은 임시 폴더 밖의 로컬 저장소 절대 경로만 허용한다. 원격 URL과 상대 경로는 거부한다.
-    if (!path.isAbsolute(source) || source.includes("::")) return "GIT_REMOTE";
-    const srcReal = resolveExisting(source);
-    if (srcReal === null || ctx.tmpRoots.some(r => insideDir(srcReal, r))) return "CLONE_SOURCE";
-    const srcRepo = findRepo(srcReal);
-    if (!srcRepo || srcRepo.bad || srcRepo.root !== srcReal || unsafeConfig(srcRepo)) return "CLONE_SOURCE";
-    const destReal = resolveExisting(path.resolve(dir, dest));
-    if (destReal === null || !ctx.tmpRoots.some(r => insideDir(destReal, r) && destReal !== r)) return "CLONE_OUTSIDE_TMP";
-    try { if (fs.lstatSync(destReal).isSymbolicLink()) return "CLONE_OUTSIDE_TMP"; } catch { /* 아직 없음 */ }
-    return null;
-  }
-
-  // 나머지 명령은 저장소 안에서만 판정한다.
-  const info = repoOf(dir, ctx.tmpRoots);
+  const info = repoAt(dir, ctx.tmpRoots);
   if (info.code) return info.code;
-  const pathArgsSecret = list => list.some(gitArgSecret);
+  const { repo } = info;
 
   if (Object.hasOwn(GIT_READ, sub)) {
     const parsed = parseArgs(rest, GIT_READ[sub]);
     if (!parsed) return "GIT_OPTION";
-    if (pathArgsSecret(parsed.pos)) return "SECRET";
-    return null;
+    return gitPositionalCode(parsed.pos, repo.root);
   }
   switch (sub) {
     case "worktree": {
@@ -528,17 +526,17 @@ function judgeGit(args, ctx) {
       const parsed = parseArgs(rest, { bool: ["--list", "-l"], val: {} });
       if (!parsed) return "GIT_OPTION";
       if (parsed.pos.length > 0 && !parsed.opts.some(o => o === "--list" || o === "-l")) return "GIT_SUB";
-      return null;
+      return gitPositionalCode(parsed.pos, repo.root);
     }
     case "check-ignore": {
       const parsed = parseArgs(rest, { bool: ["-q", "--quiet", "-v", "--verbose", "-n", "--non-matching"], val: {}, minPos: 1 });
       if (!parsed) return "GIT_OPTION";
-      return pathArgsSecret(parsed.pos) ? "SECRET" : null;
+      return gitPositionalCode(parsed.pos, repo.root);
     }
     case "range-diff": {
       const parsed = parseArgs(rest, { bool: ["--no-color"], val: {}, minPos: 1, maxPos: 3 });
       if (!parsed) return "GIT_OPTION";
-      return null;
+      return gitPositionalCode(parsed.pos, repo.root);
     }
     case "branch": {
       const parsed = parseArgs(rest, {
@@ -546,30 +544,14 @@ function judgeGit(args, ctx) {
         val: { "--contains": null, "--merged": null, "--no-merged": null, "--points-at": null, "--sort": null, "--format": null },
       });
       if (!parsed) return "GIT_OPTION";
-      // 위치 인자는 목록 모드(--list)에서만 패턴으로 허용한다. 그 밖의 위치 인자는 새 가지 만들기다.
       if (parsed.pos.length > 0 && !parsed.opts.some(o => o === "--list" || o === "-l")) return "GIT_BRANCH_WRITE";
-      return null;
-    }
-    case "fetch": {
-      const parsed = parseArgs(rest, { bool: ["-q", "--quiet", "--no-tags", "--tags"], val: {}, maxPos: 4 });
-      if (!parsed) return "GIT_OPTION";
-      if (parsed.pos.length > 0 && !remoteNames(info.repo).has(parsed.pos[0])) return "GIT_REMOTE";
-      if (parsed.pos.slice(1).some(r => !isGitRef(r))) return "GIT_REFSPEC";
-      return null;
+      return gitPositionalCode(parsed.pos, repo.root);
     }
     case "ls-remote": {
       const parsed = parseArgs(rest, { bool: ["--heads", "--tags", "--refs"], val: {}, maxPos: 2 });
       if (!parsed) return "GIT_OPTION";
-      if (parsed.pos.length >= 1 && !remoteNames(info.repo).has(parsed.pos[0])) return "GIT_REMOTE";
+      if (parsed.pos.length >= 1 && !remoteNamesOf(repo.entries).has(parsed.pos[0])) return "GIT_REMOTE";
       if (parsed.pos.slice(1).some(r => !isGitRef(r))) return "GIT_REFSPEC";
-      return null;
-    }
-    case "checkout": {
-      const parsed = parseArgs(rest, { bool: ["--detach"], val: {}, maxPos: 1, minPos: 1 });
-      if (!parsed || !parsed.opts.includes("--detach") || !isGitSha(parsed.pos[0])) return "GIT_OPTION";
-      // 임시 폴더 안의 clone에서만 허용한다.
-      if (!ctx.tmpRoots.some(r => insideDir(info.real, r) && info.real !== r)) return "CHECKOUT_OUTSIDE_TMP";
-      if (info.repo.isFile) return "CHECKOUT_OUTSIDE_TMP";
       return null;
     }
     default:
@@ -609,7 +591,7 @@ const FILE_READ = {
   cut: { spec: { bool: ["-s"], val: { "-d": isOneChar, "-f": isListRange, "-c": isListRange, "-b": isListRange } }, files: true },
   tr: { spec: { bool: ["-d", "-s", "-c"], val: {}, maxPos: 2 }, files: false },
   uniq: { spec: { bool: ["-c", "-d", "-u", "-i"], val: { "-f": isDigits, "-s": isDigits, "-w": isDigits }, maxPos: 1 }, files: true },
-  diff: { spec: { bool: ["-u", "-r", "-q", "-s", "-i", "-w", "-b", "-B", "-N", "--brief", "--recursive"], val: { "-U": isDigits, "--unified": isDigits }, attached: [/^-U\d+$/] }, files: true, recursive: true, minPos: 2, maxPos: 2 },
+  diff: { spec: { bool: ["-u", "-q", "-s", "-i", "-w", "-b", "-B", "-N", "--brief"], val: { "-U": isDigits, "--unified": isDigits }, attached: [/^-U\d+$/] }, files: true, minPos: 2, maxPos: 2 },
   cmp: { spec: { bool: ["-s", "-l", "-b"], val: {}, minPos: 2, maxPos: 2 }, files: true },
   sha256sum: { spec: { bool: ["-c"], val: {} }, files: true },
   basename: { spec: { bool: ["-a"], val: { "-s": null } }, files: false },
@@ -664,13 +646,17 @@ function judgeFileRead(name, args, ctx) {
     if (parsed.pos.length < 1) return "OPTION";
     files = parsed.pos.slice(1);
   }
-  const recursive = parsed.opts.some(o => o === "-r" || o === "--recursive") || (name === "rg");
+  const recursive = parsed.opts.some(o => o === "-r" || o === "--recursive") || name === "rg";
   if (entry.files) {
     const bad = readPathsCode(files, ctx.dir, ctx.tmpRoots);
     if (bad) return bad;
   }
-  if (recursive && (name === "grep" || name === "rg" || name === "diff")) {
+  if (recursive && (name === "grep" || name === "rg")) {
     const targets = files.length > 0 ? files : ["."];
+    if (files.length === 0) {
+      const code = readPathCode(".", ctx.dir, ctx.tmpRoots);
+      if (code) return code;
+    }
     for (const t of targets) {
       const code = treeCode(path.resolve(ctx.dir, t));
       if (code) return code;
@@ -683,6 +669,7 @@ function judgeFind(args, ctx) {
   let i = 0;
   const paths = [];
   while (i < args.length && !args[i].startsWith("-")) { paths.push(args[i]); i += 1; }
+  if (paths.length === 0) paths.push(".");
   const bad = readPathsCode(paths, ctx.dir, ctx.tmpRoots);
   if (bad) return bad;
   for (const p of paths) {
@@ -708,63 +695,21 @@ function judgeFind(args, ctx) {
   return null;
 }
 
-// ---------- 8. 시험 실행 ----------
-// 시험 파일이 추적되고, 내용이 HEAD와 같고, 작업 폴더가 깨끗하며, HEAD가 임시 폴더 밖 저장소의 origin 기준 브랜치의 조상일 때만 허용한다.
-// PR HEAD 코드는 이 조건에서 빠진다. 판정 실패·예외는 거부다.
-function testRunnable(target, relRe, ctx) {
-  try {
-    const abs = path.resolve(ctx.dir, target);
-    const st = fs.lstatSync(abs);
-    if (!st.isFile()) return false;
-    const real = resolveExisting(abs);
-    if (real === null) return false;
-    const info = repoOf(path.dirname(real), ctx.tmpRoots);
-    if (info.code) return false;
-    const rel = path.relative(fs.realpathSync(info.repo.root), real).split(path.sep).join("/");
-    if (!relRe.test(rel)) return false;
-    guardGit(info.repo.root, ["ls-files", "--error-unmatch", "--", rel]);
-    const blob = guardGit(info.repo.root, ["cat-file", "blob", `HEAD:${rel}`]);
-    if (!blob.equals(fs.readFileSync(real))) return false;
-    if (guardGit(info.repo.root, ["status", "--porcelain", "--untracked-files=all"]).length !== 0) return false;
-    const head = guardGit(info.repo.root, ["rev-parse", "HEAD"]).toString("utf8").trim();
-    const base = repoOf(ctx.hookCwd, ctx.tmpRoots);
-    if (base.code) return false;
-    for (const ref of ["origin/dev", "origin/master", "origin/main"]) {
-      try {
-        guardGit(base.repo.root, ["merge-base", "--is-ancestor", head, ref]);
-        return true;
-      } catch {
-        // 이 ref에 조상이 아니거나 없다. 다음 ref를 본다.
-      }
-    }
-    return false;
-  } catch {
-    return false;
+// ---------- 8. node: 버전과 문법 검사만 ----------
+// node --check는 파일을 구문 분석만 하고 실행하지 않는다. 시험 파일 실행은 이 역할 목록에 없다.
+function judgeNode(args, ctx) {
+  if (args.length === 1 && args[0] === "--version") return null;
+  if (args.length === 2 && args[0] === "--check" && !args[1].startsWith("-")) {
+    return readPathCode(args[1], ctx.dir, ctx.tmpRoots) === null ? null : "NODE_CHECK";
   }
-}
-
-function judgeTestRun(name, args, ctx) {
-  if (name === "node" && args.length === 1 && args[0] === "--version") return null;
-  if (name === "node" && args[0] === "--check") {
-    return args.length === 2 && !args[1].startsWith("-") && readPathCode(args[1], ctx.dir, ctx.tmpRoots) === null ? null : "NODE_CHECK";
-  }
-  if (name === "python3") {
-    if (args[0] !== "-I" || args.length < 2) return "TEST_RUN";
-    const [target, ...rest] = args.slice(1);
-    if (target.startsWith("-") || rest.some(a => a.startsWith("-"))) return "TEST_RUN";
-    return testRunnable(target, /^scripts\/(?:validate|test)-[A-Za-z0-9._-]+\.py$/, ctx) ? null : "TEST_RUN";
-  }
-  const relRe = name === "node" ? /^scripts\/test-[A-Za-z0-9._-]+\.mjs$/ : /^scripts\/test-[A-Za-z0-9._-]+\.sh$/;
-  if (args.length < 1 || args[0].startsWith("-")) return "TEST_RUN";
-  if (args.slice(1).some(a => a.startsWith("-"))) return "TEST_RUN";
-  return testRunnable(args[0], relRe, ctx) ? null : "TEST_RUN";
+  return "NODE_RUN";
 }
 
 // ---------- 9. 명령 한 개 판정 ----------
 function judgeCommand(name, args, ctx) {
   if (name === "git") return judgeGit(args, ctx);
   if (name === "gh") return judgeGh(args, ctx);
-  if (name === "node" || name === "bash" || name === "python3") return judgeTestRun(name, args, ctx);
+  if (name === "node") return judgeNode(args, ctx);
   if (Object.hasOwn(FILE_READ, name)) return judgeFileRead(name, args, ctx);
   return "UNLISTED";
 }
@@ -772,31 +717,19 @@ function judgeCommand(name, args, ctx) {
 const SAFE_NAME = /^[A-Za-z0-9._/-]{1,40}$/;
 
 // 전체 명령 판정. ok면 통과, 아니면 막힌 명령 이름(안전한 형태만)과 사유 코드.
+// 명령 안에서 디렉터리를 바꾸지 않는다. 모든 명령은 훅 입력 cwd 기준이다.
 export function judgeReadonlyCommand(command, { cwd = process.cwd(), tmpRoots = defaultTmpRoots() } = {}) {
   if (typeof command !== "string") return { ok: false, name: "", code: "NO_COMMAND" };
   if (command.length > MAX_COMMAND_LENGTH) return { ok: false, name: "", code: "TOO_LONG" };
   const segs = splitReadonlyCommand(command);
   if (!segs) return { ok: false, name: "", code: "SYNTAX" };
-  const hasPipe = segs.some(s => s.after === "|");
-  let dir = cwd;
   for (const seg of segs) {
     const words = splitWords(seg.raw);
     if (!words || words.length === 0) return { ok: false, name: "", code: "SYNTAX" };
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return { ok: false, name: "", code: "ASSIGNMENT" };
     const name = words[0];
     const label = SAFE_NAME.test(name) ? name : "(이름 확인 불가)";
-    if (name === "cd") {
-      // cd는 && 또는 끝에서만 허용한다. 파이프 안이거나 ;로 이어지면 뒤 명령의 cwd가 불확실하다.
-      const ok = words.length === 2 && !hasPipe && (seg.after === "&&" || seg.after === null) && words[1] !== "-";
-      if (!ok) return { ok: false, name: label, code: "CD" };
-      const target = path.resolve(dir, words[1]);
-      let isDir = false;
-      try { isDir = fs.statSync(target).isDirectory(); } catch { isDir = false; }
-      if (!isDir || readPathCode(target, "/", tmpRoots) !== null) return { ok: false, name: label, code: "CD" };
-      dir = target;
-      continue;
-    }
-    const code = judgeCommand(name, words.slice(1), { dir, raw: seg.raw, tmpRoots, hookCwd: cwd });
+    const code = judgeCommand(name, words.slice(1), { dir: cwd, raw: seg.raw, tmpRoots });
     if (code !== null) return { ok: false, name: label, code };
   }
   return { ok: true, name: "", code: "ALLOW" };
@@ -808,20 +741,18 @@ const CODE_KO = Object.freeze({
   SYNTAX: "연결자·치환·리디렉션·백그라운드 등 해석할 수 없는 문법입니다",
   ASSIGNMENT: "변수 대입 접두어가 붙어 있습니다",
   UNLISTED: "허용 목록에 없는 명령입니다",
-  CD: "cd는 && 또는 단독으로만 쓸 수 있고 허용된 실제 디렉터리여야 합니다",
   GIT_GLOBAL: "git 전역 옵션(-C, --no-pager 이외)은 허용되지 않습니다",
-  GIT_SUB: "허용되지 않은 git 하위 명령입니다",
+  GIT_SUB: "허용되지 않은 git 하위 명령입니다(조회 명령만 허용)",
   GIT_OPTION: "허용 목록에 없는 git 옵션이거나 값이 잘못됐습니다",
   GIT_BRANCH_WRITE: "git branch는 목록 조회만 허용됩니다",
   GIT_REMOTE: "git 원격은 저장소 설정에 있는 이름만 허용됩니다(URL과 경로는 불가)",
   GIT_REFSPEC: "git 참조 이름은 단순 이름만 허용됩니다",
-  CLONE_SOURCE: "git clone 원본은 임시 폴더 밖의 로컬 저장소 최상위 절대 경로만 허용됩니다",
-  CLONE_OUTSIDE_TMP: "git clone 목적지는 임시 폴더 안이어야 합니다",
-  CHECKOUT_OUTSIDE_TMP: "git checkout --detach는 임시 폴더 안의 clone(정상 .git 폴더)에서만 허용됩니다",
-  NOT_REPO: "git 저장소가 아니거나 저장소를 확인할 수 없습니다",
-  BARE_SHAPE: "저장소 안에 묻힌 bare 모양 폴더라 거부합니다",
+  GIT_PATH: "git 인자의 경로가 저장소 밖을 가리킵니다",
+  NOT_REPO: "대상 폴더에 .git이 직접 있는 저장소가 아니므로 git 조회를 거부합니다(위로 올라가며 찾지 않습니다)",
+  TEMP_REPO: "임시 폴더 안의 저장소는 git 조회를 거부합니다",
   SYMLINK_GIT: ".git이 심볼릭 링크라 거부합니다",
-  UNSAFE_CONFIG: "저장소 설정에 실행형 항목(fsmonitor·hook 경로·외부 diff·필터·alias·include 등)이 있어 거부합니다",
+  SYMLINK_IN_GITDIR: "저장소의 HEAD·objects·refs 중 심볼릭 링크가 있어 거부합니다",
+  UNSAFE_CONFIG: "저장소 설정에 실행형 항목이 있거나 해석할 수 없어 거부합니다",
   GH_SUB: "허용되지 않은 gh 명령입니다(읽기 명령만 허용)",
   GH_OPTION: "허용 목록에 없는 gh 옵션이거나 값이 잘못됐습니다",
   GH_API: "gh api는 GET 조회만 허용됩니다",
@@ -831,8 +762,8 @@ const CODE_KO = Object.freeze({
   SED_SCRIPT: "sed 스크립트는 주소와 p만 허용됩니다",
   JQ_FILTER: "jq 필터는 환경 변수 읽기(env·$)를 쓸 수 없습니다",
   FOLLOW: "심볼릭 링크를 따라가는 재귀 옵션(-R)은 허용되지 않습니다",
-  NODE_CHECK: "node --check는 허용된 파일 한 개만 받습니다",
-  TEST_RUN: "시험 실행은 추적되고 HEAD와 같으며 작업 폴더가 깨끗하고 origin 기준 브랜치 조상인 scripts/test-* 파일만 허용됩니다",
+  NODE_CHECK: "node --check는 허용 범위 안의 파일 한 개만 받습니다",
+  NODE_RUN: "node는 --version과 --check만 허용됩니다(스크립트 실행 불가)",
   PATH: "허용 범위(임시 폴더 또는 정상 저장소) 밖의 경로입니다",
   SECRET: "토큰·정책·환경 변수·.env·인증서 같은 비밀 후보 경로는 읽을 수 없습니다",
   TREE_LIMIT: "재귀 읽기 대상이 너무 커서 비밀 후보 검사를 끝낼 수 없습니다",
