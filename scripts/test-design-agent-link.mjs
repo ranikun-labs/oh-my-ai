@@ -189,3 +189,38 @@ test("3차 기호 이름: 기호만 있는 이름(×)은 빈 값이 되지 않�
   const r = contractChecks({ id: "v", visibleLinks: [{ name: "×", href: "/close" }, { name: "✕", href: "/other" }] }, [{ id: "a", text: "×", href: "/close" }], "default");
   assert.deepEqual(r, { defects: [], notRun: [] });
 });
+
+// ---- 4차 보완(확인 못 한 항목은 수정 요청에 넣지 않음, 같은 이름 링크의 자리 바꿈) ----
+test("4차 수정 요청: 측정하지 못한 한계는 수정 요청의 결함 목록에 들어가지 않는다", async () => {
+  const ai = fakeAi(claimed({}, `<div>${LINK}</div>`), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, `<a href="/orders">${LINK}</a>`), pass);
+  await go(ai, { w: linkWorld(() => orders) });
+  assert.ok(!ai.calls[2].prompt.includes("확인하지 못한 필수 링크"), "수정 요청에 한계 문장이 있으면 안 된다");
+});
+
+test("4차 수정 요청: 측정하지 못한 한계만 있으면 수정 호출을 하지 않고, PASS로 올리지도 않는다", async () => {
+  const ai = fakeAi(claimed({}, `<div>${LINK}</div>`), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(ai.calls.length, 2, "제작 1회와 평가 1회만 있어야 한다");
+  assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+  assert.ok(r.run.open_defects.some(item => item.status === "UNKNOWN" && item.reason.includes("link-not-listed")));
+});
+
+test("4차 자리 바꿈: 같은 이름 링크 두 개의 목적지가 서로 바뀌면 결함이 아니라 확인 필요로 남긴다", () => {
+  const items = [{ id: "a", text: LINK, href: "/1" }, { id: "b", text: LINK, href: "/2" }];
+  const r = contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/2" }, { name: LINK, href: "/1" }] }, items, "default");
+  assert.deepEqual(r.defects, []);
+  assert.deepEqual(r.notRun, [`link-ambiguous:a,b: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${LINK}"`]);
+});
+
+test("4차 재배치: 같은 이름 링크의 순서만 바뀌었으면 결함으로 오인하지 않는다", () => {
+  const items = [{ id: "a", text: LINK, href: "/1" }, { id: "b", text: LINK, href: "/2" }];
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/1" }, { name: LINK, href: "/2" }] }, items, "default"), { defects: [], notRun: [] });
+  const r = contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/2" }, { name: LINK, href: "/1" }] }, items, "default");
+  assert.equal(r.defects.length, 0);
+});
+
+test("4차 자리표시: 끝에 {{이름}}이 있는 링크 이름도 맞추고, 목록에 없으면 확인 못 함으로 남긴다", () => {
+  const item = { id: "a", text: "보기 {{name}}", href: "/me" };
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "보기 홍길동", href: "/me" }] }, [item], "default"), { defects: [], notRun: [] });
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "다른 링크", href: "/x" }] }, [item], "default").notRun, ["link-not-listed:a"]);
+});
