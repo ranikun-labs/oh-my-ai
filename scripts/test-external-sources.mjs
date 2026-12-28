@@ -66,6 +66,8 @@ export function checkRoot(repo) {
       if (!existsSync(join(repo, lf))) errors.push(`라이선스 파일 없음: ${lf}`);
     }
     if (!(src.license_files ?? []).some((p) => p.endsWith('/LICENSE'))) errors.push(`${id}: LICENSE 항목이 없다`);
+    const storedUp = new Set((src.files ?? []).map((f) => f.upstream_path));
+    for (const x of src.excluded ?? []) if (x.kind === 'referenced' && storedUp.has(x.path)) errors.push(`${id}: referenced 항목이 실제로 보관돼 있다: ${x.path}`);
     for (const f of src.files ?? []) {
       if (f.content_kind !== 'original') errors.push(`content_kind가 original이 아니다: ${f.path}`);
       if (!f.path.startsWith(`${BASE}/${id}/`)) errors.push(`${id}: 저장 경로가 출처 폴더 밖이다: ${f.path}`);
