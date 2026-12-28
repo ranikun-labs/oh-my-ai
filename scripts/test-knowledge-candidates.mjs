@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BodyTally, bodyWords } from "./lib/knowledge-candidates.mjs";
 import { isRetiredText } from "./lib/knowledge-core.mjs";
+import { createLocalSource, createSnapshotSource } from "./lib/knowledge-local.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repoRoot, "scripts", "oh-my-ai.mjs");
@@ -203,17 +204,106 @@ test("internal·.gitignore·제외 폴더·심볼릭 링크는 후보에도 점�
   assert.deepEqual(json(mixed, ["--topic", "돌고래 범고래"]).candidates, json(clean, ["--topic", "돌고래 범고래"]).candidates);
 });
 
-test("무시 확인에 실패한 레포는 후보를 내지 않고 이유를 알린다", () => {
-  const bin = path.join(base, "bin");
+// 무시 여부를 확인하지 못하면 그 저장소만 결과에서 뺀다(knowledge-mcp-tools.md §3). resolve·show·candidates 가 같은 원천을 쓴다.
+// docs-h: 목록 파일에 무시 문서가 이미 들어 있어, 거르지 못하면 목록이 맞는 것처럼 보인다.
+// docs-w: 무시 문서의 머리말이 경고를 만들어, 거르지 못하면 경고에 경로가 나온다. docs-c: ':' 로 시작하는 이름이 있다.
+const closedRoot = path.join(base, "closed");
+const HIDDEN = /숨긴|private\/|:hidden/;
+makeRepo(closedRoot, "docs-h", { "adr/ADR-0100-open.md": adr("ADR-0100", "accepted", "고래상어 h", "본문"), "private/ADR-0101-h.md": adr("ADR-0101", "accepted", "고래상어 숨긴 h", "숨긴 본문") }, { after: { ".gitignore": "private/\n" } });
+makeRepo(closedRoot, "docs-w", { ".gitignore": "private/\n", "adr/ADR-0110-open.md": adr("ADR-0110", "accepted", "고래상어 w", "본문"), "private/bad.md": adr("bad id", "accepted", "고래상어 숨긴 w", "숨긴 본문") });
+makeRepo(closedRoot, "docs-c", {
+  ".gitignore": "private/\n:hidden.md\n",
+  "adr/ADR-0120-open.md": adr("ADR-0120", "accepted", "고래상어 c", "본문"),
+  ":memo.md": "# 메모\n\n고래상어\n",
+  ":hidden.md": "# 숨긴 메모\n\n고래상어\n",
+  "private/ADR-0121-c.md": adr("ADR-0121", "accepted", "고래상어 숨긴 c", "숨긴 본문"),
+});
+const three = (env = {}) => ({
+  resolve: run(closedRoot, ["--topic", "고래상어", "--include-draft"], { sub: "resolve", env }),
+  show: run(closedRoot, ["ADR-0101", "--format", "json"], { sub: "show", env }),
+  candidates: run(closedRoot, ["--topic", "고래상어 본문"], { env }),
+});
+const states = r => Object.fromEntries(Object.entries(JSON.parse(r.out).coverage).map(([k, c]) => [k, c.state]));
+
+test("':'로 시작하는 파일 이름이 있어도 무시 규칙을 바르게 적용한다", () => {
+  const r = three();
+  for (const [name, x] of Object.entries(r)) {
+    assert.deepEqual(states(x), { "docs-h": "drift", "docs-w": "offline", "docs-c": "offline" }, name);
+    assert.doesNotMatch(x.out + x.err, HIDDEN, name);
+  }
+  assert.deepEqual(JSON.parse(r.resolve.out).results.map(d => d.id), ["ADR-0110", "ADR-0120"]);
+  assert.deepEqual(paths(JSON.parse(r.candidates.out)), [":memo.md"]);
+  // 작업 폴더 목록도 같은 경로 대응을 쓴다. 추적하지 않은 파일로 본다.
+  const work = path.join(base, "colon-work");
+  fs.mkdirSync(path.join(work, "sub"), { recursive: true });
+  git(work, ["init", "-q"]);
+  fs.writeFileSync(path.join(work, ".gitignore"), ":a.md\nsub/x*.md\n 공백.md\n");
+  const all = [":a.md", ":(top)b.md", "sub/:c.md", "sub/x*.md", "sub/x1.md", " 공백.md", "줄\n바꿈.md", "-d.md", "한글.md"];
+  for (const f of all) fs.writeFileSync(path.join(work, f), "# x\n");
+  for (const make of [createLocalSource, createSnapshotSource]) {
+    const source = make(work);
+    assert.deepEqual(source.listMarkdown().filter(rel => source.isIgnored(rel, (_, m) => assert.fail(m))).sort(), [" 공백.md", ":a.md", "sub/x*.md", "sub/x1.md"]);
+  }
+});
+
+test("pathspec 환경 변수가 있어도 정상 환경과 같은 결과를 낸다", () => {
+  const plain = three();
+  for (const env of [{ GIT_LITERAL_PATHSPECS: "1" }, { GIT_ICASE_PATHSPECS: "1" }, { GIT_GLOB_PATHSPECS: "1" }, { GIT_NOGLOB_PATHSPECS: "1" }]) {
+    const r = three(env);
+    for (const name of Object.keys(plain)) {
+      assert.doesNotMatch(r[name].out + r[name].err, HIDDEN, `${Object.keys(env)} ${name}`);
+      assert.deepEqual(r[name], plain[name], `${Object.keys(env)} ${name}`);
+    }
+  }
+});
+
+const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+function fakeGit(name, body) {
+  const bin = path.join(base, `bin-${name}`);
   fs.mkdirSync(bin);
-  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
-  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = check-ignore ] && exit 128; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
-  const d = json(root, ["--topic", "고래상어"], { env });
-  assert.deepEqual(d.candidates, []);
-  assert.equal(d.coverage["docs-a"].ignore_unverified, true);
-  assert.match(d.err, /\.gitignore 대상인지 확인하지 못해/);
-  assert.match(run(root, ["--topic", "고래상어", "--format", "text"], { env }).out, /무시 규칙 확인 실패, 후보 없음/);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\n${body}\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  return { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+}
+
+test("무시 확인에 실패한 저장소는 resolve·show·candidates에서 빠지고 이유가 나온다", () => {
+  const fails = {
+    "check-ignore": 'for a in "$@"; do [ "$a" = check-ignore ] && exit 128; done',
+    "rev-parse": 'for a in "$@"; do [ "$a" = --is-inside-work-tree ] && exit 128; done',
+    signal: 'for a in "$@"; do [ "$a" = check-ignore ] && kill -9 $$; done',
+  };
+  for (const [name, body] of Object.entries(fails)) {
+    for (const [cmd, x] of Object.entries(three(fakeGit(name, body)))) {
+      assert.deepEqual(states(x), { "docs-h": "unreachable", "docs-w": "unreachable", "docs-c": "unreachable" }, `${name} ${cmd}`);
+      assert.doesNotMatch(x.out + x.err, HIDDEN, `${name} ${cmd}`);
+      assert.match(x.out + x.err, /무시 여부를 확인하지 못했다 \((?:git check-ignore failed|not a git work tree).*'문서 없음'이 아니다/, `${name} ${cmd}`);
+      if (cmd === "candidates") assert.deepEqual(JSON.parse(x.out).candidates, []);
+    }
+  }
+});
+
+test("한 저장소의 무시 확인이 실패해도 나머지 저장소 결과는 그대로 나온다", () => {
+  // 인자는 -C <폴더> check-ignore 순이다. docs-w 의 문서가 든 임시 트리에서만 실패시킨다.
+  const r = three(fakeGit("one", 'if [ "$3" = check-ignore ] && [ -e "$2/private/bad.md" ]; then exit 128; fi'));
+  for (const [name, x] of Object.entries(r)) {
+    assert.deepEqual(states(x), { "docs-h": "drift", "docs-w": "unreachable", "docs-c": "offline" }, name);
+    assert.doesNotMatch(x.out + x.err, HIDDEN, name);
+  }
+  assert.equal(r.resolve.code, 0);
+  assert.deepEqual(JSON.parse(r.resolve.out).results.map(d => d.id), ["ADR-0120"]);
+  assert.deepEqual(paths(JSON.parse(r.candidates.out)), [":memo.md"]);
+});
+
+test("작업 폴더를 읽는 manifest·check는 무시 확인이 실패해도 경고하고 계속한다", () => {
+  const work = path.join(base, "warn-work");
+  fs.mkdirSync(work);
+  git(work, ["init", "-q"]);
+  fs.writeFileSync(path.join(work, "ADR-0001-x.md"), adr("ADR-0001", "accepted", "x", "본문"));
+  const env = { ...process.env, ...fakeGit("warn", 'for a in "$@"; do [ "$a" = check-ignore ] && exit 128; done') };
+  for (const args of [["manifest", work, "--apply"], ["check", work]]) {
+    const r = spawnSync(process.execPath, [CLI, "knowledge", ...args], { encoding: "utf8", env });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout + r.stderr, /git check-ignore failed \(exit 128\): \.gitignore filtering skipped/);
+  }
 });
 
 // 호출한 쪽 git 의 저장소 환경이 임시 트리의 무시 확인에 섞이면 안 된다(훅·별칭에서 실행하는 경우).

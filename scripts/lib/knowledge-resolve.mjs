@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
-import { IgnoreCheckTimeoutError, createSnapshotSource, withoutGitRepoEnv } from "./knowledge-local.mjs";
+import { IgnoreCheckError, createSnapshotSource, withoutGitRepoEnv } from "./knowledge-local.mjs";
 import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
@@ -266,7 +266,7 @@ export function processRepo(repo, root, opts, keys, inspect = null) {
     return { coverage, warnings, judged: snap.judged };
   } catch (e) {
     // 무시 규칙을 확인하지 못한 목록은 쓰지 않는다. 이 저장소만 확인 못 함으로 빼고 나머지는 계속한다.
-    if (e instanceof IgnoreCheckTimeoutError) return stop("unreachable", `${e.message}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다)`);
+    if (e instanceof IgnoreCheckError) return stop("unreachable", `${e.message}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다)`);
     throw e;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

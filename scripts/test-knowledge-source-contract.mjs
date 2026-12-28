@@ -15,7 +15,8 @@
 //   INV-09 토큰 값은 오류·사유·URL·스택에 나오지 않는다: GitHub 고정 문구만 낸다.
 //   INV-10 knowledge-core는 fs·프로세스·네트워크를 import 하지 않는다: 기존 scripts/test-knowledge-core.mjs 검사를 더 넓은 목록으로 재확인.
 //   INV-11 CLI 출력·manifest 바이트: serializeManifest 골든 바이트 픽스처.
-//   INV-12 무시 판정 실패: 서버(GitHub)는 fail-closed(structure_error), CLI(로컬)는 경고 후 계속(fail-open).
+//   INV-12 무시 판정 실패: 서버(GitHub)는 fail-closed(structure_error), 작업 폴더를 읽는 CLI(manifest·check)는 경고 후 계속(fail-open).
+//          고정 커밋을 읽는 로컬 조회의 fail-closed 는 test-knowledge-candidates.mjs·test-knowledge-in-review.mjs 가 본다.
 //   INV-13 계약에 맞지 않는 출력은 돌려주지 않는다: knowledge_resolve 출력 검사(app.mjs 차단 분기는 아래 NOT_RUN 참고).
 //
 // NOT_RUN (이 테스트에서 검사하지 않음, 사유 포함):
@@ -256,7 +257,7 @@ for (const { name, open } of SOURCES) {
 // ---------- 로컬 Git 원천 전용 ----------
 
 await test("[local-git] INV-12 CLI fail-open: git 작업 트리가 아니면 경고만 남기고 거르지 않는다", async () => {
-  // 근거: scripts/lib/knowledge-local.mjs:41-44 (rev-parse 실패 → warn 후 빈 무시 목록), :2 헤더(fail-open).
+  // 근거: scripts/lib/knowledge-local.mjs 의 createLocalSource (rev-parse 실패 → 경고 후 빈 무시 목록).
   // 전제: 임시 디렉터리가 git 작업 트리 밖이어야 한다. 상위 디렉터리에 저장소가 있으면 전제가 깨진다.
   // GIT_CEILING_DIRECTORIES 로 git 이 임시 디렉터리의 부모(상위)를 넘어 올라가지 못하게 하고,
   // 같은 환경에서 실제로 작업 트리가 아닌지 먼저 확인한다. 확인이 안 되면 PASS 하지 않고 SKIP 사유를 남긴다.
