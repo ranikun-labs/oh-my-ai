@@ -69,4 +69,20 @@ const bash = check(['name: sample', 'description: d', 'tools: Read, Bash'], '읽
 assert.deepEqual(bash.errors, []);
 assert.match(bash.notices.join(), /지시 수준/);
 
-console.log(`Agent 정의 공통 검사 PASS: 정의 ${files.length}개, 합성 사례 ${cases.length + 2}개. 런타임 도구 제한은 NOT_RUN.`);
+// RPL-120: 반환 분량 상한. 두 Agent 모두 "## Return budget" 절과 줄 수, 상한을 넘기는 방법을 가져야 한다.
+const returnBudgets = [
+  ['claude/agents/ops-runner.md', 'at most 25 lines'],
+  ['.claude/agents/independent-reviewer.md', 'at most 60 lines'],
+];
+for (const [file, limit] of returnBudgets) {
+  const text = fs.readFileSync(path.join(root, file), 'utf8');
+  const section = text.slice(text.indexOf('## Return budget'));
+  assert.ok(text.includes('## Return budget'), `${file}: Return budget 절이 없음`);
+  assert.ok(section.includes(limit), `${file}: 분량 상한(${limit})이 없음`);
+  assert.ok(section.includes('exceed the budget instead'), `${file}: 'exceed the budget instead' 규칙이 없음`);
+  assert.ok(/BLOCKED/.test(section) && /UNKNOWN/.test(section) && /NOT_RUN/.test(section) && /HEAD SHA/.test(section),
+    `${file}: 잘라내면 안 되는 항목이 빠짐`);
+}
+assert.match(fs.readFileSync(path.join(root, '.claude/agents/independent-reviewer.md'), 'utf8'), /BLOCKER, MAJOR/, 'reviewer: BLOCKER·MAJOR 보존 규칙이 없음');
+
+console.log(`Agent 정의 공통 검사 PASS: 정의 ${files.length}개, 합성 사례 ${cases.length + 2}개, 반환 분량 상한 ${returnBudgets.length}개. 런타임 도구 제한은 NOT_RUN.`);
