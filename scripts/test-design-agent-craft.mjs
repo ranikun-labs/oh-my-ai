@@ -184,7 +184,10 @@ test("화면 자료: 같은 입력을 두 번 돌리면 같은 그림과 같은 
   const files = { "pick.md": caseText(table), "assets/pick/a.png": bytes, "assets/pick/b.png": bad };
   const digest = refs => JSON.stringify({ d: refs.delivered.map(({ name, sha256, case: item }) => [name, sha256, item]), u: refs.unavailable });
   const w = caseWorld({ files });
-  assert.equal(digest(knowledgeOf(w).refs), digest(knowledgeOf(w).refs));
+  // 같은 입력을 두 번 읽은 결과가 같고, 실제로 그림이 실린다는 것을 함께 확인한다(같은 객체를 비교하던 항상 참인 단언을 고침).
+  const first = digest(knowledgeOf(w).refs), second = digest(knowledgeOf(caseWorld({ files })).refs);
+  assert.equal(first, second);
+  assert.ok(knowledgeOf(caseWorld({ files })).refs.delivered.length > 0, "정상 그림이 실린다");
 });
 
 test("전문 지식: 작업 종류별 절이 맞게 고르고 부분 수정은 0건", () => {

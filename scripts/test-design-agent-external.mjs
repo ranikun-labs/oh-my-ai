@@ -301,11 +301,12 @@ test("M3: 우선 문단 내용을 바꾸면 sha256 불일치로 멈추고 새 �
 test("MINOR 1: 조작칸 하나와 폼 이름 컴포넌트는 폼으로 보지 않고 확인 안 함으로 둔다", () => {
   assert.equal(formSignal("<input type='search'/>"), "weak");
   assert.equal(resolveForm({ setting: undefined, html: "<input type='search'/>" }).form, "unknown");
-  assert.equal(resolveForm({ setting: undefined, html: "<EventForm />" }).form, "unknown");
+  // 마감 2: Form으로 끝나는 부품은 강한 신호라서 폼으로 본다(이전에는 확인 안 함이었다).
+  assert.equal(resolveForm({ setting: undefined, html: "<EventForm />" }).form, true);
   assert.equal(resolveForm({ setting: undefined, html: "<form><input/></form>" }).form, true);
   assert.equal(resolveForm({ setting: undefined, html: "<input/><input/>" }).form, true);
   assert.equal(resolveForm({ setting: false, html: "<form/>" }).conflict, true);
-  assert.equal(resolveForm({ setting: false, html: "<EventForm />" }).conflict, false);
+  assert.equal(resolveForm({ setting: false, html: "<EventForm />" }).conflict, true);
 });
 
 // MINOR 2: 설정 칸이 참·거짓이 아니면 조용히 꺼지지 않고 멈춘다.
@@ -370,4 +371,35 @@ test("M1(가): 상한을 1,000자씩 훑어도 AI를 부른 뒤 멈추는 경우
     }
   }
   assert.deepEqual(bad, [], "AI 0회로 멈춤 또는 끝까지 진행만 있어야 한다");
+});
+
+// Delta 지적 마감 1: 전달 기록에 파일·줄 범위·원문만의 해시를 남기고, 우리 머리말 없이 다시 계산해 맞는지 본다.
+test("전달 기록: 파일, 줄 범위, 원문만의 해시가 원본에서 다시 계산한 값과 같다", () => {
+  const L = loadExternal();
+  const ids = ["CL", "UK"].filter(id => L.units[id]);
+  assert.ok(ids.length > 0, "범위를 나눈 단위가 있다");
+  for (const id of ids) {
+    const unit = L.units[id];
+    const lines = fs.readFileSync(path.join(ROOT, unit.path), "utf8").split("\n");
+    const original = unit.ranges.map(([a, b]) => lines.slice(a - 1, b).join("\n")).join("\n");
+    assert.equal(unit.source_sha256, crypto.createHash("sha256").update(original).digest("hex"), `${id} 원문 해시`);
+    assert.ok(unit.path && unit.ranges.length > 0, `${id} 파일과 줄 범위`);
+  }
+});
+
+// 마감 2: 이름이 Form으로 끝나는 부품은 폼의 강한 신호다. Dialog·Modal은 여전히 약한 신호다.
+test("폼 신호: Form으로 끝나는 부품은 강한 신호, Dialog·Modal 부품은 약한 신호", () => {
+  assert.equal(formSignal("<EventForm />"), "strong");
+  assert.equal(formSignal("<LoginForm></LoginForm>"), "strong");
+  assert.equal(formSignal("<ConfirmDialog />"), "weak");
+  assert.equal(formSignal("<platform />"), "none");
+});
+
+// 마감 3: 부분 수정이 상한 때문에 멈추면 어느 단위(파일 경로 포함)가 필요했는지 메시지에 적힌다.
+test("부분 수정 중단 메시지에 필요한 단위 이름과 파일 경로가 있다", () => {
+  const L = loadExternal();
+  const plan = { required: ["CF"], help: [] };
+  const err = (() => { try { externalBlock(L, plan, { base: 1e6, contextChars: 1000, targetChars: 100, runId: "r", reserve: 0, worst: [] }); } catch (error) { return error; } return null; })();
+  assert.ok(err instanceof ExternalError, "상한을 넘으면 멈춘다");
+  assert.match(err.message, /필수: CF\(external-sources\/design\/impeccable\/skill\/reference\/craft-floor\.md\)/);
 });
