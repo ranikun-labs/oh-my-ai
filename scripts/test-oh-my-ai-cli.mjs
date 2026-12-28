@@ -387,11 +387,15 @@ test("config read failure: defaults stay on, hook exits 0, SessionStart warns on
   assert.equal(cli(sb, ["status"]).status, 0);
 });
 
-test("status: update.policy=AUTO shown as stored, auto-run NOT IMPLEMENTED", () => {
+test("status: update.policy=AUTO alone is not shown as running; the run switch decides", () => {
   const sb = makeFixture("status-auto");
   assert.equal(cli(sb, ["config", "set", "update.policy", "AUTO"]).status, 0);
   const text = cli(sb, ["status"]).stdout;
-  assert.match(text, /update\.policy\s+AUTO → stored; auto-run NOT IMPLEMENTED \(behaves as CHECK\)/);
+  assert.match(text, /update\.policy\s+AUTO → 자동 · 자동 실행 동작 안 함\(실행 스위치 OH_MY_AI_AUTO_UPDATE=1 이 없음\)/);
+  assert.doesNotMatch(text, /NOT IMPLEMENTED/);
+  const noCi = { CI: "", GITHUB_ACTIONS: "", GITLAB_CI: "", BUILDKITE: "", JENKINS_URL: "" };
+  const on = cli(sb, ["status"], { OH_MY_AI_AUTO_UPDATE: "1", ...noCi }).stdout;
+  assert.match(on, /update\.policy\s+AUTO → 자동 · 자동 실행 동작함/);
   const j = JSON.parse(cli(sb, ["status", "--json"]).stdout);
   assert.equal(j.honesty.settings["update.policy"].setting, "AUTO");
   assert.match(j.honesty.settings["update.policy"].effective, /NOT IMPLEMENTED/);
