@@ -91,16 +91,18 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   const home = env.HOME || os.homedir();
   const policy = policyOf(env);
   if (env[AUTO_UPDATE_ENV] !== "1") {
-    // 실행 스위치(OH_MY_AI_AUTO_UPDATE)가 꺼져 있는데 정책만 AUTO 면 둘이 다르다. 더 보수적인 쪽(갱신 안 함)을 따르고 알린다.
+    // 실행 스위치가 꺼져 있으면 자동은 안 된다. 정책을 AUTO 로 명시했다면 왜 안 되는지와 켜는 방법을 알린다.
     if (policy !== "AUTO") return NONE;
-    return throttledNote(stateDirFor(env, home), "policy-env-off", "oh-my-ai 자동 갱신 안 함: update.policy=AUTO 이지만 OH_MY_AI_AUTO_UPDATE=1 이 없어 실행하지 않음", now);
+    return throttledNote(stateDirFor(env, home), "policy-env-off", "oh-my-ai 자동 갱신 꺼짐: update.policy=AUTO 이지만 실행 스위치 OH_MY_AI_AUTO_UPDATE=1 이 없음. 켜려면 셸 환경에 OH_MY_AI_AUTO_UPDATE=1 을 넣고 새 세션을 시작", now);
   }
+  // 끔(OFF): 확인도 알림도 하지 않는다(기존 의미 유지).
+  if (policy === "OFF") return NONE;
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
   const stateDir = stateDirFor(env, home);
   if (!ensureWritableDir(stateDir)) return NONE;
-  // 기존 끄기 설정(update.policy=OFF)은 수동 모드와 같다. 자동으로 옮기지 않고 직접 실행할 명령만 하루 1회 알린다.
-  if (policy === "OFF") return throttledNote(stateDir, "policy-off", "oh-my-ai 자동 갱신 안 함: update.policy=OFF(수동). 새 버전 확인·적용은 ohmyai update 로 직접 한다", now);
+  // 수동(CHECK, 명시한 경우만): 자동으로 옮기지 않고 직접 실행할 명령만 하루 1회 알린다.
+  if (policy === "CHECK") return throttledNote(stateDir, "policy-check", "oh-my-ai 수동 모드(update.policy=CHECK): 자동으로 옮기지 않음. 확인·적용은 ohmyai update 로 직접 한다", now);
 
   const stampPath = path.join(stateDir, STAMP_FILE);
   const state = readState(stateDir);
@@ -208,11 +210,11 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
 
 const SET_CHANNEL = "기준을 정하려면 ohmyai config set update.channel dev 또는 prod";
 
-// 기존 설정 update.policy 를 읽는다(OFF|CHECK|AUTO, 미설정은 CHECK). 읽지 못하면 ERR. 새 설정 키는 만들지 않는다.
+// 기존 설정 update.policy 를 읽는다(OFF|CHECK|AUTO). 파일에 명시한 값만 돌려주고, 없으면 null(지금 동작 유지). 읽지 못하면 ERR. 새 설정 키는 만들지 않는다.
 function policyOf(env) {
   const home = env.HOME || os.homedir();
   try {
-    return readConfigFile(configFilePath({ ...env, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME || path.join(home, ".config") }))["update.policy"] ?? "CHECK";
+    return readConfigFile(configFilePath({ ...env, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME || path.join(home, ".config") }))["update.policy"] ?? null;
   } catch {
     return "ERR";
   }
