@@ -18,6 +18,7 @@ import {
   matchesStoredBindSecret, newBindSecret, storedBindSecretHash,
 } from "./bind.mjs";
 import { readCookie } from "./identity-bridge.mjs";
+import { startRefusedHtmlResponse, wantsHtmlNavigation } from "./disconnect-page.mjs";
 
 export const DISCONNECT_INTERACTION_PREFIX = "DisconnectInteraction#";
 export const DISCONNECT_INTERACTION_TTL_SECONDS = 600; // 쿠키 Max-Age와 같다
@@ -31,6 +32,10 @@ const wellFormedField = (v) => typeof v === "string" && v.length > 0 && v.length
 // nonce와 interactionUid 형식: base64url 43자(계약 §10.2.b, 페이지 스크립트와 같은 정규식).
 export const NONCE_RE = /^[A-Za-z0-9_-]{43}$/;
 // 시작 응답 헤더(303 Location은 설정 상수다. 요청값을 쓰지 않는다).
+// 시작 거부(503)는 최상위 이동이면 안내 HTML, 그 밖이면 JSON이다(RPL-644). 소비 경로는 이 함수를 쓰지 않는다.
+function startUnavailable(headers, returnUrl) {
+  return wantsHtmlNavigation(headers) ? startRefusedHtmlResponse({ returnUrl }) : unavailable();
+}
 const REDIRECT_HEADERS = (location) => ({ location, "cache-control": "no-store", "referrer-policy": "no-referrer" });
 
 /**
@@ -50,7 +55,7 @@ export function createDisconnectStart({ clientId, clientIds, client, commands, t
   return async function disconnectStart({ method, query, headers }) {
     if (method !== "GET") return json(405, { error: "method_not_allowed" });
     // 복귀 주소가 설정되지 않았으면 시작하지 않는다(fail-closed). 요청의 어떤 값도 복귀 주소로 쓰지 않는다.
-    if (typeof returnUrl !== "string" || returnUrl === "") return unavailable();
+    if (typeof returnUrl !== "string" || returnUrl === "") return startUnavailable(headers, returnUrl);
     const params = new URLSearchParams(String(query ?? "").replace(/^\?/, ""));
     const reqClient = params.get("clientId");
     const disconnectKey = params.get("disconnectKey");
@@ -79,8 +84,8 @@ export function createDisconnectStart({ clientId, clientIds, client, commands, t
         ExpressionAttributeNames: { "#pk": "pk" },
       }));
     } catch (err) {
-      if (err?.name === "ConditionalCheckFailedException") return unavailable();
-      return unavailable();
+      if (err?.name === "ConditionalCheckFailedException") return startUnavailable(headers, returnUrl);
+      return startUnavailable(headers, returnUrl);
     }
     // 303: FE 복귀. fragment에만 값을 싣는다(query 금지: 서버 로그와 Referer에 남지 않게 한다).
     const fragment = new URLSearchParams({ interactionUid: uid, bindingHash: bindingHash(secret, uid) }).toString();

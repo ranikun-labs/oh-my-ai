@@ -97,3 +97,48 @@ export const DISCONNECT_PAGE_HEADERS = Object.freeze({
 export function disconnectPageResponse({ returnUrl } = {}) {
   return { statusCode: 200, headers: { ...DISCONNECT_PAGE_HEADERS }, cookies: [], body: buildDisconnectPageHtml({ returnUrl }) };
 }
+
+// 시작 거부 안내 HTML (RPL-644). /disconnect/start가 거부될 때(503 DisconnectUnavailable)만 쓴다.
+// 최상위 이동(Sec-Fetch-Mode navigate, Sec-Fetch-Dest document)이고 Accept가 text/html인 요청에만 낸다. 그 밖의 요청은 JSON을 그대로 낸다.
+// 요청 값(query·헤더 값)은 HTML에 넣지 않는다. 계정 상태와 거부 사유에 따라 문구를 달리하지 않는다.
+export function wantsHtmlNavigation(headers) {
+  const h = headers ?? {};
+  if (h["sec-fetch-mode"] !== "navigate" || h["sec-fetch-dest"] !== "document") return false;
+  return typeof h.accept === "string" && h.accept.toLowerCase().includes("text/html");
+}
+
+// 복귀 주소가 설정돼 있고 쿼리·fragment가 없을 때만 연결 관리 링크를 둔다(설정값만 쓴다).
+const exitLinkable = (returnUrl) => typeof returnUrl === "string" && returnUrl !== "" && !/[?#]/.test(returnUrl);
+
+export function buildStartRefusedHtml({ returnUrl } = {}) {
+  const exit = exitLinkable(returnUrl) ? `\n<p><a href="${escapeAttr(returnUrl)}">연결 관리로 돌아가기</a></p>` : "";
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>연결을 해제하지 못했어요</title>
+</head>
+<body>
+<main>
+<h1>연결을 해제하지 못했어요</h1>
+<p>아직 연결이 남아 있을 수 있어요.</p>${exit}
+</main>
+</body>
+</html>
+`;
+}
+
+export const START_REFUSED_HEADERS = Object.freeze({
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; script-src 'none'; style-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+});
+
+/** 시작 거부 503 HTML 응답. 상태 코드는 JSON 응답과 같은 503이다. */
+export function startRefusedHtmlResponse({ returnUrl } = {}) {
+  return { statusCode: 503, headers: { ...START_REFUSED_HEADERS }, cookies: [], body: buildStartRefusedHtml({ returnUrl }) };
+}
