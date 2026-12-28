@@ -26,7 +26,13 @@ const modulePath = path.join(scriptDir, "lib", "session-start-auto-update.mjs");
 const SELF = 990001;
 const row = (pid, args, { ppid = 1, uid = process.getuid(), stat = "S" } = {}) => `${pid} ${ppid} ${uid} ${stat} ${args}`;
 const processes = (...others) => () => [row(process.pid, "node test", { ppid: SELF }), row(SELF, "/opt/bin/claude --resume"), ...others].join("\n");
-const runSessionStartAutoUpdate = (options) => autoUpdate({ listProcesses: processes(), ...options });
+// 새 세션 하나: 훅 → 백그라운드(설치만 대체). applied 는 옮기고 설치까지 성공했는지다.
+const runSessionStartAutoUpdate = (options) => {
+  let started = null;
+  const out = autoUpdate({ listProcesses: processes(), source: "startup", startApply: (ctx) => { started = ctx; return true; }, ...options });
+  const status = started && applyUpdate({ ...started, listProcesses: processes(), stage: () => "", install: () => 0, complete: () => true });
+  return { ...out, applied: status === "succeeded" };
+};
 // 실제 설치를 돌리는 시험은 오래 걸려 묶음별 워커에서 동시에 돌린다. 각 워커는 자기 묶음만 실행한다.
 const SHARDS = ["real-1", "real-2", "real-3", "real-4"];
 const shard = isMainThread ? "main" : workerData;
@@ -217,7 +223,8 @@ test("behind and clean: fast-forwards and reports one line", () => {
   assert.equal(out.applied, true);
   assert.equal(head(f), target);
   assert.notEqual(head(f), before);
-  assert.match(out.message, /^oh-my-ai updated [0-9a-f]{7}→[0-9a-f]{7}; re-run make install-dev-main-flow/);
+  assert.match(out.message, /^oh-my-ai 갱신 준비 [0-9a-f]{7}→[0-9a-f]{7}; install-shared running in background/);
+  assert.equal(git(f.clone, ["symbolic-ref", "--short", "HEAD"]), "main", "must stay on the branch");
 });
 
 test("repro: fetch touches only the target branch; non-target remote-tracking refs and single-branch config are kept", () => {
@@ -1218,6 +1225,21 @@ test("real install: a clean HOME succeeds once, links the Codex Core Skills, and
   assert.equal(again.status, 0, again.stdout + again.stderr);
   assert.deepEqual(snapshot(f.home), before, "a second install must be idempotent");
 }, "real-1");
+
+test("real install: a branch checkout moves, really installs once, and stays on its branch", () => {
+  const f = realInstallFixture("branch");
+  fs.rmSync(stateFilePath(f));
+  git(f.clone, ["checkout", "-q", "-B", "main", "HEAD"]);
+  const start = Date.now();
+  assert.equal(realSession(f, start).status, "succeeded", installLog(f));
+  assert.equal(head(f), git(f.clone, ["rev-parse", "origin/main"]));
+  assert.equal(git(f.clone, ["symbolic-ref", "--short", "HEAD"]), "main");
+  assert.equal(readState(f).installed_sha, head(f));
+  assert.ok(fs.existsSync(path.join(f.skills, "dev-main-flow", "SKILL.md")), "Core Skill must be linked");
+  assert.match(fs.readFileSync(path.join(f.home, ".claude", "settings.json"), "utf8"), /hook claude SessionStart/);
+  assert.equal(realSession(f, start + 7 * HOUR).status, null);
+  assert.equal(installRuns(f), 1);
+}, "real-2");
 
 test("real install: a user Skill with a managed name is kept and does not cause a reinstall every session", () => {
   const f = realInstallFixture("name-conflict");

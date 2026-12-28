@@ -11,12 +11,12 @@ import { configFilePath, readConfigFile } from "./oh-my-ai-config.mjs";
  * 로컬 세션 시작 시 oh-my-ai 체크아웃을 안전하게 최신화한다.
  *
  * 두 경로가 있다. 둘 다 opt-in(OH_MY_AI_AUTO_UPDATE=1)에서만 동작한다.
- *  - 브랜치 경로(기존): 기본 브랜치를 체크아웃한 로컬 설치. `git fetch` + `git merge --ff-only @{u}`.
+ *  - 브랜치 경로: 기본 브랜치를 체크아웃한 로컬 설치. 깨끗하고 로컬 커밋이 없을 때만 원격의 같은 브랜치로 fast-forward 한다.
  *  - detached 관리 체크아웃 경로(Cloud 개인 환경): HEAD가 분리(detached)된 체크아웃. 작업 트리가 깨끗하고
  *    하네스가 관리한다고 기록된 HEAD(managed-head, recordManagedHead 참고)와 현재 HEAD가 같고,
  *    HEAD가 갱신 기준 브랜치의 조상일 때만 갱신한다. 사람이 다른 SHA로 고정했거나 기록이 없으면 옮기지 않는다.
  *    기준은 사용자 설정 update.channel 이 정한다(dev→origin/dev, prod→준비된 origin/main). 미설정이면 기존 기준 origin/master 다.
- *    훅은 새 버전을 받기만 하고, 백그라운드(applyUpdate)가 임시 HOME 시험 → 전환 → 설치 → 확인을 한다. 실패하면 되돌린다.
+ * 두 경로 모두 새로 시작한 세션에서만 옮긴다. 훅은 새 버전을 받기만 하고, 백그라운드(applyUpdate)가 임시 HOME 시험 → 전환 → 설치 → 확인을 한다. 실패하면 되돌린다.
  * 같은 사용자의 다른 Claude·Codex 세션이 있거나 알 수 없으면 두 경로 모두 미룬다.
  * 실패·타임아웃·오프라인은 모두 조용히 건너뛰고 세션을 막지 않는다.
  * 적용된 경우와, 켜 두었는데 체크아웃 상태 때문에 건너뛴 경우(skipNotice, 같은 이유는 하루 1회)에 한 줄 안내 메시지를 돌려준다.
@@ -66,7 +66,7 @@ const NONE = Object.freeze({ applied: false, message: "" });
  *
  * @param {{env?: Record<string,string|undefined>, now?: number, gitTimeoutMs?: number, canonicalOrigin?: string,
  *   targetBranch?: string, source?: string, listProcesses?: () => string|null, startApply?: (ctx: object) => boolean}} [options]
- *   `targetBranch` 는 채널 미설정일 때 detached 경로가 따라갈 원격 브랜치(기본 master). `source` 는 세션 시작 종류이며 "startup" 이 아니면 detached 경로는 상태만 알린다.
+ *   `targetBranch` 는 채널 미설정일 때 detached 경로가 따라갈 원격 브랜치(기본 master). `source` 는 세션 시작 종류이며 "startup" 이 아니면 상태만 알린다.
  *   `listProcesses`·`startApply` 는 테스트가 프로세스 목록과 백그라운드 실행을 대체할 때만 넘긴다.
  * @returns {{applied: boolean, message: string}}
  */
@@ -119,93 +119,50 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
   if (startup && checkoutInterrupted(repo, env, timeoutMs, state, now)) return halt(stateDir, state, now);
   const branch = eligibleBranch(repo, env, timeoutMs);
   const detached = branch === "" && eligibleDetached(repo, env, timeoutMs);
-  if (!branch && !detached) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
+  const skipped = () => note(skipNotice({ repo, env, timeoutMs, stateDir, state, now, startup }));
+  if (!branch && !detached) return skipped();
 
   const before = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
-  let channel = null;
-  if (detached) {
-    if (!before.ok) return NONE;
-    // 관리 기록이 없는 분리 HEAD 는 사람이 고정했을 수 있어 옮기지 않는다. 채널을 정했으면 이유와 다음 명령을 한 줄로 알린다.
-    if (!managesHead(state, before.stdout)) return note(skipNotice({ repo, env, timeoutMs, stateDir, state, now }));
-    // 재개된 세션은 실행 중인 작업을 바꾸지 않는다. 옮기지 않은 이유를 알린다(파일 상태는 건드리지 않는다).
-    if (!startup) {
-      const status = statusNote(state, now).message;
-      const resume = `oh-my-ai 자동 갱신 미룸: 재개된 세션은 분리된 HEAD(${before.stdout.slice(0, 7)})를 옮기지 않음. 다음 새 세션에서 다시 본다`;
-      return note(status ? `${status}. ${resume}` : resume);
-    }
-    channel = channelOf(repo, env);
-    const refused = (reason) => recordResult(stateDir, state, updateResult("channel_blocked", { now, from: before.stdout, to: before.stdout, reason }));
-    if (channel.configError) {
-      const problem = channelProblem({ repo, env, channel });
-      refused(problem);
-      return blocked(problem, state, now);
-    }
-    // 채널을 정했으면 그 설정이 사용자의 선택이다. 미설정이면 예전에 따라간 브랜치를 말없이 바꾸지 않는다.
-    if (!channel.channel && state.target_branch && state.target_branch !== targetBranch) {
-      refused(`설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다름`);
-      return note(`oh-my-ai 자동 갱신 안 함: 설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다르다. ${SET_CHANNEL}`);
-    }
+  if (!before.ok) return NONE;
+  // 관리 기록이 없는 분리 HEAD 는 사람이 고정했을 수 있어 옮기지 않는다. 채널을 정했으면 이유와 다음 명령을 한 줄로 알린다.
+  if (detached && !managesHead(state, before.stdout)) return skipped();
+  // 재개된 세션은 실행 중인 작업을 바꾸지 않는다. 옮기지 않은 이유를 알린다(파일 상태는 건드리지 않는다).
+  if (!startup) {
+    const status = statusNote(state, now).message;
+    const resume = `oh-my-ai 자동 갱신 미룸: 재개된 세션은 ${detached ? "분리된 HEAD" : "설치본"}(${before.stdout.slice(0, 7)})를 옮기지 않음. 다음 새 세션에서 다시 본다`;
+    return note(status ? `${status}. ${resume}` : resume);
+  }
+
+  const channel = channelOf(repo, env);
+  const refused = (reason) => {
+    // 브랜치 설치본은 막힌 이유를 6시간에 한 번만 알린다.
+    if (branch && !throttled) writeStamp(stampPath, now);
+    recordResult(stateDir, state, updateResult("channel_blocked", { now, from: before.stdout, to: before.stdout, channel: channel.channel, reason }));
+  };
+  if (channel.configError) {
+    const problem = channelProblem({ repo, env, channel });
+    refused(problem);
+    return blocked(problem, state, now);
+  }
+  // 채널을 정했으면 설치본의 브랜치가 그 채널의 브랜치일 때만 갱신한다. 브랜치는 자동으로 바꾸지 않는다.
+  if (branch && channel.channel && channel.branch !== branch) {
+    const problem = `${channel.channel} 채널(${channel.ref})과 설치본의 브랜치(origin/${branch})가 다름. 브랜치는 자동으로 바꾸지 않는다`;
+    refused(problem);
+    return blocked(problem, state, now);
+  }
+  // 채널을 정했으면 그 설정이 사용자의 선택이다. 미설정이면 예전에 따라간 브랜치를 말없이 바꾸지 않는다.
+  if (detached && !channel.channel && state.target_branch && state.target_branch !== targetBranch) {
+    refused(`설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다름`);
+    return note(`oh-my-ai 자동 갱신 안 함: 설치 채널(${state.target_branch})과 갱신 대상(${targetBranch})이 다르다. ${SET_CHANNEL}`);
   }
 
   // 지금 바꾸면 다른 세션이 읽는 지침·훅도 바뀐다. 미룸은 실패가 아니므로 시도 시각도 남기지 않는다.
   const sessions = otherSessions({ listProcesses });
-  if (sessions.reason) return note(`oh-my-ai 자동 갱신 미룸: ${sessions.reason}. 다른 세션을 닫고 새로 시작하거나 ohmyai update 를 쓴다`);
-
-  if (detached) {
-    return updateDetached({ repo, target, env, timeoutMs, chosen: channel.channel, targetBranch: channel.branch ?? targetBranch, stateDir, stampPath, throttled, state, head: before.stdout, self: sessions.self, startApply, now });
+  if (sessions.reason) {
+    recordSkip(stateDir, "deferred", sessions.reason, now);
+    return note(`oh-my-ai 자동 갱신 미룸: ${sessions.reason}. 다른 세션을 닫고 새로 시작하거나 ohmyai update 를 쓴다`);
   }
-
-  // 시도 자체를 기록해 오프라인·실패 상태에서 매 세션 fetch하지 않게 한다.
-  if (!writeStamp(stampPath, now)) return NONE;
-
-  // 채널을 정했으면 설치본의 브랜치가 그 채널의 브랜치일 때만 갱신한다. 브랜치는 자동으로 바꾸지 않는다.
-  channel = channelOf(repo, env);
-  const record = (result, reason, to = before.stdout) => recordResult(stateDir, state, updateResult(result, { now, from: before.stdout, to, channel: channel.channel, reason }));
-  const refuse = (problem) => {
-    record("channel_blocked", problem);
-    return blocked(problem, null, now);
-  };
-  if (channel.configError) return refuse(channelProblem({ repo, env, channel }));
-  if (channel.channel && channel.branch !== branch) {
-    return refuse(`${channel.channel} 채널(${channel.ref})과 설치본의 브랜치(origin/${branch})가 다름. 브랜치는 자동으로 바꾸지 않는다`);
-  }
-
-  // 정체성을 확인한 바로 그 주소(target.fetchUrl)로 fetch한다. "origin" 이름으로 다시 풀면 확인한 값과 달라질 수 있다.
-  // 받는 범위는 갱신 대상 브랜치 하나뿐이다. 와일드카드(+refs/heads/*)로 받으면 single-branch 설정을 무시하고
-  // 다른 브랜치 추적 ref(origin/*)를 덮어쓰므로, 대상 ref 하나만 명시한다.
-  const fetched = git(repo, ["fetch", "--quiet", "--no-tags", target.fetchUrl, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], env, timeoutMs);
-  if (!fetched.ok) {
-    record("remote_unknown", FETCH_FAILED);
-    return NONE;
-  }
-  const problem = channelProblemNow({ repo, env, chosen: channel.channel });
-  if (problem) return refuse(problem);
-  // 앞서 있거나 갈라졌으면 옮길 것이 없다. 뒤처졌을 때만 파일에 손댄다.
-  const upstream = git(repo, ["rev-parse", "--verify", "--quiet", "@{u}^{commit}"], env, timeoutMs);
-  if (!before.ok || !upstream.ok || upstream.stdout === before.stdout) {
-    if (before.ok) record(...(upstream.ok ? ["already_latest"] : ["remote_unknown", FETCH_FAILED]));
-    return NONE;
-  }
-  const ancestor = git(repo, ["merge-base", "--is-ancestor", "HEAD", upstream.stdout], env, timeoutMs);
-  if (!ancestor.ok) {
-    record(...notAncestor(ancestor, branch));
-    return NONE;
-  }
-  const move = () => git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "@{u}"], env, timeoutMs);
-  if (!moveTo(repo, "@{u}", move, env, timeoutMs).ok) {
-    record("failed", "새 버전으로 옮기지 못함(고친 파일이 있거나 무시된 파일이 새 버전의 파일과 겹침)", upstream.stdout);
-    return note("oh-my-ai 자동 갱신 건너뜀: 새 버전으로 옮기지 못함. 설치 저장소에 고친 파일이 있거나 무시된(ignored) 파일이 새 버전의 파일과 겹치는지 확인한다(ohmyai update --apply 로 이유를 볼 수 있다)");
-  }
-  const after = git(repo, ["rev-parse", "HEAD"], env, timeoutMs);
-  if (!before.ok || !after.ok || before.stdout === after.stdout) return NONE;
-
-  record("updated", "코드만 옮김. 새 Skill 연결 같은 설치 단계는 실행하지 않음", after.stdout);
-  const from = before.stdout.slice(0, 7);
-  const to = after.stdout.slice(0, 7);
-  return {
-    applied: true,
-    message: `oh-my-ai updated ${from}→${to}; re-run make install-dev-main-flow if new skills were added`,
-  };
+  return prepareUpdate({ repo, target, env, timeoutMs, chosen: channel.channel, branch, targetBranch: branch || (channel.branch ?? targetBranch), stateDir, stampPath, throttled, state, head: before.stdout, self: sessions.self, startApply, now });
 }
 
 const SET_CHANNEL = "기준을 정하려면 ohmyai config set update.channel dev 또는 prod";
@@ -236,6 +193,25 @@ function throttledNote(stateDir, id, text, now) {
     // 기록하지 못하면 다음 세션에 다시 알릴 뿐 세션 시작은 막지 않는다.
   }
   return note(text);
+}
+
+// 마지막으로 건너뛰었거나(skipped) 미룬(deferred) 이유. 표시용이라 상태 파일이 아니라 안내 기록에 둔다.
+// 프로세스 번호는 남기지 않는다. 기록하지 못해도 세션과 갱신은 그대로 간다.
+function recordSkip(stateDir, result, reason, now) {
+  try {
+    const last_skip = { result, at: iso(now), reason: reason.replace(/\(PID [^)]*\)/, "") };
+    fs.writeFileSync(path.join(stateDir, SKIP_NOTICE_FILE), `${JSON.stringify({ ...readSkipFile(stateDir), last_skip })}\n`);
+  } catch {
+    // 표시용 기록이다.
+  }
+}
+
+function readSkipFile(stateDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(stateDir, SKIP_NOTICE_FILE), "utf8")) ?? {};
+  } catch {
+    return {};
+  }
 }
 
 // 설정 위치는 이 모듈의 다른 경로와 같은 HOME 을 따른다.
@@ -272,9 +248,10 @@ function blocked(problem, state, now) {
   return note(`oh-my-ai 자동 갱신 안 함: ${problem}${message && `. ${message}`}`);
 }
 
-// detached 관리 체크아웃 경로. 정체성·관리 대상·시작 종류·다른 세션 확인이 끝난 뒤에만 부른다.
+// 두 경로가 함께 쓰는 준비 단계. 정체성·관리 대상·시작 종류·다른 세션 확인이 끝난 뒤에만 부른다.
+// branch 는 브랜치 설치본의 브랜치 이름이고, 분리된 HEAD 면 "" 다.
 // 여기서는 새 버전을 받기만 한다. HEAD 는 백그라운드(applyUpdate)가 시험을 통과한 뒤에만 옮긴다.
-function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, stateDir, stampPath, throttled, state, head, self, startApply, now }) {
+function prepareUpdate({ repo, target, env, timeoutMs, chosen, branch, targetBranch, stateDir, stampPath, throttled, state, head, self, startApply, now }) {
   // 갱신·설치는 한 번에 하나만. 백그라운드로 넘어가지 않았을 때만 여기서 잠금을 푼다.
   const lock = acquireLock(stateDir, now);
   if (lock === "busy") return note("다른 세션이 oh-my-ai 설치·갱신 중이다. 최신 안전장치 적용 미확정");
@@ -284,8 +261,16 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
     // 잠금을 얻기 전에 다른 세션이 끝냈으면 그 결과를 따른다.
     const current = readState(stateDir);
     if (!sameState(current, state)) return statusNote(current, now);
+    const file = readStateFile(stateDir);
     state = current;
-    const recordHere = (result, reason) => writeState(stateDir, { ...state, last_update_result: updateResult(result, { now, from: head, to: head, channel: chosen, reason }) });
+    // 브랜치 설치본은 처음에는 기록이 없다. 분리된 HEAD 나 다른 브랜치에서 남긴 기록도 이 설치본의 것이 아니다.
+    const fresh = Boolean(branch) && (!state || (state.install_branch !== branch && state.install_status !== "running"));
+    if (fresh) state = { checkout_sha: head, installed_sha: null, install_status: "unknown" };
+    // 이전 버전의 하네스가 코드만 옮기고 설치하지 않은 채 남긴 설치본이면 지금 버전을 설치한다.
+    const last = file?.last_update_result;
+    const codeOnly = fresh && !file?.checkout_sha && last?.result === "updated" && last.to_sha === head;
+    // 새로 설치하기 전에는 결과만 덧붙인다. 관리 기록을 만들지 않는다.
+    const recordHere = (result, reason) => file && writeState(stateDir, { ...file, last_update_result: updateResult(result, { now, from: head, to: head, channel: chosen, reason }) });
     const crashed = state.install_status === "running";
     // 전환 뒤 끊긴 설치. 이미 시험을 통과한 버전이므로 설치만 다시 한다.
     const resume = crashed && targetOf(state) === head;
@@ -310,22 +295,24 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       follows = Boolean(ancestor?.ok);
       if (!remote.ok) checked = ["remote_unknown", FETCH_FAILED];
       else if (remote.stdout === head) checked = ["already_latest"];
-      else if (ancestor && !follows) checked = notAncestor(ancestor, targetBranch, chosen ? "" : SET_CHANNEL);
+      else if (ancestor && !follows) checked = notAncestor(ancestor, targetBranch, chosen || branch ? "" : SET_CHANNEL);
       if (follows) next = remote.stdout;
-      else if (remote.ok && !chosen) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
+      else if (remote.ok && !chosen && !branch) unsetNote = `. 업데이트 채널 미설정: 설치본이 기존 기준 origin/${targetBranch} 의 이력에 없어 새 버전으로 옮기지 않는다. ${SET_CHANNEL}`;
     }
     // 막히면 지금 버전의 재설치도 하지 않는다.
     const problem = channelProblemNow({ repo, env, chosen });
     if (problem) {
       // 원격을 받지 못했으면 채널 판정도 옛 정보로 한 것이라 원격 확인 불가가 먼저다.
       recordHere(...(checked?.[0] === "remote_unknown" ? [checked[0], `${checked[1]}. ${problem}`] : ["channel_blocked", problem]));
-      return blocked(problem, state, now);
+      return blocked(problem, fresh ? null : state, now);
     }
     // 옮길 버전이 없어도 지금 버전의 설치가 확정되지 않았으면 그 설치만 다시 한다(네트워크 실패 포함).
+    // 기록이 없는 브랜치 설치본은 옮길 버전이 있을 때만 설치한다(codeOnly 는 예외).
+    const reinstall = fresh ? codeOnly : installNeeded(state, now);
     if (!next && targetOf(state) === head) next = head;
-    if (!next || (next === head && !installNeeded(state, now))) {
+    if (!next || (next === head && !reinstall)) {
       if (checked) recordHere(...checked);
-      const { message } = statusNote(state, now);
+      const { message } = fresh ? NONE : statusNote(state, now);
       return message || unsetNote ? note(`${message || "oh-my-ai 자동 갱신 안 함"}${unsetNote}`) : NONE;
     }
 
@@ -350,6 +337,8 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       target_branch: follows ? targetBranch : state.target_branch ?? null,
       // 판정에 쓴 채널 설정(null = 미설정). 백그라운드가 옮기기 직전에 그대로인지 본다.
       channel: chosen,
+      // 브랜치 설치본이면 그 브랜치. 분리된 HEAD 의 관리 기록과 구분한다(managesHead).
+      install_branch: branch || undefined,
       previous_sha: resume ? state.previous_sha ?? head : head,
       steps: INSTALL_STEPS.join(" + "),
       started_at: iso(now),
@@ -360,7 +349,7 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
       // 시작할 때 센다. 강제 종료되면 결과를 남길 기회가 없기 때문이다.
       failed_attempts: failures + 1,
       // 미루게 되면 되돌릴 시작 전 상태.
-      prior: { ...state, prior: undefined },
+      prior: fresh ? file ?? {} : { ...state, prior: undefined },
       // 버전을 옮기지 않는 재설치가 끝났을 때 남길 원격 확인 결과. last_update_result 는 끝날 때까지 비워 둔다.
       pending_check: checked,
     };
@@ -385,9 +374,11 @@ function updateDetached({ repo, target, env, timeoutMs, chosen, targetBranch, st
 
 // 갱신 조건에 막혀 건너뛴 이유와 조치를 한 줄로 만든다. 알릴 것이 없으면 "". 체크아웃은 읽기만 한다.
 // 파일 이름·경로·원격 주소는 넣지 않고 개수만 적는다. 상태를 확인하지 못하면 추측하지 않고 조용히 넘어간다.
-function skipNotice({ repo, env, timeoutMs, stateDir, state, now }) {
+function skipNotice({ repo, env, timeoutMs, stateDir, state, now, startup }) {
   const reasons = skipReasons(repo, env, timeoutMs, state);
   if (reasons.length === 0) return "";
+  // 안내는 하루 1회지만 마지막 결과는 매번 남긴다. 재개된 세션은 결과를 바꾸지 않는다.
+  if (startup) recordSkip(stateDir, "skipped", reasons.map(({ text, brief }) => brief ?? text).join(", "), now);
 
   const noticePath = path.join(stateDir, SKIP_NOTICE_FILE);
   let shown = {};
@@ -438,7 +429,7 @@ function skipReasons(repo, env, timeoutMs, state) {
         const lag = target ? run(["rev-list", "--count", `HEAD..origin/${target}`]) : null;
         const behind = !target ? "채널 미설정" : lag?.ok ? `origin/${target}보다 ${lag.stdout}커밋 뒤(마지막으로 받은 기준 기준)` : `origin/${target} 뒤처진 정도 확인 못 함(기준을 아직 받지 않음)`;
         const next = target ? `git switch ${target}` : `ohmyai config set update.channel dev 또는 prod 로 기준을 정한 뒤 해당 브랜치로 옮긴다`;
-        reasons.push({ id: "branch", text: `기본 브랜치가 아닌 ${branch}에 있음(현재 ${sha.ok ? sha.stdout : "SHA 확인 못 함"}, ${behind}). 다음 명령: ${next}` });
+        reasons.push({ id: "branch", brief: "기본 브랜치가 아닌 작업 브랜치에 있음", text: `기본 브랜치가 아닌 ${branch}에 있음(현재 ${sha.ok ? sha.stdout : "SHA 확인 못 함"}, ${behind}). 다음 명령: ${next}` });
         return reasons;
       }
     } else {
@@ -446,7 +437,7 @@ function skipReasons(repo, env, timeoutMs, state) {
       if (originHead.status !== 1) return [];
       // 기본 브랜치를 모르는 작업 브랜치도 조용히 넘기지 않는다(RPL-481). 이 경우 기준을 알 수 없어 옮기지 않는다.
       if (!DEFAULT_BRANCH_NAMES.includes(branch)) {
-        reasons.push({ id: "branch-unknown", text: `기본 브랜치 정보 없는 작업 브랜치 ${branch}에 있음. 기준 브랜치로 옮기려면 git remote set-head origin -a 후 git switch <기준 브랜치>` });
+        reasons.push({ id: "branch-unknown", brief: "기본 브랜치 정보 없는 작업 브랜치에 있음", text: `기본 브랜치 정보 없는 작업 브랜치 ${branch}에 있음. 기준 브랜치로 옮기려면 git remote set-head origin -a 후 git switch <기준 브랜치>` });
         return reasons;
       }
       reasons.push({ id: "origin-head", text: "원격 기본 브랜치 정보 없음(git remote set-head origin -a 실행 후 현재 브랜치가 그 기본 브랜치인지 확인)" });
@@ -462,7 +453,7 @@ function skipReasons(repo, env, timeoutMs, state) {
   if (branch && (header("upstream") !== `origin/${branch}` || header("ab") === undefined)) {
     // 그대로 복사해 실행할 명령이므로 셸이 해석할 문자가 든 이름은 넣지 않는다.
     const name = /^[\w./-]+$/.test(branch) ? branch : "<현재 브랜치>";
-    reasons.push({ id: "upstream", text: `추적 브랜치가 원격의 같은 브랜치가 아님(git branch -u origin/${name} 실행)` });
+    reasons.push({ id: "upstream", brief: "추적 브랜치가 원격의 같은 브랜치가 아님", text: `추적 브랜치가 원격의 같은 브랜치가 아님(git branch -u origin/${name} 실행)` });
   }
 
   const entries = lines.filter((line) => line && !line.startsWith("# "));
@@ -494,6 +485,8 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   let state = readState(stateDir);
   if (state?.install_status !== "running" || !state.target_sha || !ownsLock(stateDir, token)) return "";
   const { target_sha: target, previous_sha: previous, checkout_sha: start, log_path: logPath } = state;
+  const branch = state.install_branch ?? "";
+  const onSource = () => (branch ? eligibleBranch(repo, env, ms) === branch : eligibleDetached(repo, env, ms));
   const resume = start === target && state.prior?.install_status === "running";
   const ms = APPLY_GIT_TIMEOUT_MS;
   const headIs = (sha) => git(repo, ["rev-parse", "HEAD"], env, ms).stdout === sha;
@@ -512,6 +505,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
     log(logPath, `deferred: ${reason}`);
     if (!ownsLock(stateDir, token)) return "";
     writeState(stateDir, state.prior);
+    recordSkip(stateDir, "deferred", reason, Date.now());
     fs.rmSync(path.join(stateDir, STAMP_FILE), { force: true });
     releaseLock(stateDir, token);
     return "deferred";
@@ -527,7 +521,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   }
   const sessions = otherSessions({ listProcesses, self });
   if (sessions.reason) return defer(sessions.reason);
-  if (!headIs(start) || !eligibleDetached(repo, env, ms)) return defer("시험하는 동안 체크아웃이 바뀜");
+  if (!headIs(start) || !onSource()) return defer("시험하는 동안 체크아웃이 바뀜");
   const channel = channelOf(repo, env);
   if (channel.configError || channel.channel !== (state.channel ?? null)) return defer("시험하는 동안 채널 설정이 바뀜");
 
@@ -542,7 +536,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   if (!ownsLock(stateDir, token)) return "";
 
   let exitCode = 1;
-  const moved = start === target || (switchTo(repo, target, env) && headIs(target));
+  const moved = start === target || (switchTo(repo, target, env, branch) && headIs(target));
   if (moved) {
     state = { ...state, checkout_sha: target };
     writeState(stateDir, state);
@@ -561,7 +555,7 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
   if (resume) return settle(state.failed_attempts >= MAX_IMMEDIATE_FAILURES ? "halted" : "failed", { exit_code: exitCode });
   let restored = false;
   try {
-    restored = restore({ repo, env, backup, previous, target });
+    restored = restore({ repo, env, backup, previous, target, branch });
   } catch {
     restored = false;
   }
@@ -574,8 +568,11 @@ export function applyUpdate({ env = process.env, repo, token, self, listProcesse
 }
 
 // git 은 기본으로 무시된(ignored) 사용자 파일을 말없이 덮어쓴다. 겹치면 옮기지 않고 실패하게 한다.
-function switchTo(repo, sha, env) {
-  const move = () => git(repo, ["checkout", "--detach", "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS);
+// 브랜치 설치본은 앞으로는 fast-forward 만 한다. back(복원)일 때만 브랜치를 이전 커밋으로 되돌린다. 부르는 쪽이 HEAD 가
+// 우리가 옮긴 버전 그대로임을 확인하므로 사용자의 커밋은 사라지지 않는다.
+function switchTo(repo, sha, env, branch, { back = false } = {}) {
+  const how = !branch ? ["checkout", "--detach"] : back ? ["checkout", "-B", branch] : ["merge", "--ff-only"];
+  const move = () => git(repo, [...how, "--quiet", "--no-overwrite-ignore", sha], env, APPLY_GIT_TIMEOUT_MS);
   return moveTo(repo, sha, move, env, APPLY_GIT_TIMEOUT_MS).ok;
 }
 
@@ -779,11 +776,13 @@ function takeBackup(repo, env, stateDir, previous) {
 
 // 전환 전으로 되돌린다. HEAD·작업 트리·설정 조건이 하나라도 어긋나면 아무것도 바꾸지 않고 false(→ halted).
 // 설정·링크를 먼저 되돌리고 체크아웃을 마지막에 옮긴다. 그 체크아웃이 거부되면 설정은 이전, HEAD 는 새 버전인 채로 false 다.
-function restore({ repo, env, backup, previous, target }) {
+function restore({ repo, env, backup, previous, target, branch }) {
   const ms = APPLY_GIT_TIMEOUT_MS;
   const at = (sha) => git(repo, ["rev-parse", "HEAD"], env, ms).stdout === sha && workingTreeIdle(repo, env, ms);
   if (previous !== target && at(previous)) return true; // 전환 자체가 되지 않아 바뀐 것이 없다.
   if (!at(target)) return false;
+  // 그 사이 사용자가 다른 브랜치로 옮겼으면 되돌리지 않는다.
+  if (branch && eligibleBranch(repo, env, ms) !== branch) return false;
   const changed = backup.files.filter(({ file, before }) => !sameFile(fileState(file), before));
   // 지금 내용이 "백업 + 관리 훅 병합" 결과와 다르면 사람이 고친 것이다.
   if (!changed.every((item) => item.before.kind !== "link" && sameFile(fileState(item.file), mergedByInstaller(repo, env, backup.dir, item)))) return false;
@@ -800,7 +799,7 @@ function restore({ repo, env, backup, previous, target }) {
   }
   for (const link of addedLinks(repo, env, backup.links)) fs.unlinkSync(link);
   if (previous === target) return true;
-  return switchTo(repo, previous, env) && at(previous);
+  return switchTo(repo, previous, env, branch, { back: true }) && at(previous);
 }
 
 // 디스크의 백업과 비교해 설정·링크가 previous 때와 같은지 본다. 확인할 수 없으면 false.
@@ -869,14 +868,17 @@ export function recordManagedHead({
     const home = env.HOME || os.homedir();
     const target = resolveRepo(home, env, gitTimeoutMs, canonicalOrigin);
     if (!target) return false;
-    if (!eligibleDetached(target.dir, env, gitTimeoutMs)) return false;
+    // 브랜치 설치본은 새로 기록하지 않는다. 멈춘(halted·warn) 기록을 사람이 해결하고 다시 설치했을 때만 풀어 준다.
+    const branch = eligibleBranch(target.dir, env, gitTimeoutMs);
+    if (!branch && !eligibleDetached(target.dir, env, gitTimeoutMs)) return false;
     const head = git(target.dir, ["rev-parse", "--verify", "--quiet", "HEAD"], env, gitTimeoutMs);
     if (!head.ok || !isSha(head.stdout)) return false;
     const stateDir = stateDirFor(env, home);
     if (!ensureWritableDir(stateDir)) return false;
     const previous = readState(stateDir);
+    if (branch && !(previous?.install_branch === branch && ["halted", "warn"].includes(previous.install_status))) return false;
     const keep = previous && previous.checkout_sha === head.stdout && !["halted", "warn"].includes(previous.install_status) ? previous : null;
-    return writeState(stateDir, keep ?? {
+    return writeState(stateDir, keep ? { ...keep, install_branch: undefined } : {
       checkout_sha: head.stdout,
       installed_sha: null,
       install_status: "unknown",
@@ -886,6 +888,7 @@ export function recordManagedHead({
       exit_code: null,
       log_path: null,
       runtime_loaded: "unknown",
+      install_branch: branch || undefined,
     });
   } catch {
     return false;
@@ -949,7 +952,8 @@ function otherSessions({ listProcesses, self }) {
 function checkoutInterrupted(repo, env, timeoutMs, state, now) {
   if (state?.install_status !== "running" || !isStale(state.started_at, now) || !state.target_sha || state.target_sha === state.previous_sha) return false;
   const run = (args) => git(repo, args, env, timeoutMs);
-  if (run(["symbolic-ref", "--quiet", "HEAD"]).status !== 1) return false;
+  const ref = run(["symbolic-ref", "--quiet", "HEAD"]);
+  if (state.install_branch ? ref.stdout !== `refs/heads/${state.install_branch}` : ref.status !== 1) return false;
   if (![state.previous_sha, state.target_sha].includes(run(["rev-parse", "HEAD"]).stdout)) return false;
   const lock = run(["rev-parse", "--git-path", "index.lock"]);
   const status = run(["status", "--porcelain", "--untracked-files=normal"]);
@@ -965,7 +969,7 @@ function halt(stateDir, state, now) {
 
 // 이 상태가 관리하는 HEAD 인지. 전환·복원 직후 끊기면 checkout_sha 를 못 고쳤을 수 있어 진행 중이던 두 버전도 인정한다.
 function managesHead(state, head) {
-  return Boolean(state) && (state.checkout_sha === head || (state.install_status === "running" && [state.target_sha, state.previous_sha].includes(head)));
+  return Boolean(state) && !state.install_branch && (state.checkout_sha === head || (state.install_status === "running" && [state.target_sha, state.previous_sha].includes(head)));
 }
 
 // 마지막으로 시도한 버전. 필드가 없던 옛 상태 파일은 checkout_sha 가 시도한 버전이다.
@@ -1100,6 +1104,68 @@ export function autoUpdateResultLine({ env = process.env, headSha = null, now = 
   const reason = last.reason ? ` · ${good ? "참고" : "원인"}: ${String(last.reason).replace(/\s+/g, " ").slice(0, 300)}` : "";
   const extra = `${unsettled ? ` · 설치가 확정되지 않음(상태 ${status})` : ""}${moved ? ` · 그 뒤 설치본이 바뀜(현재 ${short(headSha)})` : ""}`;
   return line(`${good && !unsettled && !moved ? "" : "WARN "}${what} · ${last.at}${installed}${reason}${extra}`);
+}
+
+/**
+ * status 표시용. 읽기만 하고 원격을 부르지 않는다. 경로·사용자 이름·프로세스 번호는 넣지 않는다.
+ * @param {{env?: Record<string, string|undefined>, channel: ReturnType<typeof resolveUpdateChannel>}} options
+ *   channel 은 로컬에 받아 둔 ref 로 판정한 값이다. 대상 SHA 를 모르면 null 이고 target_note 가 "확인 안 됨" 이다.
+ */
+export function autoUpdateStatus({ env = process.env, channel }) {
+  const stateDir = stateDirFor(env, env.HOME || os.homedir());
+  const file = readStateFile(stateDir);
+  const managed = isSha(file?.checkout_sha);
+  const result = Object.hasOwn(RESULT_TEXT, file?.last_update_result?.result ?? "") ? file.last_update_result : null;
+  const skip = readSkipFile(stateDir).last_skip;
+  const skippedLater = ["skipped", "deferred"].includes(skip?.result) && !(Date.parse(result?.at) > Date.parse(skip.at));
+  const last = skippedLater ? skip : result;
+  const outcome = !last ? null
+    : skippedLater ? skip.result
+      : ["updated", "already_latest"].includes(last.result) ? "success"
+        : last.result === "channel_blocked" ? "skipped" : "failed";
+  const stamp = readStamp(path.join(stateDir, STAMP_FILE));
+  return {
+    installed_sha: managed && isSha(file.installed_sha) ? file.installed_sha : null,
+    checkout_sha: channel.headSha,
+    install_status: managed ? file.install_status : null,
+    target_sha: channel.refSha,
+    target_note: channel.refSha ? "로컬에 받아 둔 기준(최신 여부는 확인 안 함)" : "확인 안 됨",
+    channel: channel.channel,
+    mode: updateMode(env, managed && file.install_status === "halted"),
+    last_checked_at: stamp !== null ? iso(stamp) : result?.at ?? null,
+    last_result: last && { outcome, result: last.result, at: last.at, reason: last.reason ?? null },
+  };
+}
+
+// 자동·수동·끔과, 실제로 자동으로 도는지. 판정 순서는 attemptAutoUpdate 와 같다.
+function updateMode(env, halted) {
+  const policy = policyOf(env);
+  const on = env[AUTO_UPDATE_ENV] === "1";
+  const mode = (value, reason = null) => ({ value, active: value === "auto" && !reason, reason });
+  if (policy === "ERR") return mode("unknown", "설정 파일을 읽지 못함");
+  if (policy === "OFF") return mode("off");
+  if (policy === "CHECK" || (policy === null && !on)) return mode("manual");
+  if (!on) return mode("auto", `실행 스위치 ${AUTO_UPDATE_ENV}=1 이 없음`);
+  if (CI_ENV_NAMES.some((name) => env[name])) return mode("auto", "CI 환경에서는 실행하지 않음");
+  return mode("auto", halted ? HALTED_REASON : null);
+}
+
+const MODE_TEXT = { auto: "자동", manual: "수동", off: "끔", unknown: "확인 안 됨" };
+const OUTCOME_TEXT = { success: "성공", failed: "실패", skipped: "건너뜀", deferred: "미룸" };
+
+export function autoUpdateStatusLines(s) {
+  const short = (sha) => sha?.slice(0, 12) ?? "확인 안 됨";
+  const last = s.last_result;
+  const what = last && [OUTCOME_TEXT[last.outcome], RESULT_TEXT[last.result], last.at, last.reason].filter(Boolean).join(" · ");
+  const idle = s.mode.reason ? `동작 안 함(${s.mode.reason})` : "동작 안 함";
+  return [
+    `  설치 SHA         ${short(s.installed_sha)} (체크아웃 ${short(s.checkout_sha)})`,
+    `  대상 SHA         ${short(s.target_sha)}${s.target_sha ? ` (${s.target_note})` : ""}`,
+    `  채널             ${s.channel ?? "미설정"}`,
+    `  방식             ${MODE_TEXT[s.mode.value]} · 자동 실행 ${s.mode.active ? "동작함" : idle}`,
+    `  마지막 확인      ${s.last_checked_at ?? "기록 없음"}`,
+    `  마지막 결과      ${what ?? "기록 없음"}`,
+  ];
 }
 
 function isStale(startedAt, now) {
