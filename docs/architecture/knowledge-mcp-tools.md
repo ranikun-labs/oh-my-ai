@@ -42,7 +42,14 @@
 | `planInit`·`applyInit`이 `safeLstat`·`mkdirSync`·`writeFileSync` 사용 | 609행, 671행 | 쓰기 경로는 원격 Git 데이터 API로 바꿔야 한다 |
 | `knowledge check`의 `GITHUB_ACTIONS` 주석·step summary | 823행 이후 | 서버 도구에는 필요 없다(CLI 전용 유지) |
 
-**실패 처리 차이 (CLI 현행 동작 `[코드]`).** `gitIgnored`는 `git check-ignore`가 실패(exit 0·1 이외)하면 경고만 남기고 `.gitignore` 필터를 건너뛴다(`knowledge.mjs` 336행). 즉 **CLI는 fail-open**이다. 이 동작은 로컬 CLI에서 그대로 둔다(출력 불변 조건). 서버 코어의 `isIgnored`는 이와 달리 **예외를 던지고 그 레포를 `structure_error`로 제외한다(fail-closed)**. 두 동작이 다르다는 사실을 구현 PR 설명에 명시한다.
+**무시 여부를 확인하지 못했을 때 (Owner 승인 2026-12-28, RPL-608).** 무시 문서가 결과에 나오지 않게, 무엇을 읽는지에 따라 다르게 다룬다.
+
+- **고정 커밋을 읽는 로컬 조회**(`resolve`, `show`, `candidates`, "검토 중" 목록): 그 저장소를 결과에서 빼고 이유를 표시한다(fail-closed).
+  - 상태는 `unreachable`이다. "검토 중" 목록은 0개가 아니라 "확인 못 함"이다.
+  - 나머지 저장소의 결과는 그대로 낸다.
+  - 비용: 그 저장소의 정상 문서도 함께 빠진다. 이유를 없앤 뒤 다시 조회해야 한다.
+- **작업 폴더를 읽는 명령**(`manifest`, `check`): 경고만 남기고 `.gitignore` 필터를 건너뛴다(fail-open). 전과 같다. 제한 시간을 넘기면 중단하는 것도 전과 같다.
+- **서버**: `isIgnored`가 예외를 던지고 그 레포를 `structure_error`로 제외한다(fail-closed). 전과 같다.
 
 확인된 사실: 서버 도구 쪽 코드는 이미 "판정 로직은 복사하지 않고 `scripts/lib`의 함수를 그대로 부른다"는 방식이다 `[코드]`(`server/src/tools/model-policy.mjs` 2행, `tech-hive-check.mjs` 2행). 지식 도구도 같은 방식을 따르되, 입력 소스만 바꾼다.
 
@@ -54,7 +61,7 @@
    ├ buildManifest / serializeManifest / judge / planInit 의 순수 부분
    └ 출력: 현재 CLI와 같은 JSON 형태 (schema_version 1)
 
-[어댑터 A] 로컬 git   : fs.readdir + git check-ignore + git show <sha>:<path>   (CLI 전용, 현행 동작 유지, fail-open 포함)
+[어댑터 A] 로컬 git   : fs.readdir + git check-ignore + git show <sha>:<path>   (CLI 전용. 무시 확인 실패 처리는 §3)
 [어댑터 B] GitHub API : git refs → commits → trees(recursive) → blobs, .gitignore 파싱 (fail-closed)
              └ 스위치가 켜졌을 때만: refs → commits → trees → 같은 커밋의 압축 묶음 (아래 설명, 기본 꺼짐)
 ```
@@ -149,7 +156,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 | manifest drift | 현재 CLI와 같다: `drift`, 결과 제외 |
 | 부분 실패 | 레포별 상태를 따로 준다. 한 레포 실패가 전체 실패가 되지 않는다. 모든 레포가 실패하면 그 사실을 명시한다 |
 | 트리 `truncated` | 그 레포 `structure_error`, 결과 제외 |
-| `.gitignore` 해석 실패 | `isIgnored` 예외 → 그 레포 `structure_error`, 제외(fail-closed. CLI의 fail-open과 다르다, §3) |
+| `.gitignore` 해석 실패 | `isIgnored` 예외 → 그 레포 `structure_error`, 제외(fail-closed. 로컬 명령의 처리는 §3) |
 | 동시 init(같은 레포) | 잠금 획득 실패 → 잠금 소유자의 결과를 기다리지 않고 `existing_pr` 조회 후 응답(§5.2) |
 | **ref 생성 성공 후 PR 생성 실패** | `outcome_unknown`. 다음 호출은 같은 계획의 `knowledge-init/` ref가 있으면 **그 ref를 재사용**해 PR만 다시 만든다. 새 브랜치명으로 다시 쓰지 않는다. PR 생성 재시도는 1회. 그래도 실패하면 ref 이름과 실패 사유 코드를 보고하고 멈춘다 |
 | **outcome_unknown 정의** | 쓰기 요청의 응답을 받지 못했거나 결과가 확인되지 않은 상태(타임아웃, 연결 끊김). 확인 전까지 같은 계획을 새 브랜치로 다시 쓰지 않는다. 열린 PR·ref를 조회해 확인한 뒤에만 다음 단계로 간다 |
@@ -391,7 +398,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 | INV-09 | 어댑터 오류·응답·로그에 토큰·비밀값·서명된 URL을 넣지 않는다. | 지금 검증(개별 검사만. 금지 패턴 전역 검사는 없다) | `server/test/beta-knowledge-github.test.mjs`, `server/test/beta-knowledge-resolve.test.mjs`, `server/test/beta-knowledge-public-allowlist.test.mjs` |
 | INV-10 | 판정 코어(`judgeSnapshot`)는 파일시스템·네트워크·프로세스를 import하지 않는다. 입력은 source 객체뿐이다. | 지금 검증 | `scripts/test-knowledge-core.mjs` |
 | INV-11 | 기존 CLI 출력과 manifest 바이트가 바뀌지 않는다. | 부분: manifest 직렬화 바이트 골든은 있다(`[core] INV-11`). CLI JSON 바이트 골든은 1단계에서 추가했다(`scripts/test-knowledge-resolve-golden.mjs`, 픽스처 2종, 12.9). | `scripts/test-knowledge-source-contract.mjs`(`[core] INV-11`, 약 363행) |
-| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). CLI는 경고 후 계속한다(fail-open). 두 동작의 차이는 테스트에 명시한다. | 부분: 서버 fail-closed 테스트는 있다. CLI fail-open 테스트(`[local-git] INV-12`, 약 254행)는 임시 디렉터리가 git 작업 트리 안이면 skip되므로 PASS로 세지 않는다. | `server/test/beta-knowledge-github.test.mjs`, `scripts/test-knowledge-source-contract.mjs` |
+| INV-12 | `isIgnored`가 예외를 던지면 서버는 그 원천을 `structure_error`로 제외한다(fail-closed). 고정 커밋을 읽는 로컬 조회는 그 저장소를 `unreachable`로 제외한다(fail-closed). 작업 폴더를 읽는 `manifest`·`check`는 경고 후 계속한다(fail-open). 세 동작의 차이는 테스트에 명시한다. | 부분: 서버와 로컬 조회의 fail-closed 테스트는 있다. 작업 폴더 fail-open 테스트(`[local-git] INV-12`, 약 254행)는 임시 디렉터리가 git 작업 트리 안이면 skip되므로 PASS로 세지 않는다. | `server/test/beta-knowledge-github.test.mjs`, `scripts/test-knowledge-source-contract.mjs`, `scripts/test-knowledge-candidates.mjs`, `scripts/test-knowledge-in-review.mjs` |
 | INV-13 | 출력이 `contracts/knowledge-resolve.schema.json`에 맞지 않으면 응답하지 않는다. `coverage.state`는 5종 enum이다. | 지금 검증(v2 스키마. 이전 `KNOWN_GAP` skip은 해제했다). | `server/test/beta-knowledge-source-contract.test.mjs` |
 | INV-14 | 원천이 바뀌어 같은 문서의 `revision`이 달라지면, 이전 `revision`으로 만든 인용은 "이전 버전"으로 표시한다. 새 내용을 덮어 쓴 것처럼 보이면 안 된다. | 미래 기능 필요(NOT_RUN). 인용 저장 기능이 없다. | 미정 |
 
@@ -435,7 +442,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 확인된 차이(배경, 결정 아님):
 - 차이 A (CLI 전용 상태 3종, 5종 밖): `remote_mismatch`(`scripts/lib/knowledge-resolve.mjs:156`, `:160`), `stale_clone`(`:173`), `offline`(`:176`). 서버는 이 값을 내지 않는다(Q1).
 - 차이 B (coverage 객체 모양): 전환 전 서버는 `{state, reason, manifest_sha, verified}`를 냈다(`server/src/tools/knowledge-resolve.mjs`의 coverage 구성 함수). v2에서 `source_kind`·`source_revision`을 더하고 6개 필드로 고정했다. CLI는 `{state, manifest_sha, fetched}`를 낸다(`scripts/lib/knowledge-resolve.mjs:138`). 전환 전 스키마의 `coverage`는 자유 객체라(`contracts/knowledge-resolve.schema.json:39`) enum이 강제되지 않았다. v2에서 enum과 필드 목록을 고정했다(Q7).
-- 차이 C (실패 처리 방식): CLI의 `.gitignore` 판정은 실패하면 경고 후 필터를 건너뛴다(fail-open). 서버는 그 레포를 `structure_error`로 제외한다(fail-closed). 설계 §3에 기록된 차이이며, CLI 동작은 유지한다.
+- 차이 C (실패 처리 방식): `.gitignore` 판정에 실패하면 서버는 그 레포를 `structure_error`로, 고정 커밋을 읽는 로컬 조회는 `unreachable`로 제외한다(둘 다 fail-closed). 작업 폴더를 읽는 `manifest`·`check`만 경고 후 계속한다(fail-open). 2026-12-28에 로컬 조회를 fail-closed로 바꿨다(§3, RPL-608).
 
 ### 12.9 구현 PR이 지킬 점
 
@@ -505,6 +512,7 @@ RPL-604 병합 후 이름 기준(검증 위치의 서버 테스트 파일명은 
 - 2026-12-28에 §12.6의 (4)와 (5)를 이 절에 맞춰 고쳤다(RPL-608 코멘트 13124).
 - 같은 날 §12.8 Q8·Q9에 "`resolve`와 MCP 기준"이라는 설명을 덧붙였다.
 - 같은 날 §13.1의 "하지 않는 것"에서 FTS5를 빼 보류(DEFER)로 구분했다(Owner 결정 2026-12-28, RPL-608).
+- 같은 날 §3·§4·§5·§12.7 INV-12·§12.8 차이 C를 고쳤다. 고정 커밋을 읽는 로컬 조회는 무시 여부를 확인하지 못하면 그 저장소를 뺀다(Owner 승인 2026-12-28, RPL-608).
 
 ### 13.3 재검토 조건과 현재 상태
 
