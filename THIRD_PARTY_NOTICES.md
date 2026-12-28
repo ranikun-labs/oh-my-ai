@@ -12,6 +12,7 @@
 - LICENSE 링크: 저장소 루트의 `blob/HEAD/LICENSE` 경로로 구성했다.
 - ECC 파생 스킬 중 6개는 업스트림에서 `origin` 을 직접 확인하지 않았고, 레포의 `origin: ECC` 표기를 근거로 기록했다.
 - 경로·origin 확인 값은 2026-12-11 업스트림 조사 결과(코디네이터 전달)를 옮긴 것이다.
+- 적용 범위: 이 "확인 기준" 절은 1~6번 항목에 적용된다. 2026-12-28 추가 4개(7~9번)의 기준은 "추가 확인 (2026-12-28)" 절을 따른다.
 
 ## 요약 (2026-12-11 기준)
 
@@ -27,9 +28,10 @@
 2026-12-11 조사 결과는 위 요약과 아래 1~6번 항목에 그대로 두었다. 이 절은 2026-12-28에 추가된 4개 스킬만 다룬다.
 
 - 추가 후보 스킬: 4개 (`kubernetes-skill`, `healthcare-emr-patterns`, `healthcare-phi-compliance`, `database-migration`)
-- 라이선스 근거 확인: 3개
-  - `kubernetes-skill`: MIT, 저장소 안 LICENSE 파일 기준 (7번)
-  - `healthcare-emr-patterns`, `healthcare-phi-compliance`: ECC 저장소(MIT) 고정 커밋 기준 같은 이름 스킬과 본문 일치 확인. 기여 원문 자체의 라이선스 문구는 확인하지 못했다(UNKNOWN). (8번)
+- 라이선스 근거 확인:
+  - 확인 1개 (`kubernetes-skill`, 7번): 저장소 안 LICENSE 파일 기준 MIT
+  - 저장소 기준만 확인 2개 (`healthcare-emr-patterns`, `healthcare-phi-compliance`, 8번): ECC 저장소(MIT) 고정 커밋 기준으로 같은 이름 스킬과 본문 일치 확인. 기여 원문의 저작권자와 라이선스 문구는 UNKNOWN
+  - 미확인 1개 (`database-migration`, 9번)
 - 출처·라이선스 미확인: 1개 (`database-migration`, 9번). MIT로 표기하지 않았고, 직접 만든 것으로도 단정하지 않았다.
 - 전체 외부 출처 후보 스킬: 21개 (2026-12-11 기준 17개 + 2026-12-28 추가 4개)
 
@@ -116,6 +118,7 @@
 
 - 출처 저장소: https://github.com/affaan-m/everything-claude-code (고정 커밋 `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`, 2026-12-28 확인, 위 2번 항목과 같은 저장소)
 - 라이선스 근거: 위 저장소 MIT. 단, 아래 스킬의 frontmatter origin은 별도 기여자를 가리키며, 기여 원문 자체의 저작권·라이선스 문구는 확인하지 못했다(UNKNOWN). 이름은 옮기지 않았다. 원문 표기는 각 SKILL.md의 origin 표기 참고.
+- 저작권 고지: `Copyright (c) 2026 Affaan Mustafa` (ECC 저장소 기준, 2번과 같음. 기여 원문 저작권자: UNKNOWN)
 - 해당 스킬:
   - `skills/healthcare-emr-patterns/`: 같은 이름 스킬과 본문 일치 확인
   - `skills/healthcare-phi-compliance/`: 같은 이름 스킬과 본문 일치 확인
