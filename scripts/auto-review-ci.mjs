@@ -6,7 +6,7 @@
 // - 인증은 Workload Identity Federation(WIF)만 쓴다. GitHub OIDC 요청 토큰 → JWT → Anthropic 단기 access token 교환 → Bearer 로 Messages 호출. 장기 API Key 는 읽지도 쓰지도 않는다.
 // - 토큰 교환은 모든 가드(보호 경로·모델·입력)를 통과한 뒤에만 한다. 교환 재시도 0회, 토큰은 디스크에 쓰지 않는다.
 // - GitHub 요청 토큰, JWT, access token 은 결과·코멘트·stdout 어디에도 싣지 않는다(scrub).
-// - 호출은 1회, 재시도 0회. 추론 강도는 output_config.effort 로 medium 고정 요청하고, 관측 강도는 항상 null(UNKNOWN)이다.
+// - 호출은 1회, 재시도 0회. 추론 강도는 output_config.effort 로 요청한다(AI_REVIEW_EFFORT, 미설정·공백이면 medium), 관측 강도는 항상 null(UNKNOWN)이다.
 // - 비용 금액은 계산하지 않는다(가격표 검증 불가). 토큰만 기록한다.
 // RPL-541 DELTA: 이전 검수 HEAD(--prev)가 새 HEAD의 확실한 조상이고 그 사이 변경이 있을 때만 이번 변경분 patch 만 보낸다. 그 밖은 전체 base...head 다.
 // 보호 경로 검사는 항상 PR 전체 파일로 한다. 이전 지적이 닫혔는지는 확인하지 않는다(후속 과제).
@@ -29,7 +29,9 @@ export const MODEL_FORMAT = /^claude-[a-z0-9.-]{1,64}$/;
 // thinking 이 켜진 모델은 thinking 과 본문을 합쳐 max_tokens 를 쓴다. 1024 면 잘리므로 4096 으로 올린다.
 export const MAX_TOKENS = 4096;
 // 추론 강도 요청값. 관측값은 응답에서 얻지 못하므로 항상 null(UNKNOWN)이다.
-export const EFFORT_REQUESTED = "medium";
+export const EFFORT_DEFAULT = "medium";
+// RPL-541 effort: Environment 변수 AI_REVIEW_EFFORT 로 고를 수 있는 값. 그 밖의 값(xhigh·max·대문자·오타)은 호출 없이 NOT_RUN 이다(비용 큰 강도는 CI 경로에서 막는다).
+export const EFFORT_ALLOWED = ["low", "medium", "high"];
 export const MAX_INPUT_BYTES = 200000;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const TIMEOUT_MS = 120000;
@@ -227,9 +229,13 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   if (!MODEL_FORMAT.test(model)) return out({ status: "NOT_RUN", reason: "모델 미설정(AI_REVIEW_MODEL)" });
   ctx.model = { requested: model, observed: null };
 
-  ctx.effort = { requested: EFFORT_REQUESTED, observed: null };
+  // RPL-541 effort: 변수가 없거나 공백이면 medium, 허용 값(low·medium·high)만 쓴다. 그 밖의 값은 호출 0회로 막고 입력 원문은 싣지 않는다.
+  const effortRaw = typeof env.AI_REVIEW_EFFORT === "string" ? env.AI_REVIEW_EFFORT.trim() : "";
+  const effort = effortRaw === "" ? EFFORT_DEFAULT : effortRaw;
+  if (!EFFORT_ALLOWED.includes(effort)) return out({ status: "NOT_RUN", reason: "추론 강도 설정 오류(AI_REVIEW_EFFORT)" });
+  ctx.effort = { requested: effort, observed: null };
   const scopeForPrompt = ctx.scope.kind === "DELTA" ? { kind: "DELTA", prevHead: ctx.scope.prev_head } : null;
-  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort: EFFORT_REQUESTED, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeForPrompt });
+  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeForPrompt });
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
   const missing = WIF_VARS.filter((k) => typeof env[k] !== "string" || env[k].trim() === "");
@@ -295,7 +301,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       // scope 는 ctx 에서 이미 들어가 있다(out 이 ctx 를 합친다).
       // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
       model: { requested: model, observed: parsed.model },
-      effort: { requested: EFFORT_REQUESTED, observed: parsed.effortObserved },
+      effort: { requested: effort, observed: parsed.effortObserved },
       usage,
     });
   } catch {

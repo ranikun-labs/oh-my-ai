@@ -119,6 +119,55 @@ await t("모델 형식 오류면 호출 0회, NOT_RUN", async () => {
   }
 });
 
+// RPL-541 effort: AI_REVIEW_EFFORT 는 모델과 같은 방식으로 Environment 변수에서 받는다(미설정·공백 → medium).
+await t("AI_REVIEW_EFFORT 미설정·빈 값·공백만 있으면 medium 을 요청한다", async () => {
+  for (const v of [undefined, "", "   "]) {
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const env = v === undefined ? withoutKey(WIF_ENV, "AI_REVIEW_EFFORT") : { ...WIF_ENV, AI_REVIEW_EFFORT: v };
+    const r = await h.run(env);
+    assert.equal(r.status, "COMPLETED", JSON.stringify(v));
+    assert.deepEqual(JSON.parse(h.messages()[0].init.body).output_config, { effort: "medium" });
+    assert.equal(r.effort.requested, "medium");
+  }
+});
+
+await t("AI_REVIEW_EFFORT=low 면 output_config.effort 와 코멘트 요청 칸이 low 가 된다(앞뒤 공백은 제거)", async () => {
+  for (const v of ["low", "  low  "]) {
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const r = await h.run({ ...WIF_ENV, AI_REVIEW_EFFORT: v });
+    assert.equal(r.status, "COMPLETED", JSON.stringify(v));
+    assert.deepEqual(JSON.parse(h.messages()[0].init.body).output_config, { effort: "low" });
+    assert.equal(r.effort.requested, "low");
+    assert.equal(r.effort.observed, null);
+    assert.match(renderComment(r), /추론 강도: 요청 low \/ 실제 UNKNOWN/);
+  }
+});
+
+await t("AI_REVIEW_EFFORT=high 는 그 값을 쓴다", async () => {
+  const h = harness(okResponse(["src/foo.mjs"]));
+  const r = await h.run({ ...WIF_ENV, AI_REVIEW_EFFORT: "high" });
+  assert.deepEqual(JSON.parse(h.messages()[0].init.body).output_config, { effort: "high" });
+  assert.equal(r.effort.requested, "high");
+});
+
+await t("AI_REVIEW_EFFORT 가 허용 밖이면(xhigh·max·대문자·오타) 호출 0회, NOT_RUN, 원문을 싣지 않는다", async () => {
+  for (const bad of ["xhigh", "max", "HIGH", "medum", "low,high"]) {
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const r = await h.run({ ...WIF_ENV, AI_REVIEW_EFFORT: bad });
+    assert.equal(h.calls.length, 0, `호출이 있었다: ${bad}`);
+    assert.equal(h.oidc().length, 0, bad);
+    assert.equal(h.exchanges().length, 0, bad);
+    assert.equal(r.status, "NOT_RUN", bad);
+    assert.equal(r.reason, "추론 강도 설정 오류(AI_REVIEW_EFFORT)", bad);
+    assert.equal(r.api_calls, 0, bad);
+    assert.equal(r.effort.requested, null, bad);
+    assert.equal(exitCodeFor(r), 0, bad);
+    const md = renderComment(r);
+    assert.ok(!md.includes(bad), `코멘트에 입력값 원문이 있다: ${bad}`);
+    assert.ok(!JSON.stringify(r).includes(bad), `결과 JSON 에 입력값 원문이 있다: ${bad}`);
+  }
+});
+
 await t("마커가 renderComment 첫 줄에 HEAD 와 함께 들어간다", async () => {
   const r = await harness(okResponse(["src/foo.mjs"])).run();
   const lines = renderComment(r).split("\n");
@@ -446,6 +495,8 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.match(code, /auto-review-advisory head=\$\{HEAD_SHA\}/);
   assert.ok((code.match(/steps\.dedupe\.outputs\.skip != 'true'/g) ?? []).length >= 3);
   assert.match(code, /AI_REVIEW_MODEL: \$\{\{ vars\.AI_REVIEW_MODEL \}\}/);
+  // RPL-541 effort: 추론 강도도 Environment 변수에서 받는다(미설정이면 스크립트가 medium).
+  assert.match(code, /AI_REVIEW_EFFORT: \$\{\{ vars\.AI_REVIEW_EFFORT \}\}/);
   assert.ok(!/claude-[a-z0-9]+-[0-9]/.test(yml), "워크플로에 구체 모델 ID 금지");
   assert.match(code, /cancel-in-progress: false/);
   assert.match(code, /node-version: 22/);
