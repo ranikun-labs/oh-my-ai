@@ -23,7 +23,7 @@ export const DOCUMENT_HUB_TOOL_DEFINITIONS = contract.tools.map(({ name, title, 
 const TRUST = { content_trust: "untrusted_user_data" };
 
 // 허브 입력 이름 → 도구 입력 이름. 허브가 알려 준 문제 항목을 바꿔 줄 때도 쓴다.
-const FIELD_NAMES = { categoryId: "category_id", documentId: "document_id", q: "query" };
+const FIELD_NAMES = { categoryId: "category_id", documentId: "document_id", q: "query", requestId: "request_id" };
 
 const OPERATIONS = {
   document_hub_category_list: {
