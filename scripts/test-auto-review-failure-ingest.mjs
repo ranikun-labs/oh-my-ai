@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderComment } from "./auto-review-ci.mjs";
+import { classifyApiFailure } from "./lib/auto-review-request.mjs";
 import { ingestComments, main } from "./auto-review-failure-ingest.mjs";
 import { LEDGER_FILE } from "./lib/failure-ledger.mjs";
 import { readUserLocalState, resolveUserLocalStateLocation } from "./lib/user-local-state.mjs";
@@ -103,6 +104,34 @@ t("실제 renderComment 가 만든 실패 코멘트를 읽어 요청 결함만 �
   const r = run([{ id: 601, user: { login: BOT }, body }, { id: 602, user: { login: BOT }, body: old }]);
   assert.deepEqual(r.map((x) => x.decision), ["RECORDED", "UNKNOWN"]);
   assert.equal(eventsOf().length, before + 1);
+});
+
+// RPL-541: 분류 함수 → 코멘트 줄 → 가져오기 경로 전체. 404·408 은 환경 문제라 장부에 쓰지 않고, 400 은 두 번째에 STOP 이다.
+// 같은 시험 안의 다른 장부와 섞이지 않도록 이 시험만 새 임시 저장소·상태 폴더를 쓴다.
+t("분류 함수→코멘트→가져오기: 404 두 번·408 두 번은 기록 0건, 400 두 번은 두 번째에 STOP", () => {
+  const repo2 = join(root, "repo2");
+  const state2 = join(root, "state2");
+  const options2 = { stateRootOverride: state2 };
+  spawnSync("git", ["init", "-q", repo2]);
+  const chain = (id, status) => {
+    const failure = classifyApiFailure({ status });
+    return { id, user: { login: BOT }, body: renderComment({ status: "ERROR", reason: `API 오류 상태 ${status}`, head_sha: HEAD, scope: null, failure }) };
+  };
+  const run2 = (comments) => ingestComments({ comments, scope: SCOPE, cwd: repo2, options: options2 });
+  const eventsOf2 = () => {
+    const location = resolveUserLocalStateLocation(repo2, LEDGER_FILE, options2);
+    const text = readUserLocalState(location);
+    return text === null ? [] : JSON.parse(text).events;
+  };
+  const r404 = run2([chain(701, 404), chain(702, 404)]);
+  const r408 = run2([chain(703, 408), chain(704, 408)]);
+  assert.deepEqual(r404.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
+  assert.deepEqual(r408.map((x) => x.decision), ["REPORT_ONLY", "REPORT_ONLY"]);
+  assert.equal(eventsOf2().length, 0);
+  const r400 = run2([chain(705, 400), chain(706, 400)]);
+  assert.equal(r400[0].decision, "RECORDED");
+  assert.equal(r400[1].ledger_status, "STOP");
+  assert.equal(eventsOf2().length, 2);
 });
 
 t("CLI: 입력 경로가 상대경로면 사용법 오류(2)로 끝나고 아무것도 기록하지 않는다", () => {

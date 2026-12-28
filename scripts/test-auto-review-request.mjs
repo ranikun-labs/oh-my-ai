@@ -351,8 +351,8 @@ await check("실패 분류: 네트워크 오류는 environment API_OR_USAGE(netw
 });
 
 // RPL-541 MINOR-2: 잔액·한도 400 외의 4xx 는 요청 결함(code)이고 고정 키를 가진다. 기대값을 이 규칙으로 바꾼다(이전 기대는 environment 였음).
-await check("실패 분류 MINOR-2: 400 invalid_request·404·413·422 는 code 결함이고 auto-review:request:<status> 키를 가진다", () => {
-  for (const s of [400, 404, 413, 422]) {
+await check("실패 분류 MINOR-2: 400 invalid_request·413·422 는 code 결함이고 auto-review:request:<status> 키를 가진다", () => {
+  for (const s of [400, 413, 422]) {
     const r = classifyApiFailure({ status: s, message: "messages: field required" });
     assert.equal(r.failureClass, "code", `status ${s}`);
     assert.equal(r.invariantKey, `auto-review:request:${s}`);
@@ -365,6 +365,22 @@ await check("실패 분류 MINOR-2: 401·403 은 environment 로 분류한다(�
     assert.equal(r.failureClass, "environment", `status ${s}`);
     assert.equal(r.invariantKey, `auto-review:api:${s}`);
   }
+});
+
+// RPL-541 수정: 404(모델·주소 설정 또는 접근 문제)와 408(시간 초과)은 요청 결함이 아니라 환경 문제다.
+// 같은 오류가 두 번 나도 코드 결함으로 STOP 나면 안 된다. 기대값을 이 규칙으로 바꾼다(이전 기대는 code·REQUEST_DEFECT 였음).
+await check("실패 분류 RPL-541: 404 는 environment API_ACCESS 이고 auto-review:api:404 키를 가진다", () => {
+  const r = classifyApiFailure({ status: 404, message: "model: not found" });
+  assert.equal(r.failureClass, "environment");
+  assert.equal(r.kind, "API_ACCESS");
+  assert.equal(r.invariantKey, "auto-review:api:404");
+});
+
+await check("실패 분류 RPL-541: 408 은 environment API_OR_USAGE 이고 auto-review:api:408 키를 가진다", () => {
+  const r = classifyApiFailure({ status: 408 });
+  assert.equal(r.failureClass, "environment");
+  assert.equal(r.kind, "API_OR_USAGE");
+  assert.equal(r.invariantKey, "auto-review:api:408");
 });
 
 await check("실패 분류 MINOR-2: 상태 코드 없는 예외({} 포함)는 code 결함이고 unclassified 키를 가진다", () => {
