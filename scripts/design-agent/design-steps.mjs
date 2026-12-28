@@ -98,7 +98,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
 }
 
 /** 디자인 작업 1건을 처음부터 끝까지 진행한다. adapter와 measure를 바꿔 끼울 수 있다. */
-export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, deliverables: declared, measure = runMeasure, onProgress = () => {}, onContext = () => {} }) {
+export async function runDesign({ configPath, productId, screenId, request, adapter, model, effort, stateRoot, deliverables: declared, measure = runMeasure, onProgress = () => {}, onContext = () => {}, externalRoot }) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "design-agent-")));
   activeScratch.add(scratch);
   let config = null, early = null, repos = [], before = [];
@@ -166,11 +166,15 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       if (!context.external) return "";
       const { loaded, targetChars } = context.external;
       const facts = expertFacts({ bundle: context.bundle, context, request });
-      const resolved = resolveForm({ setting: context.screen.form, html });
+      // 화면 설정이 없으면 이미 싣는 화면·틀 원본에서 폼 신호를 찾는다. 요청문은 보지 않는다(폼 글자는 요청에 흔해 거짓 판별이 많다).
+      const sourceText = context.bundle.wholeTexts(["screen", "shell"]).join("\n");
+      const resolved = resolveForm({ setting: context.screen.form, html: [html ?? "", sourceText].join("\n") });
       const motion = Boolean(facts.motionCode || facts.motionAsked || (html !== null && motionFacts(html).none === false));
       const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading: context.screen.states.includes("loading") });
       if (plan.required.length === 0 && plan.help.length === 0) return "";
-      const block = externalBlock(loaded, plan, { base: measureInput({ context, request, limit: Infinity }).chars, contextChars: limits.contextChars, targetChars, runId: run.run_id });
+      const base = measureInput({ context, request, limit: Infinity }).chars - (context.externalChars ?? 0);
+      const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id });
+      context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
       run.external = { enabled: true, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, motion, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: block.chars, read: "확인 안 함", used: "확인 안 함" }] };
       return block.text;
     };
@@ -226,7 +230,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       knowledge() {
         try {
-          const { experience, expression, expert, added } = collectKnowledge({ config, context, request });
+          const { experience, expression, expert, added } = collectKnowledge({ config, context, request, externalRoot });
           run.context = context.bundle.provenance();
           run.experience = experience;
           run.expression_rules = expression;
