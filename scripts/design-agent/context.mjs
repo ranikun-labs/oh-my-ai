@@ -117,7 +117,7 @@ function readItems(items, screen, bundle, origin) {
       block("required_text_stale", `필수 문구 목록이 원본과 다릅니다: ${item.id}. 원본 파일을 확인해 목록을 고치세요.`);
     }
     // 선택 필드. 쓰지 않으면 이전과 완전히 같다. 실행되는 주소는 설정 단계에서 거절한다.
-    if (item.href !== undefined && (item.kind !== "action" || typeof item.href !== "string" || item.href.trim() === "" || item.href.length > 500 || /^\s*(javascript|data|vbscript):/i.test(item.href))) block("config_invalid", `required ${item.id}: href는 조작(action)에만, 실행되지 않는 주소 문자열로 적습니다.`);
+    if (item.href !== undefined && (item.kind !== "action" || typeof item.href !== "string" || item.href.trim() === "" || item.href.length > 500 || /^(javascript|data|vbscript):/i.test(item.href.replace(/[\u0000-\u0020\u007f-\u009f]/g, "")))) block("config_invalid", `required ${item.id}: href는 조작(action)에만, 실행되지 않는 주소 문자열로 적습니다.`);
     if (item.role !== undefined && (item.kind !== "text" || item.role !== "title")) block("config_invalid", `required ${item.id}: role은 문구(text)에만, "title"로 적습니다.`);
     return { id: origin === "common" ? `common:${item.id}` : item.id, state: item.state, kind: item.kind, text: item.text, class: classOf(item), origin, ...(item.href !== undefined ? { href: item.href } : {}), ...(item.role !== undefined ? { role: item.role } : {}) };
   });

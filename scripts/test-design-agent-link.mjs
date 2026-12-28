@@ -65,6 +65,10 @@ test("확인 안 함: 옛 도구·잘린 목록·목록에 없는 이름·여러
 test("설정: 실행되는 주소와 잘못 붙은 선택 필드는 설정 단계에서 멈춘다", async () => {
   const bad = await go(fakeAi(claimed({}, ), says()), { w: linkWorld(() => [{ id: "x", state: "default", kind: "action", text: LINK, href: "javascript:alert(1)" }]) });
   assert.equal(bad.run.blocked?.code, "config_invalid");
+  for (const href of ["JaVaScript:alert(1)", "  javascript:x", "java\tscript:x", "\u0001javascript:x", "jav\u0000ascript:x", "DATA:text/html,x", "vbscript:x"]) {
+    const run = await go(fakeAi(claimed({}), says()), { w: linkWorld(() => [{ id: "z", state: "default", kind: "action", text: LINK, href }]) });
+    assert.equal(run.run.blocked?.code, "config_invalid", JSON.stringify(href));
+  }
   const wrongKind = await go(fakeAi(claimed({}, ), says()), { w: linkWorld(() => [{ id: "y", state: "default", kind: "text", text: LINK, href: "/orders" }]) });
   assert.equal(wrongKind.run.blocked?.code, "config_invalid");
 });
@@ -73,4 +77,20 @@ test("필드를 쓰지 않으면 이전과 같다: 링크·제목 검사가 결�
   const ai = fakeAi(claimed({}, `<a href="/anything">${LINK}</a>`), pass);
   const r = await go(ai, { w: linkWorld(() => [{ id: "plain", state: "default", kind: "action", text: LINK }]) });
   assert.ok(!ai.calls.some(call => call.prompt.includes("[기계 검사 contract")));
+});
+
+test("수정 전후: 목적지가 틀리면 결함으로 수정 요청에 실리고, 고친 뒤 다시 재서 통과한다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders/old">${LINK}</a>`), { output: verdict() }, claimed({}, `<a href="/orders">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.final_version, 2);
+  assert.ok(ai.calls[2].prompt.includes("[기계 검사 contract-link]") && ai.calls[2].prompt.includes("기대 /orders, 실제 /orders/old"));
+  assert.equal(r.run.steps.filter(step => step.id === "checks").map(step => step.status).join(","), "FAIL,PASS");
+});
+
+test("수정 전후: 처음엔 맞던 목적지가 수정에서 깨지면 새 결함으로 잡혀 정상 완료되지 않는다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a>`), { output: verdict({ issues: [goal("배치")] }) }, claimed({}, `<a href="/orders/new">${LINK}</a>`));
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.notEqual(r.run.result, "DELIVERED");
+  assert.ok(ai.calls.at(-1).prompt.includes("[기계 검사 contract-link]") && ai.calls.at(-1).prompt.includes("실제 /orders/new"));
 });
