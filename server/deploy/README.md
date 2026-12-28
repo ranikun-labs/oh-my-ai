@@ -15,12 +15,12 @@
 - 조회 오류 구분: 리소스가 없다는 응답(ResourceNotFound·NoSuchEntity·NotFound)만 "없음"으로 본다. 권한 거부·조절·네트워크 오류는 모두 중단한다. 리전을 잘못 주면 함수가 없다고 나오고 0이 아닌 값으로 끝난다.
 - 리전 이름: 역할(`<이름>-<리전>-exec`)과 Budgets 이름에 리전을 넣는다. 같은 이름의 역할 정책을 리전끼리 덮어쓰지 않게 하려는 것이다. Budgets는 계정 단위라서 필터(Project 태그)가 모든 리전의 시범 비용을 합산한다.
 - 함수 URL은 공개(AuthType NONE)다. 공개 호출 권한은 두 개 추가한다(`lambda:InvokeFunctionUrl`과 `lambda:InvokeFunction --invoked-via-function-url`). 둘 다 delete-url과 destroy에서 지운다. 인증은 서버 코드의 고정 토큰(Bearer)이 맡는다. 토큰이 새면 누구나 도구를 호출할 수 있으므로, 토큰은 Lambda 환경변수와 Owner 로컬 파일 외 어디에도 두지 않는다.
-- `deploy`는 동시 실행 값을 바꾸지 않는다. 기존 함수가 정지(0) 상태면 시작 전에 중단하고 코드를 올리지 않는다. 배포 도중 정지가 들어와도 끝에서 0을 그대로 두고 실패로 끝낸다. 정지를 풀려면 `resume`을 명시적으로 실행한 뒤 `deploy`를 다시 돌린다. 함수가 새로 만들어질 때만 동시 실행 2가 초기값으로 들어간다.
+- `deploy`는 동시 실행 값을 바꾸지 않는다. 기존 함수가 정지(0) 상태면 시작 전에 중단하고 코드를 올리지 않는다. 배포 도중 정지가 들어와도 끝에서 0을 그대로 두고 실패로 끝낸다. 정지를 풀려면 `resume`을 명시적으로 실행한 뒤 `deploy`를 다시 돌린다. 함수가 새로 만들어질 때만 동시 실행 5가 초기값으로 들어간다.
 - 배포 후 함수 Description이 `src=<배포한 git HEAD 전체 SHA>`인지 확인한다. Description은 마지막으로 성공한 설정 갱신이 적은 기록이다. 코드 해시(CodeSha256) 대조는 다음 단계다.
 - 함수 URL 호스트는 만든 뒤에야 정해진다. 그 전까지 허용 호스트가 비어 있어 서버는 모든 요청에 고정 500을 돌려준다(fail closed). 배포 마지막 단계에서 호스트를 넣으면 정상 응답한다.
 - 함수 URL 공개 호출 권한은 위 목록의 두 개(`lambda:InvokeFunctionUrl`, `lambda:InvokeFunction --invoked-via-function-url`)를 모두 추가한다. 두 권한 중 하나라도 빠지면 호출이 403이 될 수 있다 (UNKNOWN: 두 권한만으로 충분한지 실행 전 공식 문서 확인 필요. 런북 13절의 401 확인으로 판별한다).
 - 신규 계정은 계정 동시 실행 한도가 낮아 reserved concurrency 설정이 실패할 수 있다 (UNKNOWN: 실제 계정 한도는 실행 전 확인 필요). 실패하면 스크립트는 중단하고 이미 만든 리소스 목록을 보여준다. resume 후 `deploy`하면 이어서 맞춘다.
-- 기존 함수의 동시 실행이 설정돼 있지 않으면(None) `deploy`는 중단한다. `resume`으로 2를 설정한 뒤 다시 `deploy`한다. AWS 조회 실패로 중단된 경우에는 `resume`하지 않는다(값을 모르는 상태이므로 먼저 권한·네트워크를 확인한다).
+- 기존 함수의 동시 실행이 설정돼 있지 않으면(None) `deploy`는 중단한다. `resume`으로 5를 설정한 뒤 다시 `deploy`한다. AWS 조회 실패로 중단된 경우에는 `resume`하지 않는다(값을 모르는 상태이므로 먼저 권한·네트워크를 확인한다).
 
 ## 긴급 정지 절차
 
@@ -28,7 +28,7 @@
 
 | 단계 | 명령 | 하는 일 | 되돌리기 |
 |---|---|---|---|
-| 1. 정지 | `lambda-pilot.sh stop --account <ID>` | 동시 실행을 0으로 바꾼다. 새 요청은 Lambda 단계에서 거부된다(429). 함수·URL·토큰은 그대로다. 확인 질문 없이 바로 실행한다. | `resume` (동시 실행 2) |
+| 1. 정지 | `lambda-pilot.sh stop --account <ID>` | 동시 실행을 0으로 바꾼다. 새 요청은 Lambda 단계에서 거부된다(429). 함수·URL·토큰은 그대로다. 확인 질문 없이 바로 실행한다. | `resume` (동시 실행 5) |
 | 2. URL 제거 | `lambda-pilot.sh delete-url --account <ID>` | Function URL과 공개 호출 권한을 지운다. 외부에서 주소로 접근할 길이 없어진다. 함수와 토큰은 남는다. | `deploy` 재실행 (새 URL이 생기며 주소가 바뀐다) |
 | 3. 완전 삭제 | `lambda-pilot.sh destroy --account <ID>` | 함수·URL·로그 그룹(로그 포함)·역할·Budgets를 지운다. 함수를 먼저 지우고 다시 조회해 확인한 뒤에만 역할과 Budgets를 지운다. `DESTROY <이름> <리전>` 문구를 입력해야 실행하고, `--yes`로 생략할 수 있다. | 되돌릴 수 없다. 다시 쓰려면 `deploy`로 새로 만든다. |
 
@@ -66,15 +66,15 @@ Actions 탭 → "Remote harness Lambda pilot deploy" → Run workflow(master) �
 | `status` (기본) | 상태 조회. 변경 없음 |
 | `deploy` | 배포. 끝나면 토큰 없는 `POST /mcp`가 401인지, 동시 실행이 2인지 확인하고 아니면 실패한다 |
 | `stop` | 긴급 정지(동시 실행 0). `resume`과 같은 제어 그룹(`remote-harness-lambda-control`)을 써서 `deploy`에 밀려 취소되지 않는다. 제어 그룹 안에서 대기 중인 실행은 가장 최근 것으로 대체된다. 러너 대기 시간은 있다. 가장 빨리 거는 길은 로컬 `lambda-pilot.sh stop`이다 |
-| `resume` | 정지 해제(동시 실행 2) |
+| `resume` | 정지 해제(동시 실행 5) |
 
 master 병합은 배포하지 않는다(RPL-459). 병합된 `server/**`, `contracts/**`, `scripts/lib/**`, `config/knowledge-repos.json` 변경은 Owner가 `deploy`를 실행하기 전까지 운영 함수에 올라가지 않는다.
 - 병합된 소스와 배포된 코드는 달라질 수 있다. 병합을 여러 번 해도 배포본은 마지막으로 `deploy`한 시점의 소스다.
 - 배포본 확인: 마지막 `deploy` 실행 로그의 `배포 SHA 확인 통과: src=<SHA>` 줄을 `git rev-parse origin/master`와 비교한다. 다르면 병합만 되고 배포되지 않은 변경이 있다. `status`는 SHA를 출력하지 않으므로 이 확인에 쓰지 않는다.
-- `deploy` 실행은 끝에 토큰 없는 `POST /mcp` 401, 동시 실행 2, 함수 Description의 SHA를 검증한다. 정지 중이면 deploy가 중단하고 summary에 사유를 남기며, job은 실패로 끝난다.
+- `deploy` 실행은 끝에 토큰 없는 `POST /mcp` 401, 동시 실행 5, 함수 Description의 SHA를 검증한다. 정지 중이면 deploy가 중단하고 summary에 사유를 남기며, job은 실패로 끝난다.
 `deploy`는 정지(`stop`) 상태를 풀지 않고, 정지 중이면 중단한다. 정지를 풀려면 `resume`을 쓴다. `stop`과 `deploy`가 겹쳐도 정지는 유지된다: `deploy`는 시작·코드 업로드 직전·끝에서 동시 실행을 다시 읽고, 0이면 중단하거나 0을 그대로 둔다.
 `stop`과 `resume`은 같은 제어 그룹이라 순서가 뒤집히지 않는다. `deploy`와 `resume`이 겹쳐도 `deploy`는 기존 함수에 양수 동시 실행을 쓰지 않는다.
-정지 해제 뒤에는 `resume` 후 `deploy`를 다시 실행해 401·동시 실행 2·Description SHA를 검증한다.
+정지 해제 뒤에는 `resume` 후 `deploy`를 다시 실행해 401·동시 실행 5·Description SHA를 검증한다.
 
 ### 토큰
 
@@ -98,9 +98,9 @@ master 병합은 배포하지 않는다(RPL-459). 병합된 `server/**`, `contra
 
 | 명령 | 동작 |
 |---|---|
-| `deploy` | git HEAD의 추적 파일로 패키지(운영 의존성, `server/`·`scripts/lib/`·`contracts/`·`config/knowledge-repos.json`)를 만든다. 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다. 먼저 기존 리소스의 소유 태그를 전부 확인하고, 올리기 전에 같은 패키지로 실행 점검(tools/list에 knowledge_resolve 포함, tech_hive_check_draft, model_policy)을 한다. 점검이 실패하면 배포하지 않는다. 역할·로그 그룹(시범 배포 기준: 새로 만들 때 보관 7일, OAuth 모드는 14일. 이미 있는 그룹의 보관 기간은 바꾸지 않고, 보관 기간이 없는 자기 소유 그룹에만 설정한다. OAuth 배포 도구(`oauth-lambda-deploy.sh`)는 기존 그룹을 바꾸지 않는다)·함수(nodejs22.x, arm64, 256MB, timeout 10초)·동시 실행 2·Function URL·공개 권한·허용 호스트·Budgets 순으로 맞춘다. 같은 명령을 다시 실행해도 결과가 같다. 토큰은 처음에만 만들고 이후에는 기존 값을 유지한다. |
+| `deploy` | git HEAD의 추적 파일로 패키지(운영 의존성, `server/`·`scripts/lib/`·`contracts/`·`config/knowledge-repos.json`)를 만든다. 패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있으면 배포하지 않는다. 먼저 기존 리소스의 소유 태그를 전부 확인하고, 올리기 전에 같은 패키지로 실행 점검(tools/list에 knowledge_resolve 포함, tech_hive_check_draft, model_policy)을 한다. 점검이 실패하면 배포하지 않는다. 역할·로그 그룹(시범 배포 기준: 새로 만들 때 보관 7일, OAuth 모드는 14일. 이미 있는 그룹의 보관 기간은 바꾸지 않고, 보관 기간이 없는 자기 소유 그룹에만 설정한다. OAuth 배포 도구(`oauth-lambda-deploy.sh`)는 기존 그룹을 바꾸지 않는다)·함수(nodejs22.x, arm64, 256MB, timeout 10초)·동시 실행 5·Function URL·공개 권한·허용 호스트·Budgets 순으로 맞춘다. 같은 명령을 다시 실행해도 결과가 같다. 토큰은 처음에만 만들고 이후에는 기존 값을 유지한다. |
 | `status` | 함수 상태, 토큰 설정 여부(값은 가림), 허용 호스트, 동시 실행, URL, 로그 보관, Budgets 존재 여부를 보여준다. |
-| `stop` / `resume` | 동시 실행을 0 / 2로 바꾸고 값을 다시 읽어 확인한다. |
+| `stop` / `resume` | 동시 실행을 0 / 5로 바꾸고 값을 다시 읽어 확인한다. |
 | `delete-url` | URL과 공개 권한을 지운다. |
 | `destroy` | 위 긴급 정지 3단계. 지우기 전에 모든 리소스의 소유 태그를 확인하고, 하나라도 맞지 않으면 아무것도 지우지 않는다. |
 | `fetch-token` | 함수 환경변수의 토큰을 `~/.config/remote-harness/pilot-token`(권한 600)에 쓴다. stdout에는 아무것도 쓰지 않는다. |
