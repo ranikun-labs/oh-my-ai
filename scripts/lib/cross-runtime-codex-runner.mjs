@@ -8,6 +8,7 @@ import { buildCodexExecArgs, buildPolicyCheckedCodexExecArgs, resolveCodexExecut
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
   normalizeSandbox, isValidUsage } from "./cross-runtime-codex-observe.mjs";
 import { loadExecutionPolicy } from "./model-policy.mjs";
+import { checkCodexInstructions } from "./codex-instruction-check.mjs";
 
 // Provider key used by the model policy and runtime capability evidence for Codex exec.
 const MODEL_PROVIDER = "openai";
@@ -169,7 +170,14 @@ function snapshotRequest(value) {
   return value;
 }
 
+// Wrapper: attaches the global-instruction check result (instructions) to whatever runCodexCore returns.
 async function runCodex(input, deps, sandbox, report = {}, extraEnv = {}, hooks = {}) {
+  const instr = { summary: null };
+  const result = await runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr);
+  return instr.summary && result && typeof result === "object" ? { ...result, instructions: instr.summary } : result;
+}
+
+async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr) {
   const fs = deps.fs || fsDefault, spawn = deps.spawn || spawnDefault, env = deps.env || process.env;
   const platform = deps.platform || process.platform, now = deps.now || Date.now;
   const start = now();
@@ -218,6 +226,10 @@ async function runCodex(input, deps, sandbox, report = {}, extraEnv = {}, hooks 
     const clean = buildSpawnEnv(env, platform);
     if (clean.status !== "READY") return clean;
     const spawnEnv = { ...clean.env, ...extraEnv };
+    // Global instructions (AGENTS.md) must be present and complete before the first child process (login).
+    const instructions = checkCodexInstructions(spawnEnv, { fs, platform });
+    instr.summary = instructions;
+    if (instructions.status !== "READY") return blocked(instructions.code);
     const options = { env: spawnEnv, cwd: os.tmpdir() };
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     // Writer only: report.onChild runs right after each spawn, before the child can do work, so its pid is recorded.
@@ -272,6 +284,13 @@ async function runCodex(input, deps, sandbox, report = {}, extraEnv = {}, hooks 
     const gate = hooks.beforeExecSync ? hooks.beforeExecSync() : null;
     if (gate) return gate;
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
+    // Synchronous re-read right before the exec spawn: a changed name or hash means the checked file is gone.
+    // No await between this check and the spawn below.
+    const recheck = checkCodexInstructions(spawnEnv, { fs, platform });
+    if (recheck.status !== "READY" || recheck.file !== instructions.file || recheck.sha256 !== instructions.sha256) {
+      instr.summary = { status: "BLOCKED", code: "INSTRUCTIONS_CHANGED", file: recheck.file ?? instructions.file };
+      return blocked("INSTRUCTIONS_CHANGED");
+    }
     // The argv that will run must carry the model, effort and sandbox that the policy gate verified (same snapshot).
     const modelAt = args.argv.indexOf("-m");
     const sandboxArgOk = request.mode === "RESUME" ? args.argv.includes(`sandbox_mode=${sandbox}`)

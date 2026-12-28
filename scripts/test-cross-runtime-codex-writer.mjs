@@ -80,6 +80,7 @@ function fixture({ scenario = "ok", extraEnv = {}, killTree, now } = {}) {
   const revision = git(repo.wt, "rev-parse", "HEAD");
   const ownerApproval = { taskId, worktreePath: repo.wt, revision, scope: ["src/"] };
   const home = fs.mkdtempSync(path.join(root, "home-"));
+  fs.copyFileSync(new URL("../AGENTS.md", import.meta.url), path.join(home, "AGENTS.md"));
   const stateRoot = fs.mkdtempSync(path.join(root, "state-"));
   const record = path.join(root, `record-${++seq}.json`);
   const state = { scenario };

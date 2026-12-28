@@ -41,6 +41,7 @@ function policyFixture(dir, content = activePolicy()) {
 }
 function fixture(scenario = "ok", extraEnv = {}, extra = {}) {
   const home = fs.mkdtempSync(path.join(root, "home-"));
+  fs.copyFileSync(new URL("../AGENTS.md", import.meta.url), path.join(home, "AGENTS.md"));
   const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture(root), ...extraEnv };
   const calls = [];
   const shim = (exe, args, options) => {
