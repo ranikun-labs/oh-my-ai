@@ -314,7 +314,7 @@ ${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호
 </렌더 검토 관점>`] : []),
     ...(recheck.length > 0 ? [`<고쳐졌는지 확인할 목록>
 앞선 판의 화면을 두고 나온 지적이다. 지금 화면에 대한 결론이 아니다. 고쳐졌다고도 남아 있다고도 미리 보지 말고 이미지에서 하나씩 확인한다. 남아 있으면 지금 화면을 근거로 다시 적고, 고쳐졌으면 적지 않는다. 여기에 없는 문제도 화면 처음부터 끝까지 똑같이 찾는다.
-compared에도 id마다 정확히 한 번 답한다. 다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown이다. reason에 지금 화면에서 본 것을 적는다. 답이 없거나 fixed가 아니면 남은 결함이 된다.
+compared에도 id마다 정확히 한 번 답한다. 다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown이다. 자리나 모양만 바뀌고 지적한 문제가 남아 있으면 fixed가 아니라 partial이다. reason에 지금 화면에서 본 것을 적는다. 답이 없거나 fixed가 아니면 남은 결함이 된다.
 ${recheck.map((item, index) => `- ${JSON.stringify({ id: fixId(index), 위치: item.area, "확인할 것": item.reason }).replace(/</g, "\\u003c")}`).join("\n")}
 </고쳐졌는지 확인할 목록>`] : []),
     ...(advice.length > 0 ? [`<권고였던 것>

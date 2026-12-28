@@ -41,3 +41,14 @@ test("결함 3: 본문 한글은 낱말 가운데서 끊지 않고, 긴 URL·영
   assert.match(prompt, /본문 한글[^\n]*word-break: keep-all/);
   assert.match(prompt, /긴 URL[^\n]*overflow-wrap: anywhere/);
 });
+
+// 결함 4: 자리나 모양만 바뀌고 지적한 문제가 남아 있는데 "해결"로 판정할 여지가 있었다.
+import { evaluatePrompt } from "./design-agent/prompts.mjs";
+test("결함 4: 지적한 문제가 남아 있으면 자리·모양이 바뀌어도 해결이 아니라 일부로 본다(판정 4단계는 그대로)", () => {
+  const w = world();
+  const config = loadConfig(w.configPath);
+  const context = collectContext({ config, reader: createSourceReader(config), productId: "sample", screenId: "list", request: REQUEST });
+  const prompt = evaluatePrompt({ context, request: REQUEST, images: [], defects: [], notices: [], exceptions: [], recheck: [{ key: "k", area: "제목", reason: "글자가 잘린다" }] });
+  assert.match(prompt, /자리나 모양만 바뀌고[^\n]*남아 있으면[^\n]*fixed가 아니라 partial/);
+  assert.match(prompt, /다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown/);
+});
