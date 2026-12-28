@@ -38,6 +38,7 @@ import { evaluatePushGuard } from "./lib/push-guard.mjs";
 import { ciWatchNotice } from "./lib/ci-watch-notice.mjs";
 import { clearOwnerDecisions, decisionQueuePostToolUse, formatDecisionNotice, pendingOwnerDecisions } from "./lib/owner-decision-queue.mjs";
 import { JIRA_GUARD_FAILURE_ERROR_CODE, jiraPostToolUseFields, jiraPreToolUsePayload, limitJudgingBy } from "./lib/jira-tracking-guard.mjs";
+import { evaluateAgentModelGuard } from "./lib/agent-model-guard.mjs";
 
 const CONFIG_FALLBACK_MESSAGE = "[oh-my-ai] config.json을 읽지 못해 기본값(context.inject=on, preload 없음)으로 동작합니다. `ohmyai config list`로 확인하세요.";
 import { coreSkillNotice } from "./lib/core-skill-exposure.mjs";
@@ -249,6 +250,12 @@ function runHook(args) {
   if (runtime === "claude" && eventName === "PreToolUse") {
     // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 판정 예외는 병합 관련 호출이면 거부한다(RPL-364, guard-failure-deny.mjs).
     const hookEvent = parseHookEvent(input);
+    // RPL-142: 작성·검수 Agent의 모델·강도가 발효된 정책 밖이면 실행 전에 거부한다. 역할이 없는 Agent는 통과하고, 판정 예외는 두 역할에서만 거부다.
+    const agentModelDeny = evaluateAgentModelGuard(hookEvent, process.env);
+    if (agentModelDeny) {
+      process.stdout.write(`${JSON.stringify(agentModelDeny)}\n`);
+      process.exit(0);
+    }
     try {
       enableHookBudget(); // RPL-533 Delta N-1: 시간 예산은 훅 진입점에서만 켠다.
       limitJudgingBy(budgetTimeout); // RPL-392: push·Jira 가드의 판정 시간도 같은 예산 안으로 자른다.

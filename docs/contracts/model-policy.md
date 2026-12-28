@@ -499,6 +499,25 @@ RPL-401로 검수 영수증 체계는 제거됐다. 병합 판정은 `scripts/li
 
 Same-grade substitution: another provider's tuple listed at the same grade is not a downgrade. Conditions (also in `config/review-policy.json` `rules`): the active private policy allows it, the reviewer runs independently, the requested effort is applied, the reviewer is independent of Writer and Main, and it reviews the same pinned HEAD. On a usage-limit error, do not repeat the same call. Use one same-grade substitute; if none exists, mark that review lane BLOCKED.
 
+## Agent 모델 가드 (RPL-142)
+
+Claude Code PreToolUse(tool_name `Agent`, 옛 이름 `Task`, matcher `^(Agent|Task)$`)에서 작성·검수 서브에이전트를 실행 전에 막는다. 판정은 `scripts/lib/agent-model-guard.mjs`가 하고, 훅 진입점은 `scripts/oh-my-ai.mjs`다.
+
+- 역할: `subagent_type`의 마지막 구간(콜론 뒤)을 소문자·공백 정규화한 이름으로 정한다. `harness-writer`는 writer, `independent-reviewer`는 reviewer다. 그 밖의 Agent는 정책을 읽기 전에 통과한다.
+- 정책 사용 여부: 정책 파일 없음 + `OH_MY_AI_POLICY_APPROVED_SHA` 없음 + 설치 기록 없음이면 기존 계약대로 통과한다. 하나라도 있으면 정책을 쓰도록 설정된 것이다.
+- 설정된 정책은 발효(ACTIVE)되고 검증을 통과해야 하며, 설치 커밋과 승인 SHA가 같다고 `approval_drift` 판정이 확인해야 한다. 파일 없음·깨짐·DRAFT·불일치·판정 불가는 거부다.
+- 모델: 요청 `model`이 필요하다. `claude-`로 시작하는 정확한 ID는 그대로 쓴다. 별칭(opus·haiku·sonnet·fable)은 환경 변수 `ANTHROPIC_DEFAULT_<이름>_MODEL`이 있으면 그 값, 없으면 정책의 같은 family 활성 모델 중 가장 높은 version이다. 같은 최고 version이 둘 이상이면 거부한다. `inherit`·빈 값은 거부한다.
+- 강도: 요청 `effort`가 필요하다. `inherit`·빈 값은 거부한다. 모드는 `standard`다.
+- 판정은 `resolveModelSelection`(provider anthropic, 설치된 runtime capabilities)을 그대로 쓴다. ALLOW가 아니면 거부한다.
+- 거부 메시지는 한국어이며 코드와 `ohmyai models default --role <역할> --runtime claude ...` 해결 안내만 쓴다. 정책 파일 내용은 출력하지 않는다.
+- 판정 예외는 두 역할 Agent에서만 거부다. 다른 PreToolUse 가드(병합·push·승인 레벨·Jira)는 바뀌지 않는다.
+
+한계:
+- 일반 Agent에게 검수를 맡기면 역할을 알 수 없어 막지 못한다.
+- 요청값만 검사한다. 실제 적용된 모델은 확인하지 못하며, 실제 강도는 UNKNOWN이다.
+- 별칭은 정책에 등록된 최신 version으로 가정한다. 런타임이 더 새 모델로 풀면 어긋날 수 있다. 정확히 고정하려면 환경 변수나 정확한 모델 ID를 쓴다.
+- 설정된 정책인데 설치 커밋을 확인할 수 없으면(`approval_drift` 판정 불가) 거부한다. 승인 SHA를 설정하지 않고 정책 파일만 수동으로 둔 환경은 거부된다.
+
 ## Verification
 
 `make test-model-policy` runs `scripts/test-model-policy.mjs` (FX-MP-071 onwards cover temporary overrides, `default` and the first install; FX-MP-032..043 cover non-interactive approved install, see above. Earlier: 44 fixtures: draft rejection, review_grades diff removal/addition (FX-MP-031), env path cannot unlock execution, unsupported option -> `POLICY_INVALID` at validate and `RUNTIME_UNSUPPORTED` at resolve, xhigh default OFF, fast independent, default specificity and `NO_DEFAULT`, diff, apply, rollback, compareEffective, cost_limits advisory, check provenance (FX-MP-026), apply TTY gate (FX-MP-027), rollback TTY gate (FX-MP-030), XDG `via` labels (FX-MP-028), `substitutions`-less policy DENY (FX-MP-029)). The apply tests pass an explicit in-process confirm seam; no test relies on a real terminal. Every test passes explicit temp `HOME` and `XDG_CONFIG_HOME`; none reads the real $HOME or XDG config. `profiles/example/model-policy.json.example` is a `DRAFT` placeholder template that must validate and must not execute.

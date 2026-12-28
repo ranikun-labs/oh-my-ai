@@ -1,0 +1,347 @@
+#!/usr/bin/env node
+// RPL-142: 작성·검수 Agent 모델 가드 시험. 가짜 정책 fixture와 임시 HOME만 쓴다. 실제 $HOME·XDG 설정은 읽지 않는다.
+// 모든 환경은 명시적으로 넘긴다(process.env 상속 없음, 승인 SHA 환경 변수 포함).
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { evaluateAgentModelGuard, subagentRoleOf } from "./lib/agent-model-guard.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..");
+const ENTRY = path.join(here, "oh-my-ai.mjs");
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rpl142-agent-guard-"));
+
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const PATH_ENV = process.env.PATH;
+const TUP = (model, effort) => ({ provider: "anthropic", model, effort, mode: "standard" });
+const MODEL_FLAGS = { low: true, medium: true, high: true, xhigh: false, max: false };
+
+// 정책 fixture. 실제 역할·모델 값과 무관한 가짜 ID만 쓴다.
+function policyOf(overrides = {}) {
+  return {
+    schema_version: 1,
+    policy_version: "fixture-v1",
+    previous_version: null,
+    status: "ACTIVE",
+    approved_by: "fixture-owner",
+    approved_at: "2026-12-01T00:00:00Z",
+    models: [
+      { provider: "anthropic", family: "opus", version: "5-5", id: "claude-fx-opus-new", enabled: true, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: "anthropic", family: "opus", version: "4-6", id: "claude-fx-opus-old", enabled: true, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: "anthropic", family: "haiku", version: "5-5", id: "claude-fx-haiku", enabled: true, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: "anthropic", family: "fable", version: "2", id: "claude-fx-fable-a", enabled: true, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: "anthropic", family: "fable", version: "2", id: "claude-fx-fable-b", enabled: true, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+      { provider: "anthropic", family: "opus", version: "9-9", id: "claude-fx-disabled", enabled: false, efforts: { ...MODEL_FLAGS }, modes: { standard: true, fast: false } },
+    ],
+    roles: {
+      writer: {
+        allowed: [TUP("claude-fx-opus-new", "high"), TUP("claude-fx-haiku", "low"), TUP("claude-fx-opus-old", "medium")],
+        default: [{ runtime: "*", risk: "*", provider: "anthropic", model: "claude-fx-opus-new", effort: "high", mode: "standard" }],
+      },
+      reviewer: {
+        allowed: [TUP("claude-fx-opus-new", "medium")],
+        default: [],
+      },
+    },
+    cost_limits: {},
+    substitutions: [],
+    evaluation_ref: "fixture-eval",
+    ...overrides,
+  };
+}
+
+const CAPS = {
+  anthropic: {
+    models: ["claude-fx-opus-new", "claude-fx-opus-old", "claude-fx-haiku", "claude-fx-fable-a", "claude-fx-fable-b", "claude-fx-disabled"],
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    modes: ["standard", "fast"],
+    by_model: {
+      "claude-fx-opus-new": { efforts: ["low", "medium", "high"], modes: ["standard"] },
+      "claude-fx-opus-old": { efforts: ["low", "medium", "high"], modes: ["standard"] },
+      "claude-fx-haiku": { efforts: ["low", "medium", "high"], modes: ["standard"] },
+      "claude-fx-fable-a": { efforts: ["low"], modes: ["standard"] },
+      "claude-fx-fable-b": { efforts: ["low"], modes: ["standard"] },
+      "claude-fx-disabled": { efforts: ["low"], modes: ["standard"] },
+    },
+  },
+};
+
+let caseNo = 0;
+function home(name) {
+  caseNo += 1;
+  const dir = path.join(sandbox, `${String(caseNo).padStart(2, "0")}-${name}`);
+  fs.mkdirSync(path.join(dir, ".config", "oh-my-ai"), { recursive: true });
+  return dir;
+}
+const policyDir = dir => path.join(dir, ".config", "oh-my-ai");
+const writePolicy = (dir, obj) => {
+  const text = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2) + "\n";
+  fs.writeFileSync(path.join(policyDir(dir), "model-policy.json"), text);
+  return text;
+};
+const writeCaps = dir => fs.writeFileSync(path.join(policyDir(dir), "runtime-capabilities.json"), JSON.stringify(CAPS, null, 2));
+const writeRecord = (dir, commit, text) => fs.writeFileSync(path.join(policyDir(dir), "policy-install.json"), JSON.stringify({
+  schema_version: 1,
+  commit,
+  file: "fixture",
+  policy_sha256: createHash("sha256").update(text).digest("hex"),
+}));
+
+// 발효된 정책 한 벌: 정책 파일, 설치 기록(승인 SHA와 같음), 설치된 capabilities.
+function activeHome(name, { policy = policyOf(), commit = SHA_A } = {}) {
+  const dir = home(name);
+  const text = writePolicy(dir, policy);
+  writeCaps(dir);
+  writeRecord(dir, commit, text);
+  return dir;
+}
+const envOf = (dir, extra = {}) => ({ HOME: dir, PATH: PATH_ENV, OH_MY_AI_POLICY_APPROVED_SHA: SHA_A, ...extra });
+const call = (subagent_type, input = {}, tool = "Agent") => ({ tool_name: tool, tool_input: { subagent_type, ...input } });
+const WRITER = "harness-writer";
+const REVIEWER = "independent-reviewer";
+const OK_WRITER = { model: "claude-fx-opus-new", effort: "high" };
+
+const failures = [];
+let passed = 0;
+function check(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log(`ok - ${name}`);
+  } catch (error) {
+    failures.push(name);
+    console.log(`not ok - ${name}: ${String(error.message).split("\n")[0]}`);
+  }
+}
+const reasonCode = out => {
+  assert.ok(out, "expected a deny output");
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  const m = /코드: ([A-Z_]+)\)/.exec(out.hookSpecificOutput.permissionDecisionReason);
+  assert.ok(m, "deny reason must carry a code");
+  return m[1];
+};
+const judge = (dir, subagent, input, extraEnv = {}, options = {}) => evaluateAgentModelGuard(call(subagent, input), envOf(dir, extraEnv), options);
+
+// ---------- 판정 ----------
+check("허용: 발효 정책 안의 writer 모델·강도는 통과한다", () => {
+  const dir = activeHome("allow");
+  assert.equal(judge(dir, WRITER, OK_WRITER), null);
+});
+check("허용: reviewer도 정책 안의 조합이면 통과한다", () => {
+  const dir = activeHome("allow-reviewer");
+  assert.equal(judge(dir, REVIEWER, { model: "claude-fx-opus-new", effort: "medium" }), null);
+});
+check("강도 위반: 정책이 끈 강도(xhigh)는 거부한다", () => {
+  const dir = activeHome("effort");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude-fx-opus-new", effort: "xhigh" })), "EFFORT_DISABLED");
+});
+check("모델 위반: 목록에 없는 모델 ID는 거부한다", () => {
+  const dir = activeHome("unlisted");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude-fx-unlisted", effort: "high" })), "UNKNOWN_MODEL");
+});
+check("모델 위반: 끈 모델은 거부한다", () => {
+  const dir = activeHome("disabled");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude-fx-disabled", effort: "low" })), "MODEL_DISABLED");
+});
+check("모델 없음: model이 없으면 거부한다", () => {
+  const dir = activeHome("no-model");
+  assert.equal(reasonCode(judge(dir, WRITER, { effort: "high" })), "MODEL_MISSING");
+});
+check("강도 없음: effort가 없으면 거부한다", () => {
+  const dir = activeHome("no-effort");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude-fx-opus-new" })), "EFFORT_MISSING");
+});
+check("inherit: model이 inherit이면 거부한다", () => {
+  const dir = activeHome("inherit-model");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "inherit", effort: "high" })), "MODEL_INHERIT");
+});
+check("inherit: effort가 inherit이면 거부한다", () => {
+  const dir = activeHome("inherit-effort");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude-fx-opus-new", effort: "inherit" })), "EFFORT_INHERIT");
+});
+check("별칭 해석: 별칭은 정책의 같은 family 최신 version으로 풀린다", () => {
+  const dir = activeHome("alias");
+  assert.equal(judge(dir, WRITER, { model: "opus", effort: "high" }), null);
+  // opus는 최신 5-5(허용 목록: high)로 풀린다. medium 조합은 허용 목록 밖이라 거부된다.
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "opus", effort: "medium" })), "ROLE_NOT_ALLOWED");
+});
+check("별칭 환경 변수: ANTHROPIC_DEFAULT_<이름>_MODEL 값이 우선한다", () => {
+  const dir = activeHome("alias-env");
+  assert.equal(judge(dir, WRITER, { model: "haiku", effort: "low" }, { ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-fx-haiku" }), null);
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "opus", effort: "high" }, { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-fx-opus-old" })), "ROLE_NOT_ALLOWED");
+});
+check("별칭 환경 변수가 inherit이면 거부한다", () => {
+  const dir = activeHome("alias-env-inherit");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "opus", effort: "high" }, { ANTHROPIC_DEFAULT_OPUS_MODEL: "inherit" })), "MODEL_INHERIT");
+});
+check("풀 수 없는 별칭: 정책에 같은 family 모델이 없으면 거부한다", () => {
+  const dir = activeHome("alias-unresolved");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "sonnet", effort: "high" })), "MODEL_ALIAS_UNRESOLVED");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "claude", effort: "high" })), "MODEL_ALIAS_UNRESOLVED");
+});
+check("풀 수 없는 별칭: 같은 최고 version이 둘이면 하나로 정할 수 없어 거부한다", () => {
+  const dir = activeHome("alias-ambiguous");
+  assert.equal(reasonCode(judge(dir, WRITER, { model: "fable", effort: "low" })), "MODEL_ALIAS_AMBIGUOUS");
+});
+check("정책 없음(미사용): 정책 파일·승인 SHA·설치 기록이 모두 없으면 통과한다", () => {
+  const dir = home("unused");
+  const env = { HOME: dir, PATH: PATH_ENV };
+  assert.equal(evaluateAgentModelGuard(call(WRITER, { model: "x", effort: "y" }), env), null);
+});
+check("정책 없음(설정됨): 승인 SHA가 있는데 정책 파일이 없으면 거부한다", () => {
+  const dir = home("configured-missing");
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "POLICY_MISSING");
+});
+check("정책 없음(설정됨): 설치 기록만 남고 정책 파일이 없어도 거부한다", () => {
+  const dir = home("record-missing");
+  writeRecord(dir, SHA_A, "x");
+  const env = { HOME: dir, PATH: PATH_ENV };
+  assert.equal(reasonCode(evaluateAgentModelGuard(call(WRITER, OK_WRITER), env)), "POLICY_MISSING");
+});
+check("깨진 정책: JSON이 깨졌으면 거부한다", () => {
+  const dir = home("broken");
+  writePolicy(dir, "{ not json");
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "POLICY_INVALID");
+});
+check("DRAFT: 승인되지 않은 정책은 거부한다", () => {
+  const dir = home("draft");
+  writePolicy(dir, policyOf({ status: "DRAFT", approved_by: undefined, approved_at: undefined }));
+  writeCaps(dir);
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "POLICY_NOT_APPROVED");
+});
+check("drift: 설치 커밋과 승인 SHA가 다르면 거부한다", () => {
+  const dir = activeHome("drift", { commit: SHA_B });
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "APPROVAL_DRIFT");
+});
+check("drift 판정 불가: 설치 기록이 없으면 설정된 정책을 거부한다(fail-closed)", () => {
+  const dir = home("no-record");
+  writePolicy(dir, policyOf());
+  writeCaps(dir);
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "APPROVAL_UNKNOWN");
+});
+check("capabilities 없음: 설치된 실행 환경 정보가 없으면 resolver가 거부한다", () => {
+  const dir = home("no-caps");
+  const text = writePolicy(dir, policyOf());
+  writeRecord(dir, SHA_A, text);
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER)), "RUNTIME_UNSUPPORTED");
+});
+check("역할 없음: writer 허용 목록 밖의 reviewer 조합은 거부한다", () => {
+  const dir = activeHome("reviewer-outside");
+  assert.equal(reasonCode(judge(dir, REVIEWER, { model: "claude-fx-opus-new", effort: "high" })), "ROLE_NOT_ALLOWED");
+});
+
+// ---------- 역할 식별 ----------
+check("다른 Agent는 통과한다(정책을 읽지 않는다)", () => {
+  let loads = 0;
+  const load = () => { loads += 1; throw new Error("must not be read"); };
+  const out = evaluateAgentModelGuard(call("general-purpose", { model: "opus" }), { HOME: home("other") }, { load });
+  assert.equal(out, null);
+  assert.equal(loads, 0);
+});
+check("다른 Agent: subagent_type이 없으면 통과한다", () => {
+  assert.equal(evaluateAgentModelGuard({ tool_name: "Agent", tool_input: { prompt: "x" } }, { HOME: home("no-type") }), null);
+});
+check("콜론 접두사·공백·대소문자로 빠져나가지 못한다", () => {
+  const dir = activeHome("normalise");
+  const bad = { model: "claude-fx-opus-new", effort: "xhigh" };
+  for (const name of ["oh-my-ai:harness-writer", "  Harness-Writer  ", "ns:Oh:HARNESS-WRITER", " oh-my-ai: independent-reviewer "]) {
+    const role = subagentRoleOf("Agent", { subagent_type: name });
+    assert.ok(role === "writer" || role === "reviewer", `${name} must map to a role`);
+    assert.equal(reasonCode(evaluateAgentModelGuard(call(name, bad), envOf(dir))), "EFFORT_DISABLED", name);
+  }
+});
+check("옛 이름 Task도 같은 판정을 받는다", () => {
+  const dir = activeHome("task-name");
+  assert.equal(reasonCode(evaluateAgentModelGuard(call(WRITER, { model: "claude-fx-opus-new", effort: "xhigh" }, "Task"), envOf(dir))), "EFFORT_DISABLED");
+});
+check("Agent·Task가 아닌 도구는 역할 이름이 있어도 통과한다", () => {
+  const dir = activeHome("other-tool");
+  assert.equal(evaluateAgentModelGuard(call(WRITER, { model: "x", effort: "xhigh" }, "Bash"), envOf(dir)), null);
+});
+
+// ---------- 예외 ----------
+check("판정 예외: 역할 Agent의 판정이 던지면 거부한다", () => {
+  const dir = home("throws");
+  const load = () => { throw new Error("fixture failure"); };
+  const out = evaluateAgentModelGuard(call(REVIEWER, OK_WRITER), envOf(dir), { load });
+  assert.equal(reasonCode(out), "GUARD_ERROR");
+});
+check("판정 예외: 다른 Agent의 판정이 던져도 통과한다", () => {
+  const dir = home("throws-other");
+  const load = () => { throw new Error("fixture failure"); };
+  assert.equal(evaluateAgentModelGuard(call("general-purpose", OK_WRITER), envOf(dir), { load }), null);
+});
+check("판정 예외: 입력이 비정상(null·숫자 tool_input)이어도 던지지 않는다", () => {
+  assert.equal(evaluateAgentModelGuard(null, {}), null);
+  assert.equal(evaluateAgentModelGuard({ tool_name: "Agent", tool_input: 5 }, { HOME: home("weird") }), null);
+});
+
+// ---------- 훅 진입점(실제 CLI) ----------
+function runHook(dir, event, env = {}) {
+  return spawnSync(process.execPath, [ENTRY, "hook", "claude", "PreToolUse"], {
+    input: JSON.stringify(event), encoding: "utf8", timeout: 20000,
+    env: { HOME: dir, PATH: PATH_ENV, OH_MY_AI_POLICY_APPROVED_SHA: SHA_A, ...env },
+  });
+}
+check("실제 훅 진입점: 위반 writer 호출은 거부 JSON을 낸다", () => {
+  const dir = activeHome("entry-deny");
+  const r = runHook(dir, call(WRITER, { model: "claude-fx-opus-new", effort: "xhigh", prompt: "x" }));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim());
+  assert.equal(reasonCode(out), "EFFORT_DISABLED");
+  assert.equal(out.hookSpecificOutput.hookEventName, "PreToolUse");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /ohmyai models default --role writer --runtime claude/);
+});
+check("실제 훅 진입점: 정책 안의 writer 호출은 거부 없이 끝난다", () => {
+  const dir = activeHome("entry-allow");
+  const r = runHook(dir, call(WRITER, { ...OK_WRITER, prompt: "x" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "");
+});
+check("실제 훅 진입점: 역할 없는 Agent는 거부 없이 끝난다", () => {
+  const dir = activeHome("entry-other");
+  const r = runHook(dir, call("general-purpose", { model: "x", effort: "xhigh" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "");
+});
+check("실제 훅 진입점: 정책을 설정했는데 파일이 없으면 reviewer 호출을 거부한다", () => {
+  const dir = home("entry-missing");
+  const r = runHook(dir, call(REVIEWER, OK_WRITER));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(reasonCode(JSON.parse(r.stdout.trim())), "POLICY_MISSING");
+});
+check("병합 가드 회귀: Bash push to master는 기존 push 가드가 그대로 거부한다", () => {
+  const dir = activeHome("regression-push");
+  const r = runHook(dir, { tool_name: "Bash", tool_input: { command: "git -C /home/user/wt-rpl142 push origin master" }, cwd: root });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim());
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /ohmyai models/);
+});
+check("병합 가드 회귀: Bash 입력은 Agent 가드 판정과 무관하다", () => {
+  const dir = activeHome("regression-bash");
+  assert.equal(evaluateAgentModelGuard({ tool_name: "Bash", tool_input: { command: "echo hi", subagent_type: WRITER, model: "x", effort: "xhigh" } }, envOf(dir)), null);
+});
+
+// ---------- 시간 ----------
+check("판정 시간: 한 판정이 1초 이내다", () => {
+  const dir = activeHome("timing");
+  let worst = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const t0 = performance.now();
+    judge(dir, WRITER, { model: "opus", effort: "high" });
+    worst = Math.max(worst, performance.now() - t0);
+  }
+  assert.ok(worst < 1000, `worst ${Math.round(worst)}ms`);
+});
+
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) {
+  console.log(`failed: ${failures.join(" | ")}`);
+  process.exit(1);
+}

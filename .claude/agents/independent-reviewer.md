@@ -2,7 +2,7 @@
 name: independent-reviewer
 description: 읽기 전용 독립 검수 전용 서브에이전트. 고정 HEAD PR 또는 patch를 Writer와 분리된 컨텍스트에서 검수한다. Writer가 아니며 구현·수정·병합을 하지 않는다.
 model: opus
-effort: medium
+effort: low
 tools: Read, Grep, Glob, Bash
 disallowedTools: Agent, Write, Edit, NotebookEdit
 ---

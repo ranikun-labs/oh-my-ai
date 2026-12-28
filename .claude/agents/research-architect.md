@@ -2,7 +2,7 @@
 name: research-architect
 description: Read-only complex architecture and high-impact technical decision analysis. Evaluates contracts, risks and trade-offs; never an independent Reviewer.
 model: opus
-effort: medium
+effort: low
 tools: Read, Grep, Glob, WebSearch, WebFetch
 disallowedTools: Agent, Bash, Write, Edit, NotebookEdit
 ---

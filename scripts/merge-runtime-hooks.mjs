@@ -127,6 +127,9 @@ function looksLikeCustomisedManagedOperation(operation, command) {
   if (operation.id.endsWith("context-checkpoint-session-end")) {
     return value.includes(`<oh-my-ai> hook ${operation.runtime} SessionEnd`);
   }
+  if (operation.id.endsWith("agent-model-guard")) {
+    return value.includes(`<oh-my-ai> hook ${operation.runtime} PreToolUse`);
+  }
   if (operation.id.endsWith("korean-report-guard")) {
     return value.includes("<oh-my-ai> hook claude Stop");
   }
@@ -219,6 +222,14 @@ const operationSpecs = [
       isWrapperOperation(hook.command, "claude", "PreToolUse")
       || isBlockingGuardOperation(hook.command)
     ),
+  },
+  {
+    // RPL-142: 작성·검수 Agent 모델 가드. 같은 wrapper 명령이지만 matcher가 달라 jira-tracking-guard와 구별된다.
+    id: "claude.agent-model-guard",
+    runtime: "claude",
+    event: "PreToolUse",
+    matcher: "literal:^(Agent|Task)$",
+    matches: (hook) => hook?.type === "command" && isWrapperOperation(hook.command, "claude", "PreToolUse"),
   },
   {
     id: "claude.korean-report-guard",
