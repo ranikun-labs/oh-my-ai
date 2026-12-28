@@ -18,6 +18,10 @@ export const TOOL_SCHEMA_VERSION = 2;
 export const TOKEN_ENV = "OHMYAI_GITHUB_TOKEN";
 // 공개 베타 허용 목록(RPL-357). 쉼표로 구분한 "owner/repo" 목록. 기본(미설정·빈 값)은 전부 거부(fail-closed).
 export const PUBLIC_ALLOWLIST_ENV = "OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST";
+// 압축 묶음 읽기 스위치(RPL-294). 값이 정확히 "on"일 때만 쓴다. 기본은 꺼짐(파일별 읽기).
+export const TARBALL_ENV = "OHMYAI_KNOWLEDGE_TARBALL";
+// 묶음을 쓰지 못해 파일별 읽기로 넘어간 기록. 레포 id와 고정 사유 코드만 남긴다.
+const logFallback = (repo, code) => console.log(JSON.stringify({ level: "warn", event: "knowledge_tarball_fallback", repo, code }));
 const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /**
@@ -100,7 +104,9 @@ async function resolveOne(repo, { fetchImpl, token, opts, keys, readOptions, all
     const key = parsed ? `${parsed.owner}/${parsed.repo}`.toLowerCase() : null;
     if (key === null || !allowlist.includes(key)) throw new GithubReadError("repo_not_allowed");
     // 공개 여부는 읽기 직전에 확인한다(requirePublic). private이거나 확인에 실패하면 읽지 않는다.
-    read = await readGithubSnapshot(repo, { fetchImpl, token, ...readOptions, requirePublic: true });
+    read = await readGithubSnapshot(repo, {
+      fetchImpl, token, ...readOptions, requirePublic: true, onTarballFallback: code => logFallback(id, code),
+    });
   } catch (e) {
     const err = e instanceof GithubReadError ? e : new GithubReadError("internal_error");
     return {
@@ -218,7 +224,7 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
 
   // 레포별 읽기는 독립이다. 실패한 레포는 coverage에 이유를 남기고 나머지는 계속한다.
   const settled = await Promise.all(selected.map(repo => resolveOne(repo, {
-    fetchImpl, token, opts, keys, allowlist, readOptions: { ...perRepoOptions, budget },
+    fetchImpl, token, opts, keys, allowlist, readOptions: { ...perRepoOptions, budget, tarball: env[TARBALL_ENV] === "on" },
   })));
 
   const coverage = {};

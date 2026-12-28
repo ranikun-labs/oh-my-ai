@@ -44,6 +44,7 @@ PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json s
   scripts/lib/knowledge-init-plan.mjs \
   scripts/lib/knowledge-local.mjs \
   scripts/lib/knowledge-resolve.mjs \
+  scripts/lib/knowledge-tarball.mjs \
   scripts/lib/korean-report-guard.mjs \
   scripts/lib/model-policy.mjs \
   scripts/lib/pending-handoff-identity.mjs \

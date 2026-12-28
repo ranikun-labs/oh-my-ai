@@ -148,6 +148,7 @@ Budgets: `--budget-email`(없으면 건너뛰고 경고), `--budget-low`(기본 
 - 주의: 이 설정을 넣기 전에 허용 목록이 없는 함수를 재배포하면 중단한다. 먼저 `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST` 변수를 설정한다.
 - 패키지 점검(RPL-357, `lambda-pilot.sh`의 `smoke_check_package`와 `scripts/deploy/build-package.sh --smoke`): 점검 프로세스 안에서만 `OHMYAI_KNOWLEDGE_TOOL=on`을 주고 ON 상태에서 `knowledge_resolve`가 목록에 있는지 확인한다. 같은 점검에서 플래그 없는 OFF 상태도 확인한다. OFF에서는 목록에 `knowledge_resolve`가 없고, 직접 호출은 `알 수 없는 도구: knowledge_resolve`로 거부돼야 한다.
 - 운영 함수 환경 갱신 파일(`write_env_file`)에는 `OHMYAI_KNOWLEDGE_TOOL`을 넣지 않는다(정적 시험으로 고정). 운영 베타 함수는 OFF가 정상 상태다. 운영 함수에서 이 플래그를 켜는 것은 별도 Owner 결정이며 이 변경의 범위가 아니다.
+- `OHMYAI_KNOWLEDGE_TARBALL`(RPL-294, 압축 묶음 읽기, 기본 꺼짐)도 배포 스크립트와 workflow가 함수에 넘기지 않는다(정적 시험으로 고정). 켜는 것은 별도 Owner 결정이다.
 
 ## RevokeRetry 예약 실행 (RPL-448 M-20, 계약 §17.2.c.1)
 

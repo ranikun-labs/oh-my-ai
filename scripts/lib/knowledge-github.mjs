@@ -4,6 +4,9 @@
 // 흐름: 브랜치 헤드 커밋 SHA 고정 → 그 커밋의 트리(recursive) → 고정된 blob SHA만 읽기.
 // 한 번 고정한 SHA 밖의 데이터는 읽지 않는다(한 응답 안에서 SHA가 섞이지 않는다).
 //
+// 압축 묶음(options.tarball, 기본 꺼짐, RPL-294): 같은 SHA의 묶음을 한 번 받고 파일마다 blob SHA를 트리와 대조한다.
+// 묶음을 쓸 수 없으면 파일별 읽기로 넘어간다. 가져오는 방법만 다르고 판정·상한은 같다.
+//
 // 안전 규칙:
 //  - 호출은 GET만 한다. 쓰기 API 경로는 이 파일에 없다(테스트가 확인한다).
 //  - 실패는 GithubReadError 하나로만 던진다. 메시지는 고정 문구다. 응답 본문·헤더·토큰·URL은 넣지 않는다.
@@ -15,6 +18,7 @@
 // .git/info/exclude 와 전역 excludes 는 API로 볼 수 없어 반영하지 않는다(로컬 CLI의 check-ignore 와 다를 수 있다).
 import crypto from "node:crypto";
 import { MANIFEST_FILE } from "./knowledge-core.mjs";
+import { TARBALL_LIMITS, TarballError, readTarball } from "./knowledge-tarball.mjs";
 
 export const DEFAULT_API_BASE = "https://api.github.com";
 // 요청 한 건의 시간 제한. 전체 예산(DEFAULT_TOTAL_BUDGET_MS)보다 작아야 한다.
@@ -165,8 +169,12 @@ function statusError(res) {
   return new GithubReadError("github_unexpected");
 }
 
-// GET 한 번. 제한 시간은 요청별 timeoutMs 와 호출 예산 잔여 시간 중 짧은 쪽이다. 자동 재시도는 하지 않는다.
-async function getJson(ctx, apiPath) {
+const isAbort = e => e?.name === "AbortError" || e?.name === "TimeoutError";
+const discard = res => { res.body?.cancel?.()?.catch?.(() => {}); };
+
+// GET 한 번. 제한 시간은 요청별 timeoutMs 와 호출 예산 잔여 시간 중 짧은 쪽이고, read 가 본문을 다 읽을 때까지 적용한다.
+// 자동 재시도는 하지 않는다.
+async function get(ctx, url, { headers, redirect }, read) {
   const budget = ctx.budget;
   const left = budget.deadline - Date.now();
   if (left <= 0) throw new GithubReadError("timeout");
@@ -177,29 +185,65 @@ async function getJson(ctx, apiPath) {
   try {
     let res;
     try {
-      res = await ctx.fetchImpl(`${ctx.apiBase}${apiPath}`, {
-        method: "GET",
-        headers: ctx.headers,
-        signal: ctrl.signal,
-        redirect: "error",
-      });
+      res = await ctx.fetchImpl(url, { method: "GET", headers, signal: ctrl.signal, redirect });
     } catch (e) {
-      if (e?.name === "AbortError" || e?.name === "TimeoutError") throw new GithubReadError("timeout");
-      throw new GithubReadError("network_error");
+      throw new GithubReadError(isAbort(e) ? "timeout" : "network_error");
     }
-    if (res.status !== 200) {
-      res.body?.cancel?.()?.catch?.(() => {});
-      throw statusError(res);
-    }
-    try {
-      return await res.json();
-    } catch (e) {
-      if (e?.name === "AbortError" || e?.name === "TimeoutError") throw new GithubReadError("timeout");
-      throw new GithubReadError("github_unexpected");
-    }
+    return await read(res, ctrl.signal);
   } finally {
     clearTimeout(timer);
   }
+}
+
+const getJson = (ctx, apiPath) => get(ctx, `${ctx.apiBase}${apiPath}`, { headers: ctx.headers, redirect: "error" }, async res => {
+  if (res.status !== 200) {
+    discard(res);
+    throw statusError(res);
+  }
+  try {
+    return await res.json();
+  } catch (e) {
+    throw new GithubReadError(isAbort(e) ? "timeout" : "github_unexpected");
+  }
+});
+
+// 이동을 허용하는 주소. 앞부분을 글자 그대로 맞추므로 다른 host·http·사용자 정보·포트는 모두 걸러진다.
+const CODELOAD_RE = /^https:\/\/codeload\.github\.com\//;
+// 묶음 요청에서 이 상태를 받으면 파일별 읽기로 넘어가지 않는다(한도·권한 문제에 요청을 더 쓰지 않는다).
+const TARBALL_FINAL_STATUS = new Set([401, 403, 404, 429]);
+const sizeSum = entries => entries.reduce((sum, e) => sum + e.size, 0);
+
+// 고정 커밋의 묶음에서 wanted 파일을 꺼낸다. 반환: Map<경로, Buffer>.
+// 파일별 읽기로 넘어가도 되는 실패는 TarballError 와 GithubReadError(network_error) 뿐이다.
+async function readFromTarball(ctx, { owner, repo, sha, blobs, wanted }) {
+  if (sha.length !== 40) throw new TarballError("sha256_repo");
+  // 크기를 모르는 항목이 있으면 합이 NaN 이라 여기서 걸린다.
+  if (!(sizeSum(blobs) <= TARBALL_LIMITS.unpacked)) throw new TarballError("unpacked_too_large");
+  if (!(sizeSum(wanted) <= TARBALL_LIMITS.kept)) throw new TarballError("kept_too_large");
+
+  // 이동은 자동으로 따라가지 않는다. 이동 주소는 오류·로그에 넣지 않는다.
+  const tarballUrl = `${ctx.apiBase}/repos/${owner}/${repo}/tarball/${sha}`;
+  const location = await get(ctx, tarballUrl, { headers: ctx.headers, redirect: "manual" }, async res => {
+    discard(res);
+    if (TARBALL_FINAL_STATUS.has(res.status)) throw statusError(res);
+    if (res.status !== 302) throw new TarballError("tarball_status");
+    return res.headers.get("location") ?? "";
+  });
+  if (!CODELOAD_RE.test(location)) throw new TarballError("redirect_not_allowed");
+
+  // 다른 host 이므로 토큰이 든 ctx.headers 를 쓰지 않는다. 두 번째 이동은 200이 아니라서 거부된다.
+  const headers = { "User-Agent": ctx.headers["User-Agent"] };
+  return get(ctx, location, { headers, redirect: "manual" }, async (res, signal) => {
+    if (res.status !== 200) {
+      discard(res);
+      throw res.status === 429 ? statusError(res) : new TarballError("download_status");
+    }
+    try {
+      return await readTarball(res.body, { needed: new Map(wanted.map(e => [e.path, e])), signal });
+    } catch (e) {
+      throw signal.aborted ? new GithubReadError("timeout") : e;
+    }
+  });
 }
 
 const isHex = (v, re = SHA_RE) => typeof v === "string" && re.test(v);
@@ -239,6 +283,7 @@ const isRegularBlob = e => e?.type === "blob" && (e.mode === "100644" || e.mode 
  * 레포 한 개의 고정 커밋을 읽어 knowledge-core 의 파일 원천을 돌려준다.
  * spec: { id, remote, branch }. options: { fetchImpl, token, apiBase, timeoutMs, budget | budgetMs·maxRequests, requirePublic }.
  * requirePublic: true 면 읽기 전에 레포 공개 여부를 확인하고, 공개로 확인되지 않으면 repo_not_public 으로 거부한다.
+ * tarball: true 면 압축 묶음을 먼저 쓴다. 공개를 확인한 경우(requirePublic)에만 적용한다. onTarballFallback(code): 넘어간 사유 코드.
  * 반환: { sha, source, cached } (source 는 동기 원천: listMarkdown·readFile·exists·isIgnored).
  * 같은 (레포, 커밋 SHA, 토큰 범위)가 캐시에 있으면 ref 조회 한 번만 하고 트리·blob은 다시 받지 않는다.
  * 실패: GithubReadError (reason·state 포함). 그 밖의 예외는 호출측이 internal_error 로 바꾼다.
@@ -282,9 +327,15 @@ export async function readGithubSnapshot(spec, options = {}) {
   if (cachedSource) return { sha, source: cachedSource, cached: true };
 
   // 3) 커밋 → 트리. 이후 모든 읽기는 이 SHA의 트리만 쓴다.
-  const commit = await getJson(ctx, `/repos/${owner}/${repo}/git/commits/${sha}`);
-  if (!isHex(commit?.tree?.sha)) throw new GithubReadError("github_unexpected");
-  const tree = await getJson(ctx, `/repos/${owner}/${repo}/git/trees/${commit.tree.sha}?recursive=1`);
+  // 묶음 경로는 트리를 커밋 SHA로 바로 받아 요청 한 번을 줄인다.
+  const useTarball = options.tarball === true && options.requirePublic === true;
+  let treeRef = sha;
+  if (!useTarball) {
+    const commit = await getJson(ctx, `/repos/${owner}/${repo}/git/commits/${sha}`);
+    if (!isHex(commit?.tree?.sha)) throw new GithubReadError("github_unexpected");
+    treeRef = commit.tree.sha;
+  }
+  const tree = await getJson(ctx, `/repos/${owner}/${repo}/git/trees/${treeRef}?recursive=1`);
   if (tree?.truncated === true) throw new GithubReadError("tree_truncated");
   if (!Array.isArray(tree?.tree)) throw new GithubReadError("github_unexpected");
 
@@ -297,12 +348,26 @@ export async function readGithubSnapshot(spec, options = {}) {
     throw new GithubReadError("nested_gitignore");
   }
   const rootIgnore = regular.find(e => e.path === ".gitignore");
+  const manifestEntry = regular.find(e => e.path === MANIFEST_FILE);
+  const mdEntries = regular.filter(e => !underSkipped(e.path) && e.path.toLowerCase().endsWith(".md"));
+
+  let bundle = null;
+  if (useTarball) {
+    try {
+      const wanted = [...mdEntries, rootIgnore, manifestEntry].filter(Boolean);
+      bundle = await readFromTarball(ctx, { owner, repo, sha, blobs: tree.tree.filter(e => e?.type === "blob"), wanted });
+    } catch (e) {
+      const code = e instanceof TarballError ? e.code : e.reason;
+      if (!(e instanceof TarballError) && code !== "network_error") throw e;
+      options.onTarballFallback?.(code);
+    }
+  }
+  const readText = async e => (bundle ? bundle.get(e.path).toString("utf8") : readBlobText(ctx, owner, repo, e.sha));
   const rules = rootIgnore
-    ? compileGitignore(await readBlobText(ctx, owner, repo, rootIgnore.sha))
+    ? compileGitignore(await readText(rootIgnore))
     : [];
 
   // 5) 정본 후보: 제외 디렉터리 밖의 .md 중 무시 대상이 아닌 것. 로컬 walkMarkdown 과 같은 규칙.
-  const mdEntries = regular.filter(e => !underSkipped(e.path) && e.path.toLowerCase().endsWith(".md"));
   const mdAll = mdEntries.map(e => e.path).sort();
   const candidateEntries = mdEntries
     .filter(e => !isGitignored(rules, e.path))
@@ -316,9 +381,9 @@ export async function readGithubSnapshot(spec, options = {}) {
 
   // 6) 고정된 blob만 읽는다. 목록 원천은 동기 인터페이스라 미리 모두 읽어 둔다.
   const toLoad = [...candidateEntries];
-  const manifestEntry = regular.find(e => e.path === MANIFEST_FILE);
   if (manifestEntry) toLoad.push(manifestEntry);
-  const texts = await mapLimit(toLoad, BLOB_CONCURRENCY, e => readBlobText(ctx, owner, repo, e.sha));
+  const texts = await mapLimit(toLoad, BLOB_CONCURRENCY, readText);
+  bundle?.clear(); // 아래 source 가 캐시에 남아도 원본 Buffer 는 붙들지 않게 한다.
   const files = new Map(toLoad.map((e, i) => [e.path, texts[i]]));
   const bytes = texts.reduce((sum, t) => sum + Buffer.byteLength(t), 0);
 
