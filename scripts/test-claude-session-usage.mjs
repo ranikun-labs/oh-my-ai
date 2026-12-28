@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  analyzeMainWakeText,
   claudeSessionUsageF1Block,
   collectClaudeUsage,
   parseClaudeSessionJsonl,
@@ -384,6 +385,7 @@ const EXPECTED_BLOCK = [
   "- 합계: 요청 7건 · 입력 1,530 · 출력 161 · 캐시 읽기 UNKNOWN · 캐시 쓰기 UNKNOWN",
   "- 역할별: main 2건 출력 11 / synth-reviewer(에이전트 2개) 3건 출력 60 / UNKNOWN 2건 출력 90",
   "- 모델별: claude-synth-a 7건 출력 161",
+  "- 깨어난 원인별(main): 원인 미확인 1번·요청 2건·캐시 읽기 UNKNOWN",
   "- 범위: 이 세션만 · Codex·다른 세션 미포함 · 추론 토큰은 출력과 겹칠 수 있어 별도",
 ].join("\n") + "\n";
 
@@ -589,7 +591,8 @@ check("advisor CLI: usage session --f1 에 advisor 세션을 넣어도 원문·�
   assert.equal(run.status, 0, run.stderr);
   assert.ok(run.stdout.includes("- 어드바이저(advisor, 실행자 토큰과 별도)"), run.stdout);
   // 모델 id(claude-synth-advisor)에 세션 id 와 겹치는 부분 문자열이 있어 세션 id 는 파일 이름과 함께 검사한다.
-  for (const bad of [SECRET_MARKER, TOOL_MARKER, "synth-advisor-slug", "synth-advisor.jsonl", "sessionId", "amsg-1", "adv-1"]) {
+  // 도구 이름은 이제 "main 도구" 줄에 의도적으로 나간다. 이 검사는 프롬프트·세션 id 중심으로 둔다.
+  for (const bad of [SECRET_MARKER, "synth-advisor-slug", "synth-advisor.jsonl", "sessionId", "amsg-1", "adv-1"]) {
     assert.equal(run.stdout.includes(bad), false, `leak: ${bad}`);
   }
 });
@@ -663,6 +666,124 @@ check("advisor 회귀: iterations 만 있고 advisor 근거가 없는 일반 요
   assert.equal(claudeSessionUsageF1Block(variantSummary), claudeSessionUsageF1Block(baseSummary));
   assert.equal(claudeSessionUsageF1Block(variantSummary).includes("어드바이저"), false);
   assert.equal(renderUsageText(variantSummary).includes("어드바이저"), false);
+});
+
+// ---------------------------------------------------------------------------
+// RPL-141 깨어난 원인: 메인 세션 행을 순서대로 읽어 원인 7종을 붙이고, 도구 호출을 이름별로 센다.
+// 합성 행만 쓴다. 본문 마커는 어떤 출력에도 나오면 안 된다.
+// ---------------------------------------------------------------------------
+const WAKE_BODY = "SYNTH_WAKE_BODY_MARKER";
+const WAKE_STOP_BODY = "Stop hook feedback: SYNTH_STOP_MARKER";
+const L = (row) => JSON.stringify(row);
+const TS = "__TODAY_10__";
+const userRow = (extra, content = WAKE_BODY) => ({ type: "user", sessionId: "synth-wake", timestamp: TS, message: { role: "user", content }, ...extra });
+const asstRow = (requestId, usage = { input_tokens: 1, output_tokens: 1 }, blocks = [], extra = {}) => ({
+  type: "assistant",
+  sessionId: "synth-wake",
+  requestId,
+  timestamp: TS,
+  message: { id: `msg-${requestId}`, model: "claude-synth-a", content: blocks, usage },
+  ...extra,
+});
+const WAKE_CACHE = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 4 } };
+const wakeText = [
+  asstRow("w-0"), // 첫 원인 전 요청 → unknown
+  userRow({ origin: { kind: "human" } }),
+  asstRow("w-1", WAKE_CACHE, [{ type: "tool_use", id: "t1", name: "Read" }]),
+  asstRow("w-1", WAKE_CACHE, [{ type: "tool_use", id: "t2", name: "mcp__srvA__do" }]), // 같은 요청의 나뉜 행: 요청은 한 번, 도구는 읽는다
+  userRow({ message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: WAKE_BODY }] } }), // tool_result 는 원인 유지
+  asstRow("w-2", { input_tokens: 20, output_tokens: 7 }, [{ type: "tool_use", id: "t1", name: "Read" }]), // 도구 id 중복 제거
+  userRow({ isCompactSummary: true }),
+  asstRow("w-3", { input_tokens: 1, output_tokens: 1 }),
+  userRow({ isMeta: true, origin: { kind: "peer" } }),
+  asstRow("w-4", { input_tokens: 2, output_tokens: 2 }),
+  userRow({ origin: { kind: "task-notification" } }, "queued-remote-notifications " + WAKE_BODY),
+  asstRow("w-5", { input_tokens: 3, output_tokens: 3 }, [{ type: "tool_use", id: "t3", name: "mcp__srvA__other" }]),
+  userRow({ origin: { kind: "task-notification" } }),
+  asstRow("w-6", { input_tokens: 4, output_tokens: 4 }),
+  userRow({ isMeta: true }, WAKE_STOP_BODY),
+  userRow({ isMeta: true }, "skill body " + WAKE_BODY), // 메타 행은 원인을 바꾸지 않는다
+  asstRow("w-7", { input_tokens: 5, output_tokens: 5 }),
+  userRow({}, "plain " + WAKE_BODY), // 어디에도 안 맞으면 unknown
+  asstRow("w-8", { input_tokens: 6, output_tokens: 6 }),
+  asstRow("w-side", { input_tokens: 99, output_tokens: 99 }, [{ type: "tool_use", id: "t9", name: "SIDE_TOOL" }], { isSidechain: true }),
+].map(L).join("\n") + "\n";
+
+const wake = analyzeMainWakeText(wakeText);
+const causeOf = (key) => wake.wakeCauses.find((c) => c.cause === key);
+check("wake: 원인 7종이 행 순서대로 붙고 요청 수 합은 메인 요청 수(중복·사이드체인 제외 9건)", () => {
+  assert.equal(wake.wakeCauses.reduce((sum, c) => sum + c.requests, 0), 9);
+  assert.equal(causeOf("owner").requests, 2, "w-1, w-2 (tool_result 는 원인 유지)");
+  assert.equal(causeOf("owner").turns, 1);
+  assert.equal(causeOf("compaction").requests, 1);
+  assert.equal(causeOf("agent_message").requests, 1);
+  assert.equal(causeOf("remote_notification").requests, 1);
+  assert.equal(causeOf("agent_notification").requests, 1);
+  assert.equal(causeOf("stop_hook").requests, 1, "스킬 메타 행은 원인을 바꾸지 않는다");
+  assert.equal(causeOf("stop_hook").turns, 1);
+  assert.equal(causeOf("unknown").requests, 2, "첫 원인 전 w-0 과 plain 행 뒤 w-8");
+  assert.equal(causeOf("unknown").turns, 1);
+});
+
+check("wake: 같은 requestId 가 나뉜 행은 한 번만 세고 캐시 읽기·쓰기는 요청 단위로 합산", () => {
+  const owner = causeOf("owner");
+  assert.equal(owner.tokens.cacheRead, 100, "w-1 한 번만(나뉜 행 중복 제외), w-2 는 미확인");
+  assert.equal(owner.unknown.cacheRead, 1, "w-2 는 cache_read 없음 → 미확인 1건");
+  assert.equal(owner.cacheWrite.total, 7, "1h 3 + 5m 4, w-1 한 번");
+  assert.equal(owner.cacheWrite.unknown, 1, "w-2 는 캐시 쓰기 필드 없음");
+});
+
+check("wake: 도구는 tool_use id 로 중복 제거하고 mcp__ 는 서버까지만 묶는다. 사이드체인 도구는 없다", () => {
+  assert.deepEqual(wake.mainTools, [{ name: "mcp__srvA", count: 2 }, { name: "Read", count: 1 }]);
+});
+
+check("wake: 분석 결과 어디에도 본문·사이드체인 도구 이름·도구 입력 조각이 없다", () => {
+  const serialized = JSON.stringify(wake);
+  for (const bad of [WAKE_BODY, "SYNTH_STOP_MARKER", "SIDE_TOOL", "mcp__srvA__do"]) {
+    assert.equal(serialized.includes(bad), false, `leak: ${bad}`);
+  }
+});
+
+check("wake: 기록이 없으면 빈 배열이고 F1 블록에 원인·도구 줄이 없다", () => {
+  const empty = analyzeMainWakeText(L(userRow({ origin: { kind: "human" } })) + "\n");
+  assert.deepEqual(empty, { wakeCauses: [], mainTools: [] });
+  const block = claudeSessionUsageF1Block({ ...summarizeUsage([], { groupBy: "agent" }), wakeCauses: [], mainTools: [] });
+  assert.equal(block.includes("깨어난 원인별"), false);
+  assert.equal(block.includes("main 도구"), false);
+  assert.equal(block, claudeSessionUsageF1Block(summarizeUsage([], { groupBy: "agent" })));
+});
+
+check("wake CLI: 텍스트·--json 에 원인·도구 줄이 붙고 본문·세션 id 가 없으며 합계가 맞는다", () => {
+  const wakeRoot = path.join(root, "wake-root", "projects", "synth-wake-slug");
+  fs.mkdirSync(wakeRoot, { recursive: true });
+  fs.writeFileSync(path.join(wakeRoot, "synth-wake.jsonl"), wakeText);
+  const wakeRootArg = path.join(root, "wake-root", "projects");
+  const text = runSession(["--session", "synth-wake", "--f1", "--root", wakeRootArg]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.ok(text.stdout.includes("- 깨어난 원인별(main): 사용자 입력 1번·요청 2건·캐시 읽기 100 (미확인 1건 제외) / "), text.stdout);
+  assert.ok(text.stdout.includes("- main 도구: mcp__srvA 2 / Read 1\n"), text.stdout);
+  for (const bad of [WAKE_BODY, "SYNTH_STOP_MARKER", "SIDE_TOOL", "synth-wake-slug", "synth-wake.jsonl", "msg-w-1"]) {
+    assert.equal(text.stdout.includes(bad), false, `leak: ${bad}`);
+  }
+  assert.equal(text.stdout.includes("synth-wake"), false, "세션 id 없음");
+
+  const json = runSession(["--session", "synth-wake", "--json", "--root", wakeRootArg]);
+  assert.equal(json.status, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  const mainGroup = parsed.groups.find((g) => g.agentType === "main");
+  assert.equal(parsed.wakeCauses.reduce((sum, c) => sum + c.requests, 0), mainGroup.requests, "원인별 합 = 메인 요청 수");
+  assert.deepEqual(parsed.mainTools, [{ name: "mcp__srvA", count: 2 }, { name: "Read", count: 1 }]);
+  assert.equal(parsed.schema, SESSION_USAGE_SCHEMA, "스키마 이름은 그대로");
+  assert.equal(json.stdout.includes(WAKE_BODY), false);
+});
+
+check("wake CLI: 메인 기록이 없는 세션은 원인·도구 줄 없이 기존 블록과 같다", () => {
+  const emptyRoot = path.join(root, "empty-wake-root", "projects", "synth-empty-slug");
+  fs.mkdirSync(emptyRoot, { recursive: true });
+  fs.writeFileSync(path.join(emptyRoot, "synth-empty.jsonl"), L(userRow({ origin: { kind: "human" } })) + "\n");
+  const run = runSession(["--session", "synth-empty", "--f1", "--root", path.join(root, "empty-wake-root", "projects")]);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, claudeSessionUsageF1Block(summarizeUsage([], { groupBy: "agent" })));
 });
 
 fs.rmSync(root, { recursive: true, force: true });
