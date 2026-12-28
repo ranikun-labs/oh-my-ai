@@ -706,21 +706,35 @@ export function motionFacts(html) {
   };
 }
 
+const LATE_MOTION_IDS = ["motion-timing", "motion-reduced", "motion-forbidden"];
+
 /**
- * 우리 움직임 절(§1.1~1.3)이 아직 안 들어간 몫. 평가 때 뒤늦게 더하는 절이 외부 발췌에 밀려 빠지지 않도록 미리 잡는다.
- * 이미 제작 요청문에 PASS로 든 절은 뺀다. 원문을 읽지 못하면 0으로 두고, 그 실패는 평가 때 NOT_RUN으로 기록된다.
+ * 우리 움직임 절(§1.1~1.3)의 글자 수를 제작 전에 한 번 잰다. 평가 때 addSection이 읽는 것과 같은 고정 커밋 원문을 본다.
+ * 원문을 못 읽으면 평가 때도 NOT_RUN이라 아무것도 들어가지 않으므로 0이 맞다. 이 0은 run.external에 남긴다.
  */
-export function lateMotionReserve({ config, context }) {
-  let chars = 0;
-  for (const id of ["motion-timing", "motion-reduced", "motion-forbidden"]) {
+export function lateMotionSizes({ config, context }) {
+  const sizes = {};
+  for (const id of LATE_MOTION_IDS) {
     if ((context.expert ?? []).some(row => row.id === id && row.status === "PASS")) continue;
     const rule = EXPERT_RULES.find(item => item.id === id);
     try {
-      const located = locateRule(fs.readFileSync(path.join(config.designSystem.repo, rule.path), "utf8"), rule);
-      if (located.body) chars += located.body.length + 20;
-    } catch { /* 원문을 못 읽으면 평가 때 NOT_RUN으로 남는다 */ }
+      const file = context.bundle.add(EXPERT_KIND, { repo: "design-system", path: rule.path }, { inject: false });
+      const located = locateRule(file.text, rule);
+      sizes[id] = located.body ? located.body.length + 20 : 0;
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      sizes[id] = 0;
+    }
   }
-  return chars;
+  return sizes;
+}
+
+/** 제작 전에 잡은 움직임 절 몫 가운데 아직 평가 때 넣지 않은 몫. 이미 넣은 절은 빼서 두 번 세지 않는다. */
+export function lateMotionPending({ sizes, context }) {
+  return LATE_MOTION_IDS.reduce((sum, id) => {
+    const done = (context.expertLate ?? []).some(row => row.id === id && row.status === "PASS");
+    return sum + (done ? 0 : sizes[id] ?? 0);
+  }, 0);
 }
 
 /**
