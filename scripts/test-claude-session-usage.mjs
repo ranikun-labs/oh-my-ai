@@ -786,6 +786,113 @@ check("wake CLI: 메인 기록이 없는 세션은 원인·도구 줄 없이 기
   assert.equal(run.stdout, claudeSessionUsageF1Block(summarizeUsage([], { groupBy: "agent" })));
 });
 
+// ---------------------------------------------------------------------------
+// RPL-141 도중 도착: attachment.queued_command 행은 깨어남(user 행)과 따로 센다.
+// 깨어남은 턴 원인을 바꾸고, 도중 도착은 midTurnArrivals 와 requestsAfterArrival(참고값)만 늘린다.
+// ---------------------------------------------------------------------------
+const QBODY = "SYNTH_QUEUED_BODY_MARKER";
+const queuedRow = (origin, prompt, id, extra = {}) => ({
+  type: "attachment",
+  sessionId: "synth-queued",
+  timestamp: TS,
+  attachment: { type: "queued_command", prompt, commandMode: "prompt", origin, delivery_id: id, source_uuid: `src-${id}`, timestamp: TS, ...extra },
+});
+const QSEQ = [
+  asstRow("q-0"), // 첫 원인 전 → unknown
+  userRow({ origin: { kind: "human" } }),
+  asstRow("q-1"),
+  queuedRow({ kind: "peer" }, QBODY, "d1", { isMeta: true }), // 다른 에이전트 메시지 도착
+  asstRow("q-2"),
+  asstRow("q-3"), // d1 뒤 요청 2건
+  queuedRow({ kind: "task-notification" }, QBODY, "d2"), // 하위 에이전트 완료 알림 도착
+  queuedRow({ kind: "task-notification" }, "queued-remote-notifications " + QBODY, "d3"), // 원격 알림 도착
+  queuedRow({ kind: "human" }, QBODY, "d4"), // 사용자 입력 도착
+  asstRow("q-4"), // d4 뒤 요청 1건
+  userRow({ origin: { kind: "human" } }), // 깨어남: 창을 닫는다
+  asstRow("q-5"),
+  queuedRow({ kind: "auto-continuation" }, QBODY, "d5", { isMeta: true }), // 모르는 kind 는 isMeta 보다 먼저 unknown
+  userRow({ origin: { kind: "task-notification" } }), // 깨어남(완료 알림)
+  asstRow("q-6"),
+  asstRow("q-side", { input_tokens: 9, output_tokens: 9 }, [], { isSidechain: true }),
+].map(L).join("\n") + "\n";
+const qWake = analyzeMainWakeText(QSEQ);
+const qCause = (key) => qWake.wakeCauses.find((c) => c.cause === key);
+
+check("queued: 도중 도착 4종(사용자·다른 에이전트·완료 알림·원격 알림)과 모르는 kind 가 각각 한 번 센다", () => {
+  assert.equal(qCause("owner").midTurnArrivals, 1);
+  assert.equal(qCause("agent_message").midTurnArrivals, 1);
+  assert.equal(qCause("agent_notification").midTurnArrivals, 1);
+  assert.equal(qCause("remote_notification").midTurnArrivals, 1);
+  assert.equal(qCause("unknown").midTurnArrivals, 1, "auto-continuation + isMeta 는 unknown 도착");
+});
+
+check("queued: 도중 도착은 깨어남과 분리되어 턴 수를 바꾸지 않는다(owner 턴 2, 도착 1)", () => {
+  assert.equal(qCause("owner").turns, 2);
+  assert.equal(qCause("agent_notification").turns, 1, "도착(d2)은 턴이 아니다");
+  assert.equal(qCause("agent_message").turns, 0);
+  assert.equal(qCause("remote_notification").turns, 0);
+});
+
+check("queued: 요청 수는 턴을 시작한 원인에 귀속하고 합계는 메인 요청 수와 같다(7건)", () => {
+  assert.equal(qCause("owner").requests, 5, "q-1..q-5 는 깨어남 owner 에 귀속");
+  assert.equal(qCause("agent_notification").requests, 1, "q-6");
+  assert.equal(qCause("unknown").requests, 1, "q-0");
+  assert.equal(qWake.wakeCauses.reduce((sum, c) => sum + c.requests, 0), 7);
+});
+
+check("queued: 도착 뒤 요청은 다음 깨어남 또는 다음 도착 전까지만 참고값으로 센다", () => {
+  assert.equal(qCause("agent_message").requestsAfterArrival, 2, "q-2, q-3");
+  assert.equal(qCause("owner").requestsAfterArrival, 1, "q-4 (d4 뒤, 깨어남 전)");
+  assert.equal(qCause("agent_notification").requestsAfterArrival, 0);
+  assert.equal(qCause("remote_notification").requestsAfterArrival, 0, "다음 도착(d4) 전 요청이 없다");
+  assert.equal(qCause("unknown").requestsAfterArrival, 0);
+});
+
+check("queued: 요청이 0건인 도착 원인 항목도 뺀다(요청 합계는 그대로)", () => {
+  const onlyArrival = qCause("remote_notification");
+  assert.ok(onlyArrival, "remote_notification 항목 유지");
+  assert.equal(onlyArrival.requests, 0);
+  assert.equal(onlyArrival.midTurnArrivals, 1);
+});
+
+check("queued: 메인 요청이 하나도 없으면 도착·깨어남이 있어도 원인 목록은 빈 배열(기존 출력 유지)", () => {
+  const none = analyzeMainWakeText(L(queuedRow({ kind: "peer" }, QBODY, "d-none", { isMeta: true })) + "\n" + L(userRow({ origin: { kind: "human" } })) + "\n");
+  assert.deepEqual(none.wakeCauses, []);
+});
+
+check("queued: 모르는 origin.kind 는 user 행에서도 isMeta 보다 먼저 unknown 이다", () => {
+  const r = analyzeMainWakeText([asstRow("u-0"), userRow({ origin: { kind: "auto-continuation" }, isMeta: true }), asstRow("u-1")].map(L).join("\n") + "\n");
+  assert.equal(r.wakeCauses.find((c) => c.cause === "unknown").turns, 1);
+  assert.equal(r.wakeCauses.find((c) => c.cause === "stop_hook"), undefined);
+});
+
+check("queued: origin 이 없는 queued 행은 Stop 훅 판정만 쓰고, 그 밖의 메타는 도착으로 세지 않는다", () => {
+  const r = analyzeMainWakeText([asstRow("n-0"), queuedRow(undefined, WAKE_STOP_BODY, "d-stop", { isMeta: true }), queuedRow(undefined, "skill " + QBODY, "d-skill", { isMeta: true }), asstRow("n-1")].map(L).join("\n") + "\n");
+  assert.equal(r.wakeCauses.find((c) => c.cause === "stop_hook").midTurnArrivals, 1);
+  assert.equal(r.wakeCauses.find((c) => c.cause === "unknown").midTurnArrivals, 0, "스킬 메타 도착은 세지 않는다");
+});
+
+check("queued CLI: 도착 줄은 신호 수임을 밝히고 본문·delivery 값이 출력에 없으며 기존 줄은 그대로다", () => {
+  const qRoot = path.join(root, "queued-root", "projects", "synth-queued-slug");
+  fs.mkdirSync(qRoot, { recursive: true });
+  fs.writeFileSync(path.join(qRoot, "synth-queued.jsonl"), QSEQ);
+  const qRootArg = path.join(root, "queued-root", "projects");
+  const text = runSession(["--session", "synth-queued", "--f1", "--root", qRootArg]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.ok(text.stdout.includes("도중 도착 신호(main"), text.stdout);
+  assert.ok(text.stdout.includes("에이전트 수 아님"), text.stdout);
+  assert.ok(text.stdout.includes("깨어난 원인별(main):"), text.stdout);
+  for (const bad of [QBODY, "queued-remote-notifications", "d1", "d4", "src-d1", "synth-queued-slug", "synth-queued.jsonl"]) {
+    assert.equal(text.stdout.includes(bad), false, `leak: ${bad}`);
+  }
+  const json = runSession(["--session", "synth-queued", "--json", "--root", qRootArg]);
+  assert.equal(json.status, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  const mainGroup = parsed.groups.find((g) => g.agentType === "main");
+  assert.equal(parsed.wakeCauses.reduce((sum, c) => sum + c.requests, 0), mainGroup.requests, "원인별 합 = 메인 요청 수");
+  assert.equal(json.stdout.includes(QBODY), false);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 
 let failed = 0;
