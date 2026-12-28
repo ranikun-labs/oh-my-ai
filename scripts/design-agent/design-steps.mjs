@@ -180,7 +180,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });
       const empty = plan.required.length === 0 && plan.help.length === 0;
       if (!empty) context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
-      run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
+      run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, motion_read: html === null ? "해당 없음" : motionFacts(html).status, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
       return empty ? "" : block.text;
     };
     // 그림은 맥락 단계가 고른 것만 쓴다. 고르지 않았으면 빈 목록이라 요청문과 작업 폴더가 예전과 같다.

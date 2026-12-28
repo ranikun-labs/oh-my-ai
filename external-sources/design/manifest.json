@@ -22,7 +22,7 @@
     "craft-floor"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "skill/reference 중 layout·polish·distill·clarify·craft-floor. skill/agents 파일은 보류(deferred.md)",
    "excluded": [
     {
@@ -107,7 +107,7 @@
      "sha256": "8f184179717245090e3176177011be0c43c51d0c1dae89e1b3bc1805e3e17216"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "external-sources/design/deferred.md"
   },
   {
@@ -125,7 +125,7 @@
     "cjk"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "skills/unslop/SKILL.md, references/cjk.md. references/signs.md는 보류(deferred.md)",
    "excluded": [
     {
@@ -200,7 +200,7 @@
      "sha256": "065f9a4efea41580ff4ab5aebfdf591ed8b8ed66f0c266b2e354170127789bcc"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "external-sources/design/conflicts.md"
   },
   {
@@ -221,7 +221,7 @@
     "feedback"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "skills/make-interfaces-feel-better 9개 중 4개(surfaces, icons, typography, feedback). SKILL.md·animations·interactions는 보류(deferred.md)",
    "excluded": [
     {
@@ -290,7 +290,7 @@
      "sha256": "1f1906463dfed16029777a42c316b7bc5b44ad8a683112ab9dcf06028aeba16d"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "external-sources/design/conflicts.md"
   },
   {
@@ -310,7 +310,7 @@
     "operations"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "skills/taste-skill/references/compose.md, subskills/workspace/SKILL.md, subskills/operations/SKILL.md",
    "excluded": [
     {
@@ -550,7 +550,7 @@
      "sha256": "fe91f171d7b388cdf3c5e4e7480394d66cd946d9013c8b048e2b4bc597d7e6cb"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "none"
   },
   {
@@ -569,7 +569,7 @@
     "interrupt-ui"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "skills/emil-design-eng/SKILL.md, skills/interrupt-ui/SKILL.md. break-ui 2개는 보류(deferred.md)",
    "excluded": [
     {
@@ -615,7 +615,7 @@
      "sha256": "b59edeb59f36e892500a279f3cc51f5b5ef4ed227ebfc3e63b223ac97eecc906"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "external-sources/design/conflicts.md"
   },
   {
@@ -633,7 +633,7 @@
     "web-ui-review"
    ],
    "adoption_type": "preserved-skill",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "command.md 전체(정본 저장소 맨 위 파일). 정본 raw 주소 sha256 d246b026…와 같은 커밋 LICENSE 6cd1609c…와 보관본이 일치함을 직접 확인",
    "excluded": [],
    "files": [
@@ -650,7 +650,7 @@
      "sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "none"
   },
   {
@@ -669,7 +669,7 @@
     "feedback"
    ],
    "adoption_type": "knowledge-reference",
-   "adoption_state": "pinned",
+   "adoption_state": "connected",
    "scope": "src/ui-ux-pro-max/data/ux-guidelines.csv. quick-reference.md는 보류(deferred.md)",
    "excluded": [
     {
@@ -708,7 +708,7 @@
      "sha256": "03b89ae5e237ab2f23a2e9a7ecebd5d70e42776341d0d7eb7302393fbd79c26a"
     }
    ],
-   "integration": "none",
+   "integration": "skills/design/references/external-selection.json: 작업 유형별 발췌를 external.mjs가 요청문에 넣음",
    "conflicts": "external-sources/design/conflicts.md"
   },
   {
@@ -769,7 +769,7 @@
   {
    "path": "skills/design/references/external-selection.json",
    "role": "selection",
-   "sha256": "08c027439b006a039ca14643e0030d8a5ba45f6949d9c939e5be1da3054e3314",
+   "sha256": "fbc482e3c5ca1c8947c22f6533f4f72de7f755feed95db070aa80052d19b4128",
    "purpose": "작업 유형별 발췌 선택표와 줄 범위. 원본 목록의 commit과 맞아야 한다"
   }
  ]

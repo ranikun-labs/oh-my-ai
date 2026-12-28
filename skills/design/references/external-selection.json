@@ -85,7 +85,7 @@
    "path": "impeccable/skill/reference/clarify.md",
    "ranges": [
     [
-     20,
+     18,
      29
     ],
     [
@@ -93,7 +93,7 @@
      61
     ]
    ],
-   "first_line": "## Set the message hierarchy"
+   "first_line": "Infer audience and task from product context and surrounding UI. Ask before changing factual claims, legal meaning, or a term that may be domain-specific."
   },
   "DS": {
    "source_id": "impeccable",
@@ -140,6 +140,7 @@
   "UK": {
    "source_id": "unslop",
    "path": "unslop/skills/unslop/SKILL.md",
+   "note": "3단계 발췌: 원문 과정 전체 중 3단계만 싣는다",
    "ranges": [
     [
      40,

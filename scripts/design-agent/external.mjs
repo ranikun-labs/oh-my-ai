@@ -90,7 +90,8 @@ export function loadExternal({ root = ROOT } = {}) {
     if (spec.first_line !== undefined && lines[ranges[0][0] - 1] !== spec.first_line) fail("external_selection_invalid", `선택표 첫 줄이 원본과 다릅니다: ${id}`);
     // 떨어진 줄 범위마다 우리 머리말을 붙여, 생략이 본문에서 보이게 한다.
     const pieces = ranges.map(([a, b]) => `[발췌 L${a === b ? a : `${a}-${b}`}]\n${lines.slice(a - 1, b).join("\n")}`);
-    const text = pieces.join("\n\n");
+    // 원문을 일부만 싣는 표시(예: 3단계 발췌)는 본문 머리에 적어, 생략이 보이게 한다.
+    const text = [spec.note ? `[${spec.note}]` : null, ...pieces].filter(Boolean).join("\n\n");
     if (text.includes("</전문 지침")) fail("external_manifest_invalid", `원본에 경계 표시가 있습니다: ${id}`);
     units[id] = { id, source: spec.source_id, commit: source.commit, license: source.license, path: repoPath, text, sha256: sha256(Buffer.from(text)) };
   }
