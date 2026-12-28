@@ -13,7 +13,7 @@
   - Jakub(make-interfaces-feel-better): 원문 보관(MIT). 우리 요약에 일부 반영.
   - Taste: 원문 보관(MIT). 우리 요약에 반영한 것 없음.
   - Emil: 원문 보관(MIT). 우리 요약에 일부 반영.
-  - Vercel(web-interface-guidelines command.md): 원문 보관(정본 434b7f9와 sha256 일치, LICENSE는 정본에서 받음). 우리 요약에 일부 반영.
+  - Vercel(web-interface-guidelines command.md): 원문 보관(정본 434b7f9 raw 주소의 sha256 일치, 같은 커밋 LICENSE 확인). 우리 요약에 일부 반영.
   - UI/UX Pro Max: 원문 보관(입력 폼·피드백 관련 2개 파일, MIT).
   - deslop-ui: 보류. 허가 표시가 없어 원문을 복사하지 않았다.
   - UIZZE: 보류(UNKNOWN). 원문을 확인하지 못해 복사하지 않았다. 고정된 버전과 주소를 확인하지 못해 manifest에도 항목을 두지 않았다.
@@ -45,7 +45,7 @@
 | [emilkowalski/skills](https://github.com/emilkowalski/skills), `82d613b20ae1ef6e8c1951232d8f8edabf784f95` | Emil Kowalski | MIT (`LICENSE`) | 나쁜 값으로 다시 재기. 원문 `skills/break-ui/SKILL.md` 66~68행(빈 값·한 개·아주 많은 값)과 127행("Never truncate numbers, amounts, dates")에 같은 방법이 있다. 우리 규칙의 "숫자·금액·날짜는 줄이거나 반올림하거나 말줄임하지 않는다"(`scripts/design-agent/content.mjs`)가 127행과 같은 뜻이다. 우리 문장은 다시 쓴 것이다 | 원문의 나머지 항목(이메일·URL 긴 값 등 목록)은 가져오지 않음 |
 | [jakubkrehel/make-interfaces-feel-better](https://github.com/jakubkrehel/make-interfaces-feel-better), `9aa32c09fcc396e1bbcab01ab43eb25a7434f12d` | Jakub Krehel | MIT (`LICENSE`) | 짧은 한국어 제목 줄 고르기. 원문 `skills/make-interfaces-feel-better/typography.md`의 줄바꿈 표(짧은 제목은 `text-wrap: balance`)와 같은 아이디어 (`scripts/design-agent/prompts.mjs` 제목 규칙) | 나머지 타이포그래피 규칙 |
 | [heydamir/unslop](https://github.com/heydamir/unslop), `7b01aa91a3f0074dadc00d6d4b3d098ab12dcbfd` | Damir Sokolovsky | CC BY 4.0 (`LICENSE`). README도 같은 라이선스와 저작자 표시를 요구 | 짧은 한국어 제목 줄 고르기. 원문 `skills/unslop/references/cjk.md` 22행(`word-break: keep-all`, `overflow-wrap: anywhere`)과 24행(짧은 제목에 `text-wrap: balance`). 세 방법 모두 우리 제목 규칙에 있다 (`scripts/design-agent/prompts.mjs` 45~46행) | 제품다운 요소 고르기는 비교 시험 대기. 23행(일본어·중국어 줄바꿈)은 반영하지 않음 |
-| [vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills), `18e8440f8e9eebe072fe1617bf19af957e942a97` | UNKNOWN (LICENSE 파일 없음: 404). README 맨 아래 License 항목에 "MIT"만 있음 | MIT (README 표기만 확인) | 나쁜 값으로 다시 재기. `skills/web-design-guidelines/references/command.md` 73~76행(긴 내용 처리, 빈 상태 처리, 짧음·보통·아주 긴 입력 예상)은 원본 `vercel-labs/web-interface-guidelines` `434b7f91364665f2f733b310ec54809bf8f37937`의 같은 줄과 글자 단위로 같다. 이 파일의 저작권자는 Vercel Labs(2025, MIT, `LICENSE`)이다 | 웹 디자인 지침의 나머지 문장 |
+| [vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills), `18e8440f8e9eebe072fe1617bf19af957e942a97` | 정본 vercel-labs/web-interface-guidelines `434b7f91364665f2f733b310ec54809bf8f37937`의 LICENSE(raw 주소 확인, MIT). 사본 저장소 agent-skills에는 LICENSE 없음 | MIT (README 표기만 확인) | 나쁜 값으로 다시 재기. `skills/web-design-guidelines/references/command.md` 73~76행(긴 내용 처리, 빈 상태 처리, 짧음·보통·아주 긴 입력 예상)은 원본 `vercel-labs/web-interface-guidelines` `434b7f91364665f2f733b310ec54809bf8f37937`의 같은 줄과 글자 단위로 같다. 이 파일의 저작권자는 Vercel Labs(2025, MIT, `LICENSE`)이다 | 웹 디자인 지침의 나머지 문장 |
 | [leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill), `033b4aa63209158a6a8dd90c8a20bc2e782efbca` | Leonxlnx | MIT (`LICENSE`). README에 사진·글꼴은 별도 라이선스라는 문장이 있음(해당 파일은 확인하지 않음) | 없음 | 먼저 볼 것 하나를 뚜렷하게, 제목만 읽어도 이어지게는 비교 시험 대기. 사진·글꼴 자산은 가져오지 않음 |
 | [nextlevelbuilder/ui-ux-pro-max-skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), `6ee57c6a2942d0ab868b022229f5a20c306e9f9a` | Next Level Builder (2024) | MIT (`LICENSE`) | 없음 | 제목만 읽어도 이어지게는 비교 시험 대기 |
 | [gwevans/skills](https://github.com/gwevans/skills), `cf18a3126f4f20687a6a667b62dd0fbf161a2667` (`skills/deslop-ui/SKILL.md`) | 저작권 표기 없음 (저장소 소유 계정만 확인) | 허가 표시 없음. `LICENSE` 파일 404. README와 SKILL.md에 라이선스 문구 없음 | design-system 저장소 `docs/rules/motion.md` §1.11(불러오는 화면의 배치를 실제 화면과 맞춤). 원문 50행의 뼈대 아이디어(최종 배치에 맞춘 뼈대 하나)를 우리 문장으로 다시 씀. 원문 문장은 인용하지 않음 | 나머지 규칙은 전부 보류. 원문은 복사하지 않음 |
@@ -59,6 +59,6 @@
 
 ## 확인하지 못한 것 (UNKNOWN)
 
-- vercel-labs/agent-skills 저작권자: LICENSE 파일이 없어 이 저장소 기준으로는 확인하지 못함. 원본 web-interface-guidelines의 저작권 표기(Vercel Labs 2025)는 확인함.
+- Vercel 저작권자: 정본 LICENSE 기준 `Copyright (c) 2025 Vercel Labs`(raw 주소에서 직접 확인, sha256 6cd1609c…).
 - deslop-ui 라이선스: 확인되지 않음. 표시 의무가 법적으로 있는지는 판단하지 않는다.
 - 비교 시험 대기 세 방법(먼저 볼 것 하나, 제목만 읽어도 이어짐, 제품다운 요소)의 반영 여부는 시험 뒤 결정한다.

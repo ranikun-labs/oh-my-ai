@@ -31,6 +31,26 @@
      "path": "skill/reference/ (위 목록 외 파일)",
      "kind": "excluded-group",
      "reason": "명령 무효화·범위 밖(plan DEFER)"
+    },
+    {
+     "path": "skill/reference/android.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skill/agents/impeccable-finish-reviewer.md, skill/reference/layout.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skill/reference/ios.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skill/agents/impeccable-finish-reviewer.md, skill/reference/layout.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skill/reference/live.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skill/reference/layout.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skill/reference/new-work.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skill/reference/layout.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -115,6 +135,36 @@
      "path": "(저장소 영상·rtl·그림 자료)",
      "kind": "excluded-group",
      "reason": "범위 밖(plan DEFER), 그림은 권리 미확인으로 제외"
+    },
+    {
+     "path": "skills/unslop/references/effects.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/references/refs.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/references/refs/story-dashboard-frames.webp",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/references/rtl.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md, skills/unslop/references/signs.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/references/tokens.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/unslop/references/visuals.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/unslop/SKILL.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -173,6 +223,16 @@
      "path": "(저장소 나머지 절·파일)",
      "kind": "excluded-group",
      "reason": "performance·review 등 범위 밖(plan DEFER)"
+    },
+    {
+     "path": "skills/make-interfaces-feel-better/performance.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/make-interfaces-feel-better/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/make-interfaces-feel-better/review.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/make-interfaces-feel-better/SKILL.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -257,6 +317,201 @@
      "path": "(사진·글꼴·그림·3D 자산, 스크립트)",
      "kind": "excluded-group",
      "reason": "별도 라이선스 또는 무효화 대상, 가져오지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/craft/pairs/callout.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/README.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/bean-journal.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/brew-counter.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/build-distribution.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/coffee-service.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/counter-calendar.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/exposure-pairs.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/failure-excerpt.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/field-observations.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/gallery-own-c.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/index.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/light-studies.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/meter-contents.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/meter-portrait.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/meter-sequence.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/ridge-notebook.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/roast-notes.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/run-questions.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/run-waterfall.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/runner-plans.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/trail-editions.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/walk-export.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/assets/own/walk-extract.html",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/library/ideas.json",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/craft.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/expressive.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/layout-v4.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/layouts.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/mockups.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/sections-library.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/references/story.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/subskills/brand-mark/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/subskills/data-picture/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/subskills/illustrate/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/subskills/image-direction/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/subskills/mascot/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/tools/chart.mjs",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/taste-skill/tools/device.mjs",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/taste-skill/references/compose.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -312,6 +567,11 @@
      "path": "skills/ (위 4개 외)",
      "kind": "excluded-group",
      "reason": "animate·choreograph·손동작 등 범위 밖(plan DEFER)"
+    },
+    {
+     "path": "skills/choreograph/SKILL.md",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: skills/emil-design-eng/SKILL.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [
@@ -365,7 +625,7 @@
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "command.md 전체. source_revision은 정본 434b7f91로 표시. 파일 사본은 vercel-labs/agent-skills 18e8440f에서 가져왔고 sha256은 정본 값 d246b026…와 일치. 정본 내부 경로는 접근 불가(403)로 확인하지 못해 upstream_path는 사본 경로로 기록",
+   "scope": "command.md 전체(정본 저장소 맨 위 파일). 정본 raw 주소 sha256 d246b026…와 같은 커밋 LICENSE 6cd1609c…와 보관본이 일치함을 직접 확인",
    "excluded": [],
    "files": [
     {
@@ -375,8 +635,8 @@
      "sha256": "6cd1609c9c12233507cdd2ce0d32e9a721e3c27494951be06b90090deeeb7af2"
     },
     {
-     "path": "external-sources/design/vercel-web-interface-guidelines/skills/web-design-guidelines/references/command.md",
-     "upstream_path": "skills/web-design-guidelines/references/command.md",
+     "path": "external-sources/design/vercel-web-interface-guidelines/command.md",
+     "upstream_path": "command.md",
      "content_kind": "original",
      "sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234"
     }
@@ -412,6 +672,11 @@
      "path": "src/ui-ux-pro-max/data/ (ux-guidelines.csv 외)",
      "kind": "excluded-group",
      "reason": "범위 밖"
+    },
+    {
+     "path": ".claude/skills/ui-ux-pro-max/data/app-interface.csv",
+     "kind": "referenced",
+     "reason": "원문이 참조함(참조 위치: .claude/skills/ui-ux-pro-max/references/quick-reference.md). 이번 범위에서 보관하지 않음"
     }
    ],
    "files": [

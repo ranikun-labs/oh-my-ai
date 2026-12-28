@@ -126,7 +126,7 @@
 
 - 저작권자: Vercel Labs
 - 라이선스 파일: [LICENSE](external-sources/design/vercel-web-interface-guidelines/LICENSE)
-- 정본 라이선스 확인 방법: 정본 저장소 파일 LICENSE. 이 저장소 사본에는 LICENSE가 없다.
+- 라이선스 원문은 정본 저장소의 LICENSE를 기준으로 보관했다(이 저장소의 복사본 출처에는 LICENSE 파일이 없다).
 
 ### D7. ui-ux-pro-max-skill (MIT)
 
