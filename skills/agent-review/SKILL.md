@@ -21,7 +21,7 @@ Writer 결과를 Writer와 다른 컨텍스트에서 고정 HEAD 기준으로 �
 ## 절차
 1. 대상 확정: PR 번호, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수 범위를 정한다. 검수 대상 HEAD가 바뀌면 이전 결과는 그 HEAD에 대한 것이 아니다.
 2. 프롬프트 작성: `references/review-prompt-template.md`의 첫 검수 또는 Delta 템플릿에 자리표시자를 채운다. 건네기 전 `senior` Prompt Preflight를 1회 거친다.
-3. 디스패치: `independent-reviewer` 서브에이전트를 1회 띄운다. 실패하면 같은 호출을 반복하지 않고 오류 원문과 함께 멈춘다.
+3. 디스패치: `independent-reviewer` 서브에이전트를 1회 띄운다. model과 effort를 항상 직접 지정한다. 발효된 모델 정책 밖의 값이면 실행 전에 거부되므로 `ohmyai models default --role reviewer --runtime claude --grade <등급>`으로 허용 값을 확인한다. 실패하면 같은 호출을 반복하지 않고 오류 원문과 함께 멈춘다.
 4. 결과 수집: 에이전트가 돌려준 판정 본문(판정 어휘, Finding, 실행 위치, 실제 HEAD)을 그대로 받는다. 실제 HEAD가 요청과 다르면 BLOCKED로 보고한다.
 5. PR 기록: Main이 아래 형식의 PR 코멘트를 1개 남긴다. 검수하지 않았으면 같은 형식으로 `NOT_RUN` 또는 `SKIPPED`를 적고 PASS·MERGE_READY로 쓰지 않는다.
 6. 수정이 생기면 Delta 재검수를 같은 방식으로 한다. 변경 범위만 본다.
