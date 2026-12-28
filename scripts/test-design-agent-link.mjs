@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+// RPL-616 Lane B: 필수 링크 목적지·화면 제목 계약 시험. 측정 도구는 가짜 도구를 쓰고, 모델·브라우저·네트워크를 쓰지 않는다.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { contractChecks } from "./design-agent/measure.mjs";
+import { claimed, fakeAi, go, goal, html, HINT, pass, says, SORT, verdict, world } from "./fixtures/design-agent/kit.mjs";
+
+const LINK = "주문 내역 보기", TITLE = "불러오지 못했어요";
+function linkWorld(items) {
+  return world({
+    files: { "copy.ts": `hint: '${HINT}'\nsort: '${SORT}'\nlink: '${LINK}'\ntitle: '${TITLE}'\n` },
+    mutate: (config, { product }) => {
+      const source = { repo: product, path: "copy.ts" };
+      config.products.sample.screens.list.required = items(source).map(item => ({ source, ...item }));
+    },
+  });
+}
+const orders = [{ id: "link.orders", state: "default", kind: "action", text: LINK, href: "/orders" }];
+const titled = [{ id: "title.error", state: "error", kind: "text", text: TITLE, role: "title" }];
+
+test("링크 목적지: 원문 주소와 다르면 결함이고 기대 주소와 실제 주소를 함께 적는다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders/old">${LINK}</a>`), says());
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.equal(r.step("checks").status, "FAIL");
+  assert.ok(ai.calls[1].prompt.includes("[기계 검사 contract-link]") && ai.calls[1].prompt.includes("기대 /orders, 실제 /orders/old"));
+});
+
+test("링크 목적지: 같은 이름이 둘이면 하나만 달라도 결함이다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders">${LINK}</a><a href="/other">${LINK}</a>`), says());
+  const r = await go(ai, { w: linkWorld(() => orders) });
+  assert.ok(ai.calls[1].prompt.includes("실제 /other"));
+});
+
+test("링크 목적지: 끝 슬래시 하나만 다르면 같은 것으로 보고, 그 밖은 글자 그대로 비교한다", () => {
+  const view = { id: "v", visibleLinks: [{ name: LINK, href: "/orders/" }] };
+  assert.deepEqual(contractChecks(view, [{ id: "a", text: LINK, href: "/orders" }], "default").defects, []);
+  assert.equal(contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/Orders" }] }, [{ id: "a", text: LINK, href: "/orders" }], "default").defects.length, 1);
+});
+
+test("화면 제목: 실패 화면의 제목만 다르면 알림에 같은 문장이 있어도 결함이다", async () => {
+  const ai = fakeAi(claimed({}, `<div role="alert">${TITLE}</div><h1>주문 목록</h1>`), says());
+  const r = await go(ai, { w: linkWorld(() => titled) });
+  assert.ok(ai.calls[1].prompt.includes("[기계 검사 contract-title]") && ai.calls[1].prompt.includes(`기대 "${TITLE}"`) && ai.calls[1].prompt.includes("실제 \"주문 목록\""));
+});
+
+test("화면 제목: 제목이 같으면 결함이 없다", async () => {
+  const ai = fakeAi(claimed({}, `<h1>${TITLE}</h1>`), says());
+  const r = await go(ai, { w: linkWorld(() => titled) });
+  assert.ok(!ai.calls.some(call => call.prompt.includes("[기계 검사 contract-title]")));
+});
+
+test("확인 안 함: 옛 도구·잘린 목록·목록에 없는 이름·여러 h1·h1 없음·말줄임은 통과로 세지 않는다", () => {
+  const item = { id: "a", text: LINK, href: "/orders" };
+  assert.deepEqual(contractChecks({ id: "v" }, [item], "default").notRun, ["link-unmeasured:a"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [], visibleLinksTruncated: true }, [item], "default").notRun, ["link-truncated:a"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "다른 링크", href: "/x" }] }, [item], "default").notRun, ["link-not-listed:a"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleLinks: [{ name: "주문 내역 보…", href: "/orders" }] }, [item], "default").notRun, ["link-not-listed:a"]);
+  const t = { id: "t", text: TITLE, role: "title" };
+  assert.deepEqual(contractChecks({ id: "v" }, [t], "error").notRun, ["title-unmeasured:t"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleTitle: "가", visibleTitles: ["가", "나"] }, [t], "error").notRun, ["title-multiple:t"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleTitle: null }, [t], "error").notRun, ["title-missing:t"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleTitle: "불러오지 못했…" }, [t], "error").notRun, ["title-cut:t"]);
+});
+
+test("설정: 실행되는 주소와 잘못 붙은 선택 필드는 설정 단계에서 멈춘다", async () => {
+  const bad = await go(fakeAi(claimed({}, ), says()), { w: linkWorld(() => [{ id: "x", state: "default", kind: "action", text: LINK, href: "javascript:alert(1)" }]) });
+  assert.equal(bad.run.blocked?.code, "config_invalid");
+  const wrongKind = await go(fakeAi(claimed({}, ), says()), { w: linkWorld(() => [{ id: "y", state: "default", kind: "text", text: LINK, href: "/orders" }]) });
+  assert.equal(wrongKind.run.blocked?.code, "config_invalid");
+});
+
+test("필드를 쓰지 않으면 이전과 같다: 링크·제목 검사가 결함을 만들지 않는다", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/anything">${LINK}</a>`), pass);
+  const r = await go(ai, { w: linkWorld(() => [{ id: "plain", state: "default", kind: "action", text: LINK }]) });
+  assert.ok(!ai.calls.some(call => call.prompt.includes("[기계 검사 contract")));
+});
