@@ -67,6 +67,18 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 | `REVIEW_UNVERIFIED` | Reviewer independent context or fixed Base/HEAD cannot be established |
 | `SETTINGS_VERIFIED` | Only possible with an **actually trusted adapter**; still `review_acceptance=NOT_EVALUATED` |
 
+## 읽기 전용 Agent Bash 가드 (RPL-160)
+
+- 대상: 역할 이름 `ops-runner`, `independent-reviewer`인 Agent가 보낸 Bash 호출(PreToolUse 입력의 agent_type). 이름 비교는 `subagentRoleOf`와 같은 정규화를 쓴다(콜론 마지막 구간, 대소문자·구분자 무시). 다른 Agent·Main·작성 Agent·agent_type 없는 호출은 통과한다.
+- 구현: `scripts/lib/readonly-agent-bash-guard.mjs`. 진입점은 `scripts/oh-my-ai.mjs`의 Claude PreToolUse 훅(Agent 모델 가드 다음, 병합 경계 가드 전)이다. 허용이면 아무것도 내지 않고 거부면 deny만 낸다. allow는 내지 않는다.
+- 판정: 따옴표 밖의 연결자(`|`, `&&`, `;`)로 나눠 각 명령을 판정한다. 치환·백그라운드·glob·브레이스·서브셸·대입 접두어·예약어·줄바꿈은 거부한다. 리디렉션은 `2>&1`, `2>/dev/null`, `>/dev/null`만 허용한다. 명령 이름은 bare 이름만 허용한다(절대 경로·`command`·`env` 접두어는 거부).
+- 허용 목록(옵션까지 목록으로 본다, 모르는 옵션은 거부): git 조회(show·diff·log·status·rev-parse·ls-tree·ls-files·ls-remote·grep·merge-base·cat-file·blame·rev-list·branch 목록·worktree list·remote -v·이름 있는 remote의 fetch·merge-tree), 임시 폴더 안 clone과 그 안의 `checkout --detach <SHA>`, gh api GET(`decideGhApiRead` 재사용), gh pr view·pr checks·run view·run list, 파일 읽기 명령(cat·head·tail·wc·ls·stat·file·nl·cut·tr·uniq·diff·cmp·sha256sum·basename·dirname·realpath·pwd·echo·printf·true·date(+형식만)·jq(env와 달러 기호 거부)·sort·grep·rg·sed -n(주소+p)·find(exec·삭제·출력 파일 옵션 거부)), 추적되고 HEAD와 내용이 같은 `scripts/test-*.mjs`·`.sh`와 `scripts/(validate|test)-*.py`를 `node`·`bash`·`python3 -I`로 실행, `node --check <파일>`.
+- 비밀: 토큰·정책·환경 변수 노출 경로를 거부한다. `env`, `printenv`, `gh auth`, `.env*`, `~/.config/gh`, `~/.config/oh-my-ai/model-policy.json`, `/proc`, `.ssh` 계열과 `rev:.env` 형태의 git 인자.
+- cd: 파이프 밖에서 `&&` 또는 단독으로만 허용하고, 대상이 실제 디렉터리여야 한다.
+- 거부 메시지: 막힌 명령 이름, 사유, 허용 대안 한 줄, "우회하지 말고 확인하지 못함(UNKNOWN/BLOCKED)으로 보고"만 쓴다. 명령 전문과 비밀은 쓰지 않는다.
+- 한계: 허용된 시험 파일 자체가 실행 중 쓰는 것, Main이 다른 종류의 Agent에게 맡긴 조회, Codex, 내장 조사 Agent, 가드 설치 전 세션은 막지 못한다. 추적된 파일 내용을 git로 읽는 것도 비밀 이름 규칙 밖이면 막지 못한다.
+- 시험: `make test-readonly-agent-bash-guard` (`scripts/test-readonly-agent-bash-guard.mjs`).
+
 ## Current evidence and remaining gate
 
 Run `make test-agent-manifest-fixtures` and `node --check` for the 3 script files. These tests use synthetic adapter capability objects and an intentionally fake positive verifier; **67/67 fixtures do not prove real Codex/ChatGPT setting control**.

@@ -144,6 +144,10 @@ test-model-policy:
 test-agent-model-guard:
 	node ./scripts/test-agent-model-guard.mjs
 
+.PHONY: test-readonly-agent-bash-guard
+test-readonly-agent-bash-guard:
+	node ./scripts/test-readonly-agent-bash-guard.mjs
+
 # 원격 하네스 2단계 로컬 MCP 뼈대. server/ 의존성 설치(npm ci)가 필요하다.
 .PHONY: test-remote-harness-server
 test-remote-harness-server:
