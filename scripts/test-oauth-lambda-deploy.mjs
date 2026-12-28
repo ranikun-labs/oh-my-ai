@@ -114,6 +114,7 @@ case "$SVC:$SUB" in
   logs:create-log-group)
     touch "$S/lg" ;;
   logs:put-retention-policy)
+    if [ -n "$FAKE_RET_FAIL" ]; then echo "fake retention failure" >&2; exit 1; fi
     : ;;
   *) echo "unexpected call $SVC $SUB" >&2; exit 2 ;;
 esac
@@ -159,7 +160,7 @@ function seed(ctx, marks) {
   for (const mark of marks) fs.writeFileSync(path.join(ctx.state, mark), "");
 }
 
-function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT, script = SCRIPT, logRetention = "14" } = {}) {
+function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT, script = SCRIPT, logRetention = "14", retentionFail = "" } = {}) {
   const env = {
     PATH: `${ctx.bin}:${process.env.PATH}`,
     HOME: ctx.dir,
@@ -177,6 +178,7 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     FAKE_LOG_TAG_VALUE: "password-dev",
     FAKE_LOG_GROUP: LOG_GROUP,
     FAKE_LOG_RET: logRetention,
+    FAKE_RET_FAIL: retentionFail,
     FAKE_DESC: `src=${HEAD_SHA}`,
     FAKE_DESC_STICKY: "0",
     OAUTH_TOKEN_TABLE: TABLE_TOKEN,
@@ -1201,4 +1203,14 @@ test("로그 그룹이 없으면 만들고 보관 기간을 14일로 설정한�
   assert.equal(puts.length, 1);
   assert.match(puts[0], /--retention-in-days 14\b/);
   assert.doesNotMatch(puts[0], /--retention-in-days 7\b/);
+});
+
+// 로그 그룹을 만든 뒤 보관 기간 설정이 실패하면, 무엇이 남았는지 알려 주고 함수는 쓰지 않는다 (RPL-647 후속).
+test("로그 그룹 보관 기간 설정이 실패하면 남은 것(로그 그룹)을 알려 주고 함수는 쓰지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0, retentionFail: "1" });
+  assert.notEqual(r.status, 0, r.stdout);
+  assert.match(r.stderr, /로그 그룹 .*만들어졌고.*보관 기간 14일 설정이 실패/);
+  assert.match(r.stderr, /함수 코드·설정은 아직 쓰지 않았다/);
+  assert.doesNotMatch(r.calls, /CALL .* (create-function|update-function-code|update-function-configuration)\b/);
 });
