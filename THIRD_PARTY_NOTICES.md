@@ -134,10 +134,17 @@
 - 저작권자: Next Level Builder
 - 라이선스 파일: [LICENSE](external-sources/design/ui-ux-pro-max-skill/LICENSE)
 
+### D8. deslop-ui (MIT)
+
+- 저작권자: Grant Evans
+- 라이선스 파일: [LICENSE](external-sources/design/deslop-ui/LICENSE)
+- 고정 버전: gwevans/skills 저장소 `0215c2b578d84263fdcf993e3200d635beeb04e6`
+- 원문 SKILL.md는 고치지 않았다. 원문 보관은 자동 로딩·실행·규칙 채택 승인이 아니며, 현재 전달 대상이 아니다.
+
 ### 보류 (원문 미보관)
 
 - 사용 단계가 없어 보관하지 않은 원문 9개: 파일명·고정 URL·sha256·제외 사유는 `external-sources/design/deferred.md`에 있다. 제외 사유는 사용처 미정, 기존 기준과 충돌, 중복이다(한 파일에 둘 이상 해당할 수 있다). 기존 기준과 충돌은 4개(harden.md, impeccable-finish-reviewer.md, animations.md, quick-reference.md), 중복은 3개(harden.md, make-interfaces-feel-better의 SKILL.md, quick-reference.md)다. 이 파일들은 저장소에 없다.
-- deslop-ui: 라이선스 허가 확인 전이라 원문을 복사하지 않았다.
+- deslop-ui: 옛 버전(cf18a312)은 허가 표시가 없어 보관하지 않았다. 새 MIT 버전은 D8에서 보관한다.
 - UIZZE: 원문을 검증하지 못해 복사하지 않았다.
 
 ## MIT License 원문

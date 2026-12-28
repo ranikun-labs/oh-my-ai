@@ -714,20 +714,41 @@
   {
    "source_id": "deslop-ui",
    "upstream_url": "https://github.com/gwevans/skills",
-   "source_revision": "cf18a3126f4f20687a6a667b62dd0fbf161a2667",
+   "source_revision": "0215c2b578d84263fdcf993e3200d635beeb04e6",
    "retrieved_at": "2026-12-28",
    "reviewed_at": "2026-12-28",
-   "license": "NONE",
-   "license_files": [],
-   "attribution": "none",
+   "license": "MIT",
+   "license_files": [
+    "external-sources/design/deslop-ui/LICENSE"
+   ],
+   "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D8",
    "capabilities": [],
    "adoption_type": "preserved-skill",
-   "adoption_state": "held",
-   "scope": "원문 복사 없음. 라이선스 허가 전까지 링크와 우리 설명만 허용",
-   "excluded": [],
-   "files": [],
+   "adoption_state": "pinned",
+   "scope": "skills/deslop-ui/SKILL.md 원문 보관만. 전달은 꺼짐, 선택 대상 아님, 자동 로딩·실행·규칙 채택 승인 없음. 옛 버전 cf18a312는 허가 표시가 없어 보관하지 않음",
+   "excluded": [
+    {
+     "path": "skills/deslop-ui/ (옛 버전 cf18a312)",
+     "kind": "excluded-group",
+     "reason": "허가 표시 없는 옛 버전이라 보관하지 않음. 새 MIT 버전(0215c2b)만 보관. 전달·실행 대상 아님"
+    }
+   ],
+   "files": [
+    {
+     "path": "external-sources/design/deslop-ui/LICENSE",
+     "upstream_path": "LICENSE",
+     "content_kind": "original",
+     "sha256": "185f79c302d9d777ed3378f2ac7bd0b3ac3113a7e1b132de8d072300cd469712"
+    },
+    {
+     "path": "external-sources/design/deslop-ui/skills/deslop-ui/SKILL.md",
+     "upstream_path": "skills/deslop-ui/SKILL.md",
+     "content_kind": "original",
+     "sha256": "f09a762aaf2503b61f4acfa143766e0eb95ccaf54bbb3162bc053a6526d67e89"
+    }
+   ],
    "integration": "none",
-   "conflicts": "none"
+   "conflicts": "external-sources/design/conflicts.md"
   }
  ],
  "ours": [
