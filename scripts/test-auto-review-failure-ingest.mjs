@@ -134,6 +134,22 @@ t("분류 함수→코멘트→가져오기: 404 두 번·408 두 번은 기록 
   assert.equal(eventsOf2().length, 2);
 });
 
+// RPL-541 후속: 앞뒤 공백이 낀 scope 도 장부 정규화(trim)와 같게 맞춘다. 같은 코멘트는 한 번만 기록돼야 하고 STOP 이 나면 안 된다.
+t("scope 앞뒤 공백: \" RPL-541 \" 로 같은 코멘트를 두 번 넣어도 1건만 기록되고 STOP 이 아니다", () => {
+  const repo3 = join(root, "repo3");
+  const state3 = join(root, "state3");
+  const options3 = { stateRootOverride: state3 };
+  spawnSync("git", ["init", "-q", repo3]);
+  const padded = ingestComments({ comments: [botComment(801)], scope: " RPL-541 ", cwd: repo3, options: options3 });
+  const again = ingestComments({ comments: [botComment(801)], scope: " RPL-541 ", cwd: repo3, options: options3 });
+  assert.equal(padded[0].decision, "RECORDED");
+  assert.equal(again[0].decision, "DUPLICATE");
+  const location = resolveUserLocalStateLocation(repo3, LEDGER_FILE, options3);
+  const events = JSON.parse(readUserLocalState(location)).events;
+  assert.equal(events.length, 1);
+  assert.equal(events[0].scope, "RPL-541");
+});
+
 t("CLI: 입력 경로가 상대경로면 사용법 오류(2)로 끝나고 아무것도 기록하지 않는다", () => {
   assert.equal(main(["node", "x", "--input", "rel.json", "--scope", SCOPE], {}), 2);
 });

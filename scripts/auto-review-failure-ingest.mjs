@@ -20,8 +20,12 @@ const MARKER_LINE = /^<!-- auto-review-advisory head=([0-9a-f]{40}) -->$/;
 const MAX_INPUT_BYTES = 2_000_000;
 
 const rtrim = (s) => s.replace(/\r$/, "");
-// Jira 키는 대문자 그대로, 그 밖은 소문자(failure-ledger 의 scope 정규화와 같은 규칙).
-const normalizeScope = (s) => (/^[A-Z][A-Z0-9]+-[0-9]+$/.test(s) ? s : s.toLowerCase());
+// failure-ledger 의 scope 정규화와 같은 규칙: 앞뒤 공백을 자르고, Jira 키는 대문자 그대로, 그 밖은 소문자.
+// 장부 모듈의 normalizeScope 는 export 되어 있지 않아 같은 규칙을 여기 둔다(장부 모듈은 바꾸지 않는다). 규칙이 바뀌면 같이 바꾼다.
+const normalizeScope = (s) => {
+  const text = typeof s === "string" ? s.trim() : "";
+  return /^[A-Z][A-Z0-9]+-[0-9]+$/.test(text) ? text : text.toLowerCase();
+};
 
 // 같은 코멘트가 이미 기록됐는지 장부 파일을 읽어 확인한다(쓰기 없음).
 function alreadyRecorded({ cwd, scope, invariantKey, strategy, options }) {
@@ -33,7 +37,8 @@ function alreadyRecorded({ cwd, scope, invariantKey, strategy, options }) {
 }
 
 // 한 코멘트를 판정한다. 본문·오류 원문은 결과에 싣지 않는다.
-export function ingestOne({ comment, scope, cwd, options = {} }) {
+export function ingestOne({ comment, scope: rawScope, cwd, options = {} }) {
+  const scope = normalizeScope(rawScope);
   const id = comment?.id;
   if (!Number.isSafeInteger(id) || id <= 0) return { comment_id: null, decision: "UNKNOWN", reason: "코멘트 id 없음" };
   const out = (extra) => ({ comment_id: id, ...extra });
