@@ -105,7 +105,10 @@ case "$SVC:$SUB" in
   iam:create-role|iam:put-role-policy)
     touch "$S/iam-write-called" ;;
   logs:describe-log-groups)
-    if [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
+    case "$*" in
+      *retentionInDays*) if [ -f "$S/lg" ]; then echo "$FAKE_LOG_RET"; fi ;;
+      *) if [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
+    esac ;;
   logs:list-tags-for-resource)
     echo "$FAKE_LOG_TAG_VALUE" ;;
   logs:create-log-group)
@@ -156,7 +159,7 @@ function seed(ctx, marks) {
   for (const mark of marks) fs.writeFileSync(path.join(ctx.state, mark), "");
 }
 
-function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT, script = SCRIPT } = {}) {
+function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, extraEnv = {}, omitEnv = [], account = ACCOUNT, script = SCRIPT, logRetention = "14" } = {}) {
   const env = {
     PATH: `${ctx.bin}:${process.env.PATH}`,
     HOME: ctx.dir,
@@ -173,6 +176,7 @@ function run(ctx, args, { enable = true, fnExists = 0, url = 0, roleExists = 1, 
     FAKE_FN_TAG_VALUE: "password-dev",
     FAKE_LOG_TAG_VALUE: "password-dev",
     FAKE_LOG_GROUP: LOG_GROUP,
+    FAKE_LOG_RET: logRetention,
     FAKE_DESC: `src=${HEAD_SHA}`,
     FAKE_DESC_STICKY: "0",
     OAUTH_TOKEN_TABLE: TABLE_TOKEN,
@@ -1111,4 +1115,43 @@ test("ChatGPT 끄기 전체 비교: 연결 해제·재동의·폐기 재처리·
   delete expected.OAUTH_CHATGPT_CLIENT_ID;
   assert.deepEqual(after.vars, expected, "ChatGPT ID 말고 다른 이름이나 값이 달라졌다");
   assert.equal(after.vars.OAUTH_CLIENT_ID, CLIENT_ID);
+});
+
+// RPL-647 후속: 보관 기간은 인프라(Terraform, u10 로그 그룹 14일)가 정본이다. 기존 로그 그룹의 보관 기간은 바꾸지 않는다.
+const RETENTION_WRITE = / logs put-retention-policy /;
+test("로그 그룹이 있고 보관 기간이 14일이면 put-retention-policy를 부르지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["lg"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, logRetention: "14" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, RETENTION_WRITE);
+  assert.doesNotMatch(r.calls, / logs create-log-group /);
+});
+
+test("로그 그룹이 있으면 다른 보관 기간(예: 7일)이어도 바꾸지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["lg"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, logRetention: "7" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, RETENTION_WRITE);
+});
+
+test("로그 그룹이 있고 보관 기간이 없으면(무기한) 경고만 하고 바꾸지 않는다", () => {
+  const ctx = setup();
+  seed(ctx, ["lg"]);
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, logRetention: "None" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.calls, RETENTION_WRITE);
+  assert.match(r.stderr, /무기한/);
+});
+
+test("로그 그룹이 없으면 만들고 보관 기간을 14일로 설정한다(인프라와 같은 값)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, / logs create-log-group /);
+  const puts = r.calls.split("\n").filter((l) => RETENTION_WRITE.test(l));
+  assert.equal(puts.length, 1);
+  assert.match(puts[0], /--retention-in-days 14\b/);
+  assert.doesNotMatch(puts[0], /--retention-in-days 7\b/);
 });
