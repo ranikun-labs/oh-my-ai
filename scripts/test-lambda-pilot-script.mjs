@@ -253,7 +253,7 @@ test("계정이 다르면 중단하고 변경 호출을 하지 않는다", () =>
   assert.doesNotMatch(r.calls, /put-function-concurrency/);
 });
 
-test("stop은 동시 실행을 0으로, resume은 5로 바꾸고 값을 다시 확인한다", () => {
+test("stop은 동시 실행을 0으로, resume은 2로 바꾸고 값을 다시 확인한다", () => {
   const ctx = setup();
   const stop = run(ctx, ["stop", "--account", ACCOUNT], { fnExists: 1 });
   assert.equal(stop.status, 0, stop.stderr);
@@ -261,7 +261,7 @@ test("stop은 동시 실행을 0으로, resume은 5로 바꾸고 값을 다시 �
   assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "0");
   const resume = run(ctx, ["resume", "--account", ACCOUNT], { fnExists: 1 });
   assert.equal(resume.status, 0, resume.stderr);
-  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "5");
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "2");
 });
 
 test("destroy는 확인 문구 없이 실행되지 않고, --yes면 함수를 지운 뒤 역할을 지운다", () => {

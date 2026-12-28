@@ -88,9 +88,9 @@ test("workflow는 토큰을 출력하지 않는다", () => {
   assert.doesNotMatch(wf, /\bset -x\b|\bxtrace\b/);
 });
 
-test("배포 후 검증: 401과 동시 실행 5", () => {
+test("배포 후 검증: 401과 동시 실행 2", () => {
   assert.match(wf, /"\$code" = "401"/);
-  assert.match(wf, /"\$conc" = "5"/);
+  assert.match(wf, /"\$conc" = "2"/);
   assert.match(wf, /exit 1/);
 });
 

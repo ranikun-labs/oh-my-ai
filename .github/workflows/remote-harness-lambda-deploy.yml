@@ -135,13 +135,13 @@ jobs:
           done
           result="PASS"
           [ "$code" = "401" ] || result="FAIL"
-          [ "$conc" = "5" ] || result="FAIL"
+          [ "$conc" = "2" ] || result="FAIL"
           [ "$sha_result" = "PASS" ] || result="FAIL"
           {
             echo "### Remote harness Lambda pilot"
             echo "- function: $FUNCTION_NAME"
             echo "- no-token POST /mcp status: $code (expected 401)"
-            echo "- reserved concurrency: $conc (expected 5)"
+            echo "- reserved concurrency: $conc (expected 2)"
             echo "- deploy SHA in function Description: $sha_result (expected src=<checkout HEAD>)"
             echo "- verify: $result"
           } >> "$GITHUB_STEP_SUMMARY"

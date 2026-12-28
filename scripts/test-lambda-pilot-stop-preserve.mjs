@@ -180,9 +180,9 @@ test("(a) 정지(0) 상태에서 deploy는 시작 전에 중단한다: 코드·�
   assert.equal(concFile(ctx), "0");
 });
 
-test("(b) 정상(5) 상태 deploy: 동시 실행 쓰기 없음, 설정 갱신 호출에 src=HEAD SHA 포함", () => {
+test("(b) 정상(2) 상태 deploy: 동시 실행 쓰기 없음, 설정 갱신 호출에 src=HEAD SHA 포함", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs);
   assert.equal(r.status, 0, r.out);
   const c = calls(ctx);
@@ -190,13 +190,13 @@ test("(b) 정상(5) 상태 deploy: 동시 실행 쓰기 없음, 설정 갱신 �
   const upd = c.filter((x) => x.includes("update-function-configuration"));
   assert.equal(upd.length, 1);
   assert.ok(upd[0].includes(`--description src=${SHA}`), `Description 누락: ${upd[0]}`);
-  assert.equal(concFile(ctx), "5");
+  assert.equal(concFile(ctx), "2");
   assert.ok(r.out.includes(`배포 SHA 확인 통과: src=${SHA}`));
 });
 
 test("(c) deploy 도중 0으로 바뀌면 끝에서 0을 유지하고 실패로 보고한다. 양수 쓰기 없음", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_STOP_DURING: "1" });
   assert.notEqual(r.status, 0);
   assert.ok(r.out.includes("배포 중 정지가 들어왔다"), r.out);
@@ -206,7 +206,7 @@ test("(c) deploy 도중 0으로 바뀌면 끝에서 0을 유지하고 실패로 
 
 test("(d) 동시 실행 읽기 실패(권한 오류)면 중단한다: 코드 갱신 없음, resume 안내 없음", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_CONC_READ_FAIL: "1" });
   assert.notEqual(r.status, 0);
   assert.ok(!r.out.includes("resume으로 설정"), `읽기 실패에 resume 안내가 나오면 안 된다:\n${r.out}`);
@@ -217,7 +217,7 @@ test("(d) 동시 실행 읽기 실패(권한 오류)면 중단한다: 코드 갱
 
 test("(d3) 읽기 응답이 NotFound여도 resume 안내 없이 중단한다, 쓰기 호출 0건", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_CONC_READ_FAIL: "2" });
   assert.notEqual(r.status, 0);
   assert.ok(!r.out.includes("resume으로 설정"), r.out);
@@ -227,7 +227,7 @@ test("(d3) 읽기 응답이 NotFound여도 resume 안내 없이 중단한다, �
 
 test("(d4) 읽기 응답이 빈 값이면 resume 안내 없이 중단한다", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   fs.writeFileSync(path.join(ctx.state, "conc"), "");
   const r = run(ctx, deployArgs);
   assert.notEqual(r.status, 0);
@@ -245,23 +245,23 @@ test("(d2) 동시 실행 값이 없음(None)이면 fail-closed로 중단한다",
 
 test("(e) verify에서 Description SHA가 다르면 실패한다", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_WRONG_DESC: "1" });
   assert.notEqual(r.status, 0);
   assert.ok(r.out.includes("배포 SHA 확인 실패"), r.out);
 });
 
 test("(f) 양수 동시 실행 쓰기는 resume과 최초 생성 경로에만 있다", () => {
-  // 정지 상태의 resume은 5로 되돌린다.
+  // 정지 상태의 resume은 2로 되돌린다.
   const ctx = setup();
   seed(ctx, { conc: 0, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, resumeArgs);
   assert.equal(r.status, 0, r.out);
   const c = calls(ctx);
   assert.equal(c.filter(isPositiveConcWrite).length, 1);
-  assert.equal(concFile(ctx), "5");
+  assert.equal(concFile(ctx), "2");
 
-  // 최초 생성: create-function 뒤에 동시 실행 5를 한 번 쓰고, 생성 호출에도 SHA를 넣는다.
+  // 최초 생성: create-function 뒤에 동시 실행 2를 한 번 쓰고, 생성 호출에도 SHA를 넣는다.
   const ctx2 = setup();
   seed(ctx2, { fn: false });
   const r2 = run(ctx2, deployArgs);
@@ -328,7 +328,7 @@ echo "GIT $*" >> "$FAKE_LOG"
 exec "${realGit}" "$@"
 `;
   fs.writeFileSync(path.join(ctx.dir, "bin", "git"), shim, { mode: 0o755 });
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs);
   assert.equal(r.status, 0, r.out);
   const arch = calls(ctx).filter((x) => x.startsWith("GIT ") && x.includes(" archive "));
@@ -341,7 +341,7 @@ exec "${realGit}" "$@"
 
 test("(l) 코드 업로드 직전에 정지가 들어오면 업로드하지 않고 중단한다 (읽기 2번째에 정지 주입)", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_STOP_ON_READ: "2" });
   assert.notEqual(r.status, 0);
   assert.ok(r.out.includes(STOP_MSG), r.out);
@@ -351,14 +351,14 @@ test("(l) 코드 업로드 직전에 정지가 들어오면 업로드하지 않�
 
 test("(j) 쓰기 전 실패는 '아무것도 바꾸지 않았다', 쓰기 후 실패는 status 확인 문구를 낸다", () => {
   const pre = setup();
-  seed(pre, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(pre, { conc: 2, desc: "src=" + "1".repeat(40) });
   const rPre = run(pre, deployArgs, { FAKE_CONC_READ_FAIL: "1" });
   assert.notEqual(rPre.status, 0);
   assert.ok(rPre.out.includes("아무것도 바꾸지 않았습니다"), rPre.out);
   assert.ok(!rPre.out.includes("status로 확인"), rPre.out);
 
   const post = setup();
-  seed(post, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(post, { conc: 2, desc: "src=" + "1".repeat(40) });
   const rPost = run(post, deployArgs, { FAKE_WRONG_DESC: "1" });
   assert.notEqual(rPost.status, 0);
   assert.ok(rPost.out.includes("배포 SHA 확인 실패"), rPost.out);
@@ -392,7 +392,7 @@ test("(k) workflow 동시성 그룹: stop·resume은 같은 제어 그룹, push�
 
 test("(j2) 쓰기 뒤 Description 읽기 실패: '아무것도 바꾸지 않았다'와 status 안내가 함께 나오면 안 된다", () => {
   const ctx = setup();
-  seed(ctx, { conc: 5, desc: "src=" + "1".repeat(40) });
+  seed(ctx, { conc: 2, desc: "src=" + "1".repeat(40) });
   const r = run(ctx, deployArgs, { FAKE_DESC_READ_FAIL: "1" });
   assert.notEqual(r.status, 0);
   assert.ok(r.out.includes("status로 확인"), r.out);

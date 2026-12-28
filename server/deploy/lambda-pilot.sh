@@ -27,7 +27,7 @@ TAG_MANAGED="script"
 # OAuth 모드에서만 인정하는 인프라(Terraform) 소유 로그 그룹 태그 (RPL-446). OAuth 배포 스크립트의 소유 기준과 같다.
 OAUTH_TF_TAG_KEY="RanikunRuntime"
 OAUTH_TF_TAG_VALUE="password-dev"
-RESERVED_CONCURRENCY=5     # 동시 실행 상한. 비용 상한이 아니다 (README 참고). Owner 승인 2026-12-28, 운영값.
+RESERVED_CONCURRENCY=2     # 동시 실행 상한. 비용 상한이 아니다 (README 참고).
 LOG_RETENTION_DAYS=7
 FUNCTION_TIMEOUT=10        # 초. 근거: Tech Hive 검사 Worker 시간 제한 2초 + 콜드 스타트·직렬화 여유 (런북 §13)
 FUNCTION_MEMORY=256        # MB
@@ -114,7 +114,7 @@ usage() {
   deploy        배포 (여러 번 실행해도 같은 상태). 정지(동시 실행 0) 중이면 중단한다. 동시 실행 값은 바꾸지 않는다
   status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
-  resume        정지 해제: 동시 실행 5
+  resume        정지 해제: 동시 실행 2
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
