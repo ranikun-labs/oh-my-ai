@@ -63,7 +63,10 @@ PACKAGE_PATHS=(server/src server/oauth server/document-hub server/package.json s
 ACCOUNT="${LAMBDA_PILOT_ACCOUNT:-}"
 REGION="${LAMBDA_PILOT_REGION:-ap-northeast-2}"
 PROFILE="${LAMBDA_PILOT_PROFILE:-}"
-NAME="${LAMBDA_PILOT_NAME:-ranikun-remote-harness-pilot}"
+PILOT_DEFAULT_NAME="ranikun-remote-harness-pilot"
+NAME="${LAMBDA_PILOT_NAME:-$PILOT_DEFAULT_NAME}"
+RESERVED_CONCURRENCY_IN=""   # --reserved-concurrency 값(검사 전 원문)
+CONC_EXPLICIT=0              # 1이면 --reserved-concurrency를 받았다
 BUDGET_EMAIL=""
 BUDGET_LOW_USD="1"
 BUDGET_HIGH_USD="5"
@@ -114,7 +117,7 @@ usage() {
   deploy        배포 (여러 번 실행해도 같은 상태). 정지(동시 실행 0) 중이면 중단한다. 동시 실행 값은 바꾸지 않는다
   status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
-  resume        정지 해제: 동시 실행 2
+  resume        정지 해제: 동시 실행 2 (--reserved-concurrency로 바꿀 수 있다)
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
@@ -1029,6 +1032,14 @@ cmd_deploy() {
   # OAuth 설정은 소유 확인 전에 정한다. TF 소유 로그 그룹 인정 여부가 OAuth 모드에 달려 있다 (RPL-446). 읽기만 한다.
   local oauth_exists=0
   if function_exists; then oauth_exists=1; fi
+  # 동시 실행 옵션은 최초 생성과 resume에만 있다. 재배포에 주면 조용히 무시하지 않고 거부한다.
+  if [ "$oauth_exists" -eq 1 ] && [ "$CONC_EXPLICIT" -eq 1 ]; then
+    die "기존 함수의 재배포에는 --reserved-concurrency를 줄 수 없습니다. 동시 실행 값은 resume으로만 정합니다. 아무것도 바꾸지 않았습니다."
+  fi
+  # 시범 함수가 아닌 함수를 새로 만들 때는 값을 직접 지정해야 한다(공개 함수는 5). 쓰기 전에 중단한다.
+  if [ "$oauth_exists" -eq 0 ] && [ "$NAME" != "$PILOT_DEFAULT_NAME" ] && [ "$CONC_EXPLICIT" -eq 0 ]; then
+    die "시범 함수가 아닌 함수를 새로 만들려면 --reserved-concurrency를 지정하세요(공개 함수는 5). 아무것도 바꾸지 않았습니다."
+  fi
   resolve_oauth_env "$oauth_exists"
   resolve_document_env "$oauth_exists"
   preflight_deploy_ownership
@@ -1174,6 +1185,10 @@ cmd_resume() {
   check_account
   function_exists || die "리전 $REGION에 함수 $NAME이(가) 없습니다. 리전을 확인하세요."
   assert_function_owned
+  # 시범 함수가 아니면 값을 직접 지정해야 한다. 옵션이 없으면 쓰기 전에 중단한다.
+  if [ "$CONC_EXPLICIT" -eq 0 ] && [ "$NAME" != "$PILOT_DEFAULT_NAME" ]; then
+    die "시범 함수가 아닌 함수는 resume에 --reserved-concurrency를 지정해야 합니다(공개 함수는 5). 아무것도 바꾸지 않았습니다."
+  fi
   set_concurrency "$RESERVED_CONCURRENCY"
   local conc
   conc="$(read_concurrency)"
@@ -1304,6 +1319,7 @@ parse_options() {
       --no-function-url) NO_FUNCTION_URL=1; shift ;;
       --allowed-hosts) need_value "$@"; ALLOWED_HOSTS_IN="$2"; shift 2 ;;
       --document-notice-date) need_value "$@"; DOCUMENT_NOTICE_DATE="$2"; shift 2 ;;
+      --reserved-concurrency) need_value "$@"; RESERVED_CONCURRENCY_IN="$2"; CONC_EXPLICIT=1; shift 2 ;;
       --yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "알 수 없는 옵션입니다 (값은 출력하지 않는다). 사용법은 -h로 확인하세요." ;;
@@ -1323,6 +1339,12 @@ validate_common() {
     die "OHMYAI_GITHUB_TOKEN 형식이 올바르지 않습니다(영숫자·밑줄만). 값은 출력하지 않았습니다."
   fi
   if [ -n "$BUDGET_EMAIL" ]; then validate_email "$BUDGET_EMAIL"; fi
+  if [ "$CONC_EXPLICIT" -eq 1 ]; then
+    # 1~10의 정수만 받는다. 0, 빈 값, 앞자리 0, 부호는 거부한다. 값은 오류 문구에 넣지 않는다.
+    [[ "$RESERVED_CONCURRENCY_IN" =~ ^([1-9]|10)$ ]] \
+      || die "--reserved-concurrency는 1에서 10 사이의 정수여야 합니다(0·빈 값·앞자리 0·부호 불가). 아무것도 바꾸지 않았습니다."
+    RESERVED_CONCURRENCY="$RESERVED_CONCURRENCY_IN"
+  fi
   if [ -n "$EXTERNAL_ROLE_ARN" ]; then
     [[ "$EXTERNAL_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
       || die "--role-arn 형식이 올바르지 않습니다 (경로 없는 역할 ARN)."
@@ -1351,6 +1373,9 @@ main() {
   shift
   parse_options "$@"
   validate_common
+  if [ "$CONC_EXPLICIT" -eq 1 ] && [ "$COMMAND" != deploy ] && [ "$COMMAND" != resume ]; then
+    die "--reserved-concurrency는 최초 생성(deploy)과 resume에만 씁니다. 아무것도 바꾸지 않았습니다."
+  fi
   set_names
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lambda-pilot.XXXXXX")"
   case "$COMMAND" in

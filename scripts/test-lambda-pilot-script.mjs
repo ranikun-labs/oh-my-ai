@@ -791,3 +791,86 @@ test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해
   assert.match(r.calls, /ENV_KNOW_EXACT/);
   assert.match(r.stderr, /레포 2개/);
 });
+
+// --- RPL-667: --reserved-concurrency (최초 생성·resume 전용, 공개 함수는 명시 필요) ---
+const PUBLIC_NAME = "dev-platform-mcp-resource";
+const AWS_WRITE = /CALL .* (create-function|update-function-code|update-function-configuration|put-function-concurrency|create-role|put-role-policy|create-log-group|create-function-url-config|add-permission)/;
+
+test("공개 함수 resume에 동시성 옵션이 없으면 쓰기 전에 거부한다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["resume", "--account", ACCOUNT, "--name", PUBLIC_NAME], { fnExists: 1 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--reserved-concurrency를 지정해야/);
+  assert.doesNotMatch(r.calls, AWS_WRITE);
+  assert.equal(fs.existsSync(stateFile(ctx, "conc")), false);
+});
+
+test("공개 함수 resume --reserved-concurrency 5는 정확히 5를 쓴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["resume", "--account", ACCOUNT, "--name", PUBLIC_NAME, "--reserved-concurrency", "5"], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /put-function-concurrency .*--reserved-concurrent-executions 5/);
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "5");
+});
+
+test("시범 함수 resume은 옵션 없이 기본값 2를 쓴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["resume", "--account", ACCOUNT], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "2");
+});
+
+test("공개 함수 최초 생성은 옵션 없이 거부하고, 5를 주면 생성 시 정확히 5를 쓴다", () => {
+  const refusedCtx = setup();
+  const refused = run(refusedCtx, ["deploy", "--account", ACCOUNT, "--name", PUBLIC_NAME], { fnExists: 0 });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /--reserved-concurrency를 지정하세요/);
+  assert.doesNotMatch(refused.calls, AWS_WRITE);
+
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", PUBLIC_NAME, "--reserved-concurrency", "5"], { fnExists: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls, /lambda create-function /);
+  assert.match(r.calls, /put-function-concurrency .*--reserved-concurrent-executions 5/);
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "5");
+});
+
+test("시범 함수 최초 생성은 옵션 없이 기본값 2를 쓴다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "2");
+});
+
+test("재배포(기존 함수)에 동시성 옵션을 주면 거부하고 쓰지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["deploy", "--account", ACCOUNT, "--reserved-concurrency", "5"], { fnExists: 1 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /재배포에는 --reserved-concurrency를 줄 수 없습니다/);
+  assert.doesNotMatch(r.calls, AWS_WRITE);
+});
+
+test("stop에 동시성 옵션을 주면 거부하고 쓰지 않는다", () => {
+  const ctx = setup();
+  const r = run(ctx, ["stop", "--account", ACCOUNT, "--reserved-concurrency", "5"], { fnExists: 1 });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--reserved-concurrency는 최초 생성\(deploy\)과 resume에만/);
+  assert.doesNotMatch(r.calls, AWS_WRITE);
+});
+
+test("동시성 옵션 값은 1~10 정수만 받고, 나머지는 쓰기 전에 거부한다", () => {
+  for (const bad of ["0", "", "05", "+5", "-1", "11", "abc", "5.0"]) {
+    const ctx = setup();
+    const r = run(ctx, ["resume", "--account", ACCOUNT, "--name", PUBLIC_NAME, "--reserved-concurrency", bad], { fnExists: 1 });
+    assert.notEqual(r.status, 0, `값 거부 실패: ${JSON.stringify(bad)}`);
+    assert.match(r.stderr, /1에서 10 사이의 정수/);
+    assert.doesNotMatch(r.calls, AWS_WRITE);
+  }
+});
+
+test("동시성 옵션 값 10은 허용한다 (상한)", () => {
+  const ctx = setup();
+  const r = run(ctx, ["resume", "--account", ACCOUNT, "--name", PUBLIC_NAME, "--reserved-concurrency", "10"], { fnExists: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(stateFile(ctx, "conc"), "utf8").trim(), "10");
+});
