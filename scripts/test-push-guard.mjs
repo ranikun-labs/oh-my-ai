@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluatePushGuard } from "./lib/push-guard.mjs";
+import { denyByShellWords, rewriteAsShellWords } from "./lib/shell-words-guard.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ev = (command, cwd = here) => ({ tool_name: "Bash", cwd, tool_input: { command } });
@@ -155,6 +156,39 @@ const allowed = [
   "if git diff --quiet; then git push -u origin feat/x; fi",
   "gh api -X PUT repos/ranikun-labs/oh-my-ai/pulls/1/merge -f merge_method=rebase -f sha=" + "a".repeat(40), // RPL-332/366 소관
 ];
+
+// RPL-392: 허용된 줄은 셸이 넘기는 단어로 한 번 더 판정한다. 값을 모르는 조회와 git과 무관한 줄은 그대로 허용한다.
+blocked.push(
+  "bash -c -- 'git push origin dev; echo `'", // 두 번째 판정의 해석 실패는 거부 (실행되지 않는 글)
+  "git push origin x{1..9999}", // 한도 초과는 거부
+);
+allowed.push(
+  "git -C $D status",
+  "git -C /r/{a,b} status",
+  "D=/r; git -C $D log origin/dev",
+  "for f in {1..9999}; do git log -- $f; done",
+  "echo {1..9999}; mkdir -p a/{b,c}",
+  "bash -euo pipefail -c 'cd /r && git rev-list HEAD'",
+  "bash \"$D/run.sh\" \"$X\"",
+  "bash \"$F\" \"$X\"",
+  "cat > f <<E\nit's $(git log -1) ${x:-$(date)} {a,b}\nE",
+  "cat > f <<'E'\nimport {git, push, dev} from 'x'; it's {git,push,origin,dev}\nE",
+);
+// 다시 쓴 줄은 실행되지 않는 이름(zz)으로 확인한다.
+{
+  const forms = [
+    ["git {zz,a}", "'git' 'zz' 'a'"], ["D='r zz'; git -C $D b", "'r' 'zz' b"], ["bash -c -- 'zz a'", "-c 'zz a'"], ["X=zz; bash -c -- '$X a'", "'\\''zz'\\'' a"],
+    ["cat <<E\nit's $(git {zz,a})\nE", "git 'zz' 'a'"], ["echo ${x:-$(git {zz,a})}", "git 'zz' 'a'"], ["echo ${x/'}'/y} $(git {zz,a})", "git 'zz' 'a'"],
+  ];
+  for (const [command, part] of forms) assert.ok(rewriteAsShellWords(command)?.replaceAll("'git'", "git").includes(part.replaceAll("'git'", "git")), `다시 쓴 줄: ${command} → ${rewriteAsShellWords(command)}`);
+  assert.equal(rewriteAsShellWords("cat <<'E'\n$(git {zz,a})\nE"), null);
+  const refuse = (reason) => ({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: reason } });
+  const step = (judge) => denyByShellWords("git {zz,a}", judge, refuse);
+  assert.equal(step(() => null), null);
+  assert.equal(step(() => ({ systemMessage: "경고" })), null);
+  assert.equal(step(() => refuse("x")).hookSpecificOutput.permissionDecisionReason, "x");
+  assert.equal(step(() => { throw new Error("x"); }).hookSpecificOutput.permissionDecision, "deny");
+}
 
 let failures = 0;
 for (const c of blocked) if (verdict(c) !== "deny") { failures += 1; console.error(`차단돼야 함: ${c}`); }

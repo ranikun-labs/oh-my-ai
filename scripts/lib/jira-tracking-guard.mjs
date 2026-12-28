@@ -5,6 +5,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { isAmbiguousRemote } from "./remote-redaction.mjs";
+import { denyByShellWords } from "./shell-words-guard.mjs";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
@@ -180,7 +181,7 @@ export function denyEitherReading(command, judge, { limitMs = JUDGE_LIMIT_MS, de
   try { limit = Math.max(JUDGE_FLOOR_MS, withinHookBudget(limitMs)); } catch { /* the hook budget is spent: keep the floor */ }
   judgeDeadline = Date.now() + limit;
   try {
-    return runInNewContext("run()", { run: () => judgeReadings(command, judge) }, { timeout: limit });
+    return runInNewContext("run()", { run: () => judgeThenDeny(command, judge, denyWith) }, { timeout: limit });
   } catch (error) {
     if (error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
     return denyWith("명령이 너무 크거나 복잡해 제한 시간 안에 push 여부를 판정하지 못해 차단합니다 (RPL-392). 명령을 나눠 다시 실행하세요");
@@ -196,6 +197,14 @@ export function judgeSpawn(argv, { timeout = 3000, ...options } = {}) {
   const result = spawnSync("git", argv, { encoding: "utf8", ...options, timeout: Math.min(timeout, left), killSignal: "SIGKILL" });
   if (Date.now() >= judgeDeadline) throw judgeTimeout();
   return result;
+}
+
+// RPL-392: the existing verdict comes first and a refusal ends here, unchanged. Only a line it allows is judged once more, as the
+// words the shell passes (shell-words-guard.mjs). That step can only refuse; its own faults and limits refuse too.
+function judgeThenDeny(command, judge, denyWith) {
+  const verdict = judgeReadings(command, judge);
+  if (verdict?.hookSpecificOutput?.permissionDecision === "deny") return verdict;
+  return denyByShellWords(command, next => judgeReadings(next, judge), denyWith) ?? verdict;
 }
 
 function judgeReadings(command, judge) {
