@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, locateRule, motionFacts } from "./design-agent/context.mjs";
 import { expertRulesValid } from "./design-agent/evidence.mjs";
 import { expertProduceBlock } from "./design-agent/prompts.mjs";
-import { claimed, fakeAi, go, good, goal, pass, verdict, withRules, REQUEST } from "./fixtures/design-agent/kit.mjs";
+import { claimed, fakeAi, fresh, go, good, goal, pass, repo, verdict, withRules, REQUEST } from "./fixtures/design-agent/kit.mjs";
 
 const CHECKLIST = "| ID | 구분 | 항목 | 방법 | 기준 |\n|---|---|---|---|---|\n| D4 | 장식 | 장식 항목-9001 | 방법 | 기준 |\n| X1 | 접근성 | 텍스트 대비 X1본문-8101 | 렌더 | 미달 0 |\n| X2 | 접근성 | 비텍스트 X2본문-8102 | 토큰 | 미달 0 |\n| M2 | 모드 | 가로 넘침 M2본문-8103 | 측정 | 0 |\n";
 const MOTION = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n### 1.4 다음\n다음 본문-7104\n### 1.11 불러오는 화면의 배치\n배치 본문-7111\n### 1.12 다음\n다음 본문-7112\n";
@@ -156,4 +156,20 @@ test("로딩 조건 끝까지: 화면 상태에 loading이 있으면 §1.11을 �
   assert.equal(r.run.result, "DELIVERED");
   assert.equal(r.run.expert_rules.find(row => row.id === "loading-layout").status, "PASS");
   assert.ok(ai.calls[0].prompt.includes("배치 본문-7111"));
+});
+
+test("준비 저장소를 만드는 commit은 백그라운드 정리(maintenance)를 띄우지 않는다", () => {
+  const dir = fresh("trace");
+  const trace = path.join(dir, "git.trace");
+  const before = process.env.GIT_TRACE;
+  process.env.GIT_TRACE = trace;
+  try {
+    repo("trace", { "marker.txt": `표식-${path.basename(dir)}\n` });
+  } finally {
+    if (before === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = before;
+  }
+  const log = fs.readFileSync(trace, "utf8");
+  assert.ok(log.includes("commit"), "추적 기록에 commit 호출이 있어야 한다");
+  assert.doesNotMatch(log, /maintenance run|gc --auto/);
 });
