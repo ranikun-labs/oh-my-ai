@@ -196,32 +196,33 @@ jobs:
     steps:
       - name: Report each function separately
         run: |
-          # 배포 성공은 deployed 또는 already_deployed뿐이다. 건너뜀·빈 상태·실패·취소는 실패 또는 "배포 안 함"으로 적는다.
-          # 함수마다 줄을 따로 쓰고, 실패가 하나라도 있으면 마지막에 실행을 실패로 끝낸다.
+          # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다(SUCCESS·SKIPPED·BLOCKED·FAILED).
+          # SKIPPED와 BLOCKED는 성공이 아니다. BLOCKED와 FAILED는 실행을 실패로 끝낸다.
           fail=0
           {
             echo "### DEV Lambda auto deploy"
             if [[ "$SWITCH" == "true" ]]; then echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 켜짐"; else echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 꺼짐"; fi
           } >> "$GITHUB_STEP_SUMMARY"
-          report() { # name build release state
-            local name="$1" build="$2" result="$3" state="$4" line
+          report() { # name build result state
+            local name="$1" build="$2" result="$3" state="$4" cls text
             if [[ "$SWITCH" != "true" ]]; then
-              line="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
+              cls=SKIPPED; text="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
             elif [[ "$TEST_RESULT" != "success" ]]; then
-              line="실패: 시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"; fail=1
+              cls=FAILED; text="시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"
             elif [[ "$build" != "success" ]]; then
-              line="실패: ZIP 빌드 작업 결과 $build 때문에 배포하지 않음"; fail=1
-            elif [[ "$result" == "success" && ( "$state" == "deployed" || "$state" == "already_deployed" ) ]]; then
-              line="배포 완료 (상태: $state)"
-            elif [[ "$result" == "success" && "$state" == "superseded" ]]; then
-              line="배포 안 함 (dev에 더 새 커밋이 있어 그 커밋의 실행이 두 함수를 모두 다시 확인한다. 이 실행은 별칭을 옮기지 않음)"
-            elif [[ "$result" == "success" ]]; then
-              line="실패: 배포 결과 상태가 비어 있거나 알 수 없음 ($state), 성공으로 보지 않음"; fail=1
+              cls=FAILED; text="ZIP 빌드 작업 결과 $build 때문에 배포하지 않음"
             else
-              line="실패: 배포 작업 결과 $result (상태: ${state:-없음}), 사람 확인 필요"; fail=1
+              cls="$(bash scripts/deploy/dev-lambda-classify.sh "$result" "$state")"
+              case "$cls" in
+                SUCCESS) text="새 버전 배포 완료 (상태: $state)" ;;
+                SKIPPED) text="배포 안 함 (dev에 더 새 커밋이 있어 그 커밋의 실행이 두 함수를 모두 다시 확인한다. 이 실행은 별칭을 옮기지 않음)" ;;
+                BLOCKED) text="쓰기 전에 멈춤 (상태: ${state:-없음}). 켜기 전제나 승인을 확인한다" ;;
+                *) text="배포 작업 결과 $result, 상태 ${state:-없음}. 사람 확인 필요" ;;
+              esac
             fi
-            echo "- $name: $line"
-            echo "- $name: $line" >> "$GITHUB_STEP_SUMMARY"
+            [[ "$cls" == "BLOCKED" || "$cls" == "FAILED" ]] && fail=1
+            echo "- $name: $cls — $text"
+            echo "- $name: $cls — $text" >> "$GITHUB_STEP_SUMMARY"
           }
           report devai-oauth "$OAUTH_BUILD" "$OAUTH_RESULT" "$OAUTH_STATE"
           report devai-mcp "$MCP_BUILD" "$MCP_RESULT" "$MCP_STATE"

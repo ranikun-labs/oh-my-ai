@@ -1,0 +1,133 @@
+name: DEV Lambda rollback (manual)
+
+# RPL-647: 사람이 직접 실행하는 DEV 되돌리기. 자동 배포 호출자(dev-lambda-auto-deploy.yml)와 같은 스위치·같은 환경을 쓴다.
+# - 실행: Actions에서 이 workflow를 dev 브랜치로 Run workflow. push로는 실행되지 않는다.
+# - 대상: devai-oauth 또는 devai-mcp 중 하나. 되돌릴 게시 버전 번호와 사유를 적는다.
+# - 입력은 env로만 셸에 넘기고, 형식을 먼저 검사한다(validate 작업). 검사에 실패하면 되돌리기를 시작하지 않는다.
+# - 재사용 워크플로의 mode=rollback을 고정 커밋 b96bfd2d로 부른다. 되돌리기는 별칭 live만 바꾸고 코드는 바꾸지 않는다.
+# - 되돌리기 전제(별칭 live, 호출 역할, 환경 승인 등)가 없으면 재사용 워크플로가 쓰기 전에 멈추고 BLOCKED로 요약한다.
+# - permissions {}; id-token: write는 되돌리기 호출 작업에만. secrets 전달 없음.
+# 절차와 확인: server/deploy/README.md "DEV Lambda 자동 배포" 절의 "되돌리기".
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: 되돌릴 함수
+        type: choice
+        required: true
+        options:
+          - devai-oauth
+          - devai-mcp
+      rollback_version:
+        description: 되돌릴 게시 버전 번호(숫자만, $LATEST 불가)
+        type: string
+        required: true
+      reason:
+        description: 되돌리는 사유(한 줄, 200바이트 이하)
+        type: string
+        required: true
+      confirm_config_diff:
+        description: 대상 버전과 현재 설정이 다를 때 사람이 확인했는지(true면 확인 표시)
+        type: choice
+        required: true
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate rollback inputs
+    if: ${{ github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      product: ${{ steps.check.outputs.product }}
+      rollback_version: ${{ steps.check.outputs.rollback_version }}
+    steps:
+      - name: Check the input format (env only, no expression in the script)
+        id: check
+        env:
+          PRODUCT: ${{ inputs.product }}
+          ROLLBACK_VERSION: ${{ inputs.rollback_version }}
+          REASON: ${{ inputs.reason }}
+          CONFIRM: ${{ inputs.confirm_config_diff }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C  # 길이는 바이트 기준(200바이트 이하)
+          case "$PRODUCT" in
+            devai-oauth|devai-mcp) ;;
+            *) echo "product는 devai-oauth 또는 devai-mcp여야 한다" >&2; exit 1 ;;
+          esac
+          [[ "$ROLLBACK_VERSION" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "rollback_version은 1 이상의 숫자 버전이어야 한다(\$LATEST 불가)" >&2; exit 1; }
+          [[ "$REASON" =~ ^[^[:cntrl:]]{1,200}$ ]] && [[ -n "${REASON//[[:space:]]/}" ]] || { echo "reason은 한 줄, 1~200바이트여야 한다" >&2; exit 1; }
+          case "$CONFIRM" in
+            true|false) ;;
+            *) echo "confirm_config_diff는 true 또는 false여야 한다" >&2; exit 1 ;;
+          esac
+          {
+            echo "product=$PRODUCT"
+            echo "rollback_version=$ROLLBACK_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### DEV Lambda rollback request"
+            printf -- '- 함수: %s\n' "$PRODUCT"
+            printf -- '- 되돌릴 버전: %s\n' "$ROLLBACK_VERSION"
+            printf -- '- 사유: %s\n' "$REASON"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rollback:
+    name: DEV rollback (reusable, mode=rollback)
+    needs: validate
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@b96bfd2d94648c154b809541d82973e96e29a23d
+    with:
+      product: ${{ needs.validate.outputs.product }}
+      mode: rollback
+      rollback_version: ${{ needs.validate.outputs.rollback_version }}
+      rollback_confirm_config_diff: ${{ inputs.confirm_config_diff }}
+
+  summary:
+    name: DEV rollback summary
+    needs: [validate, rollback]
+    if: ${{ always() && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+      VALIDATE_RESULT: ${{ needs.validate.result }}
+      ROLLBACK_RESULT: ${{ needs.rollback.result }}
+      ROLLBACK_STATE: ${{ needs.rollback.outputs.deploy_state }}
+    steps:
+      - name: Classify the rollback result
+        run: |
+          # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다. SKIPPED와 BLOCKED는 성공이 아니다.
+          # 입력 검사 실패, 스위치 꺼짐, 재사용 워크플로 결과는 각각 다른 줄로 적고 실행 결과를 맞춘다.
+          cls=""; text=""
+          if [[ "$VALIDATE_RESULT" != "success" ]]; then
+            cls=FAILED; text="입력 검사 결과 $VALIDATE_RESULT. 되돌리기를 시작하지 않았다"
+          elif [[ "$SWITCH" != "true" ]]; then
+            cls=SKIPPED; text="되돌리기 안 함 (스위치 꺼짐, 되돌리기 완료 아님)"
+          else
+            cls="$(bash scripts/deploy/dev-lambda-classify.sh "$ROLLBACK_RESULT" "$ROLLBACK_STATE")"
+            case "$cls" in
+              SUCCESS) text="되돌리기 완료 (상태: $ROLLBACK_STATE). 공개 응답은 확인하지 않았다" ;;
+              SKIPPED) text="되돌리기 안 함 (상태: $ROLLBACK_STATE)" ;;
+              BLOCKED) text="쓰기 전에 멈춤 (상태: ${ROLLBACK_STATE:-없음}). 전제와 승인을 확인한다" ;;
+              *) text="되돌리기 작업 결과 $ROLLBACK_RESULT, 상태 ${ROLLBACK_STATE:-없음}. 사람 확인 필요" ;;
+            esac
+          fi
+          echo "- 결과: $cls — $text"
+          echo "- 결과: $cls — $text" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$cls" == "SUCCESS" || "$cls" == "SKIPPED" ]] || exit 1
