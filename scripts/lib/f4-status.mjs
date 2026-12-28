@@ -36,8 +36,6 @@ const CATEGORY_LABEL = Object.freeze({
   READY: "준비됨",
 });
 const CATEGORIES = Object.freeze(Object.keys(CATEGORY_LABEL));
-// A task that can make the engine stop before it looks at the next READY row (engine step 1 runs over every task first).
-const CHAIN_STOPPERS = new Set(["NEEDS_PERSON", "STOPPED", "RESULT_WAIT"]);
 
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const safeCode = value => (typeof value === "string" && SAFE_CODE.test(value) ? value : null);
@@ -58,8 +56,33 @@ export function classifyF4Tasks({ items, inventory = [], attempts = new Map(), a
   for (const entry of inventory) if (!rows.has(entry.id)) rows.set(entry.id, entry);
   const context = { rows, approvals, goalApproval, history, worktree,
     recorded: history.status === "ok" ? history.attempts : {} };
-  const judged = items.map(item => judgeOne(item, { ...context, attempt: attempts.get(item.id) ?? { status: "missing" } }));
-  return chain(judged);
+  const judged = items.map(item => {
+    const c = { ...context, attempt: attempts.get(item.id) ?? { status: "missing" } };
+    const result = judgeOne(item, c);
+    return { ...result, stops: stopsOf(item.id, c, result.verdict.category) };
+  });
+  const rank = new Map();
+  inventory.forEach((entry, index) => { if (!rank.has(entry.id)) rank.set(entry.id, index); });
+  return chain(judged, rank);
+}
+
+// Whether this task's record can make the engine stop before it picks a later READY row. Engine step 1 reads the record of
+// EVERY task, DONE included, before it skips the DONE ones. A task that is not DONE stops the chain when it has an Attempt
+// file or a run-history entry: the engine then never reaches a later READY row.
+function stopsOf(taskId, c, category) {
+  const attempt = c.attempt;
+  const recorded = Object.hasOwn(c.recorded, taskId) ? c.recorded[taskId] : null;
+  const historyKnown = c.history.status !== "unreadable";
+  if (category !== "DONE") {
+    return attempt.status === "ok" || attempt.status === "damaged" || (c.history.status === "ok" && recorded !== null);
+  }
+  if (attempt.status === "damaged") return true;
+  if (!historyKnown) return false;
+  if (attempt.status === "missing") return recorded !== null;
+  if (attempt.status === "ok") {
+    return attempt.record.state === "STARTING" || recorded === null || recorded !== attempt.record.attemptId;
+  }
+  return false;
 }
 
 // Returns { verdict, eligible }. `eligible` marks a task that reached the READY path (engine step 2 would pick it).
@@ -168,21 +191,20 @@ function classifyAttempt(record) {
 
 // Engine step 1 runs over every task before step 2 picks one, so a stopper anywhere blocks every READY verdict.
 // Step 2 picks the first eligible READY-path row; a later READY row is never chosen.
-function chain(judged) {
-  const stopper = judged.find(entry => CHAIN_STOPPERS.has(entry.verdict.category));
+// The first eligible row is taken in the STORED inventory order (the engine's order), not the input order.
+function chain(judged, rank) {
+  const stopper = judged.find(entry => entry.stops);
   if (stopper) {
     return judged.map(({ verdict }) => verdict.category !== "READY" ? verdict
       : row(verdict.taskId, "UNVERIFIED", "BLOCKED_BY_OTHER_TASK",
         `${stopper.verdict.taskId} 업무의 기록이 엔진을 먼저 멈추게 할 수 있음`));
   }
-  let first = null;
-  return judged.map(({ verdict, eligible }) => {
-    if (eligible && first === null) {
-      first = verdict.taskId;
-      return verdict;
-    }
-    if (verdict.category !== "READY") return verdict;
-    return row(verdict.taskId, "UNVERIFIED", "AFTER_OTHER_TASK", `${first} 업무가 먼저 엔진 순서를 차지함`);
+  const order = id => rank.get(id) ?? Number.POSITIVE_INFINITY;
+  const firstEligible = judged.filter(entry => entry.eligible)
+    .sort((a, b) => order(a.verdict.taskId) - order(b.verdict.taskId))[0]?.verdict.taskId ?? null;
+  return judged.map(({ verdict }) => {
+    if (verdict.category !== "READY" || verdict.taskId === firstEligible) return verdict;
+    return row(verdict.taskId, "UNVERIFIED", "AFTER_OTHER_TASK", `${firstEligible} 업무가 먼저 엔진 순서를 차지함`);
   });
 }
 

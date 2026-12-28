@@ -436,8 +436,8 @@ node scripts/f4-status.mjs --input <입력 파일> --state-root <상태 폴더> 
 - `확인 안 됨`(`UNVERIFIED`)은 기록만으로 "준비됨"이라고 말할 수 없을 때다. 엔진이 멈추는지 확인할 수 없으면 준비됨으로 보지 않는다.
   - `WORKTREE_HEAD_UNREADABLE`: 작업 폴더 HEAD를 읽을 수 없다.
   - `RUN_HISTORY_UNREADABLE`: 저장소별 실행 이력을 읽을 수 없다.
-  - `BLOCKED_BY_OTHER_TASK`: 다른 업무의 실행 기록이 엔진을 먼저 멈추게 할 수 있다. 사유에 그 업무 ID가 나온다.
-  - `AFTER_OTHER_TASK`: 앞 업무가 엔진의 다음 순서를 차지한다. 준비된 업무 중 처음 하나만 준비됨이다.
+  - `BLOCKED_BY_OTHER_TASK`: 다른 업무에 실행 기록(Attempt 파일 또는 실행 이력)이 있어 엔진이 그 업무에서 먼저 멈출 수 있다. 완료된 업무라도 기록이 손상되었거나, 이력과 맞지 않거나, 시작(STARTING) 상태면 같다. 엔진은 완료된 업무의 기록도 먼저 읽기 때문이다. 사유에 그 업무 ID가 나온다.
+  - `AFTER_OTHER_TASK`: 저장된 체크포인트 순서로 처음 고를 수 있는 업무(준비됨 또는 승인 대기)가 엔진의 다음 순서를 차지한다. 그 뒤의 준비 업무는 준비됨이 아니다. 출력 줄은 입력 순서를 따르지만, 순서 판단은 체크포인트 순서를 따른다.
   - `WAITING_REASON_NOT_RECORDED`: `WAITING` 행인데, Owner 승인 댓글·PR·CI 중 무엇을 기다리는지 기록에 없다. `Owner 대기`로 추측하지 않는다.
 - Owner 승인은 업무마다 정확히 하나여야 하고, 같은 작업 폴더·같은 HEAD에 대한 것이어야 `준비됨`이다. 아니면 `OWNER_APPROVAL_AMBIGUOUS`, `OWNER_APPROVAL_OTHER_WORKTREE`, `OWNER_APPROVAL_STALE`로 `Owner 대기`다.
 - 실행 이력은 일반 사용자 상태 폴더의 저장소별 파일이다. `--state-root`로 바꾸지 않는다. Attempt 파일에는 저장소 정보가 없으므로, 이 저장소의 이력이 확인하지 않는 Attempt는 이 저장소 결과로 보지 않는다. 완료 등 끝난 기록은 `ATTEMPT_RECORD_DAMAGED`로 두고, 시작 기록(`STARTING`)은 `RUNNING_OR_INTERRUPTED`로 두며 사유에 다른 저장소 기록일 수 있다고 적는다.
