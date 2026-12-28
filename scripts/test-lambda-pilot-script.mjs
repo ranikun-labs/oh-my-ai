@@ -793,7 +793,7 @@ test("RPL-357 K7 FAIL→PASS: 허용 목록의 쉼표 뒤 공백은 정규화해
 });
 
 // --- RPL-667: --reserved-concurrency (최초 생성·resume 전용, 공개 함수는 명시 필요) ---
-const PUBLIC_NAME = "dev-platform-mcp-resource";
+const PUBLIC_NAME = "example-public-mcp-function";
 const AWS_WRITE = /CALL .* (create-function|update-function-code|update-function-configuration|put-function-concurrency|create-role|put-role-policy|create-log-group|create-function-url-config|add-permission)/;
 
 test("공개 함수 resume에 동시성 옵션이 없으면 쓰기 전에 거부한다", () => {
