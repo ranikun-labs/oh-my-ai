@@ -1737,6 +1737,33 @@ rpl392Check("a push after a query is judged as before", () => {
   }
   assert.equal(denied(cloudPushIn(dir, `cd ${dir} && git fetch origin main && git -C ${dir} push origin feat/RPL-392-work`)), false, "a literal keyed push stays allowed");
 });
+// RPL-392: a line the guard allows is judged once more as the words the shell passes. That step only refuses, in cloud and local sessions.
+const inSession = (dir, command, cloud) => jiraPreToolUsePayload({ tool_name: "Bash", tool_input: { command }, cwd: dir }, { options: { cloud } });
+for (const cloud of [true, false]) {
+  const session = cloud ? "cloud" : "local";
+  const sessionRepo = () => {
+    const dir = newPushRepo("feat/RPL-392-work", { origin: RANIKUN_URL });
+    mkdirSync(path.join(dir, path.dirname(OPT_IN_MARKER)), { recursive: true });
+    writeFileSync(path.join(dir, OPT_IN_MARKER), "");
+    return dir;
+  };
+  rpl392Check(`a line the second step cannot read is refused, ${session} (FAIL->PASS)`, () => {
+    const dir = sessionRepo();
+    assert.equal(denied(inSession(dir, "bash -c -- 'git push origin x; echo `'", cloud)), true); // not a runnable line
+  });
+  rpl392Check(`an existing refusal stays the same text, ${session}`, () => {
+    const dir = sessionRepo();
+    const plain = inSession(dir, "git push origin feat/no-ticket", cloud);
+    assert.equal(denied(plain), true);
+    assert.deepEqual(inSession(dir, "git push origin feat/no-ticket; true {a,b}", cloud), plain);
+  });
+  rpl392Check(`queries and unrelated lines stay allowed, ${session}`, () => {
+    const dir = sessionRepo();
+    const lines = ["git -C $D status", `git -C ${dir}/{a,b} status`, `D=${dir}; cd $D && git branch --show-current`, `bash -euo pipefail -c 'cd ${dir} && git rev-list HEAD'`, `bash -euo pipefail -c 'cd ${dir} && git log -1'`,
+      "for f in {1..9999}; do git log -- $f; done", "for i in {1..900}; do gh api repos/a/b/pulls/$i; done", "echo {1..9999}", "coproc npm test", `git -C ${dir} push origin feat/RPL-392-work && echo {a,b}`];
+    assert.deepEqual(lines.filter(command => inSession(dir, command, cloud) !== null), []);
+  });
+}
 for (const dir of rpl392Dirs) rmSync(dir, { recursive: true, force: true });
 if (rpl392Failures.length) {
   throw new Error(`RPL-392 scope cases:\n  ${rpl392Failures.join("\n  ")}`);
