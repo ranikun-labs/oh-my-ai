@@ -8,7 +8,7 @@ import { buildCodexExecArgs, buildPolicyCheckedCodexExecArgs, resolveCodexExecut
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
   normalizeSandbox, isValidUsage } from "./cross-runtime-codex-observe.mjs";
 import { loadExecutionPolicy } from "./model-policy.mjs";
-import { checkCodexInstructions } from "./codex-instruction-check.mjs";
+import { checkCodexInstructions, resolveCodexHome } from "./codex-instruction-check.mjs";
 
 // Provider key used by the model policy and runtime capability evidence for Codex exec.
 const MODEL_PROVIDER = "openai";
@@ -226,8 +226,18 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     const clean = buildSpawnEnv(env, platform);
     if (clean.status !== "READY") return clean;
     const spawnEnv = { ...clean.env, ...extraEnv };
+    // One Codex home for the whole run. The check, login, app-server, exec and the rollout read all use this absolute
+    // path, and the child receives it as CODEX_HOME. A relative path would resolve against the child's cwd instead.
+    const resolvedHome = resolveCodexHome(spawnEnv, { platform, homedir: deps.homedir });
+    if (resolvedHome.status !== "READY") {
+      instr.summary = { status: "BLOCKED", code: "INSTRUCTIONS_MISSING" };
+      return blocked("INSTRUCTIONS_MISSING");
+    }
+    const homeKey = Object.keys(spawnEnv).find(key => (platform === "win32" ? key.toUpperCase() : key) === "CODEX_HOME")
+      || "CODEX_HOME";
+    spawnEnv[homeKey] = resolvedHome.dir;
     // Global instructions (AGENTS.md) must be present and complete before the first child process (login).
-    const instructions = checkCodexInstructions(spawnEnv, { fs, platform });
+    const instructions = checkCodexInstructions(spawnEnv, { fs, platform, homedir: deps.homedir });
     instr.summary = instructions;
     if (instructions.status !== "READY") return blocked(instructions.code);
     const options = { env: spawnEnv, cwd: os.tmpdir() };
@@ -257,7 +267,7 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     const usageGate = classifyUsage(usageResult, { ceilingPercent: request.usageCeilingPercent,
       ownerException: request.ownerUsageException === true });
     if (usageGate.status !== "READY") return usageGate;
-    const home = deps.codexHome || clean.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+    const home = resolvedHome.dir;
     const readRollout = file => {
       if (fs.statSync(file).size > limit) throw new Error("rollout too large");
       const data = fs.readFileSync(file);
@@ -286,7 +296,7 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     if (identity(fs.statSync(executable)) !== initial) return blocked("EXECUTABLE_CHANGED");
     // Synchronous re-read right before the exec spawn: a changed name or hash means the checked file is gone.
     // No await between this check and the spawn below.
-    const recheck = checkCodexInstructions(spawnEnv, { fs, platform });
+    const recheck = checkCodexInstructions(spawnEnv, { fs, platform, homedir: deps.homedir });
     if (recheck.status !== "READY" || recheck.file !== instructions.file || recheck.sha256 !== instructions.sha256) {
       instr.summary = { status: "BLOCKED", code: "INSTRUCTIONS_CHANGED", file: recheck.file ?? instructions.file };
       return blocked("INSTRUCTIONS_CHANGED");

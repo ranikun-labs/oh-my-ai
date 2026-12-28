@@ -55,7 +55,7 @@ function runnerFixture({ home, scenario = "ok", extra = {} }) {
   const calls = [];
   const env = { ...process.env, CODEX_HOME: home, XDG_CONFIG_HOME: policyFixture() };
   const shim = (exe, args, options) => {
-    calls.push({ exe, args });
+    calls.push({ exe, args, env: options?.env });
     if (exe !== node) return spawn(exe, args, options);
     return spawn(process.execPath, [fake, ...args], { ...options,
       env: { ...options.env, FAKE_CODEX_SCENARIO: scenario } });
@@ -210,16 +210,84 @@ try {
   });
 
   // ---- unit: home resolution (the child's own env, not the dispatcher's deps) ----
-  await test("home comes from the child env: CODEX_HOME, then HOME/.codex, then the OS home", async () => {
-    assert.equal(resolveCodexHome({ CODEX_HOME: "/a", HOME: "/b" }, { platform: "linux" }), "/a");
-    assert.equal(resolveCodexHome({ HOME: "/b" }, { platform: "linux" }), path.join("/b", ".codex"));
-    assert.equal(resolveCodexHome({}, { platform: "linux", homedir: () => "/c" }), path.join("/c", ".codex"));
-    assert.equal(resolveCodexHome({ codex_home: "/w" }, { platform: "win32" }), "/w");
+  await test("home comes from the child env: CODEX_HOME, then HOME/.codex, then the OS home (absolute only)", async () => {
+    assert.deepEqual(resolveCodexHome({ CODEX_HOME: "/a", HOME: "/b" }, { platform: "linux" }), { status: "READY", dir: "/a" });
+    assert.deepEqual(resolveCodexHome({ HOME: "/b" }, { platform: "linux" }), { status: "READY", dir: "/b/.codex" });
+    assert.deepEqual(resolveCodexHome({ HOME: "" }, { platform: "linux", homedir: () => "/c" }), { status: "READY", dir: "/c/.codex" });
+    assert.deepEqual(resolveCodexHome({ codex_home: "C:\\w" }, { platform: "win32" }).dir, "C:\\w");
+    assert.equal(resolveCodexHome({ CODEX_HOME: "rel" }, { platform: "linux" }).code, "INSTRUCTIONS_MISSING");
+    assert.equal(resolveCodexHome({ HOME: "rel" }, { platform: "linux" }).code, "INSTRUCTIONS_MISSING");
+  });
+  await test("on win32 HOME is not consulted; the OS home is used", async () => {
+    const r = resolveCodexHome({ HOME: "C:\\home\\u" }, { platform: "win32", homedir: () => "C:\\Users\\u" });
+    assert.deepEqual(r, { status: "READY", dir: "C:\\Users\\u\\.codex" });
   });
   await test("the check reads the child env directory, not another directory", async () => {
     const good = dirWith(harness); const bad = dirWith(undefined);
     const r = checkCodexInstructions({ CODEX_HOME: bad, HOME: good }, { platform: "linux" });
     assert.equal(r.code, "INSTRUCTIONS_MISSING");
+  });
+
+  // ---- review fixes (PR 845): fence rules, BOM and whitespace, CRLF ----
+  await test("a closing fence must match the opener's character and length and stand alone", async () => {
+    const longer = dropSection(harness, "Execution Policy") + "\n````\n```\n## Execution Policy\n```\n````\n";
+    assert.ok(missingSections(longer).includes("Execution Policy"), "``` must not close a ```` fence");
+    const trailing = dropSection(harness, "Execution Policy") + "\n```\n```js\n## Execution Policy\n```\n";
+    assert.ok(missingSections(trailing).includes("Execution Policy"), "```js must not close a ``` fence");
+  });
+  await test("a required line inside a code fence does not count", async () => {
+    const text = harness.split("\n").filter(line => !line.startsWith("  - **보고만 하는 병합")).join("\n") +
+      "\n```\n  - **보고만 하는 병합 example\n```\n";
+    assert.deepEqual(missingLinePrefixes(text), ["  - **보고만 하는 병합"]);
+  });
+  await test("a BOM-only override is not treated as empty: refused, AGENTS.md not used", async () => {
+    const dir = dirWith(harness);
+    fs.writeFileSync(path.join(dir, "AGENTS.override.md"), "\uFEFF");
+    const r = check(dir);
+    assert.equal(r.status, "BLOCKED"); assert.equal(r.file, "AGENTS.override.md");
+    assert.equal(r.code, "INSTRUCTIONS_INCOMPLETE");
+  });
+  await test("an ideographic-space-only override is not treated as empty", async () => {
+    const dir = dirWith(harness);
+    fs.writeFileSync(path.join(dir, "AGENTS.override.md"), "\u3000\n");
+    const r = check(dir);
+    assert.equal(r.code, "INSTRUCTIONS_INCOMPLETE"); assert.equal(r.file, "AGENTS.override.md");
+  });
+  await test("a CRLF copy of the harness passes as the same file", async () => {
+    const r = check(dirWith(harness.replace(/\n/g, "\r\n")));
+    assert.equal(r.status, "READY"); assert.equal(r.matchesHarness, true);
+  });
+  await test("a CRLF copy cut inside the last section is refused as truncated", async () => {
+    const cut = harness.slice(0, harness.indexOf("\n## 스킬 사용 로그") + 200).replace(/\n/g, "\r\n");
+    const r = check(dirWith(cut));
+    assert.equal(r.code, "INSTRUCTIONS_INCOMPLETE"); assert.equal(r.truncated, true);
+  });
+  await test("the child and the check share one absolute CODEX_HOME (login, app-server and exec)", async () => {
+    const yHome = fs.mkdtempSync(path.join(root, "home-y-"));
+    fs.mkdirSync(path.join(yHome, ".codex"));
+    fs.writeFileSync(path.join(yHome, ".codex", "AGENTS.md"), harness);
+    const f = runnerFixture({ home: dirWith(undefined) });
+    const env = { ...f.deps.env };
+    delete env.CODEX_HOME;
+    env.HOME = yHome;
+    f.deps.env = env;
+    const result = await runCodexReadOnly(f.request, f.deps);
+    assert.equal(result.instructions?.status, "READY");
+    assert.ok(f.calls.length >= 3, "login, app-server and exec all ran");
+    for (const call of f.calls) assert.equal(call.env?.CODEX_HOME, path.join(yHome, ".codex"));
+  });
+  await test("a relative CODEX_HOME is refused before any child, even if the path exists in the current directory", async () => {
+    const base = fs.mkdtempSync(path.join(root, "cwd-"));
+    fs.mkdirSync(path.join(base, "rel-home"));
+    fs.writeFileSync(path.join(base, "rel-home", "AGENTS.md"), harness);
+    const previous = process.cwd();
+    process.chdir(base);
+    try {
+      const f = runnerFixture({ home: "rel-home" });
+      const result = await runCodexReadOnly(f.request, f.deps);
+      assert.equal(result.code, "INSTRUCTIONS_MISSING");
+      assert.equal(f.calls.length, 0);
+    } finally { process.chdir(previous); }
   });
 
   // ---- runner wiring: refusals spawn no child ----

@@ -432,6 +432,11 @@ Codex 자식 프로세스를 띄우기 전에 전역 공통 지침(`AGENTS.overr
 - 필수 절 목록(`REQUIRED_INSTRUCTION_SECTIONS`)과 필수 줄 접두사는 `scripts/lib/codex-instruction-check.mjs`에 한 곳만 있다. `scripts/test-codex-agents-size.mjs`의 MUST_KEEP과 맞는지 계약 시험(`scripts/test-codex-instruction-check.mjs`)이 확인한다.
 - 해결: 전역 지침을 설치한다(`make install-shared`). 사용자 파일을 쓴다면 필수 절과 줄을 모두 넣는다.
 - 한계: 이 검사는 지침 파일이 준비됐음만 확인한다. Codex가 실제로 로딩했는지는 증명하지 않는다. 끄는 환경 변수나 요청 옵션은 없다.
+- 폴더 규칙: `CODEX_HOME`은 절대 경로여야 한다. 상대 경로나 절대가 아닌 `HOME`이면 `INSTRUCTIONS_MISSING`으로 거부한다. Windows에서는 `HOME`을 보지 않고 OS 홈을 쓴다. 정해진 폴더는 검사·자식 실행·rollout 읽기에 같이 쓰이고 자식 환경의 `CODEX_HOME`으로 전달된다.
+- 빈 파일 판정: ASCII 공백만 빈 것으로 본다. BOM·NBSP·전각 공백만 든 override는 빈 파일이 아니므로 AGENTS.md로 넘어가지 않고 거부된다.
+- 펜스 규칙: 닫는 줄은 여는 줄과 같은 문자, 같거나 더 긴 길이, 뒤에 글자 없음일 때만 인정한다. 필수 절·줄 검사는 펜스 밖 줄만 본다. CRLF는 비교 전에 LF로 맞춘다.
+- 알려진 한계: HTML 주석(`<!-- -->`)은 해석하지 않아, 주석 안에 든 제목·필수 줄도 있는 것으로 센다. 옛 버전의 마지막 절이 중간에서 잘린 경우는 하네스 원본의 앞부분과 일치하지 않으면 잡지 못한다.
+- 직접 실행 경로: `scripts/codex-app-server-f1.mjs`를 직접 실행하면 이 검사를 지나지 않는다.
 - 검사: `node scripts/test-codex-instruction-check.mjs`.
 
 ## 상태 목록 (RPL-120)
