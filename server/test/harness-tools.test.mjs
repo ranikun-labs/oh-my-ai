@@ -154,7 +154,7 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
       assert.equal(top(request), "easy_explain", request);
     }
   });
-  // "정리해"는 "정리해고"도 잡는다. 결과는 뜻풀이라 해롭지 않아 이 오탐을 받아들인다(Owner 결정, RPL-520).
+  // "정리해"는 "정리해고"도 잡는다. 결과는 뜻풀이라 해롭지 않아 이 오탐을 받아들인다(RPL-520).
   test("'정리해고 뜻'은 뜻풀이 요청으로 easy_explain에 걸린다(알려진 오탐을 받아들임)", () => {
     for (const request of ["정리해고 뜻", "정리해고 뜻이 뭐야"]) assert.equal(top(request), "easy_explain", request);
   });
