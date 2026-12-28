@@ -544,33 +544,129 @@ function headingsOf(lines) {
   });
 }
 
+const TABLE_SEP = /^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/;
+const TABLE_ROW_X = /^\|\s*X\d/;
+
+/** 표 행 기준: 머리글과 구분선, 첫 칸이 X로 시작하는 행만 고른다. 표가 없으면 null. */
+function tableRanges(lines) {
+  const first = lines.findIndex(line => TABLE_ROW_X.test(line));
+  if (first === -1) return null;
+  const sep = lines.slice(0, first).map((line, index) => index).reverse().find(index => TABLE_SEP.test(lines[index]));
+  if (sep === undefined || sep < 1 || !lines[sep - 1].startsWith("|")) return null;
+  const ranges = [[sep - 1, sep]];
+  for (let index = sep + 1; index < lines.length && lines[index].startsWith("|"); index += 1) {
+    if (TABLE_ROW_X.test(lines[index])) ranges.push([index, index]);
+  }
+  return ranges.length > 1 ? ranges : null;
+}
+
+/** 절 기준(제목 시작과 포함 글자)으로 찾는다. 다음 같은 단계 이상의 제목 전까지가 그 절이다. */
+function sectionRanges(lines, rule) {
+  const headings = headingsOf(lines);
+  const endOf = from => headings.find(item => item.index > from.index && item.level <= from.level)?.index ?? lines.length;
+  const top = headings.find(item => item.line.startsWith(rule.heading));
+  const own = top && headings.find(item => item.index >= top.index && item.index < endOf(top) && item.line.includes(rule.contains));
+  if (!own) return null;
+  return { ranges: [[top.index, endOf(top) - 1]], own, top, endOf };
+}
+
+/**
+ * 정본의 절 또는 표 행을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 이유를 남긴다.
+ * 결과의 모양은 기존 강약 기준과 같다. extra가 참이면 정본 파일 해시와 글자 수를 더한다.
+ */
+function addSection({ config, context, request, kind, rule, extra = false }) {
+  const { bundle } = context;
+  const where = { id: rule.id, label: `${rule.label}(${rule.path} ${rule.rows ? "표 X행" : `§${rule.heading.replace(/[# ]/g, "")}`})` };
+  const absent = reason => ({ ...where, status: "NOT_RUN", reason });
+  try {
+    const source = { repo: "design-system", path: rule.path };
+    const file = bundle.add(kind, source, { inject: false });
+    const lines = linesOf(file.text);
+    let ranges, body;
+    if (rule.rows) {
+      const table = tableRanges(lines);
+      if (!table) return absent("정본에 이 표가 없음");
+      ranges = table;
+      body = ranges.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n");
+    } else {
+      const found = sectionRanges(lines, rule);
+      if (!found) return absent("정본에 이 절이 없음");
+      if (!hasBody(lines.slice(found.own.index + 1, found.endOf(found.own)).join("\n"), "policy")) return absent("본문 없음");
+      ranges = found.ranges;
+      body = lines.slice(found.top.index, found.endOf(found.top)).join("\n");
+    }
+    if (rule.rows && !hasBody(body, "policy")) return absent("본문 없음");
+    // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
+    const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && linesOf(doc.text).join("\n").includes(body));
+    if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
+    bundle.add(kind, source, { ranges });
+    const row = { ...where, status: "PASS", reason: already ? "이미 자료에 있음" : null };
+    return extra ? { ...row, sha: file.sha, chars: body.length } : row;
+  } catch (error) {
+    if (!(error instanceof BlockedError)) throw error;
+    return absent("정본에서 읽지 못함");
+  }
+}
+
 /** 두 절을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 넣지 못한 이유를 남긴다. */
 function addExpressionRules({ config, context, request }) {
-  const { bundle } = context;
-  return EXPRESSION_RULES.map(({ id, label, path: file, heading, contains }) => {
-    const where = { id, label: `${label}(${file} §${heading.replace(/[# ]/g, "")})` };
-    const absent = reason => ({ ...where, status: "NOT_RUN", reason });
-    try {
-      const source = { repo: "design-system", path: file };
-      const { text } = bundle.add(EXPRESSION_KIND, source, { inject: false });
-      const lines = linesOf(text), headings = headingsOf(lines);
-      // 다음 같은 단계 이상의 제목 전까지가 그 절이다. 뒤에 제목이 없으면 문서 끝까지다.
-      const endOf = from => headings.find(item => item.index > from.index && item.level <= from.level)?.index ?? lines.length;
-      const top = headings.find(item => item.line.startsWith(heading));
-      const own = top && headings.find(item => item.index >= top.index && item.index < endOf(top) && item.line.includes(contains));
-      if (!own) return absent("정본에 이 절이 없음");
-      if (!hasBody(lines.slice(own.index + 1, endOf(own)).join("\n"), "policy")) return absent("본문 없음");
-      const ranges = [[top.index, endOf(top) - 1]], body = lines.slice(top.index, endOf(top)).join("\n");
-      // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
-      const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${file}` && linesOf(doc.text).join("\n").includes(body));
-      if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
-      bundle.add(EXPRESSION_KIND, source, { ranges });
-      return { ...where, status: "PASS", reason: already ? "이미 자료에 있음" : null };
-    } catch (error) {
-      if (!(error instanceof BlockedError)) throw error;
-      return absent("정본에서 읽지 못함");
-    }
+  return EXPRESSION_RULES.map(rule => addSection({ config, context, request, kind: EXPRESSION_KIND, rule }));
+}
+
+// ---- 전문 기준: 움직임·접근성·표기. 조건에 맞을 때만 넣는다. 문장은 정본에만 있다. ----
+
+export const EXPERT_KIND = "expert-rule";
+const MOTION = { path: "docs/rules/motion.md" };
+const EXPERT_RULES = [
+  { id: "accessibility", label: "접근성 기준", path: "docs/06-qa-checklist.md", rows: true, when: () => true, whenLabel: null },
+  { id: "loading-layout", label: "불러오는 화면의 배치", ...MOTION, heading: "### 1.11 ", contains: "불러오는 화면", when: facts => facts.loading, whenLabel: "화면 상태에 loading이 없고 뜻이 진행 중인 상태도 없음" },
+  { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-timing", label: "시간과 이징", ...MOTION, heading: "### 1.1 ", contains: "시간과 이징", when: facts => facts.motionAsked, whenLabel: "요청문에 움직임 언급이 없음" },
+  { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "숫자·금액·날짜 칸이 없음" },
+];
+const MOTION_CODE = /transition|animation|animate-|@keyframes|motion/i, MOTION_ASK = /움직|애니메이션|모션|전환|transition|animat|motion/i;
+
+/** 움직임·로딩·숫자 여부를 한 번만 계산한다. 화면 원본과 앱 틀의 글, 요청문, 화면 설정만 본다. */
+export function expertFacts({ bundle, context, request }) {
+  const code = bundle.documents(["screen", "shell"]).some(doc => MOTION_CODE.test(doc.text));
+  return {
+    motionCode: code, motionAsked: MOTION_ASK.test(request),
+    loading: context.screen.states.includes("loading") || context.content.states.some(item => item.outcome === "progress"),
+    numbers: (context.screen.dataFields ?? []).some(item => ["number", "amount", "date"].includes(item.kind)),
+  };
+}
+
+/** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
+export function addExpertRules({ config, context, request }) {
+  const facts = expertFacts({ bundle: context.bundle, context, request });
+  return EXPERT_RULES.map(rule => {
+    if (!rule.when(facts)) return { id: rule.id, label: rule.label, status: "SKIPPED", reason: rule.whenLabel, sha: null };
+    const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
+    return { id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) };
   });
+}
+
+/**
+ * 시안 HTML의 CSS에서 기계로 읽은 움직임 사실만 센다. 판정하지 않는다. 정규식으로 읽은 것이라 완전하지 않다.
+ * 읽을 글이 없으면 unknown이다.
+ */
+export function motionFacts(html) {
+  if (typeof html !== "string") return { status: "unknown", note: "시안 HTML을 읽지 못함" };
+  const css = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(match => match[1]).join("\n")
+    + "\n" + [...html.matchAll(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/gi)].map(match => match[2] ?? match[3]).join("\n")
+    + "\n" + [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(match => match[1]).join("\n");
+  const declarations = [...css.matchAll(/(?:^|[{;\s"'])(transition|animation)(?:-duration|-iteration-count)?\s*:\s*([^;}"']*)/gi)];
+  const transitionAll = (css.match(/transition\s*:\s*all\b/gi) ?? []).length;
+  const longOneShot = declarations.filter(([, , value]) => [...value.matchAll(/(\d*\.?\d+)\s*(ms|s)\b/gi)].some(([, number, unit]) => (unit.toLowerCase() === "s" ? Number(number) * 1000 : Number(number)) > 400)).length;
+  const infinite = declarations.filter(([, , value]) => /infinite/i.test(value)).length;
+  const reducedRule = /prefers-reduced-motion/i.test(css);
+  const none = declarations.length === 0 && transitionAll === 0;
+  return {
+    status: "measured", none, transitionAll, longOneShot, infinite, reducedRule,
+    line: none ? "움직임 코드 없음" : `transition: all ${transitionAll}곳, 400ms 넘는 전환 ${longOneShot}곳, infinite 반복 ${infinite}곳, prefers-reduced-motion 규칙 ${reducedRule ? "있음" : "없음"}`,
+    note: "CSS에서 정규식으로 읽은 사실이며 완전하지 않다. 판정이 아니다.",
+  };
 }
 
 // ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
@@ -615,6 +711,7 @@ export function collectKnowledge({ config, context, request }) {
   for (const source of config.skillRefs ?? []) add("skill", source);
   // 사례는 참고 자료다. 판단 기준을 먼저 넣고 남은 자리에 넣는다.
   context.expression = addExpressionRules({ config, context, request });
+  context.expert = addExpertRules({ config, context, request });
   let experience = { status: "SKIPPED", reason: "case_index_not_configured", selected: [], rejected: [] };
   if (config.caseIndex) {
     try {
@@ -651,7 +748,7 @@ export function collectKnowledge({ config, context, request }) {
   const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
   const leaked = omitted.find(item => item.reason === "blind_test" && (bundle.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
   if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);
-  return { experience, expression: context.expression, added: bundle.documents().length - before };
+  return { experience, expression: context.expression, expert: context.expert, added: bundle.documents().length - before };
 }
 
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
