@@ -713,7 +713,7 @@ export function addLateMotionRules({ config, context, request, html, version }) 
   const facts = motionFacts(html);
   if (facts.status !== "unknown" && facts.none) return [];
   const rows = [];
-  for (const id of ["motion-reduced", "motion-forbidden"]) {
+  for (const id of ["motion-timing", "motion-reduced", "motion-forbidden"]) {
     const rule = EXPERT_RULES.find(item => item.id === id);
     if ((context.expert ?? []).some(row => row.id === id && row.status === "PASS")) continue;
     if ((context.expertLate ?? []).some(row => row.id === id && row.status === "PASS")) continue;

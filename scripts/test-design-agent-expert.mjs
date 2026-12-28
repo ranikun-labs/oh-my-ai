@@ -134,7 +134,7 @@ test("평가 직전 움직임 2차: 제작 AI가 넣은 움직임을 평가·수
   assert.ok(ai.calls[2].prompt.includes("감소 본문-7102") && ai.calls[2].prompt.includes("금지 본문-7103"), "수정 요청문");
   assert.ok(ai.calls[3].prompt.includes("감소 본문-7102"), "재평가 요청문");
   const late = r.run.expert_rules.filter(row => row.stage === "evaluate");
-  assert.deepEqual(late.map(row => [row.id, row.status, row.version]), [["motion-reduced", "PASS", 1], ["motion-forbidden", "PASS", 1]]);
+  assert.deepEqual(late.map(row => [row.id, row.status, row.version]), [["motion-timing", "PASS", 1], ["motion-reduced", "PASS", 1], ["motion-forbidden", "PASS", 1]]);
 });
 
 test("평가 직전 움직임 2차: 상한을 넘으면 받지 못한 전문 기준으로 알린다", async () => {
