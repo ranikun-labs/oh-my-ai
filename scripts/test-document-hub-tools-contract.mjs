@@ -120,13 +120,21 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
     // 도구별 안내 재정의는 생성 도구에만 있고, 그 도구의 오류 목록 안에서만 쓴다.
     const overrides = t.error_actions ?? {};
     assert.equal(Object.keys(overrides).length > 0, creates, `${t.name} 재정의`);
-    for (const code of Object.keys(overrides)) assert.ok(t.error_codes.includes(code), `${t.name} ${code}`);
+    // 키는 "코드" 또는 "코드:문제항목"(예: INVALID_REQUEST:request_id)이다.
+    for (const key of Object.keys(overrides)) assert.ok(t.error_codes.includes(key.split(":")[0]), `${t.name} ${key}`);
     if (creates) {
       assert.ok(overrides.TEMPORARILY_UNAVAILABLE.startsWith("이번 요청은 저장되지 않았습니다"), t.name);
       // 재생(앞서 저장된 뒤 지워진 자원)은 저장되지 않았다고 말하지 않는다.
       if (overrides.CATEGORY_NOT_FOUND && t.name === "document_hub_category_create") assert.equal(overrides.CATEGORY_NOT_FOUND.includes("저장되지 않았습니다"), false, t.name);
+      // request_id 형식 오류는 앞선 요청이 있을 수 없으므로 새 request_id를 쓰라고 하고, 앞선 저장 여부 안내는 넣지 않는다.
+      if (creates) {
+        const formatError = overrides["INVALID_REQUEST:request_id"];
+        assert.ok(formatError.startsWith("이번 요청은 저장되지 않았습니다"), t.name);
+        assert.match(formatError, /새 request_id/, t.name);
+        assert.equal(formatError.includes("같은 request_id로 앞서"), false, t.name);
+      }
       // 확인 전에 거부되는 오류는 같은 request_id의 앞선 요청을 알 수 없다고 말하고, 새 request_id를 쓰라고 하지 않는다.
-      for (const code of ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST"]) {
+      for (const code of ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST", "DOCUMENT_TOO_LARGE"]) {
         if (!overrides[code]) continue;
         assert.ok(overrides[code].includes("같은 request_id로 앞서"), `${t.name} ${code}`);
         assert.equal(overrides[code].includes("새 request_id"), false, `${t.name} ${code}`);
