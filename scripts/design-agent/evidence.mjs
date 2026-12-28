@@ -260,9 +260,11 @@ function ruleConflictsKept(dir, run) {
 
 /** 하나라도 어긋나면 INVALIDATED. 끝나지 않은 실행은 INCOMPLETE다. */
 /** 그림 열람 기록: 전달한 그림만 적고, 상태는 read·not_read·unknown 가운데 하나다. 전달하지 않은 그림을 읽었다고 적으면 깨진 기록이다. */
-function referenceUseValid(run) {
+export function referenceUseValid(run) {
   const states = ["read", "not_read", "unknown"];
-  return (run.reference_use ?? []).every(use => Array.isArray(use.images) && use.images.every(item => item.delivered === true && states.includes(item.read)));
+  // 열람 기록은 실제로 전달한 이름에만 붙는다. 전달하지 않은 그림을 읽었다고 적으면 깨진 기록이다.
+  const delivered = new Set((run.references?.delivered ?? []).map(item => item.name));
+  return (run.reference_use ?? []).every(use => Array.isArray(use.images) && use.images.every(item => item.delivered === true && delivered.has(item.name) && states.includes(item.read)));
 }
 
 export function verifyRun(runDir) {

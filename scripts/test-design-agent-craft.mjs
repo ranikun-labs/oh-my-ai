@@ -5,9 +5,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { BlockedError, collectContext, collectKnowledge, createSourceReader, craftBlock, craftPlan, loadConfig, readCraft, CRAFT_CHAR_LIMIT, CRAFT_TITLES, caseTextRanges } from "./design-agent/context.mjs";
-import { CASE_HEAD, caseRow, fakeAi, go, good, git, pass, REQUEST, world } from "./fixtures/design-agent/kit.mjs";
-import { verifyRun } from "./design-agent/evidence.mjs";
+import { addDelivered, BlockedError, collectContext, collectKnowledge, createSourceReader, craftBlock, craftPlan, loadConfig, readCraft, CRAFT_CHAR_LIMIT, CRAFT_TITLES, caseTextRanges } from "./design-agent/context.mjs";
+import { CASE_HEAD, caseRow, fakeAi, go, good, git, html, mustAt, pass, REQUEST, world } from "./fixtures/design-agent/kit.mjs";
+import { referenceUseValid, verifyRun } from "./design-agent/evidence.mjs";
 
 const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const u32 = value => { const b = Buffer.alloc(4); b.writeUInt32BE(value); return b; };
@@ -274,4 +274,99 @@ test("흐름: 같은 입력이면 제작·평가 요청문이 글자 하나까�
   await go(second, { w });
   assert.equal(first.calls[0].prompt, second.calls[0].prompt);
   assert.equal(first.calls[1].prompt, second.calls[1].prompt);
+});
+
+// ---- 그림 이름: 실행 전체에서 ref-1.png부터 이어 붙이고, 같은 이름은 덮어쓰지 않는다 ----
+
+/** 사례 두 건(각각 그림 목록)을 가진 저장소. */
+function twoCases(rowsA, rowsB) {
+  const make = (name, rows) => {
+    const files = {};
+    let table = "";
+    rows.forEach((bytes, index) => { const file = `assets/${name}/${index}.png`; table += row(file, bytes); files[file] = bytes; });
+    return { [`${name}.md`]: caseText(table, `사례 ${name} 본문`), ...files };
+  };
+  return caseWorld({
+    index: caseRow("pickA", "빈 상태", "샘플", "주문화면") + caseRow("pickB", "빈 상태", "샘플", "주문화면"),
+    files: { ...make("pickA", rowsA), ...make("pickB", rowsB) },
+  });
+}
+/** 제작 호출이 받은 작업 폴더의 그림 이름과 해시. 실행 뒤에는 폴더가 없어지므로 호출 안에서 읽는다. */
+const pngsIn = dir => fs.readdirSync(dir).filter(name => name.endsWith(".png")).sort().map(name => `${name}:${sha(fs.readFileSync(path.join(dir, name)))}`);
+/** 가짜 AI 답 하나를 감싸 호출 때 작업 폴더의 그림을 기록한다. */
+const recording = (log, answer) => request => { log.push(pngsIn(request.workDir)); return answer; };
+
+test("그림 이름: 두 사례에서 한 장씩 받으면 ref-1.png, ref-2.png로 따로 놓고 둘 다 전달한다", async () => {
+  const a = png(375, 812, 1), b = png(375, 812, 2), log = [];
+  const ai = fakeAi(recording(log, good), pass);
+  const r = await go(ai, { w: twoCases([a], [b]) });
+  assert.deepEqual(r.run.references.delivered.map(item => item.name), ["ref-1.png", "ref-2.png"]);
+  assert.deepEqual(log[0], [`ref-1.png:${sha(a)}`, `ref-2.png:${sha(b)}`], "작업 폴더에 두 그림이 모두, 각자 해시대로 있다");
+});
+
+test("그림 이름: 상한 4(설정)에서 두 사례에 두 장씩이면 네 장이 모두 다른 이름과 해시로 간다", async () => {
+  const images = [png(375, 812, 1), png(375, 812, 2), png(375, 812, 3), png(375, 812, 4)], log = [];
+  const w = caseWorld({
+    index: caseRow("pickA", "빈 상태", "샘플", "주문화면") + caseRow("pickB", "빈 상태", "샘플", "주문화면"),
+    files: {
+      "pickA.md": caseText(row("assets/pickA/0.png", images[0]) + row("assets/pickA/1.png", images[1]), "A"), "assets/pickA/0.png": images[0], "assets/pickA/1.png": images[1],
+      "pickB.md": caseText(row("assets/pickB/0.png", images[2]) + row("assets/pickB/1.png", images[3]), "B"), "assets/pickB/0.png": images[2], "assets/pickB/1.png": images[3],
+    },
+    mutate: withMax(4),
+  });
+  const ai = fakeAi(recording(log, good), pass);
+  const r = await go(ai, { w });
+  assert.deepEqual(r.run.references.delivered.map(item => item.name), ["ref-1.png", "ref-2.png", "ref-3.png", "ref-4.png"]);
+  assert.deepEqual(log[0], images.map((bytes, index) => `ref-${index + 1}.png:${sha(bytes)}`));
+});
+
+test("그림 이름: 수정 호출에도 같은 그림이 같은 이름과 해시로 간다", async () => {
+  const a = png(375, 812, 1), b = png(375, 812, 2), log = [];
+  const ai = fakeAi(recording(log, good), mustAt("m375.png"), recording(log, { html: html("2") }), pass);
+  const r = await go(ai, { w: twoCases([a], [b]) });
+  assert.equal(ai.calls.length, 4, "제작, 평가, 수정, 재평가");
+  const expected = [`ref-1.png:${sha(a)}`, `ref-2.png:${sha(b)}`];
+  // 수정 작업 폴더에는 결함 그림(m375.png)도 함께 있으므로 참고 그림(ref-)만 비교한다.
+  const refsOnly = list => list.filter(item => item.startsWith("ref-"));
+  assert.deepEqual(refsOnly(log[0]), expected, "제작");
+  assert.deepEqual(refsOnly(log[1]), expected, "수정");
+  assert.ok(r.run.reference_use.every(use => use.images.every(item => item.delivered === true)));
+});
+
+test("그림 이름: 이미 있는 이름과 겹치면 멈춘다", () => {
+  // 다음 이름은 목록 길이로 정하므로, 목록이 이미 같은 이름을 가진 경우에만 겹친다.
+  const taken = { delivered: [{ name: "ref-2.png" }] };
+  assert.throws(() => addDelivered(taken, { bytes: Buffer.alloc(1), sha256: "a", case: "x.md", path: "p" }), error => error instanceof BlockedError && error.code === "reference_name_collision");
+  const fresh = { delivered: [] };
+  addDelivered(fresh, { bytes: Buffer.alloc(1), sha256: "a", case: "x.md", path: "p" });
+  assert.deepEqual(fresh.delivered.map(item => item.name), ["ref-1.png"]);
+});
+
+test("그림 기록: 전달 항목에 폭·높이·바이트 수를 남긴다", async () => {
+  const bytes = png(375, 812, 9), ai = fakeAi(good, pass);
+  const r = await go(ai, { w: flowCase({ bytes }) });
+  assert.deepEqual(r.run.references.delivered.map(item => [item.width, item.height, item.bytes]), [[375, 812, bytes.length]]);
+});
+
+test("그림 기록: 상한 때문에 빠진 다른 사례의 그림도 이유와 함께 보류로 남는다", async () => {
+  const w = twoCases([png(375, 812, 1)], [png(375, 812, 2)]);
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w });
+  assert.equal(r.run.references.delivered.length, 2);
+  const capped = caseWorld({
+    index: caseRow("pickA", "빈 상태", "샘플", "주문화면") + caseRow("pickB", "빈 상태", "샘플", "주문화면"),
+    files: { "pickA.md": caseText(row("assets/pickA/0.png", png(375, 812, 1)), "A"), "assets/pickA/0.png": png(375, 812, 1), "pickB.md": caseText(row("assets/pickB/0.png", png(375, 812, 2)), "B"), "assets/pickB/0.png": png(375, 812, 2) },
+    mutate: withMax(1),
+  });
+  const r2 = await go(fakeAi(good, pass), { w: capped });
+  assert.equal(r2.run.references.delivered.length, 1);
+  assert.deepEqual(r2.run.references.held.map(item => [item.case, item.reason]), [["pickB.md", "over_limit"]]);
+});
+
+test("열람 기록: 전달하지 않은 이름을 읽었다고 적은 기록은 깨진 것으로 본다", () => {
+  const good1 = { references: { delivered: [{ name: "ref-1.png" }] }, reference_use: [{ step: "produce", version: 1, images: [{ name: "ref-1.png", delivered: true, read: "read" }] }] };
+  assert.equal(referenceUseValid(good1), true);
+  const wrong = { references: { delivered: [{ name: "ref-1.png" }] }, reference_use: [{ step: "produce", version: 1, images: [{ name: "ref-2.png", delivered: true, read: "read" }] }] };
+  assert.equal(referenceUseValid(wrong), false);
+  assert.equal(referenceUseValid({ references: { delivered: [] }, reference_use: [] }), true);
 });

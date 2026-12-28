@@ -212,7 +212,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.expression_rules = expression;
           run.expert_rules = expert;
           const { max, delivered, unavailable, held, skipped } = context.references;
-          run.references = { max, delivered: delivered.map(({ name, sha256: digest, case: item, path: at }) => ({ name, sha256: digest, case: item, path: at })), unavailable, held, skipped };
+          run.references = { max, delivered: delivered.map(({ name, sha256: digest, case: item, path: at, width, height, bytes }) => ({ name, sha256: digest, case: item, path: at, width, height, bytes: bytes.length })), unavailable, held, skipped };
           const { rows, ...lenses } = context.lenses;
           run.review_lenses = { ...lenses, count: rows.length, given_as_questions: rows.length > 0 };
           run.input = measureInput({ context, request, limit: limits.contextChars });
