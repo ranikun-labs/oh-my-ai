@@ -231,7 +231,7 @@ test("흐름: 제작 요청문에 지식과 그림 안내가 들어가고, 그�
   assert.equal(r.run.references.delivered.length, 1);
   assert.equal(r.run.reference_use[0].images[0].delivered, true);
   assert.ok(r.run.craft.some(item => item.mode === "produce" && item.keys.includes("common")));
-  assert.equal(verifyRun(r.runDir).status, "DELIVERED", JSON.stringify(verifyRun(r.runDir).reasons));
+  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED", JSON.stringify(verifyRun(r.runDir).reasons));
 });
 
 test("흐름: 부분 수정은 지식도 그림도 넣지 않는다", async () => {

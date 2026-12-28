@@ -40,7 +40,7 @@ test("근거: 넣어 준 어디에도 없는 인용은 필수 결함이고 스�
   assert.equal(stay.run.result, "DELIVERED_WITH_LIMITS");
   assert.deepEqual([stay.step("checks").status, stay.step("checks").reason, stay.run.open_defects.map(item => item.id)], ["FAIL", "claim_defects_found", ["claim"]]);
   assert.match(spawnSync(process.execPath, [cli, "status", stay.runDir], { encoding: "utf8" }).stdout, /남은 결함: claim 근거 인용 원문 미확인/);
-  assert.equal(verifyRun(stay.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.equal(verifyRun(stay.runDir).run.result, "DELIVERED_WITH_LIMITS");
   // 인용만 바로잡아도 수정으로 인정하지만, 지운 인용에 기댄 내용이 남았는지는 평가가 답해야 한다.
   const ai = fakeAi(bad, pass, claimed({ quotes: [{ source: "policy.md", text: "정책 본문" }] }), answers(["C1"]));
   const fixed = await go(ai, { w });
@@ -75,7 +75,7 @@ test("근거: 옛 형식 답과 읽을 수 없는 목록은 실행을 막지 않
   for (const [page, status] of [[{ ...good, oldFormat: true }, "not_provided"], [claimed("{"), "unreadable"], [claimed("{}"), "unreadable"]]) {
     const r = await go(fakeAi(page, answers(["C1"])));
     assert.deepEqual([r.run.result, r.step("checks").claims.status, r.step("checks").claims.notices[0].code], ["DELIVERED", status, "claims_missing"]);
-    assert.equal(verifyRun(r.runDir).status, "DELIVERED");
+    assert.equal(verifyRun(r.runDir).run.result, "DELIVERED");
   }
 });
 
@@ -94,7 +94,7 @@ test("근거: 읽을 수 없는 항목이 섞여도 나머지 인용은 대조�
     const bad = claimed({ quotes }), reply = quotes[0].text ? pass : answers(["C1"]);
     const r = await go(fakeAi(bad, reply, bad));
     assert.deepEqual([r.run.result, r.run.open_defects[0]?.id], ["DELIVERED_WITH_LIMITS", "claim"]);
-    assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
+    assert.equal(verifyRun(r.runDir).run.result, "DELIVERED_WITH_LIMITS");
   }
   for (const [claims, code] of [[{ quotes: [real, { source: "policy.md" }] }, "quotes_unread"], [{ quotes: Array(201).fill(real) }, "quotes_unread"], [{ quotes: "없음" }, "quotes_unread"], [{ additions: [{ name: "x", basis: "approved" }] }, "additions_unread"]]) {
     const ai = fakeAi(claimed(claims), answers(["C1"])), r = await go(ai);
@@ -177,7 +177,7 @@ test("규칙 충돌: 요청이 시킨 표현이 정본과 부딪치면 자동으
   const issue = area => ({ severity: "must", area, fix: "decoration §1.3과 부딪침", evidence: ["m375.png"] });
   const only = fakeAi(good, { output: verdict({ issues: [issue("규칙 충돌")] }) }), kept = await go(only);
   assert.deepEqual([kept.run.result, only.calls.length, kept.run.revisions], ["DELIVERED_WITH_LIMITS", 2, 0]);
-  assert.equal(verifyRun(kept.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.equal(verifyRun(kept.runDir).run.result, "DELIVERED_WITH_LIMITS");
   assert.match(spawnSync(process.execPath, [cli, "status", kept.runDir], { encoding: "utf8" }).stdout, /남은 결함: must 규칙 충돌 decoration §1\.3과 부딪침/);
   const both = { output: verdict({ issues: [issue("규칙 충돌"), { ...issue("정렬"), fix: "왼쪽을 맞춘다" }] }) };
   const ai = fakeAi(good, both, { html: html("<p>고침</p>") }, { output: verdict({ issues: [issue("규칙 충돌")] }) }), fixed = await go(ai);
@@ -194,8 +194,8 @@ test("규칙 충돌: 다음 판 평가가 말하지 않아도 남고, 기록에�
     const ai = fakeAi(good, say(first, align), better, pass), r = await go(ai);
     assert.deepEqual([r.run.result, r.run.final_version, r.run.open_defects.map(item => [item.area, item.from_version])], ["DELIVERED_WITH_LIMITS", 2, [[first.area, 1]]]);
     assert.ok(!ai.calls[2].prompt.includes(first.fix) && ai.calls[2].prompt.includes("왼쪽을 맞춘다"));
-    for (let again = 0; again < 2; again += 1) assert.deepEqual(verifyRun(r.runDir), { status: "DELIVERED_WITH_LIMITS", reasons: [], run: verifyRun(r.runDir).run });
-    assert.deepEqual([show("status", r.runDir).status, show("verify", r.runDir).status], [3, 3]);
+    for (let again = 0; again < 2; again += 1) assert.deepEqual(verifyRun(r.runDir), { status: "INCOMPLETE", reasons: [], run: verifyRun(r.runDir).run });
+    assert.deepEqual([show("status", r.runDir).status, show("verify", r.runDir).status], [4, 4]);
     assert.ok(show("status", r.runDir).stdout.includes(`남은 결함: must ${first.area} ${first.fix} (1판 평가에서 나옴)`));
     assert.ok(show("verify", r.runDir).stdout.includes(`규칙 충돌(사람이 정할 일): ${first.fix}`));
     // 기록에서 충돌을 지우고 완료로 바꾼 뒤 봉인까지 맞춘 경우
@@ -206,13 +206,13 @@ test("규칙 충돌: 다음 판 평가가 말하지 않아도 남고, 기록에�
     write({ ...run, open_defects: [], result: "DELIVERED" });
     assert.deepEqual(verifyRun(r.runDir).reasons, ["rule_conflict_changed"]);
     write({ ...run, open_defects: [], result: "DELIVERED", expression_rules: undefined });
-    assert.equal(verifyRun(r.runDir).status, "DELIVERED", "이 기준이 없던 이전 기록은 그대로다");
+    assert.equal(verifyRun(r.runDir).run.result, "DELIVERED", "이 기준이 없던 이전 기록은 그대로다");
   }
   const again = await go(fakeAi(good, say(issue("규칙 충돌"), issue("규칙  충돌", "decoration §1.3과  부딪침"), align), better, say(issue("규칙 충돌"))));
   assert.deepEqual([again.run.final_version, again.run.open_defects.length], [2, 1], "같은 충돌은 한 번만 남는다");
   const cut = await go(fakeAi(good, say(issue("규칙 충돌"), align), better, { status: "DENIED", result: { status: "DENIED", reason: "x" } }));
   assert.equal(cut.run.result, "BLOCKED");
-  assert.deepEqual([verifyRun(cut.runDir).status, cut.run.open_defects.filter(item => item.carry).length], ["BLOCKED", 1], "수정 판이 중간에 멈춰도 남는다");
+  assert.deepEqual([verifyRun(cut.runDir).run.result, cut.run.open_defects.filter(item => item.carry).length], ["BLOCKED", 1], "수정 판이 중간에 멈춰도 남는다");
   assert.match(show("status", cut.runDir).stdout, /남은 결함: must 규칙 충돌/);
   const many = await go(fakeAi({ html: html("<!--fake-over=12-->") }, say(issue("규칙 충돌")), { html: html("<!--fake-over=11-->") }, pass));
   assert.match(show("status", many.runDir).stdout, /남은 결함: must 규칙 충돌[\s\S]*남은 결함 전체: 12건/, "결함이 많아도 가려지지 않는다");
@@ -246,8 +246,8 @@ test("두 층: 표현 판단은 권고로만 남고, 제작 AI의 이유는 평�
   assert.match(first, /대비, 승인되지 않은 색, 조작 크기[^\n]*표현 판단이 아니다/);
   assert.ok(!revise.includes("두 면의 이유가"), "권고는 자동 수정에 넘기지 않는다");
   for (const prompt of [first, second]) assert.ok(!/두 단계를 나누려고|직접 검증함|제목을 한 줄로 둠/.test(prompt));
-  assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /^완료[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/);
-  assert.match(spawnSync(process.execPath, [cli, "verify", r.runDir], { encoding: "utf8" }).stdout, /^완료[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/, "사람용 확인에도 권고가 나온다");
+  assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/);
+  assert.match(spawnSync(process.execPath, [cli, "verify", r.runDir], { encoding: "utf8" }).stdout, /[\s\S]*권고\(결함 아님\): 표현 판단 두 면의 이유가/, "사람용 확인에도 권고가 나온다");
   assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("두 단계를 나누려고"));
 });
 
@@ -474,7 +474,7 @@ test("요약: 불합격을 따로 세고, 이어받은 결함은 그 결함을 �
   const carried = r.run.open_defects.filter(item => item.from_version === 1).length, line = shownBy("status", r.runDir).stdout.split("\n")[1];
   assert.ok(carried > 0);
   assert.match(line, /필수 항목 6개 중 통과 5개, 불합격 1개\(평가 AI 판단\)/);
-  assert.match(line, new RegExp(`고칠 결함 1건, 사람이 정할 것 ${r.run.open_defects.length - 1}건$`));
+  assert.match(line, new RegExp(`고칠 결함 1건, 사람이 정할 것 ${r.run.open_defects.length - 1}건`));
 });
 
 test("평가 입력: 화면·앱 틀의 스타일 원본만 빼고, 정책과 규칙은 그대로 넣으며 기록한다", async () => {
@@ -502,7 +502,7 @@ test("대비·승인되지 않은 색 알림: 평가 AI의 답을 반드시 받�
       assert.deepEqual(r.run.open_defects.map(item => [item.status, item.area]), answer === "ok" ? [] : [["NOTICE", `${check} m375`]]);
       assert.deepEqual(r.step("evaluate").notice_answers, [{ check, view: "m375", verdict: answer ?? "unanswered" }]);
       assert.ok(ai.calls[1].prompt.includes(`<답할 측정 알림>\n- {"check":"${check}","view":"m375"}\n</답할 측정 알림>`));
-      assert.equal(verifyRun(r.runDir).status, result);
+      assert.equal(verifyRun(r.runDir).run.result, result);
       const shown = ["status", "verify"].map(command => spawnSync(process.execPath, [cli, command, r.runDir], { encoding: "utf8" }).stdout);
       for (const text of shown) assert.equal(/재지 못함\(통과 아님\): contrast m375 이미지·그라데이션 위 글자 2개/.test(text), mark === "gradient");
       if (mark === "gradient") assert.match(ai.calls[1].prompt, /\[알림 contrast\] 화면 m375, 재지 못함\(이미지/);

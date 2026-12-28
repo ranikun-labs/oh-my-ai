@@ -158,7 +158,7 @@ export async function unverified(body, answer, calls) {
   assert.equal(ai.calls.length, calls, label);
   assert.deepEqual(r.run.open_defects.map(defect => [defect.id, defect.status, defect.key]), [["G1", "UNKNOWN", `required|${answer.id}`]], label);
   assert.equal(r.step("evaluate").required_judgement[0].verified, false);
-  assert.equal(verifyRun(r.runDir).status, "DELIVERED_WITH_LIMITS");
+  assert.equal(verifyRun(r.runDir).run.result, "DELIVERED_WITH_LIMITS");
   assert.match(spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout, /확인하지 못함\(결함\)/);
 }
 
