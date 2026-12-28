@@ -790,7 +790,9 @@ export function collectKnowledge({ config, context, request }) {
           const ranges = other ? principleRanges(file.text) : null, chars = ranges ? ranges.reduce((sum, [at]) => sum + linesOf(file.text)[at].length, 0) + 30 : file.text.length;
           const reason = other && ranges === null ? "principle_fields_missing" : measureInput({ context, request, limit: Infinity }).chars + chars > config.limits.contextChars ? "over_char_limit" : null;
           if (reason) { picked.rejected.push({ file: item.file, reason, chars }); continue; }
-          bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : {});
+          // 화면 자료 표(경로·해시·허용 칸)는 그림 선택에만 쓰고 제작 AI 요청문의 글에서는 뺀다. 글자를 줄이고 경로를 노출하지 않는다.
+          const withoutAssets = other ? null : caseTextRanges(file.text);
+          bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : { ranges: withoutAssets });
           kept.push(Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text), chars }));
           // 그림은 글을 넣은 채택 사례에만, 남은 장수 안에서 붙인다. 글은 그대로 두고 그림만 막힐 수 있다.
           if (!other && context.references.max > context.references.delivered.length) {
@@ -934,6 +936,16 @@ export const CASE_IMAGE_MAX_BYTES = 1024 * 1024;
 export const CASE_IMAGE_MAX_EDGE = 2576;
 export const CASE_IMAGE_DEFAULT_MAX = 2;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** 사례 글에서 화면 자료 절을 뺀 줄 구간. 절이 없으면 null(전체를 그대로 넣는다). */
+export function caseTextRanges(text) {
+  const lines = linesOf(text);
+  const head = lines.findIndex(line => line.trim() === SCREEN_ASSET_HEAD);
+  if (head === -1) return null;
+  const end = lines.findIndex((line, index) => index > head && /^#{1,2}[ \t]/.test(line));
+  const stop = end === -1 ? lines.length : end;
+  return [...(head > 0 ? [[0, head - 1]] : []), ...(stop < lines.length ? [[stop, lines.length - 1]] : [])];
+}
 
 /** '## 화면 자료' 절의 표. 절이 없으면 null, 열 이름이 다르면 status "format"이다. */
 export function parseScreenAssets(markdown) {
