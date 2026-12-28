@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+// RPL-616: 제작 판단 지식과 승인 화면 그림 선택 시험. 모델·네트워크를 쓰지 않는다. 가짜 저장소와 가짜 그림만 쓴다.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { BlockedError, collectContext, collectKnowledge, createSourceReader, craftBlock, craftPlan, loadConfig, readCraft, CRAFT_CHAR_LIMIT, CRAFT_TITLES, caseTextRanges } from "./design-agent/context.mjs";
+import { CASE_HEAD, caseRow, git, REQUEST, world } from "./fixtures/design-agent/kit.mjs";
+
+const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+const u32 = value => { const b = Buffer.alloc(4); b.writeUInt32BE(value); return b; };
+/** 최소 PNG 머리: 서명, IHDR 길이, 이름, 폭, 높이. 뒤에 extra 바이트를 붙일 수 있다. */
+const png = (width = 375, height = 812, extra = 0) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), u32(13), Buffer.from("IHDR"), u32(width), u32(height), Buffer.alloc(extra)]);
+const ASSET_HEAD = "| 파일 | sha256 | 화면 폭 | 데이터 | 구분 | AI 전달 |\n|---|---|---|---|---|---|\n";
+const row = (file, bytes, over = {}) => `| ${file} | ${over.sha ?? sha(bytes)} | ${over.width ?? 375} | ${over.data ?? "가상"} | ${over.kind ?? "내부 승인"} | ${over.deliver ?? "허용"} |\n`;
+/** 열 이름 줄이 없으면 정상 머리글을 붙인다. 머리글을 직접 적은 경우(형식 시험)는 그대로 쓴다. */
+const caseText = (table, body = "사례 본문 글입니다.") => `# 빈 상태 사례\n\n${body}\n\n## 화면 자료\n${table.startsWith("| 파일") ? table : ASSET_HEAD + table}\n## 다음 절\n뒤 글\n`;
+
+/** 가짜 디자인 저장소에 사례 색인과 사례·그림을 넣고 커밋한다. files의 값이 {link}이면 심볼릭 링크다. */
+function caseWorld({ index = `${caseRow("pick", "빈 상태", "샘플", "주문화면")}`, files = {}, mutate } = {}) {
+  const w = world({ mutate: (config, repos) => { if (mutate) mutate(config, repos); } });
+  const dir = path.join(w.design, "docs/cases");
+  fs.writeFileSync(path.join(dir, "README.md"), CASE_HEAD + index);
+  for (const [name, body] of Object.entries(files)) {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (body && typeof body === "object" && "link" in body) fs.symlinkSync(body.link, file);
+    else fs.writeFileSync(file, body);
+  }
+  git(w.design, "add", "-A");
+  git(w.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "cases", "--no-verify");
+  return w;
+}
+
+/** 사례 색인을 읽어 지식과 그림 선택을 한 번에 돌린다. AI는 부르지 않는다. */
+function knowledgeOf(w, { request = REQUEST, screenId = "list" } = {}) {
+  const config = loadConfig(w.configPath);
+  const reader = createSourceReader(config);
+  const context = collectContext({ config, reader, productId: "sample", screenId, request });
+  const knowledge = collectKnowledge({ config, context, request });
+  return { config, context, knowledge, refs: context.references };
+}
+const withMax = max => (config => { config.caseImages = { maxPerCall: max }; });
+const PART = `${REQUEST}\n요청 유형: 부분 수정`;
+
+test("화면 자료: 정상 그림 한 장이 ref-1.png로 전달되고 글에서는 표가 빠진다", () => {
+  const good = png(375, 812, 16);
+  const w = caseWorld({ files: { "pick.md": caseText(row("assets/pick/a.png", good)), "assets/pick/a.png": good } });
+  const { refs, context } = knowledgeOf(w);
+  assert.equal(refs.delivered.length, 1);
+  assert.equal(refs.delivered[0].name, "ref-1.png");
+  assert.equal(refs.delivered[0].sha256, sha(good));
+  assert.ok(refs.delivered[0].bytes.equals(good));
+  assert.equal(refs.unavailable.length, 0);
+  const text = context.bundle.documents().map(doc => doc.text).join("\n");
+  assert.ok(text.includes("사례 본문 글입니다."), "사례 글은 그대로 넣는다");
+  assert.ok(!text.includes("## 화면 자료") && !text.includes("assets/pick/a.png"), "화면 자료 표는 요청문 글에서 뺀다");
+  assert.ok(context.bundle.documents().every(doc => !/\.png$/.test(doc.label)), "그림은 글 자료에 섞지 않는다");
+});
+
+test("화면 자료: 기본 상한은 2장이고 넘친 그림은 보류로 남는다", () => {
+  const a = png(375, 812, 1), b = png(375, 812, 2), c = png(375, 812, 3);
+  const table = row("assets/pick/a.png", a) + row("assets/pick/b.png", b) + row("assets/pick/c.png", c);
+  const w = caseWorld({ files: { "pick.md": caseText(table), "assets/pick/a.png": a, "assets/pick/b.png": b, "assets/pick/c.png": c } });
+  const { refs } = knowledgeOf(w);
+  assert.deepEqual(refs.delivered.map(item => item.name), ["ref-1.png", "ref-2.png"]);
+  assert.deepEqual(refs.held.map(item => item.reason), ["over_limit"]);
+});
+
+test("화면 자료: 설정 상한 0, 1, 3을 따르고 0이면 그림은 한 장도 안 준다", () => {
+  const images = [png(375, 812, 1), png(375, 812, 2), png(375, 812, 3)];
+  const table = images.map((bytes, index) => row(`assets/pick/${index}.png`, bytes)).join("");
+  const files = { "pick.md": caseText(table), ...Object.fromEntries(images.map((bytes, index) => [`assets/pick/${index}.png`, bytes])) };
+  assert.equal(knowledgeOf(caseWorld({ files, mutate: withMax(0) })).refs.delivered.length, 0);
+  assert.equal(knowledgeOf(caseWorld({ files, mutate: withMax(1) })).refs.delivered.length, 1);
+  assert.equal(knowledgeOf(caseWorld({ files, mutate: withMax(3) })).refs.delivered.length, 3);
+});
+
+test("화면 자료: 설정값이 잘못되면 멈춘다(음수, 문자, 소수)", () => {
+  for (const bad of [-1, "2", 1.5]) {
+    const w = caseWorld({ mutate: config => { config.caseImages = { maxPerCall: bad }; } });
+    assert.throws(() => knowledgeOf(w), error => error instanceof BlockedError && error.code === "config_invalid");
+  }
+});
+
+test("화면 자료: 막히는 이유는 각각 reference_unavailable 사유로 남고 글은 그대로 간다", async () => {
+  const cases = [
+    ["파일 없음", row("assets/pick/none.png", png()), {}, "missing_or_not_regular_file"],
+    ["해시 불일치", row("assets/pick/a.png", png(), { sha: "0".repeat(64) }), { "assets/pick/a.png": png() }, "sha256_mismatch"],
+    ["PNG 아님", row("assets/pick/a.png", Buffer.from("text")), { "assets/pick/a.png": Buffer.from("text") }, "not_png"],
+    ["1MB 초과", row("assets/pick/a.png", png(375, 812, 1024 * 1024)), { "assets/pick/a.png": png(375, 812, 1024 * 1024) }, "too_large_bytes"],
+    ["긴 변 초과", row("assets/pick/a.png", png(2577, 100)), { "assets/pick/a.png": png(2577, 100) }, "too_large_edge"],
+    ["심볼릭 링크", row("assets/pick/a.png", png()), { "assets/pick/a.png": { link: "/etc/hostname" } }, "missing_or_not_regular_file"],
+  ];
+  for (const [name, table, extra, reason] of cases) {
+    const w = caseWorld({ files: { "pick.md": caseText(table), ...extra } });
+    const { refs, context } = knowledgeOf(w);
+    assert.equal(refs.delivered.length, 0, name);
+    assert.deepEqual(refs.unavailable.map(item => item.reason), [reason], name);
+    assert.ok(context.bundle.documents().some(doc => doc.text.includes("사례 본문 글입니다.")), `${name}: 글은 그대로 넣는다`);
+  }
+});
+
+test("화면 자료: 경로 탈출·절대 경로·URL은 거절하고 그림을 읽지 않는다", () => {
+  for (const file of ["../secret.png", "/etc/x.png", "https://example.invalid/a.png", "assets/pick/../../x.png"]) {
+    const w = caseWorld({ files: { "pick.md": caseText(row(file, png())) } });
+    const { refs } = knowledgeOf(w);
+    assert.equal(refs.delivered.length, 0, file);
+    assert.deepEqual(refs.unavailable.map(item => item.reason), ["path_invalid"], file);
+  }
+});
+
+test("화면 자료: 구분·AI 전달·데이터 칸이 허용 값이 아니면 그림을 주지 않는다", () => {
+  const bytes = png();
+  const cases = [[{ kind: "외부 참고" }, "not_allowed:구분"], [{ deliver: "불가" }, "not_allowed:AI 전달"], [{ data: "실제" }, "not_allowed:데이터"]];
+  for (const [over, reason] of cases) {
+    const w = caseWorld({ files: { "pick.md": caseText(row("assets/pick/a.png", bytes, over)), "assets/pick/a.png": bytes } });
+    const { refs } = knowledgeOf(w);
+    assert.equal(refs.delivered.length, 0);
+    assert.deepEqual(refs.unavailable.map(item => item.reason), [reason]);
+  }
+});
+
+test("화면 자료: 열 이름·순서가 다르면 표 형식 사유를 남기고, 깨진 행은 행 사유를 남긴다", () => {
+  const bytes = png();
+  const wrongHead = caseText(`| 파일 | 해시 | 화면 폭 | 데이터 | 구분 | AI 전달 |\n|---|---|---|---|---|---|\n${row("assets/pick/a.png", bytes)}`);
+  const w1 = caseWorld({ files: { "pick.md": wrongHead, "assets/pick/a.png": bytes } });
+  assert.deepEqual(knowledgeOf(w1).refs.unavailable.map(item => item.reason), ["table_format"]);
+  const broken = caseText(`${ASSET_HEAD}| assets/pick/a.png | ${sha(bytes)} |\n${row("assets/pick/a.png", bytes)}`);
+  const w2 = caseWorld({ files: { "pick.md": broken, "assets/pick/a.png": bytes } });
+  assert.deepEqual(knowledgeOf(w2).refs.unavailable.map(item => item.reason), ["row_broken"]);
+});
+
+test("화면 자료: 나온 화면이 없거나 이번 화면이거나 다른 제품이거나 채택이 아니면 그림이 없다", () => {
+  const bytes = png();
+  const table = caseText(row("assets/pick/a.png", bytes));
+  const noScreen = caseWorld({ index: caseRow("pick", "빈 상태", "샘플", ""), files: { "pick.md": table, "assets/pick/a.png": bytes } });
+  const unknown = knowledgeOf(noScreen).refs;
+  assert.equal(unknown.delivered.length, 0);
+  assert.deepEqual(unknown.skipped.map(item => item.reason), ["screen_unknown"]);
+
+  const sameScreen = caseWorld({ index: caseRow("pick", "빈 상태", "샘플", "list"), files: { "pick.md": table, "assets/pick/a.png": bytes } });
+  assert.equal(knowledgeOf(sameScreen).refs.delivered.length, 0);
+
+  const otherProduct = caseWorld({ index: caseRow("pick", "빈 상태", "다른앱", "주문화면"), files: { "pick.md": table, "assets/pick/a.png": bytes } });
+  assert.equal(knowledgeOf(otherProduct).refs.delivered.length, 0);
+
+  const notAdopted = caseWorld({ index: `| [pick.md](pick.md) | 참고 자료 | 빈 상태 | 샘플 | 확인 | 주문화면 |\n`, files: { "pick.md": table, "assets/pick/a.png": bytes } });
+  const refs = knowledgeOf(notAdopted).refs;
+  assert.equal(refs.delivered.length, 0);
+  assert.deepEqual(refs.skipped.map(item => item.reason), ["not_adopted"], "빠진 이유를 기록으로 남긴다");
+});
+
+test("화면 자료: 부분 수정은 그림이 없고, blind에서는 나온 화면을 모르는 사례만 뺀다", () => {
+  const bytes = png();
+  const files = { "pick.md": caseText(row("assets/pick/a.png", bytes)), "assets/pick/a.png": bytes };
+  const partial = knowledgeOf(caseWorld({ files }), { request: PART }).refs;
+  assert.equal(partial.delivered.length, 0);
+  assert.deepEqual(partial.skipped.map(item => item.reason), ["partial"]);
+  const blindOn = mutate => config => { config.products.sample.screens.list.blindTest = true; if (mutate) mutate(config); };
+  const known = knowledgeOf(caseWorld({ files, mutate: blindOn() })).refs;
+  assert.equal(known.delivered.length, 1, "나온 화면이 다른 승인 사례는 blind에서도 그림을 준다");
+  const unknown = { "pick.md": caseText(row("assets/pick/a.png", bytes)), "assets/pick/a.png": bytes };
+  const hidden = knowledgeOf(caseWorld({ files: unknown, index: caseRow("pick", "빈 상태", "샘플", ""), mutate: blindOn() })).refs;
+  assert.equal(hidden.delivered.length, 0, "나온 화면을 모르는 사례는 blind에서 그림을 주지 않는다");
+});
+
+test("화면 자료: 표가 없는 기존 사례는 그림 기록이 없고 글은 이전과 같다", () => {
+  const plain = "# 빈 상태 사례\n\n사례 본문 글입니다.\n";
+  const w = caseWorld({ files: { "pick.md": plain } });
+  const { refs, context } = knowledgeOf(w);
+  assert.equal(refs.delivered.length, 0);
+  assert.equal(refs.unavailable.length, 0);
+  assert.equal(refs.skipped.length, 0);
+  assert.ok(context.bundle.documents().some(doc => doc.text === plain), "표가 없으면 글 전체를 그대로 넣는다");
+  assert.equal(caseTextRanges(plain), null);
+});
+
+test("화면 자료: 같은 입력을 두 번 돌리면 같은 그림과 같은 사유가 나온다", () => {
+  const bytes = png(), bad = png(375, 812, 5);
+  const table = row("assets/pick/a.png", bytes) + row("assets/pick/b.png", bad, { sha: "f".repeat(64) });
+  const files = { "pick.md": caseText(table), "assets/pick/a.png": bytes, "assets/pick/b.png": bad };
+  const digest = refs => JSON.stringify({ d: refs.delivered.map(({ name, sha256, case: item }) => [name, sha256, item]), u: refs.unavailable });
+  const w = caseWorld({ files });
+  assert.equal(digest(knowledgeOf(w).refs), digest(knowledgeOf(w).refs));
+});
+
+test("전문 지식: 작업 종류별 절이 맞게 고르고 부분 수정은 0건", () => {
+  assert.deepEqual(craftPlan({ mode: "produce", requestType: "redesign" }).keys, ["common", "hierarchy", "finish", "finishLate", "trim"]);
+  assert.ok(craftPlan({ mode: "produce", requestType: "redesign", motion: true }).keys.includes("motion"));
+  assert.deepEqual(craftPlan({ mode: "revise", requestType: "redesign", goal: true }).keys, ["fix", "finishLate"]);
+  assert.deepEqual(craftPlan({ mode: "revise", requestType: "redesign", goal: false }).keys, []);
+  assert.deepEqual(craftPlan({ mode: "revise", requestType: "partial", goal: true, motion: true }).keys, []);
+  assert.deepEqual(craftPlan({ mode: "produce", requestType: "partial", motion: true }).keys, []);
+});
+
+test("전문 지식: 어떤 조합이든 블록은 1,800자를 넘지 않고, 절 이름은 파일과 맞는다", () => {
+  const file = readCraft();
+  assert.equal(file.status, "PASS", file.reason);
+  for (const name of Object.values(CRAFT_TITLES)) assert.ok(file.sections.has(name), name);
+  for (const mode of ["produce", "revise"]) for (const requestType of ["redesign", "partial"]) for (const motion of [false, true]) for (const goal of [false, true]) {
+    const plan = craftPlan({ mode, requestType, motion, goal });
+    const block = craftBlock({ mode, plan, file });
+    assert.ok(block.length <= CRAFT_CHAR_LIMIT, `${mode}/${requestType}/${motion}/${goal}: ${block.length}`);
+  }
+});
+
+test("전문 지식: 평가 입력에는 넣지 않는다(지식은 문서 자료로 섞이지 않는다)", () => {
+  const w = caseWorld();
+  const { context } = knowledgeOf(w);
+  assert.ok(context.bundle.documents().every(doc => !doc.label.includes("craft.md")));
+});
