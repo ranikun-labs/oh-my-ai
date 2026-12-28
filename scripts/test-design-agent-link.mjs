@@ -210,7 +210,7 @@ test("4차 자리 바꿈: 같은 이름 링크 두 개의 목적지가 서로 �
   const items = [{ id: "a", text: LINK, href: "/1" }, { id: "b", text: LINK, href: "/2" }];
   const r = contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/2" }, { name: LINK, href: "/1" }] }, items, "default");
   assert.deepEqual(r.defects, []);
-  assert.deepEqual(r.notRun, [`link-ambiguous:a,b: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${LINK}"`]);
+  assert.deepEqual(r.notRun, [`link-ambiguous:a,b: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${LINK}" (기대 순서 /1, /2, 실제 순서 /2, /1)`]);
 });
 
 test("4차 재배치: 같은 이름 링크의 순서만 바뀌었으면 결함으로 오인하지 않는다", () => {

@@ -231,7 +231,7 @@ function linkGroupChecks(view, key, group, defects, notRun) {
   const seq = rows.map(actualHref), collapsed = seq.filter((href, index) => href !== seq[index - 1]);
   const repeated = seq.length % listed.length === 0 && seq.every((href, index) => href === listed[index % listed.length]);
   if (extras.length === 0 && new Set(listed).size > 1 && !repeated && collapsed.join("|") !== listed.join("|") && seq.join("|") !== listed.join("|")) {
-    notRun.push(`link-ambiguous:${ids}: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${key}"`);
+    notRun.push(`link-ambiguous:${ids}: 같은 이름의 링크라 어느 쪽인지 확인 필요 "${key}" (기대 순서 ${listed.join(", ")}, 실제 순서 ${seq.join(", ")})`);
     return;
   }
   for (const row of rows) {

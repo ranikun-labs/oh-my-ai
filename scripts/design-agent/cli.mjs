@@ -204,7 +204,11 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
   if (run) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
-    for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].slice(0, 10)) {
+    // 확인 필요(확인 못 함·모름)는 남은 결함과 섞지 않고 따로 묶어 보여 준다. 요청문에서 뺐으니 사람이 보는 곳이 여기다.
+    const unsure = open.filter(item => item.unsure === true || item.status === "UNKNOWN"), groups = new Map();
+    for (const item of unsure) { const key = `${item.area} ${String(item.reason).replace(/^[^:]*:/, "")}`.replace(/\s+/g, " ").trim(); groups.set(key, (groups.get(key) ?? 0) + 1); }
+    for (const [key, count] of groups) lines.push(`  확인 필요: ${key}${count > 1 ? ` (${count}곳)` : ""}`);
+    for (const defect of [...open.filter(item => item.carry), ...open.filter(item => !item.carry)].filter(item => !unsure.includes(item)).slice(0, 10)) {
       lines.push(`  남은 결함: ${defect.check ? `${defect.check} (${defect.view}) ${defect.selector} ${defect.detail}` : `${{ notice: "알림 문제", context: "자료 부족", deliverable: "산출물", content: "콘텐츠" }[defect.id] ?? defect.id} ${defect.area} ${defect.reason}${defect.from_version ? ` (${defect.from_version}판 평가에서 나옴)` : ""}`}`.replace(/\s+/g, " "));
     }
     if ((run.open_defects ?? []).length > 10) lines.push(`  남은 결함 전체: ${run.open_defects.length}건`);
