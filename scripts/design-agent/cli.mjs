@@ -195,11 +195,20 @@ function adviceLines(run, runDir) {
 /** 파일 도구가 연 경로를 세어 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const openedNote = files => (files === undefined ? "" : files === null ? ", 연 파일 알 수 없음" : `, 연 파일 ${new Set(files.filter(item => item.ok).map(item => item.path)).size}곳(실패 ${files.filter(item => !item.ok).length}건)`);
 
+/** 실행 종류가 완료를 막으면 사유를 적는다. 옛 기록처럼 종류를 모르는 경우(run_kind_unknown)와 시험용·평가만(not_production_run)을 나눈다. 종료 코드는 바뀌지 않는다. */
+const kindReasons = kind => (kind === "unknown" ? ["run_kind_unknown"] : ["test", "evaluation_only"].includes(kind) ? ["not_production_run"] : []);
+
 /** record는 세 줄 요약에만 쓰는 기록이다. verify는 자세한 내용 없이 세 줄만 보여 준다. */
 function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
   // 첫 줄에 실행 종류를 적는다. 시험용·평가만·종류 불명은 완료로 세지 않는다는 말을 먼저 보여 준다.
-  const FIRST = { test: "시험용 실행: 완료로 세지 않음(실제 실행기 실행이 아님)", evaluation_only: "평가만 한 실행: 완료로 세지 않음", unknown: `실행 종류 확인 안 됨: ${LABEL[status] ?? status}` };
-  const lines = [FIRST[kind] ?? LABEL[status] ?? status, ...verdictLines({ status, run: record, runDir })];
+  const FIRST = { test: "시험용 실행: 완료로 세지 않음(실제 실행기 실행이 아님)", evaluation_only: "평가만 한 실행: 완료로 세지 않음" };
+  const SHORT = { test: "실행 종류: 시험용", evaluation_only: "실행 종류: 평가만 함" };
+  // 미완료로 내린 시험용·평가만 실행은 종류 줄이 첫 줄이다. 무효·실패·멈춤은 원래 첫 줄을 앞에 두고 종류를 덧붙인다.
+  const head = kind === "unknown" ? `실행 종류 확인 안 됨: ${LABEL[status] ?? status}`
+    : status === "INCOMPLETE" && FIRST[kind] ? FIRST[kind]
+    : SHORT[kind] ? `${LABEL[status] ?? status} (${SHORT[kind]})`
+    : LABEL[status] ?? status;
+  const lines = [head, ...verdictLines({ status, run: record, runDir })];
   if (run) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
@@ -292,7 +301,7 @@ async function main(argv) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
     const kind = run ? runKind(run) : "unknown";
-    const shownReasons = [...reasons, ...(["test", "evaluation_only", "unknown"].includes(kind) ? ["not_production_run"] : [])];
+    const shownReasons = [...reasons, ...(run ? kindReasons(kind) : [])];
     if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind }, [summarize({ status, reasons, runDir, record: run, kind }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
     else print({ status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind, run }, summarize({ status, reasons, run, runDir, kind }));
     return EXIT[status];
@@ -327,7 +336,7 @@ async function main(argv) {
   });
   const checked = verifyRun(runDir);
   const kind = checked.run ? runKind(checked.run) : "unknown";
-  const shownReasons = [...checked.reasons, ...(["test", "evaluation_only", "unknown"].includes(kind) ? ["not_production_run"] : [])];
+  const shownReasons = [...checked.reasons, ...(checked.run ? kindReasons(kind) : [])];
   print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind, run: checked.run }, summarize({ ...checked, runDir, kind }));
   return EXIT[checked.status];
 }
