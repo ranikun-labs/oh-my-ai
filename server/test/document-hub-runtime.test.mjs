@@ -319,6 +319,7 @@ describe("쓰기 일시 중단 (WRITES_PAUSED)", () => {
     assert.equal(next_action, contract.error_actions.WRITES_PAUSED);
     assert.ok([...next_action].length <= 200);
     assert.match(next_action, /저장되지 않았습니다/);
+    assert.match(next_action, /앞서 보낸/);
     assert.equal(next_action.includes(SECRET), false);
   });
 
@@ -331,10 +332,17 @@ describe("쓰기 일시 중단 (WRITES_PAUSED)", () => {
     }
   });
 
-  test("쓰기 중단 뒤 같은 request_id로 보내면 허브 응답을 그대로 따른다(처리기는 재시도하지 않는다)", async () => {
-    const hub = replying({ ok: false, error: "WRITES_PAUSED" });
+  test("중단 → 다시 켬 → 같은 request_id 재전송은 저장을 한 번만 하고 결과를 돌려준다. 처리기는 자동 재시도하지 않는다", async () => {
+    const real = fakeHub();
+    let paused = true;
+    const hub = { calls: [], docs: real.docs, async call(request) { this.calls.push(request); return paused ? { ok: false, error: "WRITES_PAUSED" } : real.call(request); } };
     assertError(await run(hub, "create", newDoc()), "WRITES_PAUSED");
-    assert.equal(hub.calls.length, 1);
-    assert.equal(hub.calls[0].requestId, "req-1");
+    assert.equal(hub.calls.length, 1); // 자동 재시도 없음
+    assert.equal(real.docs.size, 0); // 중단 중에는 저장되지 않는다
+    paused = false;
+    const result = ok(await run(hub, "create", newDoc()));
+    assert.equal(result.replayed, false);
+    assert.equal(real.docs.size, 1);
+    assert.equal(hub.calls.at(-1).requestId, "req-1");
   });
 });
