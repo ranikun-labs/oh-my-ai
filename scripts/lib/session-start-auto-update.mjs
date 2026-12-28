@@ -5,6 +5,7 @@ import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolveUpdateChannel, supportsUpdateChannel } from "./update-channel.mjs";
+import { configFilePath, readConfigFile } from "./oh-my-ai-config.mjs";
 
 /**
  * 로컬 세션 시작 시 oh-my-ai 체크아웃을 안전하게 최신화한다.
@@ -87,12 +88,19 @@ export function runSessionStartAutoUpdate({
 }
 
 function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch, source, listProcesses, startApply }) {
-  if (env[AUTO_UPDATE_ENV] !== "1") return NONE;
+  const home = env.HOME || os.homedir();
+  const policy = policyOf(env);
+  if (env[AUTO_UPDATE_ENV] !== "1") {
+    // 실행 스위치(OH_MY_AI_AUTO_UPDATE)가 꺼져 있는데 정책만 AUTO 면 둘이 다르다. 더 보수적인 쪽(갱신 안 함)을 따르고 알린다.
+    if (policy !== "AUTO") return NONE;
+    return throttledNote(stateDirFor(env, home), "policy-env-off", "oh-my-ai 자동 갱신 안 함: update.policy=AUTO 이지만 OH_MY_AI_AUTO_UPDATE=1 이 없어 실행하지 않음", now);
+  }
   if (CI_ENV_NAMES.some((name) => env[name])) return NONE;
 
-  const home = env.HOME || os.homedir();
   const stateDir = stateDirFor(env, home);
   if (!ensureWritableDir(stateDir)) return NONE;
+  // 기존 끄기 설정(update.policy=OFF)은 수동 모드와 같다. 자동으로 옮기지 않고 직접 실행할 명령만 하루 1회 알린다.
+  if (policy === "OFF") return throttledNote(stateDir, "policy-off", "oh-my-ai 자동 갱신 안 함: update.policy=OFF(수동). 새 버전 확인·적용은 ohmyai update 로 직접 한다", now);
 
   const stampPath = path.join(stateDir, STAMP_FILE);
   const state = readState(stateDir);
@@ -199,6 +207,34 @@ function attemptAutoUpdate({ env, now, timeoutMs, canonicalOrigin, targetBranch,
 }
 
 const SET_CHANNEL = "기준을 정하려면 ohmyai config set update.channel dev 또는 prod";
+
+// 기존 설정 update.policy 를 읽는다(OFF|CHECK|AUTO, 미설정은 CHECK). 읽지 못하면 ERR. 새 설정 키는 만들지 않는다.
+function policyOf(env) {
+  const home = env.HOME || os.homedir();
+  try {
+    return readConfigFile(configFilePath({ ...env, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME || path.join(home, ".config") }))["update.policy"] ?? "CHECK";
+  } catch {
+    return "ERR";
+  }
+}
+
+// 같은 안내를 하루 1회만 남긴다(기존 skip-notice 기록을 재사용). 기록하지 못해도 안내는 돌려준다.
+function throttledNote(stateDir, id, text, now) {
+  const noticePath = path.join(stateDir, SKIP_NOTICE_FILE);
+  let shown = {};
+  try {
+    shown = JSON.parse(fs.readFileSync(noticePath, "utf8")) ?? {};
+  } catch {
+    // 기록이 없거나 깨졌으면 처음 알리는 것으로 본다.
+  }
+  if (now - shown[id] >= 0 && now - shown[id] < SKIP_NOTICE_INTERVAL_MS) return NONE;
+  try {
+    fs.writeFileSync(noticePath, `${JSON.stringify({ ...shown, [id]: now })}\n`);
+  } catch {
+    // 기록하지 못하면 다음 세션에 다시 알릴 뿐 세션 시작은 막지 않는다.
+  }
+  return note(text);
+}
 
 // 설정 위치는 이 모듈의 다른 경로와 같은 HOME 을 따른다.
 function channelOf(repo, env) {
@@ -405,7 +441,12 @@ function skipReasons(repo, env, timeoutMs, state) {
       }
     } else {
       // 1 = origin/HEAD 없음. 시간 초과 등 다른 실패는 원인을 단정하지 않는다.
-      if (originHead.status !== 1 || !DEFAULT_BRANCH_NAMES.includes(branch)) return [];
+      if (originHead.status !== 1) return [];
+      // 기본 브랜치를 모르는 작업 브랜치도 조용히 넘기지 않는다(RPL-481). 이 경우 기준을 알 수 없어 옮기지 않는다.
+      if (!DEFAULT_BRANCH_NAMES.includes(branch)) {
+        reasons.push({ id: "branch-unknown", text: `기본 브랜치 정보 없는 작업 브랜치 ${branch}에 있음. 기준 브랜치로 옮기려면 git remote set-head origin -a 후 git switch <기준 브랜치>` });
+        return reasons;
+      }
       reasons.push({ id: "origin-head", text: "원격 기본 브랜치 정보 없음(git remote set-head origin -a 실행 후 현재 브랜치가 그 기본 브랜치인지 확인)" });
     }
   }
