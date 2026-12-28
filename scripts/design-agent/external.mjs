@@ -16,6 +16,8 @@ const REDESIGN_TABLES = ["produce.task", "produce.intro", "revise.redesign"];
 const CONTROL = /<(input|select|textarea)\b|<(TextField|Checkbox|Radio|Select|Switch|Input)\b|role=["'](textbox|combobox)["']/g;
 const STRONG = /<form\b|<dialog\b|role=["']dialog["']/i;
 const WEAK = /<\w*(Form|Dialog|Modal)\b/;
+// Form으로 끝나는 부품(예: <EventForm />)은 폼의 강한 신호로 본다. Dialog·Modal은 약한 신호로 둔다.
+const FORM_PART = /<[A-Z]\w*Form\b/;
 
 export class ExternalError extends Error {
   constructor(code, message) { super(message); this.name = "ExternalError"; this.code = code; }
@@ -36,7 +38,7 @@ export function checkExternalSettings({ config, screen, requestType }) {
 
 /** 화면 원본의 폼 신호. strong·weak·none. */
 export function formSignal(html) {
-  if (STRONG.test(html)) return "strong";
+  if (STRONG.test(html) || FORM_PART.test(html)) return "strong";
   const controls = (html.match(CONTROL) ?? []).length;
   if (controls >= 2) return "strong";
   if (controls === 1 || WEAK.test(html)) return "weak";
@@ -93,7 +95,9 @@ export function loadExternal({ root = ROOT } = {}) {
     // 원문을 일부만 싣는 표시(예: 3단계 발췌)는 본문 머리에 적어, 생략이 보이게 한다.
     const text = [spec.note ? `[${spec.note}]` : null, ...pieces].filter(Boolean).join("\n\n");
     if (text.includes("</전문 지침")) fail("external_manifest_invalid", `원본에 경계 표시가 있습니다: ${id}`);
-    units[id] = { id, source: spec.source_id, commit: source.commit, license: source.license, path: repoPath, text, sha256: sha256(Buffer.from(text)) };
+    // 원문만의 해시는 우리 머리말을 뺀 줄 범위 원문으로 잡는다. 발췌가 원본과 맞는지 머리말과 무관하게 확인하려고 둔다.
+    const sourceText = ranges.map(([a, b]) => lines.slice(a - 1, b).join("\n")).join("\n");
+    units[id] = { id, source: spec.source_id, commit: source.commit, license: source.license, path: repoPath, ranges, text, sha256: sha256(Buffer.from(text)), source_sha256: sha256(Buffer.from(sourceText)) };
   }
   // 선택표 전체 검사: 다섯 표가 모두 있고, 재설계 표의 필수는 비지 않았고, 모든 이름과 강도 목록이 단위에 있어야 한다.
   const known = id => Object.hasOwn(units, id);
@@ -154,7 +158,7 @@ export function externalBlock(loaded, plan, { base, contextChars, targetChars, r
   const requiredText = wrap(required.map(id => unitText(loaded, id)));
   const worstChars = worst.length ? requiredChars(loaded, worst) : 0;
   const need = Math.max(requiredText.length, worstChars);
-  if (base + need > room) fail("external_required_over_limit", `필수 전문 지침이 입력 상한을 넘습니다(${base + need} / ${room}, 우리 움직임 절 ${reserve}자 제외). 필수: ${required.join(", ")}`);
+  if (base + need > room) fail("external_required_over_limit", `필수 전문 지침이 입력 상한을 넘습니다(${base + need} / ${room}, 우리 움직임 절 ${reserve}자 제외). 필수: ${required.map(id => `${id}(${loaded.units[id].path})`).join(", ")}`);
   const used = [], dropped = [];
   let text = requiredText;
   for (const id of plan.help) {
@@ -165,5 +169,5 @@ export function externalBlock(loaded, plan, { base, contextChars, targetChars, r
     text = next;
   }
   text = wrap([...required, ...used].map(item => unitText(loaded, item)));
-  return { text, required, used, dropped, chars: text.length, reserve, worst_chars: worstChars, delivered: [...required, ...used].map(id => ({ id, path: loaded.units[id].path, sha256: loaded.units[id].sha256, chars: loaded.units[id].text.length })) };
+  return { text, required, used, dropped, chars: text.length, reserve, worst_chars: worstChars, delivered: [...required, ...used].map(id => ({ id, path: loaded.units[id].path, ranges: loaded.units[id].ranges, source_sha256: loaded.units[id].source_sha256, sha256: loaded.units[id].sha256, chars: loaded.units[id].text.length })) };
 }
