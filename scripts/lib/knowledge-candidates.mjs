@@ -46,6 +46,24 @@ export function bodyWords(topic) {
   return out;
 }
 
+// 비공개 표시가 있는지 닫힌 쪽으로 본다: 머리말에 internal 키가 있으면 값이 명확한 거짓(false·no·빈 값)일 때만 공개로 본다.
+// 정본 판정의 파서는 주석·BOM·닫히지 않은 머리말을 읽지 못한다. 그 판정은 바꾸지 않고 후보에서만 더 엄격하게 뺀다.
+const INTERNAL_KEY = /(?:^[\s\-?{]*|[{,]\s*)["']?internal["']?\s*[:：](.*)$/i;
+export function mayBeInternal(text) {
+  const lines = text.replace(/^[\uFEFF\s]+/, "").split(/\r\n|\r|\n/);
+  if (!/^---(?:\s|$)/.test(lines[0])) return false;
+  const end = lines.findIndex((l, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(l));
+  const head = lines.slice(1, end < 0 ? undefined : end).filter(l => l.trim() && !l.trimStart().startsWith("#"));
+  return head.some((line, i) => {
+    const m = INTERNAL_KEY.exec(line);
+    if (!m) return false;
+    const value = m[1].replace(/(?:^|\s)#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+    // 빈 값이라도 다음 줄이 들여쓴 값이면 무엇인지 단정하지 않는다.
+    if (value === "") return /^\s/.test(head[i + 1] ?? "");
+    return !/^(?:false|no)$/i.test(value);
+  });
+}
+
 function occurrences(text, word) {
   let n = 0;
   for (let i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + word.length)) n += 1;
@@ -105,6 +123,7 @@ function collect(tally, repo, { source, docs, judged, unlisted }) {
   for (const rel of source.listMarkdown()) {
     if (hidden.has(rel)) continue;
     const text = source.readFile(rel);
+    if (mayBeInternal(text)) continue;
     tally.add(text, () => {
       if (shown.has(rel) || retired.has(rel)) return null;
       const known = status.get(rel);

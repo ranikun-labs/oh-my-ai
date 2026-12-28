@@ -12,6 +12,14 @@ const SKIP_DIRS = new Set([".git", "node_modules", "source-inputs", "templates",
 // 무시 판정 git 호출 하나의 제한 시간. 보통 1초 안에 끝난다.
 const IGNORE_TIMEOUT_MS = 30000;
 
+// 다른 저장소를 가리키게 만드는 git 환경 변수. 훅·별칭에서 실행하면 부모 git 이 물려준다.
+const GIT_REPO_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
+export function withoutGitRepoEnv(env = process.env) {
+  const clean = { ...env };
+  for (const k of GIT_REPO_ENV) delete clean[k];
+  return clean;
+}
+
 export class IgnoreCheckTimeoutError extends Error {
   constructor(ms) {
     super(`.gitignore 확인이 ${ms / 1000}초 안에 끝나지 않아 중단했다`);
@@ -49,8 +57,8 @@ function walkMarkdown(root) {
 }
 
 // git 을 제한 시간 안에서 실행한다. 멈춘 자식이 SIGTERM 을 무시해도 끝나도록 SIGKILL 을 쓴다.
-function runGit(root, args, timeout, stdin) {
-  const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", ...stdin });
+function runGit(root, args, timeout, options) {
+  const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", ...options });
   if (r.error?.code === "ETIMEDOUT") throw new IgnoreCheckTimeoutError(timeout);
   return r;
 }
@@ -58,7 +66,7 @@ function runGit(root, args, timeout, stdin) {
 // 목록을 임시 파일에 담아 자식의 stdin 으로 연결한다(RPL-608).
 // 네트워크를 끈 Codex 샌드박스는 shutdown(2)도 막는다. Node 의 input 은 소켓을 shutdown 해서 끝을 알리므로 자식이 끝없이 기다린다.
 // 파일은 끝이 저절로 정해진다. 임시 파일을 만들 수 없으면 기존 input 방식을 쓰고, 멈추면 제한 시간이 끊는다.
-function runGitWithStdin(root, args, timeout, text) {
+function runGitWithStdin(root, args, timeout, text, env) {
   let dir = null;
   let fd = null;
   try {
@@ -68,9 +76,9 @@ function runGitWithStdin(root, args, timeout, text) {
       fs.writeFileSync(file, text);
       fd = fs.openSync(file, "r");
     } catch {
-      return runGit(root, args, timeout, { input: text });
+      return runGit(root, args, timeout, { env, input: text });
     }
-    return runGit(root, args, timeout, { stdio: [fd, "pipe", "pipe"] });
+    return runGit(root, args, timeout, { env, stdio: [fd, "pipe", "pipe"] });
   } finally {
     if (fd !== null) fs.closeSync(fd);
     if (dir !== null) fs.rmSync(dir, { recursive: true, force: true });
@@ -78,14 +86,14 @@ function runGitWithStdin(root, args, timeout, text) {
 }
 
 // git 이 무시하는 경로를 거른다. git 레포가 아니면 거르지 않고 경고만 남긴다.
-function gitIgnored(root, rels, warn, timeout) {
+function gitIgnored(root, rels, warn, timeout, env) {
   if (rels.length === 0) return new Set();
-  const inside = runGit(root, ["rev-parse", "--is-inside-work-tree"], timeout);
+  const inside = runGit(root, ["rev-parse", "--is-inside-work-tree"], timeout, { env });
   if (inside.status !== 0) {
     warn(null, "not a git work tree: .gitignore filtering skipped");
     return new Set();
   }
-  const r = runGitWithStdin(root, ["check-ignore", "--stdin", "-z"], timeout, rels.join("\0"));
+  const r = runGitWithStdin(root, ["check-ignore", "--stdin", "-z"], timeout, rels.join("\0"), env);
   // exit 0: 일부 무시됨, 1: 무시 없음, 그 밖: 오류
   if (r.status !== 0 && r.status !== 1) {
     warn(null, `git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
@@ -94,8 +102,9 @@ function gitIgnored(root, rels, warn, timeout) {
   return new Set(r.stdout.split("\0").filter(Boolean));
 }
 
+// isolateGitEnv: 임시 트리처럼 root 가 독립 저장소일 때 켠다. 기본(manifest·check)은 부모 환경을 그대로 쓴다.
 // 디렉터리 하나를 knowledge-core 의 파일 원천으로 감싼다. 무시 판정은 목록 전체를 check-ignore 에 한 번에 넘긴다.
-export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS } = {}) {
+export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS, isolateGitEnv = false } = {}) {
   let all = [];
   let ignored = null;
   return {
@@ -110,7 +119,7 @@ export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS } 
       return fs.existsSync(path.join(root, rel));
     },
     isIgnored(rel, report) {
-      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs);
+      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs, isolateGitEnv ? withoutGitRepoEnv() : process.env);
       return ignored.has(rel);
     },
   };
