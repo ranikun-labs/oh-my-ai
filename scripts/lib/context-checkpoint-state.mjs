@@ -17,6 +17,10 @@ const LOCK_WAIT_MS = 5;
 // wait when git already used up the budget.
 const LOCK_WAIT_MIN_MS = 100;
 const LOCK_WAIT_MAX_MS = 1000;
+// RPL-120: started from a non-Git parent folder, only direct child folders are read.
+// The cap bounds the directory scan; the list shown to the user is capped separately.
+const PARENT_SCAN_MAX_DIRS = 50;
+const PARENT_LIST_MAX = 5;
 
 // Every git-touching entry point runs under one total deadline. Git calls inside
 // it share the remaining budget, so a hook's time limit bounds the whole run,
@@ -144,7 +148,12 @@ function notifyUnresolvedCheckpointImpl(options = {}) {
   if (!boundaryKind) return unavailableNotification("boundary_unavailable");
 
   const scope = resolveScope(options);
-  if (!scope.ok) return unavailableNotification(scope.reason);
+  if (!scope.ok) {
+    if (scope.reason === "worktree_identity_unavailable") {
+      return parentDirectoryNotification(options, runtime, sessionId);
+    }
+    return unavailableNotification(scope.reason);
+  }
   const currentSessionHash = hashValue("session", runtime, sessionId);
   const timestamp = nowIso(options);
 
@@ -532,6 +541,82 @@ function resolveScope(options) {
     };
   } catch {
     return { ok: false, reason: "repository_identity_unavailable" };
+  }
+}
+
+// Read-only lookup for a session started outside any Git repository (RPL-120).
+// Never writes state, never marks a notification, never resolves anything.
+function parentDirectoryNotification(options, runtime, sessionId) {
+  const cwd = String(options.cwd || process.cwd());
+  const lookup = lookupChildRepositories(cwd, options);
+  if (lookup.kind === "error") return unavailableNotification(lookup.reason);
+  if (lookup.kind === "none") return unavailableNotification("worktree_identity_unavailable");
+  if (lookup.kind === "multiple") {
+    return {
+      ...unavailable("parent_directory_multiple_repositories"),
+      notify: true,
+      repositories: lookup.items.slice(0, PARENT_LIST_MAX).map(item => ({
+        name: item.name,
+        checkpoint_state: item.state.checkpoint_state,
+        unresolved_count: item.state.unresolved_count,
+      })),
+      more_repository_count: Math.max(0, lookup.items.length - PARENT_LIST_MAX),
+    };
+  }
+  const [single] = lookup.items;
+  const currentSessionHash = hashValue("session", runtime, sessionId);
+  const eligible = single.state.unresolved_epochs.filter(
+    epoch => epoch.runtime === runtime && epoch.session_hash !== currentSessionHash,
+  );
+  return {
+    ...single.state,
+    changed: false,
+    repository_name: single.name,
+    manual_checkpoint_required: false,
+    notify: eligible.length > 0,
+    prior_unresolved_count: eligible.length,
+  };
+}
+
+// Scans direct child folders (no symlinks, no dot-folders) for stored checkpoint state.
+// Returns none | single | multiple | error. An error means the answer is unknown.
+function lookupChildRepositories(cwd, options) {
+  let entries;
+  try {
+    entries = fs.readdirSync(cwd, { withFileTypes: true });
+  } catch {
+    return { kind: "none" };
+  }
+  const names = entries
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
+    .map(entry => entry.name)
+    .sort()
+    .slice(0, PARENT_SCAN_MAX_DIRS);
+  const items = [];
+  for (const name of names) {
+    const childPath = path.join(cwd, name);
+    if (!hasGitMarker(childPath)) continue;
+    const scope = resolveScope({ ...options, cwd: childPath });
+    if (!scope.ok) {
+      if (scope.reason === "worktree_identity_unavailable" || scope.reason === "repository_identity_unavailable") continue;
+      return { kind: "error", reason: scope.reason };
+    }
+    const loaded = loadCurrentState(scope, options);
+    if (loaded.kind === "error") return { kind: "error", reason: loaded.reason };
+    if (loaded.kind !== "present") continue;
+    items.push({ name, state: publicState(loaded.state, { changed: false }) });
+  }
+  if (items.length === 0) return { kind: "none" };
+  if (items.length === 1) return { kind: "single", items };
+  return { kind: "multiple", items };
+}
+
+function hasGitMarker(directory) {
+  try {
+    const stat = fs.lstatSync(path.join(directory, ".git"));
+    return !stat.isSymbolicLink() && (stat.isDirectory() || stat.isFile());
+  } catch {
+    return false;
   }
 }
 

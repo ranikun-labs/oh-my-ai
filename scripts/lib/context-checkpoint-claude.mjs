@@ -36,14 +36,16 @@ export function handleClaudeCheckpointHook(eventName, rawInput, options = {}) {
       env: options.env,
       gitBudgetMs: hookGitBudgetMs(options.env),
     });
+    if (Array.isArray(notification.repositories)) {
+      const message = parentRepositoriesMessage(notification);
+      return { systemMessage: message, additionalContext: message };
+    }
     if (notification.availability !== "available") {
       return unavailableOutput(eventName, notification.reason_code);
     }
     if (!notification.notify) return {};
-    return {
-      systemMessage: unresolvedMessage(notification.prior_unresolved_count),
-      additionalContext: unresolvedMessage(notification.prior_unresolved_count),
-    };
+    const message = unresolvedMessage(notification.prior_unresolved_count, notification.repository_name);
+    return { systemMessage: message, additionalContext: message };
   }
   return unavailableOutput(eventName, "unsupported_hook_event");
 }
@@ -100,8 +102,20 @@ function unavailableOutput(eventName, reasonCode) {
   };
 }
 
-function unresolvedMessage(unresolvedCount) {
+function parentRepositoriesMessage({ repositories, more_repository_count: moreCount }) {
+  const labels = { review_needed: "검토 필요", clean: "정리됨" };
   return [
+    "상위 폴더에서 시작해 Context Checkpoint 상태를 읽었습니다.",
+    "저장된 상태가 있는 하위 저장소가 여러 개라 하나를 고르지 않았습니다:",
+    ...repositories.map(repo => `- ${repo.name}: ${labels[repo.checkpoint_state] || "알 수 없음"}, 미해결 ${repo.unresolved_count ?? "알 수 없음"}개`),
+    moreCount > 0 ? `외 ${moreCount}개` : "",
+    "확인할 저장소 폴더에서 다시 시작하세요.",
+  ].filter(Boolean).join("\n");
+}
+
+function unresolvedMessage(unresolvedCount, repositoryName) {
+  return [
+    ...(repositoryName ? [`하위 저장소: ${repositoryName} (상위 폴더에서 시작해 읽었습니다)`, ""] : []),
     "이전 작업 구간에서 Project Context 검토가 완료되지 않았습니다.",
     Number.isInteger(unresolvedCount)
       ? `미해결 Context Checkpoint: ${unresolvedCount}개`
