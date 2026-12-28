@@ -1402,6 +1402,111 @@ try {
   fs.rmSync(sandbox, { recursive: true, force: true });
 }
 
+// RPL-120: 상위 폴더(Git 저장소 아님)에서 SessionStart가 오면 깊이 1 하위 저장소의 저장된 상태를 읽기 전용으로 안내한다.
+{
+  const parentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-parent-dir."));
+  try {
+  const parentXdg = path.join(parentSandbox, "xdg");
+  const parentEnv = { ...process.env, XDG_STATE_HOME: parentXdg };
+  const makeDir = (directory) => {
+    fs.mkdirSync(directory, { recursive: true });
+    return directory;
+  };
+  const makeChildRepo = (parent, name) => {
+    const directory = makeDir(path.join(parent, name));
+    runGit(directory, ["init", "-q"]);
+    runGit(directory, ["config", "user.email", "fixture@example.invalid"]);
+    runGit(directory, ["config", "user.name", "Fixture"]);
+    fs.writeFileSync(path.join(directory, "README.md"), `${name}\n`, "utf8");
+    runGit(directory, ["add", "README.md"]);
+    runGit(directory, ["commit", "-qm", "fixture"]);
+    return directory;
+  };
+  const markUnresolved = (repo, sessionId) => {
+    const result = runEntry(repo, parentEnv, ["hook", "claude", "PostToolUse"], {
+      session_id: sessionId,
+      cwd: repo,
+      hook_event_name: "PostToolUse",
+      tool_name: "Edit",
+      tool_use_id: `${path.basename(repo)}-${sessionId}`,
+      tool_input: {},
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const sessionStartFrom = (cwd) => {
+    const result = runEntry(cwd, parentEnv, ["hook", "claude", "SessionStart"], {
+      session_id: "parent-dir-new-session",
+      cwd,
+      hook_event_name: "SessionStart",
+      source: "startup",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).systemMessage;
+  };
+  const snapshotFiles = (root) => {
+    const map = new Map();
+    // Other SessionStart hooks write their own logs under the same XDG root; only checkpoint state matters here.
+    for (const file of allFiles(root).filter(candidate => candidate.includes("context-checkpoint"))) {
+      map.set(file, fs.readFileSync(file, "utf8"));
+    }
+    return map;
+  };
+
+  // 0개: 저장된 상태가 없으면 기존 unavailable 안내를 그대로 유지한다.
+  const emptyParent = makeDir(path.join(parentSandbox, "zero"));
+  makeChildRepo(emptyParent, "plain");
+  assert.match(sessionStartFrom(emptyParent), /availability: unavailable \(worktree_identity_unavailable\)/);
+  pass("RPL-120 0개: 저장된 상태가 없으면 unavailable 안내 유지");
+
+  // 1개: 그 저장소 이름과 상태를 기존 안내 문구로 보여 주고, 상태 파일은 건드리지 않는다.
+  const oneParent = makeDir(path.join(parentSandbox, "one"));
+  const alpha = makeChildRepo(oneParent, "alpha");
+  makeChildRepo(oneParent, "beta");
+  markUnresolved(alpha, "prior-session");
+  const beforeOne = snapshotFiles(parentXdg);
+  const oneMessage = sessionStartFrom(oneParent);
+  assert.doesNotMatch(oneMessage, /availability: unavailable/);
+  assert.match(oneMessage, /하위 저장소: alpha/);
+  assert.match(oneMessage, /미해결 Context Checkpoint: 1개/);
+  assert.deepEqual(snapshotFiles(parentXdg), beforeOne, "read-only lookup must not write state");
+  pass("RPL-120 1개: 하위 저장소 1개의 상태를 기존 안내로 보여 주고 읽기 전용으로 둠");
+
+  // 여럿: 고르지 않고 목록만 보여 준다.
+  const manyParent = makeDir(path.join(parentSandbox, "many"));
+  markUnresolved(makeChildRepo(manyParent, "gamma"), "prior-session");
+  markUnresolved(makeChildRepo(manyParent, "delta"), "prior-session");
+  makeChildRepo(manyParent, "epsilon");
+  const manyMessage = sessionStartFrom(manyParent);
+  assert.match(manyMessage, /gamma/);
+  assert.match(manyMessage, /delta/);
+  assert.doesNotMatch(manyMessage, /하위 저장소: /);
+  pass("RPL-120 여럿: 하위 저장소 목록만 보여 주고 하나를 고르지 않음");
+
+  // 상한 초과: 앞 50개 폴더 밖의 저장소는 보지 않으므로 unavailable 유지.
+  const capParent = makeDir(path.join(parentSandbox, "cap"));
+  for (let index = 0; index < 50; index += 1) {
+    makeDir(path.join(capParent, `a${String(index).padStart(2, "0")}`));
+  }
+  markUnresolved(makeChildRepo(capParent, "zz"), "prior-session");
+  assert.match(sessionStartFrom(capParent), /availability: unavailable \(worktree_identity_unavailable\)/);
+  pass("RPL-120 상한 초과: 하위 폴더 50개를 넘으면 보지 않고 unavailable 유지");
+
+  // 심볼릭 링크는 따라가지 않는다.
+  const linkParent = makeDir(path.join(parentSandbox, "link"));
+  fs.symlinkSync(alpha, path.join(linkParent, "linked-alpha"));
+  assert.match(sessionStartFrom(linkParent), /availability: unavailable \(worktree_identity_unavailable\)/);
+  pass("RPL-120 심볼릭 링크: 따라가지 않음");
+
+  // Git 저장소 안에서 시작하면 기존 동작 그대로 (하위 저장소 문구 없음).
+  const insideMessage = sessionStartFrom(alpha);
+  assert.match(insideMessage, /미해결 Context Checkpoint: 1개/);
+  assert.doesNotMatch(insideMessage, /하위 저장소/);
+  pass("RPL-120 Git 저장소 안: 기존 동작 유지");
+  } finally {
+    fs.rmSync(parentSandbox, { recursive: true, force: true });
+  }
+}
+
 // 동기 실행 구간에서만 Date.now와 Atomics.wait를 가상 시계로 바꾼다. 실제로 잠들지 않는다.
 function withVirtualLockClock(onWait, run) {
   const realNow = Date.now;
