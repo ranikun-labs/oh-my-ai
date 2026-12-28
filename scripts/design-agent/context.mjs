@@ -795,6 +795,9 @@ export function collectKnowledge({ config, context, request }) {
           bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : { ranges: withoutAssets });
           kept.push(Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text), chars }));
           // 그림은 글을 넣은 채택 사례에만, 남은 장수 안에서 붙인다. 글은 그대로 두고 그림만 막힐 수 있다.
+          if (!other && context.references.max <= context.references.delivered.length && parseScreenAssets(file.text) !== null) {
+            context.references.held.push({ case: item.file, reason: "over_limit" });
+          }
           if (!other && context.references.max > context.references.delivered.length) {
             const row = rows.find(candidate => candidate.file === item.file);
             let images;
@@ -805,7 +808,7 @@ export function collectKnowledge({ config, context, request }) {
               images = { status: "applied", reason: null, delivered: [], unavailable: [{ case: item.file, reason: `read_error:${error.code ?? "error"}` }], held: [] };
             }
             if (images.status === "applied") {
-              context.references.delivered.push(...images.delivered);
+              for (const image of images.delivered) addDelivered(context.references, image);
               context.references.unavailable.push(...images.unavailable);
               context.references.held.push(...images.held);
             } else if (images.status === "not_applied" && images.reason !== "no_asset_table") context.references.skipped.push({ case: item.file, reason: images.reason });
@@ -968,6 +971,13 @@ export function parseScreenAssets(markdown) {
   return { status: "PASS", rows };
 }
 
+/** 실행 전체에서 그림 이름을 ref-1.png부터 이어 붙인다. 같은 이름이 이미 있으면 멈춘다(덮어쓰기 방지). */
+export function addDelivered(references, image) {
+  const name = `ref-${references.delivered.length + 1}.png`;
+  if (references.delivered.some(item => item.name === name)) block("reference_name_collision", `그림 이름이 겹칩니다: ${name}`);
+  references.delivered.push({ ...image, name });
+}
+
 /** PNG 서명, 크기, 긴 변, 해시를 본다. 줄이거나 바꾸지 않고 거절한다. */
 export function checkCaseImage(bytes, expectedSha256) {
   if (!Buffer.isBuffer(bytes)) return { reason: "missing_or_not_regular_file" };
@@ -1019,7 +1029,7 @@ export function caseImagesFor({ reader, caseSource, casePath, file, row, item, c
     const bytes = reader.readBinary({ repo: caseSource.repo, ref: caseSource.ref, path: assetPath }, "case-image");
     const checked = checkCaseImage(bytes, entry.sha256);
     if (checked.reason) { unavailable.push({ case: item.file, reason: checked.reason }); continue; }
-    delivered.push({ name: `ref-${delivered.length + 1}.png`, bytes, sha256: entry.sha256.toLowerCase(), width: checked.width, height: checked.height, case: item.file, path: assetPath });
+    delivered.push({ bytes, sha256: entry.sha256.toLowerCase(), width: checked.width, height: checked.height, case: item.file, path: assetPath });
   }
   return { status: "applied", reason: null, delivered, unavailable, held };
 }
