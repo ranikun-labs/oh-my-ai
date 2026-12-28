@@ -168,6 +168,16 @@ export function createSourceReader(config) {
       if (!PRODUCT_KINDS.includes(kind) && files.get(key).trim() === "") block("source_unreadable", `${kind}: 정본 파일이 비어 있습니다: ${source.path}`);
       return { key, repo, ref, sha, path: source.path, text: files.get(key) };
     },
+    /** 고정 SHA의 일반 파일 바이트. 없거나 심볼릭 링크·폴더면 null이다. 그림 전달용이라 실패를 던지지 않는다. */
+    readBinary(source, kind) {
+      const { repo, ref } = locate(source, kind);
+      const sha = pin(repo, ref);
+      try {
+        const row = git(repo, ["--literal-pathspecs", "ls-tree", "-z", sha, "--", source.path]);
+        if (!/^100(644|755) blob /.test(row)) return null;
+        return git(repo, ["cat-file", "blob", `${sha}:${source.path}`], { encoding: null });
+      } catch { return null; }
+    },
   };
 }
 
@@ -747,6 +757,8 @@ export const lensQuestions = context => (context.lenses?.rows ?? []).map(([name,
 
 export function collectKnowledge({ config, context, request }) {
   const { bundle, omitted, blind } = context, type = context.requestType.value;
+  // 설정 오류는 멈춘다. 그림 읽기 실패는 아래에서 글만 보내고 이유를 남긴다.
+  context.references = { max: caseImageLimit(config), delivered: [], unavailable: [], held: [], skipped: [] };
   context.lenses = readReviewLenses();
   const add = (kind, source) => {
     const reason = leaveOut(kind, source, { type, screenId: context.screenId, blind });
@@ -780,6 +792,22 @@ export function collectKnowledge({ config, context, request }) {
           if (reason) { picked.rejected.push({ file: item.file, reason, chars }); continue; }
           bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : {});
           kept.push(Object.assign(item, { path: file.path, sha: file.sha, sha256: sha256(file.text), chars }));
+          // 그림은 글을 넣은 채택 사례에만, 남은 장수 안에서 붙인다. 글은 그대로 두고 그림만 막힐 수 있다.
+          if (!other && context.references.max > context.references.delivered.length) {
+            const row = rows.find(candidate => candidate.file === item.file);
+            let images;
+            try {
+              images = caseImagesFor({ reader: context.reader, caseSource: source, casePath: source.path, file, row, item, context, max: context.references.max - context.references.delivered.length, here: [context.screenId, ...(context.screen.caseNames ?? [])].map(nameKey) });
+            } catch (error) {
+              // 그림 읽기 오류는 글 전달을 막지 않는다. 그림만 못 주었다고 남긴다.
+              images = { status: "applied", reason: null, delivered: [], unavailable: [{ case: item.file, reason: `read_error:${error.code ?? "error"}` }], held: [] };
+            }
+            if (images.status === "applied") {
+              context.references.delivered.push(...images.delivered);
+              context.references.unavailable.push(...images.unavailable);
+              context.references.held.push(...images.held);
+            } else if (images.status === "not_applied" && images.reason !== "no_asset_table") context.references.skipped.push({ case: item.file, reason: images.reason });
+          }
         }
         picked.selected = kept;
         const found = picked.selected.length > 0;
@@ -831,4 +859,155 @@ export function snapshotRepos(repos) {
       };
     } catch { return block("source_unreadable", `제품 저장소 상태를 읽을 수 없습니다: ${path.basename(repo)}`); }
   });
+}
+
+// ---- 전문 제작 지식(craft.md): 작업 종류에 맞는 절만 제작·수정 요청문에 넣는다. 평가에는 넣지 않는다. ----
+
+export const CRAFT_FILE = fileURLToPath(new URL("../../skills/design/references/craft.md", import.meta.url));
+/** 호출 한 번에 더하는 전문 지식 글의 상한(요청문 전체 아님, 이 블록의 글자 수). 바꾸면 시험도 함께 본다. */
+export const CRAFT_CHAR_LIMIT = 1800;
+// 절 이름은 craft.md의 "## " 제목과 같다. 시험이 이 목록을 확인한다.
+export const CRAFT_TITLES = {
+  common: "공통 판단", hierarchy: "위계와 배치·글자와 정보 밀도", finish: "마감: 정렬과 아이콘과 모서리",
+  finishLate: "마감: 글자를 담는 상자와 불리한 내용", motion: "움직임과 상태 전환", trim: "덜어 내기", fix: "고치는 순서",
+};
+
+/** craft.md를 제목별 본문으로 나눈다. 읽지 못하면 null이고 제작을 막지 않는다(기록에 이유를 남긴다). */
+export function readCraft(file = CRAFT_FILE) {
+  try {
+    const text = fs.readFileSync(file, "utf8"), lines = linesOf(text), sections = new Map();
+    let title = null, body = [];
+    const flush = () => { if (title !== null) sections.set(title, body.join("\n").trim()); };
+    for (const line of lines) {
+      const heading = line.match(/^## (.+)$/);
+      if (heading) { flush(); title = heading[1].trim(); body = []; } else if (title !== null) body.push(line);
+    }
+    flush();
+    const missing = Object.values(CRAFT_TITLES).filter(name => !sections.has(name));
+    if (missing.length > 0) return { status: "NOT_RUN", reason: `절을 찾지 못함: ${missing.join(", ")}`, sha256: null, sections };
+    return { status: "PASS", reason: null, sha256: sha256(text), sections };
+  } catch { return { status: "NOT_RUN", reason: "파일을 읽지 못함", sha256: null, sections: new Map() }; }
+}
+
+/**
+ * 작업 종류별로 넣을 절을 고른다. 기존 판별 값만 쓴다(요청 유형, 움직임 사실, 개선 목표).
+ * - 부분 수정: 아무것도 넣지 않는다.
+ * - 제작(새 화면·전면 개선): 공통·위계·마감·덜어 내기. 덜어 내기는 설계 문안에 없던 절이라 따로 적는다.
+ * - 움직임이 있거나 요청됨: 움직임 절(제작·수정 모두).
+ * - 수정이고 개선 목표가 있음: 고치는 순서와 글자·불리한 내용 마감.
+ * 평가 호출에는 이 함수를 쓰지 않는다.
+ */
+export function craftPlan({ mode, requestType, motion = false, goal = false }) {
+  if (requestType === "partial") return { keys: [], reason: "partial" };
+  const keys = [];
+  if (mode === "produce") keys.push("common", "hierarchy", "finish", "finishLate", "trim");
+  if (mode === "revise" && goal) keys.push("fix", "finishLate");
+  if (motion && (mode === "produce" || goal)) keys.push("motion");
+  const reason = keys.length === 0 ? (mode === "revise" ? "no_goal" : "none") : mode;
+  return { keys: [...new Set(keys)], reason };
+}
+
+/** 고른 절을 한 블록으로 만든다. 상한을 넘으면 몰래 자르지 않고 멈춘다(코드 오류). */
+export function craftBlock(craft) {
+  if (!craft || craft.plan.keys.length === 0 || craft.file?.status !== "PASS") return "";
+  const parts = craft.plan.keys.map(key => `## ${CRAFT_TITLES[key]}\n${craft.file.sections.get(CRAFT_TITLES[key])}`);
+  const text = ["<전문 제작 판단>", "아래는 금지 목록이 아니라 만들거나 고치면서 답할 질문이다. 정본과 부딪치면 정본이 우선이다. 답은 적어 내지 않는다.", ...parts, "</전문 제작 판단>"].join("\n\n");
+  if (text.length > CRAFT_CHAR_LIMIT) throw new Error(`craft_block_over_limit:${text.length}`);
+  return text;
+}
+
+/** 실행 기록에 남기는 전문 지식 선택. 글 본문은 담지 않고 절의 해시와 글자 수만 남긴다. */
+export function craftRecord(craft, { step, version }) {
+  const chars = craftBlock(craft).length;
+  return {
+    step, version, mode: craft.mode, reason: craft.plan.reason, keys: craft.plan.keys, chars,
+    file: craft.file.status === "PASS" ? { path: "skills/design/references/craft.md", sha256: craft.file.sha256, status: "PASS" } : { status: craft.file.status, reason: craft.file.reason },
+    sections: craft.plan.keys.map(key => ({ id: key, sha256: sha256(craft.file.sections?.get(CRAFT_TITLES[key]) ?? ""), chars: (craft.file.sections?.get(CRAFT_TITLES[key]) ?? "").length })),
+  };
+}
+
+// ---- 승인 화면 그림: 채택 사례의 '## 화면 자료' 표에서 내부 승인·허용·가상 그림만 제작·수정 AI에 준다 ----
+
+export const SCREEN_ASSET_HEAD = "## 화면 자료";
+export const SCREEN_ASSET_COLUMNS = ["파일", "sha256", "화면 폭", "데이터", "구분", "AI 전달"];
+export const CASE_IMAGE_MAX_BYTES = 1024 * 1024;
+export const CASE_IMAGE_MAX_EDGE = 2576;
+export const CASE_IMAGE_DEFAULT_MAX = 2;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** '## 화면 자료' 절의 표. 절이 없으면 null, 열 이름이 다르면 status "format"이다. */
+export function parseScreenAssets(markdown) {
+  const lines = linesOf(markdown);
+  const head = lines.findIndex(line => line.trim() === SCREEN_ASSET_HEAD);
+  if (head === -1) return null;
+  const end = lines.findIndex((line, index) => index > head && /^#{1,2}[ \t]/.test(line));
+  const body = lines.slice(head + 1, end === -1 ? lines.length : end);
+  const tableAt = body.findIndex(line => /^\s*\|/.test(line));
+  if (tableAt === -1) return { status: "format", rows: [] };
+  const cells = line => line.trim().slice(1, -1).split("|").map(cell => cell.trim());
+  const header = cells(body[tableAt]);
+  if (header.length !== SCREEN_ASSET_COLUMNS.length || header.some((cell, index) => cell !== SCREEN_ASSET_COLUMNS[index])) return { status: "format", rows: [] };
+  const rows = [];
+  for (let index = tableAt + 1; index < body.length && /^\s*\|/.test(body[index]); index += 1) {
+    if (/^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/.test(body[index].trim())) continue;
+    const row = cells(body[index]);
+    rows.push(row.length === SCREEN_ASSET_COLUMNS.length ? Object.fromEntries(SCREEN_ASSET_COLUMNS.map((name, at) => [name, row[at]])) : { broken: true });
+  }
+  return { status: "PASS", rows };
+}
+
+/** PNG 서명, 크기, 긴 변, 해시를 본다. 줄이거나 바꾸지 않고 거절한다. */
+export function checkCaseImage(bytes, expectedSha256) {
+  if (!Buffer.isBuffer(bytes)) return { reason: "missing_or_not_regular_file" };
+  if (bytes.length > CASE_IMAGE_MAX_BYTES) return { reason: "too_large_bytes" };
+  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE) || bytes.subarray(12, 16).toString("latin1") !== "IHDR") return { reason: "not_png" };
+  const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+  if (width < 1 || height < 1 || Math.max(width, height) > CASE_IMAGE_MAX_EDGE) return { reason: "too_large_edge" };
+  if (sha256(bytes) !== String(expectedSha256).toLowerCase()) return { reason: "sha256_mismatch" };
+  return { reason: null, width, height };
+}
+
+/** 최대 장수 설정. 0 이상의 정수만 받는다. 잘못된 값은 명확한 오류로 멈춘다. */
+export function caseImageLimit(config) {
+  const value = config.caseImages?.maxPerCall ?? CASE_IMAGE_DEFAULT_MAX;
+  if (!Number.isInteger(value) || value < 0) block("config_invalid", "caseImages.maxPerCall은 0 이상의 정수여야 합니다.");
+  return value;
+}
+
+/**
+ * 채택 사례 한 건의 그림을 고른다. 조건이 안 맞으면 "not_applied"(기록하지 않음)이다.
+ * 조건: 같은 제품, 채택 분류(Use Case·Pattern), "나온 화면"이 있고 이번 화면이 아님, 부분 수정이 아님.
+ * 그림 한 장이라도 막히면 글만 보내고 unavailable에 이유를 남긴다. 실행은 막지 않는다.
+ */
+export function caseImagesFor({ reader, caseSource, casePath, file, row, item, context, max, here }) {
+  const origins = (row.screen ?? "").split(",").map(value => value.trim()).filter(value => value !== "" && value !== "-");
+  const eligible = [
+    [context.requestType.value === "partial", "partial"],
+    [item.scope !== "same_product", "not_same_product"],
+    [!/^(?:use case|pattern)/i.test(row.group ?? ""), "not_adopted"],
+    [origins.length === 0, "screen_unknown"],
+    [origins.some(origin => here.includes(origin.toLowerCase().replace(/[\s`]+/g, ""))), "same_screen"],
+  ].find(([failed]) => failed);
+  if (eligible) return { status: "not_applied", reason: eligible[1], delivered: [], unavailable: [], held: [] };
+  const parsed = parseScreenAssets(file.text);
+  if (parsed === null) return { status: "not_applied", reason: "no_asset_table", delivered: [], unavailable: [], held: [] };
+  if (parsed.status === "format") return { status: "applied", reason: null, delivered: [], unavailable: [{ case: item.file, reason: "table_format" }], held: [] };
+  const delivered = [], unavailable = [], held = [];
+  const policy = [["데이터", "가상"], ["구분", "내부 승인"], ["AI 전달", "허용"]];
+  for (const entry of parsed.rows) {
+    if (delivered.length >= max) { held.push({ case: item.file, reason: "over_limit" }); continue; }
+    const failed = (entry.broken && "row_broken") || policy.find(([column, allowed]) => entry[column] !== allowed)?.[0];
+    if (failed) { unavailable.push({ case: item.file, reason: failed === "row_broken" ? failed : `not_allowed:${failed}` }); continue; }
+    const relative = entry["파일"];
+    if (typeof relative !== "string" || path.posix.isAbsolute(relative) || relative.split("/").includes("..") || !/^assets\/[^/]+\/[A-Za-z0-9._-]+\.png$/.test(relative)) {
+      unavailable.push({ case: item.file, reason: "path_invalid" }); continue;
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(entry.sha256 ?? "")) { unavailable.push({ case: item.file, reason: "sha256_invalid" }); continue; }
+    const assetPath = path.posix.join(path.posix.dirname(casePath), relative);
+    const bytes = reader.readBinary({ repo: caseSource.repo, ref: caseSource.ref, path: assetPath }, "case-image");
+    const checked = checkCaseImage(bytes, entry.sha256);
+    if (checked.reason) { unavailable.push({ case: item.file, reason: checked.reason }); continue; }
+    delivered.push({ name: `ref-${delivered.length + 1}.png`, bytes, sha256: entry.sha256.toLowerCase(), width: checked.width, height: checked.height, case: item.file, path: assetPath });
+  }
+  return { status: "applied", reason: null, delivered, unavailable, held };
 }
