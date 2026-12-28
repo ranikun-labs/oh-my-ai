@@ -178,8 +178,8 @@ const auditFile = path.join(stateHome, "oh-my-ai", "owner-confirm-audit.log");
 fs.rmSync(stateHome, { recursive: true, force: true });
 
 // 8. 전이 보호: 감사 모듈과 가드가 전이적으로 import 하는 저장소 모듈은 보호 경로여야 한다.
-// 알려진 기존 gap(수정하지 않고 보고만): 아래 목록은 이 PR 이전부터 빠져 있던 모듈이다. 목록이 늘면 실패한다.
-const KNOWN_UNPROTECTED_PRE_EXISTING = ["scripts/lib/remote-redaction.mjs"];
+// RPL-364: 이전에 빠져 있던 remote-redaction.mjs 는 owner_confirm_paths 에 추가해 목록을 비웠다. 목록이 늘면 실패한다.
+const KNOWN_UNPROTECTED_PRE_EXISTING = [];
 {
   const seen = new Set();
   const walk = (rel) => {

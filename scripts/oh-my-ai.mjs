@@ -30,6 +30,7 @@ import { runUsageCommand } from "./lib/claude-session-usage.mjs";
 import { runDevaiStatus } from "./lib/devai-status.mjs";
 import { buildPreloadBlock, loadContextConfig } from "./lib/oh-my-ai-context.mjs";
 import { evaluateApprovalLevelGuard } from "./lib/approval-level-guard.mjs";
+import { GUARD_RECOVERY_HINT, guardFailureDecision, isCommandParseFailure } from "./lib/guard-failure-deny.mjs";
 import { evaluateMergeBoundaryGuard, mergeTargets } from "./lib/merge-boundary-guard.mjs";
 import { ownerConfirmPostToolUse } from "./lib/merge-boundary-owner-confirm-audit.mjs";
 import { budgetTimeout, enableHookBudget } from "./lib/merge-boundary.mjs";
@@ -246,27 +247,37 @@ function runHook(args) {
   const input = readStdin();
 
   if (runtime === "claude" && eventName === "PreToolUse") {
-    // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 가드 오류는 fail-open(병합 판정 실패는 가드 내부에서 차단).
+    // RPL-401: PR 병합 명령은 병합 경계(통합 브랜치·rebase·SHA 고정·Owner 확인 경로, required 저장소는 같은 HEAD 검수 결과)를 통과해야 한다. 판정 예외는 병합 관련 호출이면 거부한다(RPL-364, guard-failure-deny.mjs).
+    const hookEvent = parseHookEvent(input);
     try {
       enableHookBudget(); // RPL-533 Delta N-1: 시간 예산은 훅 진입점에서만 켠다.
       limitJudgingBy(budgetTimeout); // RPL-392: push·Jira 가드의 판정 시간도 같은 예산 안으로 자른다.
-      const mergeDeny = evaluateMergeBoundaryGuard(parseHookEvent(input), process.env);
+      const mergeDeny = evaluateMergeBoundaryGuard(hookEvent, process.env);
       if (mergeDeny) {
         process.stdout.write(`${JSON.stringify(mergeDeny)}\n`);
         process.exit(0);
       }
     } catch {
-      // 훅 자체의 예외는 도구 호출을 막지 않는다.
+      // RPL-364: 병합 가드 판정 중 예외는 허용이 아니라 거부다. 병합과 무관한 호출은 막지 않는다.
+      const mergeFailDeny = guardFailureDecision(hookEvent, "병합 가드", "merge");
+      if (mergeFailDeny) {
+        process.stdout.write(`${JSON.stringify(mergeFailDeny)}\n`);
+        process.exit(0);
+      }
     }
-    // RPL-317: 승인 레벨 자기 상향 방지. 가드 오류는 fail-open 이다(advisory).
+    // RPL-317: 승인 레벨 자기 상향 방지. RPL-364: 판정 중 예외는 관련 호출일 때만 거부한다.
     try {
-      const approvalDeny = evaluateApprovalLevelGuard(parseHookEvent(input));
+      const approvalDeny = evaluateApprovalLevelGuard(hookEvent);
       if (approvalDeny) {
         process.stdout.write(`${JSON.stringify(approvalDeny)}\n`);
         process.exit(0);
       }
     } catch {
-      // advisory 가드는 실패해도 도구 호출을 막지 않는다.
+      const approvalFailDeny = guardFailureDecision(hookEvent, "승인 레벨 가드", "approval");
+      if (approvalFailDeny) {
+        process.stdout.write(`${JSON.stringify(approvalFailDeny)}\n`);
+        process.exit(0);
+      }
     }
     // RPL-500: 보호 브랜치(master·main·dev, PROTECTED_BRANCHES) push 차단을 전역 훅에도 건다. 프로젝트 settings 등록이 없는 저장소에서도 적용된다.
     // 판정 자체의 예외는 fail-closed(deny + 사유). 입력 JSON 파싱 실패는 push-guard-hook.mjs와 같이 판정 대상이 없어 통과시킨다.
@@ -278,7 +289,7 @@ function runHook(args) {
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
           permissionDecision: "deny",
-          permissionDecisionReason: `push 가드 내부 오류로 차단합니다: ${String(error?.message ?? error).slice(0, 80)} (RPL-185)`,
+          permissionDecisionReason: `push 가드 내부 오류로 차단합니다: ${String(error?.message ?? error).slice(0, 80)} (RPL-185). ${GUARD_RECOVERY_HINT}`,
         },
       };
     }
@@ -566,11 +577,25 @@ function parseHookEvent(input) {
   }
 }
 
-// RPL-166: deny untracked sub-session/push/PR and incomplete Jira creates. Errors fail open, with a visible warning.
+// RPL-166: deny untracked sub-session/push/PR and incomplete Jira creates. An internal guard fault on a related call denies (RPL-364).
 function runJiraTrackingPreToolUse(input) {
-  const payload = jiraPreToolUsePayload(parseHookEvent(input), {
-    onFailure: () => logJiraGuardFailure("claude", "PreToolUse"),
+  // RPL-364: 판정 중 가드 내부 예외가 났고 Jira 대상 도구·push·PR 관련 호출이면 허용하지 않고 거부한다. 무관한 호출은 막지 않는다.
+  const event = parseHookEvent(input);
+  let failed = false;
+  const payload = jiraPreToolUsePayload(event, {
+    onFailure: (error) => {
+      // 오류 분류는 guard-failure-deny.mjs 를 따른다.
+      failed = !isCommandParseFailure(error);
+      logJiraGuardFailure("claude", "PreToolUse");
+    },
   });
+  if (failed) {
+    const jiraFailDeny = guardFailureDecision(event, "Jira 가드", "jira");
+    if (jiraFailDeny) {
+      process.stdout.write(`${JSON.stringify(jiraFailDeny)}\n`);
+      return true;
+    }
+  }
   if (!payload) return false;
   process.stdout.write(`${JSON.stringify(payload)}\n`);
   return true;
