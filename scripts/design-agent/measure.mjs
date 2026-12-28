@@ -44,16 +44,20 @@ export function buildViews({ product, screen, colors, required = [], contractIte
     ...(expected(state).length > 0 ? { expectTexts: expected(state) } : {}),
     ...(contract(state).length > 0 ? { contractTexts: contract(state) } : {}),
   });
+  const dataView = (name, width, textScale) => {
+    const id = textScale === 1 ? `m${width}-data-${name}` : `m${width}-data-${name}-text${textScale}`;
+    const base = view(id, width, textScale, mainState, mainMode), fields = data.fields.filter(item => name === "long" || item.optional);
+    return { ...base, hash: `${base.hash}&data=${name}`, expectAttrs: { ...base.expectAttrs, "data-values": name }, data: { case: name, fields: fields.map(({ field, kind }) => ({ field, kind })) },
+      expectTexts: name === "long" ? fields.map(item => ({ id: dataId(item.field), kind: "text", text: item.long })) : [SCREEN_PROBE] };
+  };
   return [
     view("m375", 375, 1, mainState, mainMode), view("d1440", 1440, 1, mainState, mainMode),
     view("m375-text2", 375, 2, mainState, mainMode), view("d1440-text2", 1440, 2, mainState, mainMode),
     ...otherModes.map(mode => view(`m375-mode-${mode}`, 375, 1, mainState, mode)),
     ...otherStates.map(state => view(`m375-state-${state}`, 375, 1, state, mainMode)),
-    ...(data?.cases ?? []).map(name => {
-      const base = view(`m375-data-${name}`, 375, 1, mainState, mainMode), fields = data.fields.filter(item => name === "long" || item.optional);
-      return { ...base, hash: `${base.hash}&data=${name}`, expectAttrs: { ...base.expectAttrs, "data-values": name }, data: { case: name, fields: fields.map(({ field, kind }) => ({ field, kind })) },
-        expectTexts: name === "long" ? fields.map(item => ({ id: dataId(item.field), kind: "text", text: item.long })) : [SCREEN_PROBE] };
-    }),
+    // 나쁜 값 화면은 가장 좁은 폭(320)과 글자 두 배에서도 잰다. 나쁜 값 화면마다 그 조합 하나만 더한다.
+    ...(data?.cases ?? []).map(name => dataView(name, 320, 2)),
+    ...(data?.cases ?? []).map(name => dataView(name, 375, 1)),
   ];
 }
 

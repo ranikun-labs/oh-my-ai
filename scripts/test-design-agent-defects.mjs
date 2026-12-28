@@ -52,3 +52,18 @@ test("결함 4: 지적한 문제가 남아 있으면 자리·모양이 바뀌어
   assert.match(prompt, /자리나 모양만 바뀌고[^\n]*남아 있으면[^\n]*fixed가 아니라 partial/);
   assert.match(prompt, /다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown/);
 });
+
+// 결함 5: 나쁜 값 화면이 평소 폭(375)과 글자 1배에서만 재져서, 가장 좁은 폭과 글자 두 배의 넘침을 놓쳤다.
+import { buildViews } from "./design-agent/measure.mjs";
+test("결함 5: 나쁜 값 화면은 320 폭과 글자 두 배에서도 재고, 기존 375 화면은 그대로 마지막에 남는다", () => {
+  const views = buildViews({ product: { modes: ["light"] }, screen: { states: ["default"] }, colors: { light: { a: "#ffffff" } }, required: [], contractItems: [], content: undefined, data: { cases: ["long", "empty"], fields: [] } });
+  for (const name of ["long", "empty"]) {
+    const wide = views.find(view => view.id === `m320-data-${name}-text2`);
+    assert.ok(wide, `${name}: 320 폭·글자 두 배 화면이 있다`);
+    assert.equal(wide.width, 320);
+    assert.equal(wide.textScale, 2);
+    assert.equal(wide.expectAttrs["data-values"], name);
+  }
+  assert.deepEqual(views.slice(-2).map(view => view.id), ["m375-data-long", "m375-data-empty"]);
+  assert.equal(views.filter(view => view.id.startsWith("m320-data-")).length, 2, "필요한 조합만 더한다(나쁜 값 화면마다 하나)");
+});
