@@ -119,6 +119,8 @@ function readItems(items, screen, bundle, origin) {
     // 선택 필드. 쓰지 않으면 이전과 완전히 같다. 실행되는 주소는 설정 단계에서 거절한다.
     if (item.href !== undefined && (item.kind !== "action" || typeof item.href !== "string" || item.href.trim() === "" || item.href.length > 500 || /^(javascript|data|vbscript):/i.test(item.href.replace(/[\u0000-\u0020\u007f-\u009f]/g, "")))) block("config_invalid", `required ${item.id}: href는 조작(action)에만, 실행되지 않는 주소 문자열로 적습니다.`);
     if (item.role !== undefined && (item.kind !== "text" || item.role !== "title")) block("config_invalid", `required ${item.id}: role은 문구(text)에만, "title"로 적습니다.`);
+    // 문장이 바뀌어도 되는 문구(meaning·flexible)는 화면 제목일 수 없다. 제목 자리를 확인하려면 원문 그대로(exact)여야 한다.
+    if (item.role === "title" && ["meaning", "flexible"].includes(item.class)) block("config_invalid", `required ${item.id}: 화면 제목(role: title)은 원문 그대로(exact)나 분류 없음인 문구에만 적습니다.`);
     return { id: origin === "common" ? `common:${item.id}` : item.id, state: item.state, kind: item.kind, text: item.text, class: classOf(item), origin, ...(item.href !== undefined ? { href: item.href } : {}), ...(item.role !== undefined ? { role: item.role } : {}) };
   });
 }
@@ -525,7 +527,7 @@ export function collectContext({ config, reader, productId, screenId, request = 
   for (const [index, { field }] of fields.entries()) if (!hasField(bundle.add("required", screen.dataFields[index].source, { inject: false }).text, field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
   // 첫 번째 상태에 보이지 않는 칸은 넣어 볼 화면이 없다. 시안에 새로 만들게 하지 않는다.
   const shown = fields.filter(item => item.states === null || item.states.includes(screen.states[0]));
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
