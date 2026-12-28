@@ -423,14 +423,23 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 
 ## 상태 목록 (RPL-120)
 
-`scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다.
+`scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 저장소별 실행 이력, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다. 자식 프로세스는 `git rev-parse` 두 번(저장소 기준 경로와 HEAD)뿐이다.
 
 ```
 node scripts/f4-status.mjs --input <입력 파일> --state-root <상태 폴더> [--json]
 ```
 
 - 입력 파일은 `f4-e2e-driver.mjs --execute`가 읽는 파일과 같다.
-- 업무마다 한 줄씩 `완료`, `결과 대기`, `Owner 대기`, `사람 확인 필요`, `중단`, `선행 대기`, `준비 안 됨`, `준비됨` 중 하나로 나온다. Attempt 파일이 있는데 읽을 수 없거나 업무 ID가 다르면 `없음`이 아니라 `사람 확인 필요`로 본다.
-- 체크포인트 파일이 없으면 `checkpoint: missing`으로 보이고 모든 업무는 `준비 안 됨`이다. 파일이 있는데 읽을 수 없거나 권한이 넓으면 빈 목록으로 보이지 않고 `CHECKPOINT_UNREADABLE`(종료 코드 2)로 멈춘다.
-- 저장된 기록 기준이다. Jira·GitHub의 현재 상태는 확인하지 않는다. 출력은 실행 승인이 아니다.
+- 업무마다 한 줄이다. 분류는 `완료`, `결과 대기`, `Owner 대기`, `사람 확인 필요`, `중단`, `선행 대기`, `준비 안 됨`, `확인 안 됨`, `준비됨` 중 하나다.
+- 체크포인트 파일이 없으면 `checkpoint: missing`으로 보인다. 그래도 실행 기록(Attempt)이 있는 업무는 그 기록대로 판정한다. 기록이 없는 업무만 `준비 안 됨`(`NOT_OBSERVED`)이다.
+- 체크포인트 파일이 있는데 읽을 수 없거나 권한이 넓으면 빈 목록으로 보이지 않고 `CHECKPOINT_UNREADABLE`(종료 코드 2)로 멈춘다.
+- `확인 안 됨`(`UNVERIFIED`)은 기록만으로 "준비됨"이라고 말할 수 없을 때다. 엔진이 멈추는지 확인할 수 없으면 준비됨으로 보지 않는다.
+  - `WORKTREE_HEAD_UNREADABLE`: 작업 폴더 HEAD를 읽을 수 없다.
+  - `RUN_HISTORY_UNREADABLE`: 저장소별 실행 이력을 읽을 수 없다.
+  - `BLOCKED_BY_OTHER_TASK`: 다른 업무의 실행 기록이 엔진을 먼저 멈추게 할 수 있다. 사유에 그 업무 ID가 나온다.
+  - `AFTER_OTHER_TASK`: 앞 업무가 엔진의 다음 순서를 차지한다. 준비된 업무 중 처음 하나만 준비됨이다.
+  - `WAITING_REASON_NOT_RECORDED`: `WAITING` 행인데, Owner 승인 댓글·PR·CI 중 무엇을 기다리는지 기록에 없다. `Owner 대기`로 추측하지 않는다.
+- Owner 승인은 업무마다 정확히 하나여야 하고, 같은 작업 폴더·같은 HEAD에 대한 것이어야 `준비됨`이다. 아니면 `OWNER_APPROVAL_AMBIGUOUS`, `OWNER_APPROVAL_OTHER_WORKTREE`, `OWNER_APPROVAL_STALE`로 `Owner 대기`다.
+- 실행 이력은 일반 사용자 상태 폴더의 저장소별 파일이다. `--state-root`로 바꾸지 않는다. Attempt 파일에는 저장소 정보가 없으므로, 이 저장소의 이력이 확인하지 않는 Attempt는 이 저장소 결과로 보지 않는다. 완료 등 끝난 기록은 `ATTEMPT_RECORD_DAMAGED`로 두고, 시작 기록(`STARTING`)은 `RUNNING_OR_INTERRUPTED`로 두며 사유에 다른 저장소 기록일 수 있다고 적는다.
+- 저장된 기록 기준이다. 확인하지 않는 것: 실패 장부(failure ledger), 상태 폴더 바인딩(State Binding), Jira, GitHub의 현재 상태. 출력은 실행 승인이 아니다.
 - 검사: `make test-f4-status`.

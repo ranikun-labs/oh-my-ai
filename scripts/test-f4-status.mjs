@@ -1,24 +1,32 @@
 #!/usr/bin/env node
-// RPL-120: read-only F4 status list (scripts/lib/f4-status.mjs, scripts/f4-status.mjs). Covers every classification rule,
-// damaged vs missing records, Checkpoint missing vs unreadable, CLI exit codes, that a run leaves the State Root
-// byte-for-byte unchanged, and one end-to-end case whose state is written by the real engine (f4-execute-fixture.mjs).
-// No network, no paid call, no real Codex: the fixture uses the fake Codex binary.
+// RPL-120: read-only F4 status list (scripts/lib/f4-status.mjs, scripts/f4-status.mjs). Covers every classification rule
+// (table), approval and run-history rules, the chain rules, damaged vs missing records, Checkpoint missing vs unreadable,
+// CLI exit codes, that a run leaves the State Root and the run-history root byte-for-byte unchanged, drift guards against
+// the file names the real store and engine write, and end-to-end cases whose state is written by the real engine
+// (f4-execute-fixture.mjs). No network, no paid call, no real Codex: the fixture uses the fake Codex binary.
+// The module is imported as a namespace so that a missing export fails only the cases that need it.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { fixture, pinned, TOKEN } from "./f4-execute-fixture.mjs";
-import { checkpointLocationFor, classifyF4Tasks, FOOTER, main } from "./lib/f4-status.mjs";
+import { depsFor, fixture, git, pinned, TOKEN } from "./f4-execute-fixture.mjs";
+import * as status from "./lib/f4-status.mjs";
+import { resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 
 const CLI = fileURLToPath(new URL("./f4-status.mjs", import.meta.url));
 const OBJECTIVE_ID = "RPL-120-EXECUTE-FIXTURE";
 const T = "T";
 const D = "D";
+const HEAD = "h1";
+const WT = "/wt";
+const ap = (extra = {}) => ({ taskId: T, revision: HEAD, worktreeReal: WT, ...extra });
+const ok = record => ({ status: "ok", record: { taskId: T, attemptId: "a1", ...record } });
+const HISTORY_OK = { status: "ok", attempts: { [T]: "a1" } };
+const HISTORY_EMPTY = { status: "ok", attempts: {} };
 
-// ---- Table: one rule per row, first matching rule wins -----------------------------------------------------------
-const ok = record => ({ status: "ok", record: { taskId: T, ...record } });
+// ---- Table: one rule per row, first matching rule wins ------------------------------------------------------------
 const cases = [
   ["1 DONE 행은 손상된 기록보다 먼저", { inventory: [{ id: T, status: "DONE" }], attempt: { status: "damaged" } }, ["DONE", "DONE"]],
   ["2 손상된 실행 기록", { attempt: { status: "damaged" } }, ["NEEDS_PERSON", "ATTEMPT_RECORD_DAMAGED"]],
@@ -27,7 +35,7 @@ const cases = [
   ["8 승인이 아닌 차단 코드", { attempt: ok({ state: "BLOCKED", code: "RUNNER_LIMIT" }) }, ["STOPPED", "RUNNER_LIMIT"]],
   ["8 차단 코드 없음", { attempt: ok({ state: "BLOCKED" }) }, ["STOPPED", "BLOCKED"]],
   ["8 실패", { attempt: ok({ state: "FAILED", code: "RUNNER_EXIT" }) }, ["STOPPED", "RUNNER_EXIT"]],
-  ["4 시작 기록만 있음", { attempt: ok({ state: "STARTING" }) }, ["NEEDS_PERSON", "RUNNING_OR_INTERRUPTED"]],
+  ["4 시작 기록만 있음 (이력 확인됨)", { attempt: ok({ state: "STARTING" }) }, ["NEEDS_PERSON", "RUNNING_OR_INTERRUPTED"]],
   ["5 결과 불명", { attempt: ok({ state: "UNKNOWN" }) }, ["NEEDS_PERSON", "RESULT_UNKNOWN"]],
   ["6 제출됨 + 실행 결과 있음", { attempt: ok({ state: "DISPATCHED", runnerStatus: "SUCCEEDED" }) }, ["RESULT_WAIT", "COMPLETION_PENDING"]],
   ["6 제출됨 + 실행 결과 없음", { attempt: ok({ state: "DISPATCHED" }) }, ["NEEDS_PERSON", "RESULT_UNKNOWN"]],
@@ -41,42 +49,93 @@ const cases = [
   ["10 선행 업무 완료", { item: { id: T, dependsOn: [D] }, inventory: [{ id: T, status: "READY" }, { id: D, status: "DONE" }] }, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]],
   ["11 행 없음", { inventory: [] }, ["NOT_READY", "NOT_OBSERVED"]],
   ["11 준비 상태가 아님", { inventory: [{ id: T, status: "PENDING" }] }, ["NOT_READY", "PENDING"]],
-  ["12 목표 승인이 있음", { inventory: [{ id: T, status: "READY" }], goal: {}, approvals: [{ taskId: T }] }, ["OWNER_WAIT", "GOAL_APPROVAL_NOT_CHECKED"]],
-  ["13 READY, 승인 없음", { inventory: [{ id: T, status: "READY" }] }, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]],
-  ["13 다른 업무의 승인만 있음", { inventory: [{ id: T, status: "READY" }], approvals: [{ taskId: D }] }, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]],
-  ["14 READY, 승인 있음", { inventory: [{ id: T, status: "READY" }], approvals: [{ taskId: T }] }, ["READY", "READY"]],
+  ["11 WAITING은 이유가 기록되지 않음", { inventory: [{ id: T, status: "WAITING" }] }, ["UNVERIFIED", "WAITING_REASON_NOT_RECORDED"]],
+  ["12 목표 승인이 있음", { goal: {}, approvals: [ap()] }, ["OWNER_WAIT", "GOAL_APPROVAL_NOT_CHECKED"]],
+  ["13 승인 없음", { approvals: [] }, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]],
+  ["13 다른 업무의 승인만 있음", { approvals: [{ taskId: D, revision: HEAD, worktreeReal: WT }] }, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]],
+  ["13 승인이 두 개", { approvals: [ap(), ap()] }, ["OWNER_WAIT", "OWNER_APPROVAL_AMBIGUOUS"]],
+  ["13 다른 작업 폴더의 승인", { approvals: [ap({ worktreeReal: "/other" })] }, ["OWNER_WAIT", "OWNER_APPROVAL_OTHER_WORKTREE"]],
+  ["13 승인 뒤 HEAD가 바뀜", { approvals: [ap({ revision: "h0" })] }, ["OWNER_WAIT", "OWNER_APPROVAL_STALE"]],
+  ["13 HEAD를 읽을 수 없음", { worktree: { real: WT, head: null }, approvals: [ap()] }, ["UNVERIFIED", "WORKTREE_HEAD_UNREADABLE"]],
+  ["13 작업 폴더를 확인할 수 없음", { worktree: { real: null, head: null }, approvals: [ap()] }, ["UNVERIFIED", "WORKTREE_HEAD_UNREADABLE"]],
+  ["14 READY, 현재 HEAD 승인 있음", { approvals: [ap()] }, ["READY", "READY"]],
+  ["이력: 이력에 있는 업무의 실행 기록 파일이 없음", { history: HISTORY_OK, attempt: undefined, inventory: [{ id: T, status: "READY" }] }, ["NEEDS_PERSON", "ATTEMPT_RECORD_DAMAGED"]],
+  ["이력: 실행 기록의 attemptId가 이력과 다름", { history: { status: "ok", attempts: { [T]: "other" } }, attempt: ok({ state: "COMPLETED" }) }, ["NEEDS_PERSON", "ATTEMPT_RECORD_DAMAGED"]],
+  ["이력: 이력에 없는 완료 기록", { history: HISTORY_EMPTY, attempt: ok({ state: "COMPLETED" }) }, ["NEEDS_PERSON", "ATTEMPT_RECORD_DAMAGED"]],
+  ["이력: 이력에 없는 시작 기록은 다른 저장소일 수 있음", { history: HISTORY_EMPTY, attempt: ok({ state: "STARTING" }) }, ["NEEDS_PERSON", "RUNNING_OR_INTERRUPTED"]],
+  ["이력: 이력을 읽을 수 없으면 준비됨이 아니라 확인 안 됨", { history: { status: "unreadable" }, approvals: [ap()] }, ["UNVERIFIED", "RUN_HISTORY_UNREADABLE"]],
+  ["이력: 이력이 없어도(absent) 정상 판정", { history: { status: "absent" }, approvals: [ap()] }, ["READY", "READY"]],
+  ["이력: 이력이 없으면 실행 기록 있는 완료 확인 대기 유지", { history: { status: "unreadable" }, attempt: ok({ state: "COMPLETED" }) }, ["RESULT_WAIT", "SOURCE_NOT_DONE"]],
 ];
 
 function classifyOne(spec) {
   const item = spec.item ?? { id: T, dependsOn: [] };
   const attempts = new Map(spec.attempt === undefined ? [] : [[T, spec.attempt]]);
-  const [row] = classifyF4Tasks({
+  const history = spec.history ?? (spec.attempt?.status === "ok" ? HISTORY_OK : HISTORY_EMPTY);
+  const [row] = status.classifyF4Tasks({
     items: [item],
     inventory: spec.inventory ?? [{ id: T, status: "READY" }],
     attempts,
     approvals: spec.approvals ?? [],
     goalApproval: spec.goal,
+    history,
+    worktree: spec.worktree ?? { real: WT, head: HEAD },
   });
   return [row.category, row.code];
 }
 
-test("분류 규칙표: 첫 번째로 맞는 규칙이 이긴다", () => {
-  for (const [label, spec, expected] of cases) {
-    assert.deepEqual(classifyOne(spec), expected, label);
-  }
-});
+// One test per rule row, so a failure names the rule.
+for (const [label, spec, expected] of cases) {
+  test(`분류 규칙: ${label}`, () => {
+    assert.deepEqual(classifyOne(spec), expected);
+  });
+}
 
 test("분류: 입력 순서를 유지하고, 행 하나당 결과 하나를 낸다", () => {
-  const rows = classifyF4Tasks({
+  const rows = status.classifyF4Tasks({
     items: [{ id: "B", dependsOn: [] }, { id: "A", dependsOn: [] }],
     inventory: [{ id: "A", status: "DONE" }],
     attempts: new Map(),
   });
-  assert.deepEqual(rows.map(row => row.taskId), ["B", "A"]);
-  assert.deepEqual(rows[1].category, "DONE");
+  assert.deepEqual(rows.map(entry => entry.taskId), ["B", "A"]);
+  assert.equal(rows[1].category, "DONE");
 });
 
-// ---- Real files: damaged vs missing ------------------------------------------------------------------------------
+// ---- Chain rules (engine step 1 runs over every task; step 2 picks only the first eligible READY row) -------------
+function classifyPair({ first, second, inventory, approvals }) {
+  const attempts = new Map(first ? [[T, first]] : []);
+  return status.classifyF4Tasks({
+    items: [{ id: T, dependsOn: [] }, { id: D, dependsOn: [] }],
+    inventory: inventory ?? [{ id: T, status: "READY" }, { id: D, status: "READY" }],
+    attempts,
+    approvals: approvals ?? [ap(), { taskId: D, revision: HEAD, worktreeReal: WT }],
+    history: first ? HISTORY_OK : HISTORY_EMPTY,
+    worktree: { real: WT, head: HEAD },
+  }).map(entry => [entry.taskId, entry.category, entry.code, entry.reason]);
+}
+
+test("연쇄: 엔진을 먼저 멈출 수 있는 다른 업무가 있으면 READY는 확인 안 됨이다", () => {
+  const rows = classifyPair({ first: ok({ state: "COMPLETED" }), inventory: [{ id: T, status: "RESULT_WAIT" }, { id: D, status: "READY" }] });
+  // T's attempt is the stopper. D is READY and approved, but it cannot be chosen.
+  const d = rows.find(entry => entry[0] === D);
+  assert.deepEqual([d[1], d[2]], ["UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]);
+  assert.match(d[3], /T 업무/);
+});
+
+test("연쇄: 앞의 승인 대기 업무가 있으면 뒤의 READY는 확인 안 됨이다", () => {
+  const rows = classifyPair({ approvals: [{ taskId: D, revision: HEAD, worktreeReal: WT }] });
+  // T is READY-path without approval (OWNER_WAIT) and comes first: it takes the engine's turn.
+  const [t, d] = [rows.find(entry => entry[0] === T), rows.find(entry => entry[0] === D)];
+  assert.deepEqual([t[1], t[2]], ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
+  assert.deepEqual([d[1], d[2]], ["UNVERIFIED", "AFTER_OTHER_TASK"]);
+});
+
+test("연쇄: 처음으로 고를 수 있는 READY 하나만 READY다", () => {
+  const rows = classifyPair({});
+  assert.deepEqual(rows.map(entry => [entry[1], entry[2]]), [["READY", "READY"], ["UNVERIFIED", "AFTER_OTHER_TASK"]]);
+});
+
+// ---- Real files: damaged vs missing -------------------------------------------------------------------------------
 test("손상된 Attempt 파일과 없는 파일을 구분한다 (실제 파일)", () => {
   const f = fixture({ approved: [] });
   const state = f.file("state");
@@ -85,7 +144,7 @@ test("손상된 Attempt 파일과 없는 파일을 구분한다 (실제 파일)"
   fs.writeFileSync(path.join(state, "f4-continue", "attempt-B.json"),
     JSON.stringify({ taskId: "X", state: "STARTING" }), { mode: 0o600 });
   // attempt-C.json is absent: a missing record is not damage.
-  const result = main(["--input", f.file("input.json"), "--state-root", state, "--json"]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", state, "--json"], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 0, result.stdout);
   const body = JSON.parse(result.stdout);
   assert.equal(body.checkpoint, "missing");
@@ -95,10 +154,10 @@ test("손상된 Attempt 파일과 없는 파일을 구분한다 (실제 파일)"
   assert.deepEqual(byId.C, ["NOT_READY", "NOT_OBSERVED"], "없는 파일은 손상이 아님");
 });
 
-// ---- Checkpoint missing vs unreadable ----------------------------------------------------------------------------
+// ---- Checkpoint missing vs unreadable -----------------------------------------------------------------------------
 test("체크포인트가 없으면 missing으로 보이고 성공한다", () => {
   const f = fixture({ approved: [] });
-  const result = main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 0);
   const body = JSON.parse(result.stdout);
   assert.equal(body.checkpoint, "missing");
@@ -109,16 +168,16 @@ test("체크포인트가 없으면 missing으로 보이고 성공한다", () => 
 test("체크포인트 파일이 깨졌으면 빈 목록이 아니라 CHECKPOINT_UNREADABLE로 멈춘다", () => {
   const f = fixture({ approved: [] });
   const state = f.file("state");
-  const location = checkpointLocationFor(state, f.wt, OBJECTIVE_ID);
+  const location = status.checkpointLocationFor(state, f.wt, OBJECTIVE_ID);
   fs.mkdirSync(path.dirname(location.filePath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(location.filePath, "{not json", { mode: 0o600 });
-  const result = main(["--input", f.file("input.json"), "--state-root", state]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", state], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 2);
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "중단: CHECKPOINT_UNREADABLE\n");
 });
 
-// ---- CLI exit codes ----------------------------------------------------------------------------------------------
+// ---- CLI exit codes -----------------------------------------------------------------------------------------------
 function runCli(args) {
   const child = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
   return { code: child.status, stdout: child.stdout, stderr: child.stderr };
@@ -155,15 +214,16 @@ test("CLI 종료 코드: 입력 오류는 2, 성공은 0", () => {
   assert.equal(jsonError.code, 2);
   assert.deepEqual(JSON.parse(jsonError.stdout), { status: "BLOCKED", code: "INPUT_INVALID" });
 
-  const ok = runCli(["--input", input, "--state-root", state]);
-  assert.equal(ok.code, 0, ok.stderr);
-  const lines = ok.stdout.trimEnd().split("\n");
+  const ok2 = runCli(["--input", input, "--state-root", state]);
+  assert.equal(ok2.code, 0, ok2.stderr);
+  const lines = ok2.stdout.trimEnd().split("\n");
   assert.match(lines[0], /^checkpoint: missing · 업무 3개 · /);
-  assert.equal(lines.at(-1), FOOTER);
-  assert.equal(lines.length, 1 + 3 + 1, "개수 줄, 업무별 한 줄, 고정 문장");
+  assert.equal(lines.at(-2), status.FOOTER);
+  assert.equal(lines.at(-1), status.NOT_CHECKED);
+  assert.equal(lines.length, 1 + 3 + 2, "개수 줄, 업무별 한 줄, 고정 문장 두 줄");
 });
 
-// ---- No write: the State Root stays byte-for-byte the same ---------------------------------------------------------
+// ---- No write: the State Root and the run-history root stay byte-for-byte the same --------------------------------
 function snapshot(root) {
   if (!fs.existsSync(root)) return "ABSENT";
   const entries = [];
@@ -185,49 +245,142 @@ function snapshot(root) {
   return entries;
 }
 
-test("없는 State Root는 만들지 않고, 기존 State Root는 실행 전후가 같다", () => {
+function historyRoot(f) {
+  return path.join(f.dir, "xdg-state", "oh-my-ai");
+}
+
+test("없는 State Root는 만들지 않는다", () => {
   const f = fixture({ approved: [] });
   const absent = f.file("no-such-state");
-  const result = main(["--input", f.file("input.json"), "--state-root", absent]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", absent], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 0);
   assert.equal(fs.existsSync(absent), false);
 });
 
+// ---- Drift guards: the tool's copies of the file-name rules must match the files the real code writes -------------
+test("드리프트: 실제 저장소가 쓴 체크포인트를 도구가 같은 경로에서 찾는다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const computed = status.checkpointLocationFor(f.file("state"), f.wt, OBJECTIVE_ID);
+  assert.equal(computed.filePath, f.checkpointFile(), "도구가 계산한 경로와 실제 저장 파일 경로가 같아야 함");
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  assert.equal(body.checkpoint, "present", "실제 체크포인트를 missing으로 보면 규칙이 어긋난 것");
+});
+
+test("드리프트: 실제 엔진이 쓴 실행 이력을 도구가 같은 경로에서 찾는다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const written = [];
+  const walk = dir => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      if (fs.lstatSync(full).isDirectory()) walk(full);
+      else if (/^execute-history-[0-9a-f]{64}\.json$/.test(name)) written.push(full);
+    }
+  };
+  walk(path.join(f.dir, "xdg-state"));
+  assert.equal(written.length, 1, "엔진이 쓴 실행 이력 파일이 하나 있어야 함");
+  const anchor = resolveLedgerAnchor(f.wt);
+  const computed = status.historyLocationFor(anchor, OBJECTIVE_ID, depsFor(f.dir).env);
+  assert.equal(computed.filePath, written[0], "도구가 계산한 이력 경로가 실제 파일과 같아야 함");
+});
+
 // ---- End to end: state written by the real engine -----------------------------------------------------------------
-test("실제 엔진이 만든 상태: A는 결과 대기, B·C는 Owner 승인 대기, 아무것도 쓰지 않는다", async () => {
+test("실제 엔진 상태: A는 결과 대기, B·C는 Owner 승인 대기이고 아무것도 쓰지 않는다", async () => {
   const f = await pinned({});
   f.approve("A");
   const run = await f.call();
   assert.equal(run.status, "TASK_FINISHED", JSON.stringify(run));
   const state = f.file("state");
   const before = snapshot(state);
+  const historyBefore = snapshot(historyRoot(f));
 
-  const result = main(["--input", f.file("input.json"), "--state-root", state, "--json"]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", state, "--json"], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 0, result.stdout);
   assert.equal(result.stdout.includes(TOKEN), false, "토큰이 출력에 없어야 함");
   const body = JSON.parse(result.stdout);
   assert.equal(body.checkpoint, "present");
   const byId = Object.fromEntries(body.tasks.map(task => [task.taskId, [task.category, task.code]]));
-  // The engine recorded A as COMPLETED (runner finished, source not confirmed), so rule 7 applies, not rule 6.
+  // The engine recorded A as COMPLETED (runner finished, source not confirmed): rule 7 applies.
   assert.equal(JSON.parse(fs.readFileSync(f.attempt("A"), "utf8")).state, "COMPLETED");
   assert.deepEqual(byId.A, ["RESULT_WAIT", "SOURCE_NOT_DONE"]);
   assert.deepEqual(byId.B, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
   assert.deepEqual(byId.C, ["OWNER_WAIT", "OWNER_APPROVAL_REQUIRED"]);
   assert.deepEqual(snapshot(state), before, "실행 전후 State Root가 같아야 함");
+  assert.deepEqual(snapshot(historyRoot(f)), historyBefore, "실행 전후 실행 이력 폴더가 같아야 함");
 });
 
-// Drift guard (RPL-120): the tool's copy of the checkpoint path rule must find the file the REAL store/engine wrote.
-test("드리프트: 실제 저장소가 쓴 체크포인트를 도구가 같은 경로에서 찾는다", async () => {
+test("실제 엔진 상태: 승인이 두 개면 AMBIGUOUS, 승인 뒤 HEAD가 바뀌면 STALE", async () => {
   const f = await pinned({});
   f.approve("A");
   assert.equal((await f.call()).status, "TASK_FINISHED");
-  const state = f.file("state");
-  const realFile = f.checkpointFile();
-  const computed = checkpointLocationFor(state, f.wt, OBJECTIVE_ID);
-  assert.equal(computed.filePath, realFile, "도구가 계산한 경로와 실제 저장 파일 경로가 같아야 함");
-  assert.ok(fs.existsSync(computed.filePath));
-  const body = JSON.parse(main(["--input", f.file("input.json"), "--state-root", state, "--json"]).stdout);
-  assert.equal(body.checkpoint, "present", "실제 체크포인트를 missing으로 보면 규칙이 어긋난 것");
+  f.approve("A", "B");
+  f.input(value => value.approvals.push({ ...value.approvals.find(entry => entry.taskId === "B") }));
+  let body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  assert.equal(body.tasks.find(task => task.taskId === "B").code, "OWNER_APPROVAL_AMBIGUOUS");
+
+  f.approve("A", "B");
+  git(f.wt, "commit", "--allow-empty", "-q", "-m", "next");
+  body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  assert.equal(body.tasks.find(task => task.taskId === "B").code, "OWNER_APPROVAL_STALE");
+});
+
+test("실제 엔진 상태: 결과 대기 업무가 있으면 승인된 READY도 확인 안 됨", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  f.approve("A", "B");
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const b = body.tasks.find(task => task.taskId === "B");
+  assert.deepEqual([b.category, b.code], ["UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]);
+  assert.match(b.reason, /A 업무/);
+});
+
+test("실제 엔진 상태: 실행 기록 파일을 바꾸면 손상으로 본다 (attemptId 불일치)", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const attemptFile = f.attempt("A");
+  const record = JSON.parse(fs.readFileSync(attemptFile, "utf8"));
+  fs.writeFileSync(attemptFile, JSON.stringify({ ...record, attemptId: "someone-else" }), { mode: 0o600 });
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  assert.deepEqual(body.tasks.find(task => task.taskId === "A").code, "ATTEMPT_RECORD_DAMAGED");
+});
+
+test("실제 엔진 상태: 실행 이력이 없어지면 기록이 있는 업무는 손상으로 본다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const history = fs.readdirSync(path.join(f.dir, "xdg-state"), { recursive: true })
+    .map(name => path.join(f.dir, "xdg-state", name))
+    .find(file => /execute-history-[0-9a-f]{64}\.json$/.test(file));
+  fs.rmSync(history);
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  assert.equal(body.tasks.find(task => task.taskId === "A").code, "ATTEMPT_RECORD_DAMAGED");
+});
+
+test("실제 엔진 상태: 실행 이력을 읽을 수 없으면 승인 업무를 확인 안 됨으로 둔다, 상태는 그대로", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  const history = fs.readdirSync(path.join(f.dir, "xdg-state"), { recursive: true })
+    .map(name => path.join(f.dir, "xdg-state", name))
+    .find(file => /execute-history-[0-9a-f]{64}\.json$/.test(file));
+  fs.writeFileSync(history, "{not json", { mode: 0o600 });
+  const before = snapshot(historyRoot(f));
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const b = body.tasks.find(task => task.taskId === "B");
+  assert.deepEqual([b.category, b.code], ["UNVERIFIED", "RUN_HISTORY_UNREADABLE"]);
+  assert.deepEqual(snapshot(historyRoot(f)), before, "읽기 실패도 파일을 바꾸면 안 됨");
 });
 
 test("실제 엔진 상태의 체크포인트 권한이 넓으면 고치지 않고 멈춘다", async () => {
@@ -236,7 +389,7 @@ test("실제 엔진 상태의 체크포인트 권한이 넓으면 고치지 않�
   assert.equal((await f.call()).status, "TASK_FINISHED");
   const file = f.checkpointFile();
   fs.chmodSync(file, 0o644);
-  const result = main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"]);
+  const result = status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"], { env: depsFor(f.dir).env });
   assert.equal(result.exitCode, 2);
   assert.deepEqual(JSON.parse(result.stdout), { status: "BLOCKED", code: "CHECKPOINT_UNREADABLE" });
   assert.equal(fs.statSync(file).mode & 0o777, 0o644, "상태 도구가 권한을 바꾸면 안 됨");
