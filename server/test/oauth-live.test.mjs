@@ -598,6 +598,11 @@ describe("인증된 계정별 정상 사용 한도 (검증된 accountId로 센�
     authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 },
   });
   const call = async (h, token, ip) => h(mcpEvent({ auth: `Bearer ${token}`, ip }));
+  const call2 = async (h, token, ip, body) => h(mcpEvent({ auth: `Bearer ${token}`, ip, body }));
+  const batch = n => JSON.stringify(Array.from({ length: n }, (_, i) => ({ jsonrpc: "2.0", id: i + 10, method: "tools/list", params: {} })));
+  // 빈 배열의 응답은 바꾸지 않는다. 기준값은 묶음 계산을 넣기 전 코드에서 잰 값이다(202, 빈 본문).
+  const EMPTY_BATCH_STATUS = 202;
+  const EMPTY_BATCH_BODY = "";
   const codes = async (h, token, ip, n) => {
     const out = [];
     for (let i = 0; i < n; i += 1) out.push((await call(h, token, ip)).statusCode);
@@ -649,6 +654,52 @@ describe("인증된 계정별 정상 사용 한도 (검증된 accountId로 센�
     assert.equal((await codes(h, "a", "198.51.100.12", 200)).filter(c => c === 200).length, 30);
     assert.equal((await codes(h, "b", "198.51.100.13", 31)).filter(c => c === 200).length, 30, "B는 A의 거절과 무관하게 30번 통과");
     assert.equal((await call(h, "b", "198.51.100.13")).statusCode, 429);
+  });
+
+  test("묶음 31개는 계정 한도 30을 넘으므로 하나도 실행하지 않고 429로 거절한다", async () => {
+    const h = make({});
+    const res = await call2(h, "a", "198.51.100.14", batch(31));
+    assert.equal(res.statusCode, 429);
+    assert.doesNotMatch(res.body, /"result"/, "거절된 묶음은 어떤 호출도 실행하지 않는다");
+    assert.equal((await call(h, "a", "198.51.100.14")).statusCode, 200, "거절된 묶음은 계정 횟수를 쓰지 않았다");
+  });
+
+  test("묶음 10개는 10회로 센다: 남은 20회를 넘으면 거절하고, 맞으면 통과한다", async () => {
+    const h = make({});
+    const ten = await call2(h, "a", "198.51.100.15", batch(10));
+    assert.equal(ten.statusCode, 200);
+    assert.equal(JSON.parse(ten.body).length, 10);
+    assert.equal((await call2(h, "a", "198.51.100.15", batch(21))).statusCode, 429, "남은 20회를 넘는 묶음은 거절");
+    assert.equal((await call2(h, "a", "198.51.100.15", batch(20))).statusCode, 200, "남은 20회는 쓸 수 있다");
+    assert.equal((await call(h, "a", "198.51.100.15")).statusCode, 429);
+  });
+
+  test("알림이 섞인 묶음도 메시지 수대로 센다", async () => {
+    const h = make({ accountPerMinute: 2 });
+    const mixed = JSON.stringify([
+      { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+    ]);
+    assert.equal((await call2(h, "a", "198.51.100.16", mixed)).statusCode, 200);
+    assert.equal((await call(h, "a", "198.51.100.16")).statusCode, 429, "알림 1개도 한도 2회 중 1회로 셌다");
+  });
+
+  test("거절된 묶음은 인스턴스 상한을 쓰지 않는다", async () => {
+    const h = make({ serverPerMinute: 5, accountPerMinute: 3 });
+    assert.equal((await call2(h, "a", "198.51.100.17", batch(4))).statusCode, 429);
+    // 거절된 묶음 4개가 상한을 쓰지 않았으므로 B(계정 한도 3)가 3번, C가 남은 상한 2번을 통과한다.
+    assert.deepEqual(await codes(h, "b", "198.51.100.18", 5), [200, 200, 200, 429, 429]);
+    assert.deepEqual(await codes(h, "c", "198.51.100.18", 3), [200, 200, 429]);
+  });
+
+  test("빈 배열과 잘못된 JSON은 기존 응답을 그대로 준다", async () => {
+    const h = make({});
+    const empty = await call2(h, "a", "198.51.100.19", "[]");
+    assert.equal(empty.statusCode, EMPTY_BATCH_STATUS);
+    assert.equal(empty.body, EMPTY_BATCH_BODY);
+    const broken = await call2(h, "a", "198.51.100.19", "[{");
+    assert.equal(broken.statusCode, 400);
+    assert.match(broken.body, /-32700/);
   });
 
   test("창이 지나면 계정 카운터가 풀린다", async () => {
