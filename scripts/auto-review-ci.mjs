@@ -176,7 +176,12 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
     // RPL-541 NOTE: 범위 판정 전에 막힌 결과는 PR 전체를 검수한 것이 아니므로 "검수하지 않음"으로 적는다.
     scope: { kind: "NONE", prev_head: null, reason: "검수 범위 판정 전", merge_base: null },
   };
-  const out = (extra) => scrub(base({ ...ctx, ...extra }), secrets);
+  // RPL-541 실패 장부 후속: 유료 호출(api_calls 1) 없이 끝난 결과는 범위를 검수한 것으로 적지 않는다(NONE).
+  const out = (extra) => {
+    const merged = { ...ctx, ...extra };
+    if ((extra.api_calls ?? 0) !== 1) merged.scope = { kind: "NONE", prev_head: null, reason: "유료 호출 전에 막힘", merge_base: ctx.scope.merge_base };
+    return scrub(base(merged), secrets);
+  };
 
   if (!ctx.repo || !ctx.pr || !ctx.head_sha || !FULL_SHA.test(baseSha ?? "")) {
     return out({ status: "BLOCKED", reason: "입력 확인 불가(저장소·PR 번호·고정 HEAD·base SHA 형식 오류)" });
@@ -335,7 +340,7 @@ function scopeLine(r) {
     return `- 검수 범위: 이번 변경분만 (이전 검수 HEAD ${show(s.prev_head)} → 새 HEAD ${show(r.head_sha)}). 이전 지적이 닫혔는지는 확인하지 못했다. PR 전체 통과가 아니다.`;
   }
   if (s?.kind === "FULL") return `- 검수 범위: PR 전체(base...head)${s.reason ? ` — 사유: ${codeText(s.reason, 200)}` : ""}`;
-  if (s?.kind === "NONE") return "- 검수 범위: 검수하지 않음(범위 판정 전에 막힘)";
+  if (s?.kind === "NONE") return "- 검수 범위: 검수하지 않음(유료 호출 전에 막힘)";
   return "- 검수 범위: UNKNOWN";
 }
 
@@ -345,6 +350,27 @@ function mergeBaseLine(r) {
   return `- 합류점: ${typeof mb === "string" && FULL_SHA.test(mb) ? mb : "UNKNOWN"}`;
 }
 
+// RPL-541 실패 장부 후속: 실패 분류 줄. 값은 classifyApiFailure 의 고정 목록뿐이고 오류 원문은 넣지 않는다.
+// 실패 장부 기록(auto-review-failure-ingest.mjs)이 이 줄만 읽는다. 목록 밖이거나 짝이 안 맞으면 줄을 만들지 않는다(UNKNOWN).
+export const FAILURE_LINE_PREFIX = "- 실패 분류: ";
+const FAILURE_KINDS = { code: ["REQUEST_DEFECT", "UNCLASSIFIED"], environment: ["API_OR_USAGE", "API_ACCESS"] };
+const FAILURE_KEY_PATTERN = /^auto-review:(?:request:(?:[0-9]{3}|unclassified)|api:(?:[0-9]{3}|network))$/;
+const FAILURE_LINE_PATTERN = /^- 실패 분류: (code|environment) \/ ([A-Z_]+) \/ (\S+)$/;
+
+export function parseFailureLine(line) {
+  const m = FAILURE_LINE_PATTERN.exec(String(line ?? ""));
+  if (!m) return null;
+  const [, failureClass, kind, invariantKey] = m;
+  if (!FAILURE_KINDS[failureClass]?.includes(kind) || !FAILURE_KEY_PATTERN.test(invariantKey)) return null;
+  return { failureClass, kind, invariantKey };
+}
+
+function failureLineOf(r) {
+  if (r.status !== "ERROR" || !r.failure) return [];
+  const line = `${FAILURE_LINE_PREFIX}${r.failure.failureClass} / ${r.failure.kind} / ${r.failure.invariantKey}`;
+  return parseFailureLine(line) ? [line] : [];
+}
+
 export function renderComment(r) {
   return [
     // 숨은 마커: 워크플로가 같은 HEAD 의 재호출을 막는 데 쓴다.
@@ -352,6 +378,7 @@ export function renderComment(r) {
     ADVISORY_HEADLINE,
     "",
     `- 상태: ${r.status}${r.reason ? ` (${codeText(r.reason, 500)})` : ""}`,
+    ...failureLineOf(r),
     `- HEAD SHA: ${show(r.head_sha)}`,
     scopeLine(r),
     mergeBaseLine(r),
