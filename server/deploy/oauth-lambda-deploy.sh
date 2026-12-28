@@ -583,7 +583,8 @@ resolve_document_scopes() {
     die "OAUTH_DOCUMENT_SCOPES_SINCE를 함수에 있는 값보다 앞으로 되돌릴 수 없습니다. 옛 문서 동의가 되살아납니다. 아무것도 바꾸지 않았습니다."
   fi
   # 꺼짐→켜짐과 새 함수 켜기는 개인정보 안내 시행일 확인이 필요하다. 이미 켜진 재배포는 필요 없다 (lambda-pilot.sh의 문서 도구 켜기와 같은 규칙).
-  if [ "$on" = 0 ]; then
+  # 면제는 함수의 스위치가 on이고 현재 기준 시각이 올바를 때만 인정한다. 기준 시각이 깨졌으면 서버도 켜진 것으로 보지 않는다 (PR 840).
+  if [ "$on" = 0 ] || ! since_ok "$CUR_DOC_SINCE"; then
     [ -n "$OAUTH_DOCUMENT_NOTICE_DATE" ] \
       || die "문서 권한을 처음 켜려면 OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
     document_notice_ok "$OAUTH_DOCUMENT_NOTICE_DATE" \
@@ -683,11 +684,19 @@ ensure_log_group() {
     days="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
       --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)" \
       || die "로그 그룹 보관 기간을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
-    if [ -z "$days" ] || [ "$days" = "None" ]; then
-      warn "로그 그룹 $LOG_GROUP 의 보관 기간이 없습니다(무기한). 이 스크립트는 바꾸지 않습니다. 인프라에서 정합니다."
-    else
+    if [ -n "$days" ] && [ "$days" != "None" ]; then
+      # 보관 기간이 이미 있으면 배포마다 다시 쓰지 않는다 (기존 값이 정본이다).
       log "로그 그룹 존재: $LOG_GROUP (보관 ${days}일, 바꾸지 않음)"
+      return 0
     fi
+    # 보관 기간이 없는 그룹은 자기 소유일 때만 설정한다. 만들다 설정이 실패한 뒤 다시 배포하면 이 경로로 복구된다.
+    if ! log_group_owned; then
+      warn "로그 그룹 $LOG_GROUP 의 보관 기간이 없습니다(무기한). 소유가 달라 이 스크립트는 바꾸지 않습니다. 인프라에서 정합니다."
+      return 0
+    fi
+    log "로그 그룹 $LOG_GROUP 의 보관 기간이 없어 ${LOG_RETENTION_DAYS}일로 설정합니다 (자기 소유 그룹)"
+    aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null \
+      || die "로그 그룹 $LOG_GROUP 의 보관 기간 ${LOG_RETENTION_DAYS}일 설정이 실패했습니다. 함수 코드·설정은 아직 쓰지 않았다. 다시 실행하면 이 설정을 재시도한다."
     return 0
   fi
   aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
