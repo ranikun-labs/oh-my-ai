@@ -48,7 +48,9 @@ FUNCTION_MEMORY=256        # MB
 RUNTIME="nodejs22.x"
 ARCHITECTURE="arm64"
 HANDLER="server/oauth/lambda-handler.handler"
-LOG_RETENTION_DAYS=7
+# 새로 만들 때만 쓰는 보관 기간. 인프라(Terraform, environments/dev/platform/lambda-dynamodb-iam.tf의 u10 로그 그룹)와 같은 값이다.
+# 기존 로그 그룹의 보관 기간은 이 스크립트가 바꾸지 않는다(정본은 인프라 쪽, RPL-647).
+LOG_RETENTION_DAYS=14
 # 패키지 입력. lambda-pilot.sh의 PACKAGE_PATHS 중 OAuth 핸들러가 import하는 범위만 담는다.
 # server/oauth는 server/src/request-guard.mjs 하나를 server/ 밖에서 import한다(lambda-entry.mjs). 그 파일을 함께 담는다.
 # 새 상대 import가 생기면 scripts/test-oauth-lambda-package-closure.mjs가 실패시킨다.
@@ -663,14 +665,23 @@ SMOKE_JS
   log "OAuth 핸들러 실행 점검 통과 (기본 응답 503)"
 }
 
+# 소유 확인(preflight_oauth)은 이 함수 전에 끝난다. 있으면 보관 기간을 읽기만 하고 쓰지 않는다.
 ensure_log_group() {
+  local days
   if log_group_exists; then
-    log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
-  else
-    aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
-      --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE" >/dev/null
-    record "로그 그룹 $LOG_GROUP"
+    days="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
+      --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)" \
+      || die "로그 그룹 보관 기간을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+    if [ -z "$days" ] || [ "$days" = "None" ]; then
+      warn "로그 그룹 $LOG_GROUP 의 보관 기간이 없습니다(무기한). 이 스크립트는 바꾸지 않습니다. 인프라에서 정합니다."
+    else
+      log "로그 그룹 존재: $LOG_GROUP (보관 ${days}일, 바꾸지 않음)"
+    fi
+    return 0
   fi
+  aws_cli logs create-log-group --log-group-name "$LOG_GROUP" \
+    --tags "$OAUTH_TAG_KEY=$OAUTH_TAG_VALUE" >/dev/null
+  record "로그 그룹 $LOG_GROUP"
   aws_cli logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$LOG_RETENTION_DAYS" >/dev/null
 }
 
