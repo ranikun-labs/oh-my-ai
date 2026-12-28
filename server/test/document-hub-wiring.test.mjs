@@ -115,19 +115,32 @@ async function rpc(...args) {
   assert.equal(res.statusCode, 200, res.body);
   return JSON.parse(res.body).result;
 }
-const call = (handler, user, name, args, context) => rpc(handler, user, "tools/call", { name, arguments: args }, context);
+const call = async (handler, user, name, args, context) => {
+  const result = await rpc(handler, user, "tools/call", { name, arguments: args }, context);
+  toolOf.set(result, name);
+  return result;
+};
 const INIT = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } };
 const names = async (handler, user = "alice") => (await rpc(handler, user, "tools/list")).tools.map(t => t.name);
 function ok(result) {
   assert.equal(result.isError, undefined, result.content[0].text);
   return result.structuredContent;
 }
+// 결과가 어느 도구에서 나왔는지 call이 기록한다. 기대 안내 문구는 계약 파일에서 도구별로 따로 계산한다.
+const toolOf = new WeakMap();
+function expectedAction(fullName, code, field) {
+  const def = contract.tools.find(t => t.name === fullName);
+  assert.ok(def, `계약에 없는 도구 ${fullName}`);
+  const specific = field === undefined ? undefined : def.error_actions?.[`${code}:${field}`];
+  return specific ?? def.error_actions?.[code] ?? contract.error_actions[code];
+}
 function assertError(result, code, extra = {}) {
   assert.equal(result.isError, true);
-  // 안내 문구는 도구별로 다를 수 있다(생성 도구 재정의). 문구 정확성은 각 테스트가 따로 확인한다.
   const { next_action, ...rest } = JSON.parse(result.content[0].text);
   assert.deepEqual(rest, { tool_schema_version: 1, status: "error", code, ...extra });
-  assert.equal(typeof next_action, "string");
+  const fullName = toolOf.get(result);
+  assert.ok(fullName, "도구 이름을 알 수 없는 결과다");
+  assert.equal(next_action, expectedAction(fullName, code, extra.field), `${fullName} ${code}`);
 }
 const outage = name => (name.endsWith("create") ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
 const shortContext = (ms) => { const end = Date.now() + ms; return { getRemainingTimeInMillis: () => end - Date.now() }; };
