@@ -1185,13 +1185,13 @@ test("로그 그룹이 있으면 다른 보관 기간(예: 7일)이어도 바꾸
   assert.doesNotMatch(r.calls, RETENTION_WRITE);
 });
 
-// PR 840 MINOR 3: 보관 기간이 없는 자기 소유 그룹(만들다 설정이 실패한 뒤의 재배포)은 14일로 복구한다.
-test("로그 그룹이 있고 보관 기간이 없으면(무기한) 자기 소유 그룹에 14일을 설정한다", () => {
+test("로그 그룹이 있고 보관 기간이 없으면(무기한) 경고만 하고 바꾸지 않는다", () => {
   const ctx = setup();
   seed(ctx, ["lg"]);
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: 1, logRetention: "None" });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.calls, /logs put-retention-policy .*--retention-in-days 14\b/);
+  assert.doesNotMatch(r.calls, RETENTION_WRITE);
+  assert.match(r.stderr, /무기한/);
 });
 
 test("로그 그룹이 없으면 만들고 보관 기간을 14일로 설정한다(인프라와 같은 값)", () => {
@@ -1221,12 +1221,12 @@ test("문서 권한 면제: 현재 기준 시각이 깨졌으면 켜진 것으�
   assertRefused(runWithFunction({ OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: "broken" }, { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: recent }), /OAUTH_DOCUMENT_NOTICE_DATE/, "broken since");
 });
 
-// 기존 로그 그룹 보관 기간 (PR 840 MINOR 3): 있으면 바꾸지 않고, 없고 자기 소유면 14일을 설정한다.
-test("기존 로그 그룹: 보관 기간이 있으면 바꾸지 않고, 없으면 자기 소유 그룹에만 14일을 설정한다", () => {
+// 기존 로그 그룹의 보관 기간은 OAuth 도구가 바꾸지 않는다 (소유 태그가 Terraform 그룹과 구분되지 않는다). 있든 없든 쓰기 0건.
+test("기존 로그 그룹: 보관 기간이 있든 없든 OAuth 도구는 쓰지 않는다", () => {
   const set = setup(); seed(set, ["lg"]);
   const none = run(set, ["deploy", "--account", ACCOUNT], { fnExists: 0, logRetention: "" });
   assert.equal(none.status, 0, none.stderr);
-  assert.match(none.calls, /logs put-retention-policy .*--retention-in-days 14\b/);
+  assert.doesNotMatch(none.calls, RETENTION_WRITE);
   const kept = setup(); seed(kept, ["lg"]);
   const has = run(kept, ["deploy", "--account", ACCOUNT], { fnExists: 0, logRetention: "14" });
   assert.equal(has.status, 0, has.stderr);
