@@ -501,22 +501,31 @@ Same-grade substitution: another provider's tuple listed at the same grade is no
 
 ## Agent 모델 가드 (RPL-142)
 
-Claude Code PreToolUse(tool_name `Agent`, 옛 이름 `Task`, matcher `^(Agent|Task)$`)에서 작성·검수 서브에이전트를 실행 전에 막는다. 판정은 `scripts/lib/agent-model-guard.mjs`가 하고, 훅 진입점은 `scripts/oh-my-ai.mjs`다.
+Claude Code PreToolUse(tool_name `Agent`, 옛 이름 `Task`, matcher `^(Agent|Task)$`)에서 작성·검수 서브에이전트를 실행 전에 막는다. 판정은 `scripts/lib/agent-model-guard.mjs`가 하고, 훅 진입점은 `scripts/oh-my-ai.mjs`다. 훅 명령은 `claude/settings.json`에 있고 설치기(`scripts/merge-runtime-hooks.mjs`)가 배포한다.
 
-- 역할: `subagent_type`의 마지막 구간(콜론 뒤)을 소문자·공백 정규화한 이름으로 정한다. `harness-writer`는 writer, `independent-reviewer`는 reviewer다. 그 밖의 Agent는 정책을 읽기 전에 통과한다.
-- 정책 사용 여부: 정책 파일 없음 + `OH_MY_AI_POLICY_APPROVED_SHA` 없음 + 설치 기록 없음이면 기존 계약대로 통과한다. 하나라도 있으면 정책을 쓰도록 설정된 것이다.
+- 역할: `subagent_type`의 마지막 비어 있지 않은 콜론 구간을 NFKC 정규화 → 소문자 → 영문·숫자 아닌 문자 제거한 이름으로 정한다. `harnesswriter`는 writer, `independentreviewer`는 reviewer다. 대소문자·구분자(공백·밑줄·하이픈)·제로폭 문자·끝 콜론·플러그인 접두어 차이는 같은 역할로 본다. `independent-reviewer-helper`처럼 이름이 더 긴 Agent는 통과한다.
+- 강제 모델: `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`가 켜져 있으면(빈 값·0·false·no·off가 아니면) 요청한 model·effort가 무시되므로 두 역할을 거부한다.
+- 정책 사용 여부: 정책 파일 없음 + `OH_MY_AI_POLICY_APPROVED_SHA` 없음 + 설치 기록 없음 + `OH_MY_AI_POLICY_TRUSTED_SOURCE` 없음이면 기존 계약대로 통과한다. 하나라도 있으면 정책을 쓰도록 설정된 것이다. 저장소는 `OH_MY_AI_POLICY_TRUSTED_SOURCE`를 기본으로 설정하지 않는다(클라우드 환경에서 Owner가 설정한다).
 - 설정된 정책은 발효(ACTIVE)되고 검증을 통과해야 하며, 설치 커밋과 승인 SHA가 같다고 `approval_drift` 판정이 확인해야 한다. 파일 없음·깨짐·DRAFT·불일치·판정 불가는 거부다.
 - 모델: 요청 `model`이 필요하다. `claude-`로 시작하는 정확한 ID는 그대로 쓴다. 별칭(opus·haiku·sonnet·fable)은 환경 변수 `ANTHROPIC_DEFAULT_<이름>_MODEL`이 있으면 그 값, 없으면 정책의 같은 family 활성 모델 중 가장 높은 version이다. 같은 최고 version이 둘 이상이면 거부한다. `inherit`·빈 값은 거부한다.
-- 강도: 요청 `effort`가 필요하다. `inherit`·빈 값은 거부한다. 모드는 `standard`다.
+- 강도: 요청 `effort`가 필요하다. `inherit`·빈 값은 거부한다. Agent의 effort 입력은 Claude Code 2.1.292부터 지원되므로, 그 전 버전에서는 두 역할 호출이 모두 거부된다. 거부 메시지에 이 버전 조건을 적는다. 모드는 `standard`다.
 - 판정은 `resolveModelSelection`(provider anthropic, 설치된 runtime capabilities)을 그대로 쓴다. ALLOW가 아니면 거부한다.
 - 거부 메시지는 한국어이며 코드와 `ohmyai models default --role <역할> --runtime claude ...` 해결 안내만 쓴다. 정책 파일 내용은 출력하지 않는다.
 - 판정 예외는 두 역할 Agent에서만 거부다. 다른 PreToolUse 가드(병합·push·승인 레벨·Jira)는 바뀌지 않는다.
+
+훅 실패 처리(같은 파일의 Bash 병합 가드와 같은 수준):
+- 훅 명령은 `onFailure: "block"`, `timeout: 15`다. 시작 실패·비정상 종료·시간 초과는 도구 호출을 막는다.
+- 실행 파일(`$HOME/.local/bin/oh-my-ai`)이 없으면 입력의 `subagent_type`에서 두 역할 이름을 찾아 해당할 때만 exit 2로 막는다. 다른 Agent와 빈 입력은 통과한다.
+- trade-off: 훅이 완전히 깨지면 두 역할뿐 아니라 모든 Agent 호출이 막힌다. 이는 실패를 열어 두지 않기 위한 선택이다. 복구는 `make install-shared`로 다시 설치하는 것이다.
 
 한계:
 - 일반 Agent에게 검수를 맡기면 역할을 알 수 없어 막지 못한다.
 - 요청값만 검사한다. 실제 적용된 모델은 확인하지 못하며, 실제 강도는 UNKNOWN이다.
 - 별칭은 정책에 등록된 최신 version으로 가정한다. 런타임이 더 새 모델로 풀면 어긋날 수 있다. 정확히 고정하려면 환경 변수나 정확한 모델 ID를 쓴다.
+- `SendMessage`로 기존 Agent를 재개하는 경로와 Workflow 도구는 이 훅이 검사하지 않는다.
+- 실행 파일이 없을 때의 차단은 문자열 판정이다. 이름을 전각 문자로 쓰면 그 대비 판정은 빠질 수 있다(정상 설치본은 판정 모듈이 정규화한다).
 - 설정된 정책인데 설치 커밋을 확인할 수 없으면(`approval_drift` 판정 불가) 거부한다. 승인 SHA를 설정하지 않고 정책 파일만 수동으로 둔 환경은 거부된다.
+- 가드는 설치 뒤에만 실행된다. 기존 설치본은 `make install-shared`로 다시 설치해야 새 훅이 배포된다.
 
 ## Verification
 

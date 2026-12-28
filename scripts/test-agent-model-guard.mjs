@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { evaluateAgentModelGuard, subagentRoleOf } from "./lib/agent-model-guard.mjs";
+import { denyMessage, evaluateAgentModelGuard, subagentRoleOf } from "./lib/agent-model-guard.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -279,6 +279,46 @@ check("판정 예외: 다른 Agent의 판정이 던져도 통과한다", () => {
 check("판정 예외: 입력이 비정상(null·숫자 tool_input)이어도 던지지 않는다", () => {
   assert.equal(evaluateAgentModelGuard(null, {}), null);
   assert.equal(evaluateAgentModelGuard({ tool_name: "Agent", tool_input: 5 }, { HOME: home("weird") }), null);
+});
+
+// ---------- RPL-142 검수 지적(MAJOR-1·MINOR-1·NOTE-1) ----------
+check("이름 변형: 대소문자·구분자·제로폭·U+2010·끝 콜론·플러그인 접두어도 같은 역할이다", () => {
+  const variants = [
+    "Independent Reviewer", "independent_reviewer", "independentReviewer", "INDEPENDENT-REVIEWER",
+    "Harness Writer", "harness_writer", "harness\u200Bwriter", "harness\u2010writer", "harness\uFEFFwriter",
+    "harness-writer:", "oh-my-ai:harness-writer", "plugin:ns:Independent Reviewer", "ｈａｒｎｅｓｓ-writer",
+  ];
+  const dir = activeHome("name-variants");
+  for (const name of variants) {
+    const role = subagentRoleOf("Agent", { subagent_type: name });
+    assert.ok(role === "writer" || role === "reviewer", `${JSON.stringify(name)} must map to a role`);
+    assert.equal(reasonCode(evaluateAgentModelGuard(call(name, { model: "claude-fx-opus-new", effort: "xhigh" }), envOf(dir))), "EFFORT_DISABLED", JSON.stringify(name));
+  }
+});
+check("이름 변형: 이름이 비슷하지만 다른 Agent는 통과한다", () => {
+  const dir = activeHome("name-near");
+  for (const name of ["independent-reviewer-helper", "harness-writer-helper", "harness-writers", "general-purpose", "oh-my-ai:harness-writer-old"]) {
+    assert.equal(evaluateAgentModelGuard(call(name, { model: "claude-fx-opus-new", effort: "xhigh" }), envOf(dir)), null, name);
+  }
+});
+check("강제 모델: CLAUDE_CODE_SUBAGENT_MODEL_FORCE가 켜져 있으면 두 역할을 거부한다", () => {
+  const dir = activeHome("forced");
+  assert.equal(reasonCode(judge(dir, WRITER, OK_WRITER, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1" })), "SUBAGENT_MODEL_FORCED");
+  assert.equal(reasonCode(judge(dir, REVIEWER, { model: "claude-fx-opus-new", effort: "medium" }, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "true" })), "SUBAGENT_MODEL_FORCED");
+});
+check("강제 모델: 끈 값(0·false)이면 막지 않고, 다른 Agent는 막지 않는다", () => {
+  const dir = activeHome("forced-off");
+  assert.equal(judge(dir, WRITER, OK_WRITER, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "0" }), null);
+  assert.equal(judge(dir, WRITER, OK_WRITER, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "false" }), null);
+  assert.equal(evaluateAgentModelGuard(call("general-purpose", OK_WRITER), envOf(dir, { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1" })), null);
+});
+check("신뢰 출처 설정(NOTE-1): OH_MY_AI_POLICY_TRUSTED_SOURCE만 있고 정책·SHA·설치 기록이 없으면 설정됨으로 보고 거부한다", () => {
+  const dir = home("trusted-only");
+  const env = { HOME: dir, PATH: PATH_ENV, OH_MY_AI_POLICY_TRUSTED_SOURCE: "host.example.invalid/acme/policy@dev" };
+  assert.equal(reasonCode(evaluateAgentModelGuard(call(WRITER, OK_WRITER), env)), "POLICY_MISSING");
+});
+check("effort 안내: EFFORT_MISSING 사유에 Agent effort 입력의 최소 Claude Code 버전을 적는다", () => {
+  assert.match(denyMessage("writer", "EFFORT_MISSING"), /2\.1\.292/);
 });
 
 // ---------- 훅 진입점(실제 CLI) ----------
