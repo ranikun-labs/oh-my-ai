@@ -315,7 +315,7 @@ export function readPathCode(token, dir, tmpRoots) {
 
 // 재귀 읽기 대상 폴더 안에 비밀 후보가 있는지 본다. 심볼릭 링크는 따라가지 않고, .git 폴더 안으로는 내려가지 않는다.
 // 단, .git/config에 자격 증명이 든 원격 주소가 있으면 비밀로 본다.
-export function treeCode(absDir, { allowGit = false } = {}) {
+export function treeCode(absDir) {
   let real;
   try { real = resolveExisting(absDir); } catch { return "PATH"; }
   if (real === null) return "PATH";
@@ -333,25 +333,11 @@ export function treeCode(absDir, { allowGit = false } = {}) {
       if (seen > MAX_WALK_ENTRIES) return "TREE_LIMIT";
       const full = path.join(d, e.name);
       if (secretName(e.name) || secretSegment(full)) return "SECRET";
-      if (e.name === ".git") {
-        if (!allowGit) return "GIT_IN_TREE";
-        if (e.isDirectory() && credentialInConfig(path.join(full, "config"))) return "SECRET";
-        continue;
-      }
+      if (e.name === ".git") return "GIT_IN_TREE";
       if (e.isDirectory()) queue.push(full);
     }
   }
   return null;
-}
-
-function credentialInConfig(file) {
-  try {
-    const st = fs.lstatSync(file);
-    if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return false;
-    return /:\/\/[^\s/@]+@/.test(fs.readFileSync(file, "utf8"));
-  } catch {
-    return false;
-  }
 }
 
 // 여러 경로 중 첫 번째 거부 사유.
@@ -489,7 +475,7 @@ function parseGitArgs(list, spec) {
 // 정규화와 realpath가 저장소 안이어야 하고, 비밀 이름 구간이나 .git 구간이면 거부한다.
 function repoPathCode(t, root) {
   if (t === "") return null;
-  if (path.isAbsolute(t) || /^[~.]/.test(t) || t.split("/").includes("..")) return "GIT_PATH";
+  if (path.isAbsolute(t) || t.startsWith("~") || t.split("/").some(s => s === "." || s === "..")) return "GIT_PATH";
   const abs = path.resolve(root, t);
   if (!insideDir(abs, root)) return "GIT_PATH";
   const real = resolveExisting(abs);
@@ -589,7 +575,6 @@ function judgeGit(args, ctx) {
   const sub = args[i];
   if (sub === undefined) return "GIT_SUB";
   const rest = args.slice(i + 1);
-  if (rest.some(a => a === "-C" || a.startsWith("-C"))) return "GIT_OPTION";
   const info = repoAt(dir, ctx.tmpRoots);
   if (info.code) return info.code;
   const { repo } = info;
@@ -743,7 +728,7 @@ function judgeFileRead(name, args, ctx) {
       if (code) return code;
     }
     for (const t of targets) {
-      const code = treeCode(path.resolve(ctx.dir, t), { allowGit: name === "rg" });
+      const code = treeCode(path.resolve(ctx.dir, t));
       if (code) return code;
     }
   }
@@ -833,7 +818,7 @@ const CODE_KO = Object.freeze({
   GIT_REMOTE: "git 원격은 저장소 설정에 있는 이름만 허용됩니다(URL과 경로는 불가)",
   GIT_REFSPEC: "git 참조 이름은 단순 이름만 허용됩니다",
   GIT_PATH: "git 인자의 경로가 저장소 밖을 가리킵니다",
-  GIT_IN_TREE: "재귀 읽기 대상 안에 .git이 있어 거부합니다(grep·find는 .git을 읽지 않는다)",
+  GIT_IN_TREE: "재귀 읽기 대상 안에 .git이 있어 거부합니다. git grep을 쓰거나 하위 폴더를 지정하세요",
   GIT_REV: "git 리비전 인자가 허용 문법(이름, 범위 A..B, rev:상대경로)이 아닙니다",
   NOT_REGULAR: "여러 파일을 받는 읽기 명령은 일반 파일만 받습니다(폴더·장치 불가)",
   NOT_REPO: "대상 폴더에 .git이 직접 있는 저장소가 아니므로 git 조회를 거부합니다(위로 올라가며 찾지 않습니다)",

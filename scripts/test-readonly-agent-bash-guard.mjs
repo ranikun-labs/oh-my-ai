@@ -292,7 +292,8 @@ check("E-5: 저장소 최상위 재귀는 .git을 읽지 않는다. .git 직접 
   assert.equal(allowed("cat .git/config", REPO_OK), false);
   assert.equal(allowed("cat .git/HEAD", REPO_OK), true);
   assert.equal(allowed("cat .git/objects/x", REPO_OK), false);
-  assert.equal(allowed("rg -n x .", REPO_OK), true, "rg는 숨김 폴더를 건너뛴다");
+  assert.equal(allowed("rg -n x .", REPO_OK), false, "rg도 대상 아래 .git이 있으면 거부");
+  assert.equal(allowed("rg -n x", REPO_OK), false, "기본 대상 폴더의 .git도 거부");
   assert.equal(allowed("rg --hidden x .", REPO_OK), false);
   assert.equal(allowed("rg -uu x .", REPO_OK), false);
 });
@@ -300,6 +301,28 @@ check("E-6: 비밀 후보 이름은 경로의 모든 구간에서 검사한다",
   assert.equal(allowed(`cat ${REPO_SECRET}/nested/.npmrc/x.txt`, ROOT), false);
   assert.equal(allowed(`cat ${REPO_OK}/id_dir/readme`, ROOT), false);
   assert.equal(allowed("git show HEAD:nested/.npmrc", REPO_SECRET), false);
+});
+
+// ---------- 3c. 4차 재검수 지적 (F-1~F-3) ----------
+check("F-1: rg가 -g 규칙이나 무시 파일로 .git을 출력하지 못하게 대상 아래 .git이 있으면 거부한다", () => {
+  assert.equal(allowed("rg -n -g '*.md' x .", REPO_OK), false, "-g 포함 패턴");
+  assert.equal(allowed("rg -n -g '!scripts' x .", REPO_OK), false, "-g 제외 패턴");
+  assert.equal(allowed("rg -n -g '*' x .", REPO_OK), false, "-g 전체 패턴");
+  assert.equal(allowed("rg -n x", REPO_OK), false, "옵션 없는 최상위 rg");
+  assert.equal(allowed("rg -n x scripts", REPO_OK), true, "하위 폴더 rg");
+});
+check("F-2: .github·.claude 같은 이름은 경로 인자로 허용하고, . 구간과 .. 구간만 거부한다", () => {
+  assert.equal(allowed("git diff HEAD -- .github/x.yml", REPO_OK), true, "점 시작 이름");
+  assert.equal(allowed("git show HEAD:.claude/x", REPO_OK), true, "rev:점 시작 이름");
+  assert.equal(allowed("git show HEAD:./README.md", REPO_OK), false, "점 구간");
+  assert.equal(allowed("git diff HEAD -- ./README.md", REPO_OK), false, "점 구간(--뒤)");
+  assert.equal(allowed("git show HEAD:../x", REPO_OK), false, "상위 구간");
+});
+check("F-3: git grep -C <수>는 허용하고, 전역 -C 규칙은 그대로다", () => {
+  assert.equal(allowed("git grep -C 2 readonly -- scripts", REPO_OK), true);
+  assert.equal(allowed("git grep -C2 x -- scripts", REPO_OK), true);
+  assert.equal(allowed(`git -C ${REPO_OK} -C ${REPO_OK} grep -C 1 x`, ROOT), false, "전역 -C 두 번");
+  assert.equal(allowed("git status -C 2", REPO_OK), false, "지원하지 않는 명령의 -C");
 });
 
 // ---------- 4. 훅 진입점 ----------
