@@ -283,7 +283,7 @@ test("untracked file counts as dirty", () => {
   assert.equal(head(f), before);
 });
 
-test("diverged history: ff-only refuses and stays silent", () => {
+test("diverged history: ff-only refuses and tells the reason once a day", () => {
   const f = makeFixture("diverged");
   advanceRemote(f);
   fs.writeFileSync(path.join(f.clone, "local.txt"), "local\n");
@@ -292,7 +292,10 @@ test("diverged history: ff-only refuses and stays silent", () => {
   const before = head(f);
   const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: f.origin });
   assert.equal(out.applied, false);
-  assert.equal(out.message, "");
+  assert.match(out.message, /자동 갱신 건너뜀: 설치본이 origin\/main 의 이력에 없음\. 설치 저장소에서 다음 명령: git log --oneline origin\/main\.\.HEAD/);
+  const again = (hours) => runSessionStartAutoUpdate({ env: f.env(), now: NOW + hours * 60 * 60 * 1000, canonicalOrigin: f.origin }).message;
+  assert.equal(again(7), "", "the same reason is shown once a day");
+  assert.match(again(25), /자동 갱신 건너뜀/);
   assert.equal(head(f), before);
 });
 
@@ -542,7 +545,7 @@ test("throttle: second attempt within 6h skipped, allowed after window", () => {
   assert.notEqual(head(f), beforeThrottled);
 });
 
-test("offline remote: silent skip, no throw, throttle still recorded", () => {
+test("offline remote: skip with a reason, no throw, throttle still recorded", () => {
   const f = makeFixture("offline");
   advanceRemote(f);
   // 정식 원격 주소가 존재하지 않는 로컬 경로로 해석되는 경우: 정체성은 맞고 fetch 만 실패해야 한다.
@@ -550,7 +553,9 @@ test("offline remote: silent skip, no throw, throttle still recorded", () => {
   git(f.clone, ["config", "remote.origin.url", missing]);
   const before = head(f);
   const out = runSessionStartAutoUpdate({ env: f.env(), now: NOW, canonicalOrigin: missing });
-  assert.deepEqual(out, { applied: false, message: "" });
+  assert.equal(out.applied, false);
+  assert.match(out.message, /자동 갱신 건너뜀: 원격에서 새 버전 정보를 받지 못함.*다음 명령: git fetch origin main/);
+  assert.equal(out.message.includes(f.root), false, "must not print local paths");
   assert.equal(head(f), before);
   assert.equal(fs.existsSync(f.stamp), true);
 });

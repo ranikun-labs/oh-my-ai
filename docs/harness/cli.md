@@ -84,7 +84,7 @@ ohmyai status
   context.inject   on → not effective: hooks not installed/other source
   context.preload  [] → not injected (empty list)
   -- 자동 갱신 (원격은 부르지 않음) --
-  설치 SHA         확인 안 됨 (체크아웃 <설치본 SHA 12자리>)
+  설치 SHA         확인 안 됨 (체크아웃 <설치본 SHA 12자리>) · 설치 미확정
   대상 SHA         확인 안 됨
   채널             미설정
   방식             수동 · 자동 실행 동작 안 함
@@ -122,6 +122,7 @@ ohmyai status
 - `status --json` 에는 같은 내용이 `honesty` 객체로 들어 있다.
 - **자동 갱신**: `status --json` 의 `auto_update` 객체와 같은 내용이다. 로컬 기록과 이미 받아 둔 ref 만 읽는다.
   - `installed_sha`: 자동 갱신이 설치까지 확인한 버전. 기록이 없으면 `null`(확인 안 됨)이다. `checkout_sha` 는 지금 체크아웃된 버전이고 설치됐다는 뜻이 아니다.
+  - `install_state`: 지금 체크아웃된 버전의 설치 확인 여부. `confirmed`·`running`(설치 진행 중)·`unconfirmed`(설치 미확정: 두 SHA가 다르거나, 실패했거나, 기록이 없거나, 코드만 옮겨짐).
   - `target_sha`: 채널 기준 ref 의 로컬 값. 채널을 정하지 않았거나 받아 둔 것이 없으면 `null` 이고 `target_note` 가 `확인 안 됨` 이다.
   - `mode.value`: `auto`(자동)·`manual`(수동)·`off`(끔)·`unknown`(설정을 읽지 못함). `mode.active` 는 이 명령을 실행한 환경의 설정으로 자동 갱신이 도는지이고, 아니면 `mode.reason` 에 이유가 있다.
   - `last_checked_at`: 마지막으로 확인을 시도한 시각.
@@ -165,7 +166,8 @@ ohmyai status
 - 자동 갱신은 고정(detached) 설치본과 브랜치 설치본 모두 켜 두었을 때(`OH_MY_AI_AUTO_UPDATE=1`) 새로 시작한 세션(훅 입력의 `source` 가 `startup`)에서만 한다. 재개·정리·압축·분기와 알 수 없는 시작 종류에서는 바꾸지 않는다.
 - 브랜치 설치본도 고정 설치본과 같은 절차(임시 시험 → 백업 → 이동 → `make install-shared` → 확인, 실패하면 되돌림)로 갱신한다. 코드만 옮기고 설치를 빠뜨리지 않는다.
   기본 브랜치에 있고, 작업 트리가 깨끗하고, 로컬 전용 커밋이 없을 때만 fast-forward 한다. 다른 Claude·Codex 프로세스가 있으면 미룬다. 실패하면 브랜치를 이전 커밋으로 되돌리고 추적 설정은 그대로 둔다.
-  이전 버전의 하네스가 코드만 옮기고 남긴 설치본은 다음 확인 때 지금 버전을 설치한다.
+  이전 버전의 하네스가 코드만 옮기고 남긴 설치본은 다음 확인 때 지금 버전을 설치한다. 그 전에 막히거나 원격 확인에 실패해도 표시(`last_update_result.code_only_sha`)를 지우지 않는다.
+  원격 확인 실패나 로컬 커밋으로 건너뛰면 이유와 다음 명령을 하루 1회 알린다.
 - 이 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
   종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
   `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.

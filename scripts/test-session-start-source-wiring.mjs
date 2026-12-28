@@ -99,8 +99,17 @@ const everything = (f) => [
   head(f),
   git(f.clone, "rev-parse", "refs/remotes/origin/master"),
   tree(f.home),
-  tree(f.stateDir, (name) => name.startsWith("auto-update")),
+  tree(f.stateDir, (name) => name.startsWith("auto-update") && name !== NOTICE),
 ];
+// 하루 1회 안내를 위한 시각 기록. 갱신 판단에는 쓰지 않는다. 재개된 세션이 쓸 수 있는 것은 이 파일의 안내 시각뿐이다.
+const NOTICE = "auto-update-skip-notice";
+function assertOnlyNoticeTimes(f) {
+  const file = path.join(f.stateDir, NOTICE);
+  const notice = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  for (const [key, value] of Object.entries(notice)) {
+    assert.ok(["resume", "resume-newer"].includes(key) && Number.isInteger(value), `a resumed session may only write its notice time, not ${key}`);
+  }
+}
 
 function sessionStart(f, runtime, input, env = f.env) {
   const started = Date.now();
@@ -173,6 +182,7 @@ try {
       const { message } = sessionStart(f, "claude", input);
       assert.doesNotMatch(message, /갱신 준비/, JSON.stringify(input));
       assert.deepEqual(everything(f), before, `${JSON.stringify(input)}: nothing may change`);
+      assertOnlyNoticeTimes(f);
     }
 
     // 갱신을 끈 세션의 출력에 안내 한 줄만 더해져야 한다.
@@ -198,6 +208,7 @@ try {
     for (const source of [undefined, "resume", "clear", "compact", "fork", "unknown"]) {
       sessionStart(f, "codex", event(source));
       assert.deepEqual(everything(f), before, `${source}: nothing may change`);
+      assertOnlyNoticeTimes(f);
     }
     assert.match(sessionStart(f, "codex", event("startup")).message, /갱신 준비/);
     waitForBackground(f);
