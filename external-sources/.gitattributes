@@ -1,1 +1,3 @@
 * -text
+# 원문은 바이트 그대로 보관하므로 끝 빈 줄 검사를 끈다(원문 경로만, 우리 파일에는 적용하지 않음).
+design/unslop/LICENSE -whitespace

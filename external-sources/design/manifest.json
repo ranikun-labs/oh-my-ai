@@ -19,13 +19,11 @@
     "polish",
     "distill",
     "clarify",
-    "harden",
-    "craft-floor",
-    "finish-review"
+    "craft-floor"
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "skill/reference 중 layout·polish·distill·clarify·harden·craft-floor, skill/agents/impeccable-finish-reviewer.md",
+   "scope": "skill/reference 중 layout·polish·distill·clarify·craft-floor. skill/agents 파일은 보류(deferred.md)",
    "excluded": [
     {
      "path": "skill/reference/ (위 목록 외 파일)",
@@ -51,6 +49,16 @@
      "path": "skill/reference/new-work.md",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: skill/reference/layout.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skill/reference/harden.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복"
+    },
+    {
+     "path": "skill/agents/impeccable-finish-reviewer.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
     }
    ],
    "files": [
@@ -91,26 +99,14 @@
      "sha256": "4738e125835bd6c166aec2622977c9bc59bada52aaeb186585ed38b3900860b5"
     },
     {
-     "path": "external-sources/design/impeccable/skill/reference/harden.md",
-     "upstream_path": "skill/reference/harden.md",
-     "content_kind": "original",
-     "sha256": "563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9"
-    },
-    {
      "path": "external-sources/design/impeccable/skill/reference/craft-floor.md",
      "upstream_path": "skill/reference/craft-floor.md",
      "content_kind": "original",
      "sha256": "8f184179717245090e3176177011be0c43c51d0c1dae89e1b3bc1805e3e17216"
-    },
-    {
-     "path": "external-sources/design/impeccable/skill/agents/impeccable-finish-reviewer.md",
-     "upstream_path": "skill/agents/impeccable-finish-reviewer.md",
-     "content_kind": "original",
-     "sha256": "04d689e4e70ad613d6192586461cadc90b2543a1a94e8d6f5f2a77e7701c4808"
     }
    ],
    "integration": "none",
-   "conflicts": "external-sources/design/conflicts.md"
+   "conflicts": "external-sources/design/deferred.md"
   },
   {
    "source_id": "unslop",
@@ -124,12 +120,11 @@
    ],
    "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D2",
    "capabilities": [
-    "ai-slop-signs",
     "cjk"
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "skills/unslop/SKILL.md, references/cjk.md, references/signs.md",
+   "scope": "skills/unslop/SKILL.md, references/cjk.md. references/signs.md는 보류(deferred.md)",
    "excluded": [
     {
      "path": "(저장소 영상·rtl·그림 자료)",
@@ -175,6 +170,11 @@
      "path": "skills/unslop/scripts/story.mjs",
      "kind": "referenced",
      "reason": "원문 SKILL.md가 이름으로 부르는 실행 스크립트. 실행 파일이라 보관하지 않음 (참조 위치: skills/unslop/SKILL.md)"
+    },
+    {
+     "path": "skills/unslop/references/signs.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
     }
    ],
    "files": [
@@ -195,12 +195,6 @@
      "upstream_path": "skills/unslop/references/cjk.md",
      "content_kind": "original",
      "sha256": "065f9a4efea41580ff4ab5aebfdf591ed8b8ed66f0c266b2e354170127789bcc"
-    },
-    {
-     "path": "external-sources/design/unslop/skills/unslop/references/signs.md",
-     "upstream_path": "skills/unslop/references/signs.md",
-     "content_kind": "original",
-     "sha256": "ed051b2ed17758145ff5563a3b20fbc9203380f882130b1f25bf6c2e22b69120"
     }
    ],
    "integration": "none",
@@ -221,13 +215,11 @@
     "surfaces",
     "icons",
     "typography",
-    "feedback",
-    "interactions",
-    "animations"
+    "feedback"
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "skills/make-interfaces-feel-better 9개 중 7개 파일(performance.md, review.md 제외)",
+   "scope": "skills/make-interfaces-feel-better 9개 중 4개(surfaces, icons, typography, feedback). SKILL.md·animations·interactions는 보류(deferred.md)",
    "excluded": [
     {
      "path": "(저장소 나머지 절·파일)",
@@ -243,6 +235,21 @@
      "path": "skills/make-interfaces-feel-better/review.md",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: skills/make-interfaces-feel-better/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/make-interfaces-feel-better/SKILL.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 중복"
+    },
+    {
+     "path": "skills/make-interfaces-feel-better/animations.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
+    },
+    {
+     "path": "skills/make-interfaces-feel-better/interactions.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌"
     }
    ],
    "files": [
@@ -251,12 +258,6 @@
      "upstream_path": "LICENSE",
      "content_kind": "original",
      "sha256": "ed1dfe988fc40511b4845ccd9050a143a2002fee3bedc8064c47fa342b5d8d4f"
-    },
-    {
-     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/SKILL.md",
-     "upstream_path": "skills/make-interfaces-feel-better/SKILL.md",
-     "content_kind": "original",
-     "sha256": "1cbabbffea98c7577c89ec51be540cb0b29b3c5ff350a213d3a735b788a2ae23"
     },
     {
      "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/surfaces.md",
@@ -281,22 +282,10 @@
      "upstream_path": "skills/make-interfaces-feel-better/feedback.md",
      "content_kind": "original",
      "sha256": "1f1906463dfed16029777a42c316b7bc5b44ad8a683112ab9dcf06028aeba16d"
-    },
-    {
-     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/interactions.md",
-     "upstream_path": "skills/make-interfaces-feel-better/interactions.md",
-     "content_kind": "original",
-     "sha256": "a7cdaf1af28ebcbc93bab7b01a9cc808b8f380a8fa17cfd0c223d45318f92088"
-    },
-    {
-     "path": "external-sources/design/make-interfaces-feel-better/skills/make-interfaces-feel-better/animations.md",
-     "upstream_path": "skills/make-interfaces-feel-better/animations.md",
-     "content_kind": "original",
-     "sha256": "6db12a3670b3f57febff4b9d9d1af4d131b0c094f6bcb69bd27c257aa7e20b75"
     }
    ],
    "integration": "none",
-   "conflicts": "external-sources/design/conflicts.md"
+   "conflicts": "external-sources/design/deferred.md"
   },
   {
    "source_id": "taste-skill",
@@ -571,12 +560,11 @@
    "attribution": "THIRD_PARTY_NOTICES.md > 디자인 외부 원문 보관 > D5",
    "capabilities": [
     "motion-craft",
-    "interrupt-ui",
-    "break-ui"
+    "interrupt-ui"
    ],
    "adoption_type": "preserved-skill",
    "adoption_state": "pinned",
-   "scope": "skills/emil-design-eng/SKILL.md, skills/interrupt-ui/SKILL.md, skills/break-ui/SKILL.md, skills/break-ui/CATALOG.md",
+   "scope": "skills/emil-design-eng/SKILL.md, skills/interrupt-ui/SKILL.md. break-ui 2개는 보류(deferred.md)",
    "excluded": [
     {
      "path": "skills/ (위 4개 외)",
@@ -587,6 +575,16 @@
      "path": "skills/choreograph/SKILL.md",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: skills/emil-design-eng/SKILL.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": "skills/break-ui/SKILL.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
+    },
+    {
+     "path": "skills/break-ui/CATALOG.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 사용처 미정"
     }
    ],
    "files": [
@@ -607,18 +605,6 @@
      "upstream_path": "skills/interrupt-ui/SKILL.md",
      "content_kind": "original",
      "sha256": "b59edeb59f36e892500a279f3cc51f5b5ef4ed227ebfc3e63b223ac97eecc906"
-    },
-    {
-     "path": "external-sources/design/emil-skills/skills/break-ui/SKILL.md",
-     "upstream_path": "skills/break-ui/SKILL.md",
-     "content_kind": "original",
-     "sha256": "350dec2a6b65dfa36d247e2d7091cb8a9fd121254b0a9a6f11f54c04f3de0683"
-    },
-    {
-     "path": "external-sources/design/emil-skills/skills/break-ui/CATALOG.md",
-     "upstream_path": "skills/break-ui/CATALOG.md",
-     "content_kind": "original",
-     "sha256": "c1781f8966a05438e8923b589db5818fe78686ac9f6a01cda470466394da17bf"
     }
    ],
    "integration": "none",
@@ -676,7 +662,7 @@
    ],
    "adoption_type": "knowledge-reference",
    "adoption_state": "pinned",
-   "scope": ".claude/skills/ui-ux-pro-max/references/quick-reference.md(저장 경로 claude/...), src/ui-ux-pro-max/data/ux-guidelines.csv",
+   "scope": "src/ui-ux-pro-max/data/ux-guidelines.csv. quick-reference.md는 보류(deferred.md)",
    "excluded": [
     {
      "path": ".claude/skills/ui-ux-pro-max/ (위 파일 외)",
@@ -692,6 +678,11 @@
      "path": ".claude/skills/ui-ux-pro-max/data/app-interface.csv",
      "kind": "referenced",
      "reason": "원문이 참조함(참조 위치: .claude/skills/ui-ux-pro-max/references/quick-reference.md). 이번 범위에서 보관하지 않음"
+    },
+    {
+     "path": ".claude/skills/ui-ux-pro-max/references/quick-reference.md",
+     "kind": "excluded-group",
+     "reason": "보류 기록 external-sources/design/deferred.md 참조. 사유: 기존 기준과 충돌, 중복"
     }
    ],
    "files": [
@@ -702,12 +693,6 @@
      "sha256": "738f69dfa83db5c347c678fb9d90e560877059f0de93a327c39001bff92dc014"
     },
     {
-     "path": "external-sources/design/ui-ux-pro-max-skill/claude/skills/ui-ux-pro-max/references/quick-reference.md",
-     "upstream_path": ".claude/skills/ui-ux-pro-max/references/quick-reference.md",
-     "content_kind": "original",
-     "sha256": "96abf9945ed3f0b14a304d45a4d0a1453cce37f8130977caad0940415167eb3c"
-    },
-    {
      "path": "external-sources/design/ui-ux-pro-max-skill/src/ui-ux-pro-max/data/ux-guidelines.csv",
      "upstream_path": "src/ui-ux-pro-max/data/ux-guidelines.csv",
      "content_kind": "original",
@@ -715,7 +700,7 @@
     }
    ],
    "integration": "none",
-   "conflicts": "external-sources/design/conflicts.md"
+   "conflicts": "external-sources/design/deferred.md"
   },
   {
    "source_id": "deslop-ui",
@@ -739,7 +724,11 @@
  "ours": [
   {
    "path": "external-sources/design/conflicts.md",
-   "purpose": "원문과 우리 정본의 충돌 기록. 원문은 고치지 않고, 쓰는 쪽과 이유를 적는다"
+   "purpose": "남는 원문과 우리 정본의 충돌 기록. 원문은 고치지 않고, 쓰는 쪽과 이유를 적는다"
+  },
+  {
+   "path": "external-sources/design/deferred.md",
+   "purpose": "원문 보관에서 뺀 9개 파일의 기록(출처, 고정 URL, 버전, sha256, 제외 사유, 복구 절차)"
   }
  ]
 }

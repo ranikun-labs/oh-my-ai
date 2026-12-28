@@ -4,7 +4,7 @@
 
 ## 현재 상태 (2026-12-28)
 
-- 원문 보관: 원문 27개 파일을 `external-sources/design/`에 바이트 그대로 보관했다. 목록과 해시는 `external-sources/design/manifest.json`에 있다. 상태는 "보관만, 실행에 연결 안 됨"이다.
+- 원문 보관: 실제 사용 단계가 설계된 원문 18개 파일을 `external-sources/design/`에 바이트 그대로 보관했다. 사용 단계가 없는 9개는 보관하지 않고 `external-sources/design/deferred.md`에 파일명, 고정 URL, sha256, 제외 사유를 기록했다. 목록과 해시는 `external-sources/design/manifest.json`에 있다. 상태는 "보관만, 실행에 연결 안 됨"이다.
 - 경로: `external-sources/design/<출처>/<원래 경로>`로 보관했다. 파일 이름은 `SKILL.md`를 포함해 그대로 두며, 스킬 탐색 폴더(`skills/`, `.claude/skills/`) 밖이라 색인되지 않고 링크도 없다.
 - 실행에 들어가는 것은 우리 한국어 요약(`craft.md` 등)뿐이다. 보관한 원문은 아직 Design Agent 요청문에 들어가지 않는다.
 - 9종 상태:
@@ -14,7 +14,7 @@
   - Taste: 원문 보관(MIT). 우리 요약은 제작 지침에 일부 반영되어 있고, 효과 비교 시험은 대기 중이다.
   - Emil: 원문 보관(MIT). 우리 요약에 일부 반영.
   - Vercel(web-interface-guidelines command.md): 원문 보관(정본 434b7f9 raw 주소의 sha256 일치, 같은 커밋 LICENSE 확인). 우리 요약에 일부 반영.
-  - UI/UX Pro Max: 원문 보관(입력 폼·피드백 관련 2개 파일, MIT).
+  - UI/UX Pro Max: 원문 보관(입력 폼·피드백 관련 CSV 1개, MIT). 참고 문서 1개는 보류.
   - deslop-ui: 보류. 허가 표시가 없어 원문을 복사하지 않았다.
   - UIZZE: 보류(UNKNOWN). 원문을 확인하지 못해 복사하지 않았다. 고정된 버전과 주소를 확인하지 못해 manifest에도 항목을 두지 않았다.
 - 작업별 원문 선택과 요청문 주입은 아직 구현하지 않았다(다음 단계).
@@ -41,7 +41,7 @@
 
 | 원본 (저장소, 확인한 고정 커밋) | 저작권자 | 라이선스와 확인한 파일 | 우리에게 반영된 것과 위치 | 반영하지 않은 것 |
 |---|---|---|---|---|
-| [pbakaus/impeccable](https://github.com/pbakaus/impeccable), `a80f04681feabc9dc5da8b0658a6abe35dc14d3d` | Paul Bakaus (`LICENSE` 179행 "Copyright 2025 Paul Bakaus") | Apache License 2.0 (`LICENSE`). 고지 파일 `NOTICE.md`: 플랫폼 디자인 스킬(MIT, ehmo), 브라우저 확장의 글꼴(SIL OFL 1.1), 자동 동의 규칙(MPL-2.0, DuckDuckGo). 보관 원문: `external-sources/design/impeccable/`(7개와 고지 파일 NOTICE.md). 우리 요약은 이 원문과 별도로 쓴다 | 지킬 것 전달: 원문 `.claude/skills/impeccable/reference/degraded/finish-reviewer.md` 34행 `keep`("naming what must not be diluted while fixing")이 우리 방법에 가장 가깝고, `skill/reference/quieter.md` 28~29행("What's working?", "Preserve what matters")과도 같은 아이디어다. 우리 문장으로 다시 씀 (`scripts/design-agent/prompts.mjs` 지킬 것 블록). 고침별 판정(해결·일부·미해결)은 같은 방법이 원문에 있다(impeccable `.claude/skills/impeccable/reference/degraded/finish-reviewer.md` 36~38행 "Verdict Pass": 고침마다 resolved·partial·unresolved로 판정). 같은 38행의 "고친 뒤 새로 나빠진 것을 최대 3개 적기"와 "미해결·일부가 남으면 완료로 하지 않기"도 우리 재평가와 겹치는 방법이다. 우리 문장과 코드로 다시 썼다. 어느 글을 보고 만들었는지는 증명되지 않는다. 나쁜 값으로 다시 재기도 원문 `skill/reference/harden.md` 7행과 329행("Test with extreme inputs", "very long, very short, empty")에 같은 방법이 있다 | 먼저 볼 것 하나를 뚜렷하게. 제품다운 요소 고르기 |
+| [pbakaus/impeccable](https://github.com/pbakaus/impeccable), `a80f04681feabc9dc5da8b0658a6abe35dc14d3d` | Paul Bakaus (`LICENSE` 179행 "Copyright 2025 Paul Bakaus") | Apache License 2.0 (`LICENSE`). 고지 파일 `NOTICE.md`: 플랫폼 디자인 스킬(MIT, ehmo), 브라우저 확장의 글꼴(SIL OFL 1.1), 자동 동의 규칙(MPL-2.0, DuckDuckGo). 보관 원문: `external-sources/design/impeccable/`(5개와 고지 파일 NOTICE.md). 우리 요약은 이 원문과 별도로 쓴다 | 지킬 것 전달: 원문 `.claude/skills/impeccable/reference/degraded/finish-reviewer.md` 34행 `keep`("naming what must not be diluted while fixing")이 우리 방법에 가장 가깝고, `skill/reference/quieter.md` 28~29행("What's working?", "Preserve what matters")과도 같은 아이디어다. 우리 문장으로 다시 씀 (`scripts/design-agent/prompts.mjs` 지킬 것 블록). 고침별 판정(해결·일부·미해결)은 같은 방법이 원문에 있다(impeccable `.claude/skills/impeccable/reference/degraded/finish-reviewer.md` 36~38행 "Verdict Pass": 고침마다 resolved·partial·unresolved로 판정). 같은 38행의 "고친 뒤 새로 나빠진 것을 최대 3개 적기"와 "미해결·일부가 남으면 완료로 하지 않기"도 우리 재평가와 겹치는 방법이다. 우리 문장과 코드로 다시 썼다. 어느 글을 보고 만들었는지는 증명되지 않는다. 나쁜 값으로 다시 재기도 원문 `skill/reference/harden.md` 7행과 329행("Test with extreme inputs", "very long, very short, empty")에 같은 방법이 있다 | 먼저 볼 것 하나를 뚜렷하게. 제품다운 요소 고르기 |
 | [emilkowalski/skills](https://github.com/emilkowalski/skills), `82d613b20ae1ef6e8c1951232d8f8edabf784f95` | Emil Kowalski | MIT (`LICENSE`) | 나쁜 값으로 다시 재기. 원문 `skills/break-ui/SKILL.md` 66~68행(빈 값·한 개·아주 많은 값)과 127행("Never truncate numbers, amounts, dates")에 같은 방법이 있다. 우리 규칙의 "숫자·금액·날짜는 줄이거나 반올림하거나 말줄임하지 않는다"(`scripts/design-agent/content.mjs`)가 127행과 같은 뜻이다. 우리 문장은 다시 쓴 것이다 | 원문의 나머지 항목(이메일·URL 긴 값 등 목록)은 가져오지 않음 |
 | [jakubkrehel/make-interfaces-feel-better](https://github.com/jakubkrehel/make-interfaces-feel-better), `9aa32c09fcc396e1bbcab01ab43eb25a7434f12d` | Jakub Krehel | MIT (`LICENSE`) | 짧은 한국어 제목 줄 고르기. 원문 `skills/make-interfaces-feel-better/typography.md`의 줄바꿈 표(짧은 제목은 `text-wrap: balance`)와 같은 아이디어 (`scripts/design-agent/prompts.mjs` 제목 규칙) | 나머지 타이포그래피 규칙 |
 | [heydamir/unslop](https://github.com/heydamir/unslop), `7b01aa91a3f0074dadc00d6d4b3d098ab12dcbfd` | Damir Sokolovsky | CC BY 4.0 (`LICENSE`). README도 같은 라이선스와 저작자 표시를 요구 | 짧은 한국어 제목 줄 고르기. 원문 `skills/unslop/references/cjk.md` 22행(`word-break: keep-all`, `overflow-wrap: anywhere`)과 24행(짧은 제목에 `text-wrap: balance`). 세 방법 모두 우리 제목 규칙에 있다 (`scripts/design-agent/prompts.mjs` 45~46행) | 제품다운 요소 고르기는 비교 시험 대기. 23행(일본어·중국어 줄바꿈)은 반영하지 않음 |
