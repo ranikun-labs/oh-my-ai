@@ -660,6 +660,73 @@ export function expertFacts({ bundle, context, request }) {
   };
 }
 
+// ---- 필수 디자인 규칙(R5): 새 화면·재설계 완성 시안에 우리 필수 절·행을 정본 원문 그대로 싣는다. 목록은 이 한 곳에만 둔다. ----
+export const REQUIRED_KIND = "required-rule";
+const REQUIRED_DOC = "docs/02-foundation.md";
+export const REQUIRED_RULES = [
+  // 작업 바탕 행은 v1.2.0에서 생겼다. 더 옛 정본에 고정한 설정이 멈추지 않도록 없으면 요약에 이름과 이유만 남긴다.
+  { id: "bg-work", label: "작업 바탕 행(02 §4)", path: REQUIRED_DOC, cell: "작업 바탕", optional: true },
+  { id: "typo", label: "타이포 역할(02 §6)", path: REQUIRED_DOC, heading: "## 6. ", contains: "타이포" },
+  { id: "action", label: "행동 위계(02 §7)", path: REQUIRED_DOC, heading: "## 7. ", contains: "행동 위계" },
+  { id: "rhythm", label: "시각 리듬(02 §10.3)", path: REQUIRED_DOC, heading: "### 10.3 ", contains: "Visual Rhythm" },
+  { id: "composition", label: "구성 패턴(02 §10.5)", path: REQUIRED_DOC, heading: "### 10.5 ", contains: "Composition" },
+  ...["H1", "A1", "C1", "D2", "T1"].map(id => ({ id: `qa-${id}`, label: `QA ${id}(06)`, path: "docs/06-qa-checklist.md", cell: id })),
+];
+
+/** 표의 첫 칸이 cell인 행과 그 머리글·구분선. 없으면 null. */
+function cellRanges(lines, cell) {
+  const row = lines.findIndex(line => line.startsWith("|") && line.split("|")[1]?.trim() === cell);
+  if (row === -1) return null;
+  const sep = lines.slice(0, row).map((_, index) => index).reverse().find(index => TABLE_SEP.test(lines[index]));
+  if (sep === undefined || sep < 1 || !lines[sep - 1].startsWith("|")) return null;
+  return [[sep - 1, sep], [row, row]];
+}
+
+/** 제목 시작과 포함 글자가 모두 맞는 첫 절. 같은 번호의 다른 절에 가려지지 않게 포함 글자도 함께 본다. */
+function sectionFor(lines, rule) {
+  const headings = headingsOf(lines);
+  const top = headings.find(item => item.line.startsWith(rule.heading) && item.line.includes(rule.contains));
+  if (!top) return null;
+  const end = headings.find(item => item.index > top.index && item.level <= top.level)?.index ?? lines.length;
+  return [[top.index, end - 1]];
+}
+
+/** 필수 규칙을 찾는다. 찾지 못하거나 본문이 비었으면 null. */
+export function locateRequired(text, rule) {
+  const lines = linesOf(text);
+  const ranges = rule.cell ? cellRanges(lines, rule.cell) : sectionFor(lines, rule);
+  if (!ranges) return null;
+  const body = ranges.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n");
+  return body.trim() === "" ? null : { ranges, body };
+}
+
+/**
+ * 완성 시안(재설계)만 필수 규칙을 넣는다. 하나라도 빠지거나 못 읽거나 상한을 넘으면 AI를 부르기 전에 멈춘다.
+ * 작은 수정·부분 요청은 null을 돌려주고 아무것도 더하지 않아 요청문이 예전과 같다.
+ */
+function addRequiredRules({ config, context, request, type }) {
+  if (type !== "redesign") return null;
+  const found = [], missing = [], skipped = [];
+  for (const rule of REQUIRED_RULES) {
+    let reason = null;
+    try {
+      const file = context.bundle.add(REQUIRED_KIND, { repo: "design-system", path: rule.path }, { inject: false });
+      const located = locateRequired(file.text, rule);
+      if (located) { found.push({ id: rule.id, label: rule.label, path: rule.path, ranges: located.ranges, sha256: sha256(located.body), status: "PASS" }); continue; }
+      reason = "정본에 없음";
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      reason = "정본에서 읽지 못함";
+    }
+    if (rule.optional) skipped.push({ id: rule.id, label: rule.label, path: rule.path, status: "NOT_RUN", reason });
+    else missing.push(`${rule.label}(${reason})`);
+  }
+  if (missing.length > 0) block("required_rule_missing", `필수 디자인 규칙이 빠져 완성 시안을 만들지 않습니다: ${missing.join(", ")}`);
+  for (const unit of found) context.bundle.add(REQUIRED_KIND, { repo: "design-system", path: unit.path }, { ranges: unit.ranges });
+  if (measureInput({ context, request, limit: Infinity }).chars > config.limits.contextChars) block("context_too_large", `필수 디자인 규칙(${found.map(unit => unit.label).join(", ")})을 넣으면 입력 상한(${config.limits.contextChars}자)을 넘습니다. 자르지 않고 멈춥니다.`);
+  return [...found.map(({ ranges, ...rest }) => ({ ...rest, ranges })), ...skipped];
+}
+
 /** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
 export function addExpertRules({ config, context, request }) {
   const facts = expertFacts({ bundle: context.bundle, context, request });
@@ -813,6 +880,8 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   const screenText = bundle.documents(["screen"]).map(doc => doc.text).join("\n");
   for (const source of config.designRefs ?? []) add("design-rule", source);
   for (const source of config.skillRefs ?? []) add("skill", source);
+  // 필수 규칙을 먼저 넣는다. §10.3은 강약 규칙과 겹치므로, 나중에 넣는 강약 절은 이미 있다고 보고 두 번 싣지 않는다.
+  context.requiredRules = addRequiredRules({ config, context, request, type });
   // 사례는 참고 자료다. 판단 기준을 먼저 넣고 남은 자리에 넣는다.
   context.expression = addExpressionRules({ config, context, request });
   context.expert = addExpertRules({ config, context, request });

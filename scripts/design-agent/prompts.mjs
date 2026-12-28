@@ -1,12 +1,12 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
-import { EXPERT_KIND, EXPRESSION_KIND, PRODUCT_KINDS, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
+import { EXPERT_KIND, EXPRESSION_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 
 const KIND_LABEL = {
-  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
+  nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [REQUIRED_KIND]: "필수 디자인 규칙", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
 };
 
 function renderDocuments(documents) {
@@ -256,7 +256,7 @@ const mustAnswer = notice => ANSWER_REQUIRED.includes(notice.check);
  * 정책이나 규칙으로도 쓰이는 파일은 두고, 빼면 화면 자료가 하나도 남지 않으면 그대로 넣는다.
  */
 export function evaluationDocuments(context) {
-  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND]);
+  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND, REQUIRED_KIND]);
   const style = doc => /\.(?:css|scss|less)$/i.test(doc.label) && doc.kinds.every(kind => ["shell", "screen"].includes(kind));
   const documents = all.filter(doc => !style(doc));
   return documents.some(doc => doc.kinds.includes("screen")) ? { documents, omitted: all.filter(style) } : { documents: all, omitted: [] };
