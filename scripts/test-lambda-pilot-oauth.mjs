@@ -304,7 +304,7 @@ test("문서 허브: 설정이 없으면 새 배포와 재배포 모두 키를 �
 });
 
 test("문서 허브: 준 값이 들어가고, 재배포는 입력이 없어도 유지하며, 값을 출력하지 않는다", () => {
-  const given = run(setup(), DEPLOY, { extraEnv: { ...ONE, ...HUB } });
+  const given = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { extraEnv: { ...ONE, ...HUB } });
   assert.equal(given.status, 0, given.out);
   assert.deepEqual(hubKeys(given.written), HUB);
   assert.equal(given.out.includes(HUB_FN) || given.out.includes(SINCE), false);
@@ -408,12 +408,13 @@ test("문서 허브: 마지막 확인과 쓰기 사이에 바뀌면 AWS가 쓰�
 
 test("문서 허브: 허용 호스트를 맞추는 두 번째 쓰기도 바뀐 설정을 덮지 않는다", () => {
   for (const [opts, extraEnv] of [[{}, { ...ONE, ...HUB }], [EXISTING, onFunction({ ...ONE, ...HUB })]]) {
-    // 바뀌지 않으면 끝까지 간다.
-    const fine = run(setup(), DEPLOY, { ...opts, extraEnv });
+    // 바뀌지 않으면 끝까지 간다. 새 함수에서 도구를 켜므로 확인 기록이 필요하다.
+    const args = opts === EXISTING ? DEPLOY : [...DEPLOY, ...NOTICE_ARGS];
+    const fine = run(setup(), args, { ...opts, extraEnv });
     assert.equal(fine.status, 0, fine.out);
     assert.deepEqual(hubKeys(fine.written), HUB);
     const ctx = setup();
-    const r = run(ctx, DEPLOY, { ...opts, extraEnv: { ...extraEnv, FAKE_CHANGE_AT: "lambda add-permission", FAKE_CHANGE: "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001" } });
+    const r = run(ctx, args, { ...opts, extraEnv: { ...extraEnv, FAKE_CHANGE_AT: "lambda add-permission", FAKE_CHANGE: "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001" } });
     assert.notEqual(r.status, 0);
     assert.match(r.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/);
     const writes = r.calls.split("\n").filter(c => /--environment/.test(c));
@@ -637,4 +638,60 @@ test("B3 보강: 허용 호스트 입력은 소문자로 정규화해 쓴다 (RP
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url", "--allowed-hosts", "MCP.Devai.Example.INVALID"]);
   assert.equal(r.status, 0, r.out);
   assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, "mcp.devai.example.invalid");
+});
+
+// 문서 도구 처음 켜기 전 개인정보 안내 확인 기록 (RPL-633). 사람의 확인 기록이며 법률 적합성을 보증하지 않는다.
+const NOTICE_OK = "2000-01-01";
+const NOTICE_ARGS = ["--document-notice-date", NOTICE_OK];
+const todayUtc = (offsetDays = 0) => new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
+const OFF_HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "off", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN };
+// 꺼진 함수를 켠다. 새 함수는 처음부터 켠다. 두 경우 모두 확인 기록이 필요하다.
+const TURN_ON = [
+  ["새 함수", {}, { ...ONE, ...HUB }],
+  ["꺼진 함수", EXISTING, { ...onFunction({ ...ONE, ...OFF_HUB }), OHMYAI_DOCUMENT_HUB_TOOLS: "on" }],
+];
+
+test("문서 도구 켜기: 확인 기록이 없거나 형식이 틀리면 AWS를 바꾸기 전에 멈춘다", () => {
+  const bad = [[], ["--document-notice-date", ""], ["--document-notice-date", "2026-13-01"], ["--document-notice-date", "2026-02-30"],
+    ["--document-notice-date", "2999-01-01"], ["--document-notice-date", "20260101"], ["--document-notice-date", "2000-1-1"],
+    ["--document-notice-date", "secret-value"], ["--document-notice-date", todayUtc(1)]];
+  for (const [label, opts, extraEnv] of TURN_ON) {
+    for (const extra of bad) {
+      for (const command of ["deploy", "check-config"]) {
+        const r = run(setup(), [command, ...DEPLOY.slice(1), ...extra], { ...opts, extraEnv });
+        const tag = `${command} ${label} ${extra.join(" ")}`;
+        assert.notEqual(r.status, 0, tag);
+        assert.match(r.out, /중단: .*--document-notice-date|중단: .*notice|중단: .*시행일/, tag);
+        assert.doesNotMatch(r.calls, WRITE, tag);
+        assert.equal(r.written, null, tag);
+        assert.equal(r.out.includes("secret-value"), false, tag);
+      }
+    }
+  }
+});
+
+test("문서 도구 켜기: 형식이 맞는 확인 기록이면 진행하고, 끄기·재배포·스위치 없는 배포는 확인 기록 없이 그대로 간다", () => {
+  for (const notice of [NOTICE_OK, todayUtc()]) {
+    for (const [, opts, extraEnv] of TURN_ON) {
+      const r = run(setup(), [...DEPLOY, "--document-notice-date", notice], { ...opts, extraEnv });
+      assert.equal(r.status, 0, r.out);
+      assert.deepEqual(hubKeys(r.written), HUB);
+    }
+  }
+  // 재배포: 이미 켜져 있으면 확인 기록이 필요 없다.
+  const again = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(again.status, 0, again.out);
+  assert.deepEqual(hubKeys(again.written), HUB);
+  // 끄기: 확인 기록 없이 된다.
+  const off = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), OAUTH_DOCUMENT_SCOPES: "off", OHMYAI_DOCUMENT_HUB_TOOLS: "off" } });
+  assert.equal(off.status, 0, off.out);
+  assert.deepEqual(hubKeys(off.written), { OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN });
+  // 스위치를 쓰지 않는 배포: 확인 기록 없이 된다.
+  const plain = run(setup(), DEPLOY, { extraEnv: ONE });
+  assert.equal(plain.status, 0, plain.out);
+  assert.deepEqual(hubKeys(plain.written), {});
+  // 같은 입력에서 확인 기록만 빼면 막힌다.
+  const missing = run(setup(), DEPLOY, { extraEnv: { ...ONE, ...HUB } });
+  assert.notEqual(missing.status, 0, missing.out);
+  assert.doesNotMatch(missing.calls, WRITE);
 });
