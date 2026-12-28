@@ -117,7 +117,7 @@ export function createRequestGuard(config = {}) {
   const hasNonLoopbackHost = configuredHosts.some(name => !LOOPBACK_HOSTNAMES.has(name));
 
   // externalAuth: 토큰 검사를 호출자가 한다(OAuth Opaque 검증). 이 모드에서는 pilotToken과 함께 쓸 수 없다.
-  //   check()는 호스트·오리진·경로·메서드·크기만 보고, 한도는 호출자가 인증 뒤 admit()으로 센다.
+  //   check()는 호스트·오리진·경로·메서드·크기만 보고, 한도는 호출자가 인증 뒤 admitAccount()로 센다.
   const externalAuth = config.externalAuth === true;
   const pilotToken = config.pilotToken;
   if (externalAuth && pilotToken !== undefined) throw new Error("externalAuth와 pilotToken은 함께 쓸 수 없습니다 (fail closed).");

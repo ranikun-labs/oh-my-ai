@@ -96,7 +96,7 @@ class LocalLambdaClient extends LambdaClient {
 const loadLambdaSdk = async () => ({ LambdaClient: LocalLambdaClient, InvokeCommand });
 const verifyAccess = async raw => (USERS[raw] ? { ok: true, ...USERS[raw] } : { ok: false, status: 401 });
 const makeHandler = (env = ON, options = {}) => createLambdaHandler(env, {
-  verifyAccess, loadLambdaSdk, requestLimit: { serverPerMinute: 10_000, ipPerMinute: 10_000 }, ...options,
+  verifyAccess, loadLambdaSdk, requestLimit: { serverPerMinute: 10_000, ipPerMinute: 10_000, accountPerMinute: 10_000 }, ...options,
 });
 
 function send(handler, user, method, params = {}, context) {
