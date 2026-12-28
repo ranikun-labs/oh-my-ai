@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { exitCodeOf } from "./f4-e2e-driver.mjs";
 import { childResult, CLOUD, depsFor, fixture, git, pinned, readJson, TOKEN, until, writeJson } from "./f4-execute-fixture.mjs";
-import { commentText, createGitHubReader, createJiraReader, JIRA_TOKEN_ENV } from "./lib/f4-execute-wiring.mjs";
+import { commentText, createGitHubReader, createJiraReader, JIRA_TOKEN_ENV, runF4ExecuteOnce } from "./lib/f4-execute-wiring.mjs";
 import { recordFailure, resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 
 test("한 번에 한 업무: A 실행 → 출처 완료 확인 → B 승인 → B 실행 → 모두 완료면 GOAL_DONE", async () => {
@@ -364,4 +364,16 @@ test("execution 블록이 없으면 기존처럼 EXECUTE_WIRING_REQUIRED다", as
   const f = fixture();
   f.input(value => { delete value.execution; });
   assert.equal((await f.call()).code, "EXECUTE_WIRING_REQUIRED");
+});
+
+// RPL-120 F3: the engine itself refuses a duplicate task id (base: EXECUTION_TASK_INVALID before anything runs). The driver
+// refuses it earlier with OBJECTIVE_INVALID, so this calls runF4ExecuteOnce directly.
+test("중복 업무 ID를 엔진에 직접 넘기면 EXECUTION_TASK_INVALID로 즉시 거부하고 Codex를 시작하지 않는다", async () => {
+  const f = fixture({});
+  const input = readJson(f.file("input.json"));
+  const items = [input.objective.items[0], input.objective.items[0], input.objective.items[1]];
+  const result = await runF4ExecuteOnce({ objective: { ...input.objective, items }, execution: input.execution,
+    readInput: () => ({ approvals: [], stateBinding: null }), stateRoot: input.stateRoot, runDir: input.runDir, env: {},
+    deps: { temporaryRoots: [path.join(f.dir, "tmp")] } });
+  assert.deepEqual([result.status, result.code, result.runnerCalls], ["BLOCKED", "EXECUTION_TASK_INVALID", 0], JSON.stringify(result));
 });
