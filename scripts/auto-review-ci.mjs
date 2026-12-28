@@ -334,8 +334,15 @@ function renderFindings(r) {
 
 // RPL-541 DELTA: 검수 범위 한 줄. 줄 머리는 "- 검수 범위: " 이라 중복 확인("- 상태: NOT_RUN")·완료 검색("- 상태: COMPLETED")과 섞이지 않는다.
 // DELTA 는 이전 지적이 닫혔는지 확인하지 못했다는 점과 PR 전체 통과가 아니라는 점을 적는다(후속 과제).
+// 실패(ERROR) 결과의 FULL·DELTA 는 검수 결과가 없으므로 "요청한 범위"로만 적는다(검수된 범위처럼 읽히지 않게).
 function scopeLine(r) {
   const s = r.scope;
+  if (r.status === "ERROR" && (s?.kind === "DELTA" || s?.kind === "FULL")) {
+    const what = s.kind === "DELTA"
+      ? `이번 변경분만 요청(이전 검수 HEAD ${show(s.prev_head)} → 새 HEAD ${show(r.head_sha)})`
+      : "PR 전체(base...head) 요청";
+    return `- 검수 범위: 요청한 범위(검수 결과 없음) — ${what}. 검수되지 않았다.`;
+  }
   if (s?.kind === "DELTA") {
     return `- 검수 범위: 이번 변경분만 (이전 검수 HEAD ${show(s.prev_head)} → 새 HEAD ${show(r.head_sha)}). 이전 지적이 닫혔는지는 확인하지 못했다. PR 전체 통과가 아니다.`;
   }

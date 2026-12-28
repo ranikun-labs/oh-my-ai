@@ -1035,6 +1035,22 @@ await t("코멘트: DELTA 는 이전·새 HEAD 와 PR 전체 통과가 아니라
   assert.match(renderComment(f.r), /- 검수 범위: PR 전체/);
 });
 
+// RPL-541 후속: 호출했지만 실패한(ERROR) 결과는 FULL·DELTA 범위를 검수한 것처럼 읽히면 안 된다. 상태 줄·범위 줄 머리는 그대로다.
+await t("코멘트: 실패(ERROR)한 FULL·DELTA 범위 줄은 '요청한 범위(검수 결과 없음)'로 시작하고 상태 줄은 ERROR 그대로다", () => {
+  const errDelta = renderComment({ status: "ERROR", reason: "API 오류 상태 400", head_sha: c2, scope: { kind: "DELTA", prev_head: c1, reason: null, merge_base: c0 }, failure: null });
+  const deltaLines = errDelta.split("\n").filter((l) => l.startsWith("- 검수 범위: "));
+  assert.equal(deltaLines.length, 1);
+  assert.match(deltaLines[0], /^- 검수 범위: 요청한 범위\(검수 결과 없음\)/);
+  assert.ok(errDelta.split("\n").find((l) => l.startsWith("- 상태: ")).startsWith("- 상태: ERROR"));
+  const errFull = renderComment({ status: "ERROR", reason: "API 오류 상태 400", head_sha: c2, scope: { kind: "FULL", prev_head: null, reason: null, merge_base: c0 }, failure: null });
+  const fullLines = errFull.split("\n").filter((l) => l.startsWith("- 검수 범위: "));
+  assert.equal(fullLines.length, 1);
+  assert.match(fullLines[0], /^- 검수 범위: 요청한 범위\(검수 결과 없음\)/);
+  // 완료(COMPLETED) 문구는 그대로 둔다.
+  const ok = renderComment({ status: "COMPLETED", reason: "판정 JSON 검증 통과", head_sha: c2, scope: { kind: "FULL", prev_head: null, reason: null, merge_base: c0 }, failure: null, verdict: "MERGE_READY", counts: { blocker: 0, major: 0, minor: 0 }, reviewedFiles: [], findings: [], findingsOmitted: 0, model: null, effortObserved: null });
+  assert.match(ok, /- 검수 범위: PR 전체\(base\.\.\.head\)/);
+});
+
 await t("결과 JSON: scope 는 kind·prev_head·reason·merge_base 네 필드를 가진다", async () => {
   const { r } = await scopeRun(repoA, { head: c2, prev: c1, mb: c0, base: c0 });
   assert.deepEqual(Object.keys(r.scope).sort(), ["kind", "merge_base", "prev_head", "reason"]);
