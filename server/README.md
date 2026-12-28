@@ -88,6 +88,7 @@ docs 레포 4개(`config/knowledge-repos.json`, 입력으로 바꿀 수 없음)�
   - `OHMYAI_KNOWLEDGE_PUBLIC_ALLOWLIST`: 쉼표로 구분한 `owner/repo` 목록. 기본은 빈 값이며 빈 값이면 모든 레포를 거부한다. 형식이 틀린 항목은 버린다.
   - `OH_MY_AI_BETA_MODE`: `1` 또는 `true`면 허용 목록 3개(`BETA_TOOL_NAMES`: `harness_route`, `harness_procedure`, `harness_check`)만 노출한다. `harness_check`는 요청마다 Worker를 실행한다(2초 제한, 동시 2개). 미설정·빈 값·`0`·`false`만 끈 상태이고, 그 밖의 값은 켠 것으로 본다(fail-closed).
   - `OHMYAI_KNOWLEDGE_TOOL` (RPL-357 노출 게이트): 값이 정확히 `on`일 때만 `knowledge_resolve`를 등록한다. 미설정·`ON`·`true`·`1`·공백 포함 값은 모두 미등록이다(fail-closed). 베타 모드가 켜지면 이 값과 무관하게 미등록이다. 내부 개발·검증 경로에서만 켠다. 공개 베타 배포에는 설정하지 않는다.
+  - `OHMYAI_KNOWLEDGE_TARBALL` (RPL-294, 기본 꺼짐): 값이 정확히 `on`일 때만 첫 조회에서 파일별 요청 대신 커밋을 고정한 압축 묶음을 받는다(`codeload.github.com`, 토큰 보내지 않음). 파일마다 git blob SHA를 트리와 대조하고, 묶음을 쓸 수 없으면 파일별 읽기로 넘어간다. 판정과 응답은 같다. 되돌리기: 값을 지운다.
 - 호출은 GET만 한다. 쓰기 경로(`knowledge_init`)는 구현하지 않았다.
 - 한계: 이 도구는 Lambda에서 실행하지 않았다(람다 배포·함수 URL 확인은 NOT_RUN, 4단계). 4개 실제 레포 조회도 실행하지 않았다(테스트는 모두 가짜 fetch).
 

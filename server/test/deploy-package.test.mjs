@@ -26,6 +26,7 @@ const REQUIRED = [
   "server/package.json",
   "server/package-lock.json",
   "scripts/lib/knowledge-github.mjs",
+  "scripts/lib/knowledge-tarball.mjs",
   "contracts/model-policy.schema.json",
   "contracts/tech-hive-check.schema.json",
   "contracts/knowledge-resolve.schema.json",
@@ -74,6 +75,11 @@ describe("배포 패키지 목록 (lambda-pilot.sh)", () => {
     assert.deepEqual(missing, [], "패키지에 빠진 import 대상");
   });
 
+  test("build-package.sh의 PACKAGE_PATHS가 lambda-pilot.sh와 같다", () => {
+    const build = fs.readFileSync(path.join(repoRoot, "scripts", "deploy", "build-package.sh"), "utf8");
+    assert.equal(/PACKAGE_PATHS=\(([\s\S]*?)\)/.exec(build)[1], packageBlock[1]);
+  });
+
   test("zip 대상에 config 가 있다(허용 레포 목록은 config/ 아래에 있다)", () => {
     assert.ok(ZIP_ROOTS.includes("config"));
     assert.ok(ZIP_ROOTS.includes("contracts"));
@@ -98,6 +104,12 @@ describe("Knowledge 노출 플래그 경계 (정적 검사, AWS 없음)", () => 
   test("운영 함수 환경 갱신 파일(write_env_file)에는 OHMYAI_KNOWLEDGE_TOOL이 없다", () => {
     assert.ok(envStart > 0, "write_env_file 을 찾지 못했다");
     assert.equal(envBody.includes("OHMYAI_KNOWLEDGE_TOOL"), false);
+  });
+
+  test("OHMYAI_KNOWLEDGE_TARBALL(압축 묶음 읽기)은 배포 스크립트와 workflow 어디에도 없다(기본 꺼짐, RPL-294)", () => {
+    const dir = path.join(repoRoot, ".github", "workflows");
+    const workflows = fs.readdirSync(dir).map(f => fs.readFileSync(path.join(dir, f), "utf8"));
+    for (const text of [script, buildScript, ...workflows]) assert.equal(text.includes("OHMYAI_KNOWLEDGE_TARBALL"), false);
   });
 
   test("OHMYAI_KNOWLEDGE_TOOL=on은 lambda-pilot.sh 패키지 점검 안에서만 설정된다", () => {

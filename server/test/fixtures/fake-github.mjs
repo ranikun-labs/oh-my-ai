@@ -14,7 +14,7 @@ export function buildRepoFixture({ files, branch = "main", manifest = "auto", tr
   const blobs = new Map();
   const tree = [];
   const put = (path, content, mode = "100644") => {
-    const sha = sha1(`blob:${path}:${content}`);
+    const sha = sha1(`blob ${Buffer.byteLength(content)}\0${content}`); // 실제 git blob SHA
     blobs.set(sha, content);
     tree.push({ path, mode, type: "blob", sha, size: Buffer.byteLength(content) });
   };
@@ -89,7 +89,8 @@ export function fakeGithub(repos, { faults = {}, record = [] } = {}) {
       return json(200, { ref: `refs/heads/${branch}`, object: { type: "commit", sha: fixture.commitSha } });
     }
     if (rest === `commits/${fixture.commitSha}`) return json(200, { sha: fixture.commitSha, tree: { sha: fixture.treeSha } });
-    if (rest === `trees/${fixture.treeSha}?recursive=1` || rest === `trees/${fixture.treeSha}`) {
+    // GitHub는 트리 자리에 커밋 SHA도 받는다.
+    if (rest === `trees/${fixture.commitSha}` || rest === `trees/${fixture.treeSha}?recursive=1` || rest === `trees/${fixture.treeSha}`) {
       return json(200, { sha: fixture.treeSha, truncated: fixture.truncated, tree: fixture.tree });
     }
     if (rest.startsWith("blobs/")) {
