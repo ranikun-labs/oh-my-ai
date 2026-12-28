@@ -472,7 +472,8 @@ test("skip notice: silent when opted out, in CI, up to date, or on a work branch
   assert.match(startSession(work).message, /자동 갱신 건너뜀: 기본 브랜치가 아닌 feature\/x에 있음\(현재 [0-9a-f]{7}, 채널 미설정\)/, "work branch with a known default branch");
   assert.equal(startSession(work).message, "", "same notice is not repeated within a day");
   dropOriginHead(work);
-  assert.equal(startSession(work).message, "", "work branch with an unknown default branch");
+  // RPL-481: 기본 브랜치를 모르는 작업 브랜치도 조용하지 않고 이유와 다음 명령을 알린다.
+  assert.match(startSession(work).message, /기본 브랜치 정보 없는 작업 브랜치 feature\/x에 있음.*git remote set-head origin -a/, "work branch with an unknown default branch");
 });
 
 test("skip notice: detached checkout warns only when the harness manages that HEAD", () => {

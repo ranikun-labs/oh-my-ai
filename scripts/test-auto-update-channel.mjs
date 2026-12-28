@@ -573,6 +573,17 @@ test("RPL-481 재개된 세션(source=resume): 분리 HEAD를 옮기지 않고 �
   assert.equal(f.head(), before);
 });
 
+test("RPL-481 기존 update.policy=OFF(수동): 실행 스위치가 켜져 있어도 옮기지 않고 명령만 알린다", () => {
+  const f = fixture("rpl481-policy-off");
+  f.write(JSON.stringify({ update: { channel: "dev", policy: "OFF" }, context: { inject: "off" } }));
+  const before = f.head();
+  const out = runAt(f);
+  assert.equal(out.applied, false);
+  assert.match(out.message, /update\.policy=OFF\(수동\)\. 새 버전 확인·적용은 ohmyai update 로 직접 한다/);
+  assert.equal(f.head(), before);
+  assert.equal(runAt(f).message, "", "하루 1회만 알린다");
+});
+
 fs.rmSync(tempRoot, { recursive: true, force: true });
 console.log(failed ? `auto-update channel: ${failed} failed` : "PASS auto-update channel");
 process.exitCode = failed ? 1 : 0;
