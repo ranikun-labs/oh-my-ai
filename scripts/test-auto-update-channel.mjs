@@ -573,15 +573,63 @@ test("RPL-481 재개된 세션(source=resume): 분리 HEAD를 옮기지 않고 �
   assert.equal(f.head(), before);
 });
 
-test("RPL-481 기존 update.policy=OFF(수동): 실행 스위치가 켜져 있어도 옮기지 않고 명령만 알린다", () => {
+// 기존 update.policy 의 뜻(docs/harness/cli.md): CHECK = 수동(알리기만), AUTO = 저장만 된 자동, OFF = 끔(확인·알림 없음).
+// 파일에 명시한 값만 뜻을 바꾼다. 값이 없으면(기본) 지금 동작(OH_MY_AI_AUTO_UPDATE=1 이면 자동)을 그대로 둔다.
+test("RPL-481 update.policy=OFF(끔): 실행 스위치가 켜져 있어도 옮기지 않고 아무것도 알리지 않는다", () => {
   const f = fixture("rpl481-policy-off");
   f.write(JSON.stringify({ update: { channel: "dev", policy: "OFF" }, context: { inject: "off" } }));
   const before = f.head();
+  assert.equal(runAt(f).message, "");
+  assert.equal(f.head(), before);
+});
+
+test("RPL-481 update.policy=CHECK(수동): 옮기지 않고 직접 실행할 명령을 하루 1회 알린다", () => {
+  const f = fixture("rpl481-policy-check");
+  f.write(JSON.stringify({ update: { channel: "dev", policy: "CHECK" }, context: { inject: "off" } }));
+  const before = f.head();
   const out = runAt(f);
   assert.equal(out.applied, false);
-  assert.match(out.message, /update\.policy=OFF\(수동\)\. 새 버전 확인·적용은 ohmyai update 로 직접 한다/);
+  assert.match(out.message, /수동 모드\(update\.policy=CHECK\): 자동으로 옮기지 않음/);
   assert.equal(f.head(), before);
   assert.equal(runAt(f).message, "", "하루 1회만 알린다");
+});
+
+test("RPL-481 update.policy=AUTO 인데 실행 스위치가 없으면 자동이 안 되는 이유와 켜는 방법을 한 줄로 알린다", () => {
+  const f = fixture("rpl481-policy-auto-off");
+  f.write(JSON.stringify({ update: { channel: "dev", policy: "AUTO" }, context: { inject: "off" } }));
+  const before = f.head();
+  const out = runSessionStartAutoUpdate({ env: { ...f.env, OH_MY_AI_AUTO_UPDATE: undefined }, now: NOW, canonicalOrigin: f.origin, source: "startup", listProcesses: processes });
+  assert.match(out.message, /update\.policy=AUTO 이지만 실행 스위치 OH_MY_AI_AUTO_UPDATE=1 이 없음/);
+  assert.equal(out.applied, false);
+  assert.equal(f.head(), before);
+});
+
+// 사람이 한 번 옮겨 관리 기록이 생기면(install 이 하는 것과 같은 기록) 다음 시작부터 자동 갱신된다.
+test("RPL-481 사람이 옮겨 관리 기록이 생긴 뒤 다음 시작에서 dev 로 자동 갱신된다", () => {
+  const f = fixture("rpl481-human-move");
+  fs.rmSync(f.stateFile);
+  f.commit("dev", { VERSION: "dev-2\n" });
+  git(f.clone, "fetch", "-q", "origin");
+  git(f.clone, "checkout", "-q", "--detach", "origin/dev");
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+  f.channel("dev");
+  let started = null;
+  const out = runSessionStartAutoUpdate({ env: f.env, now: NOW, canonicalOrigin: f.origin, source: "startup", listProcesses: processes, startApply: (ctx) => { started = ctx; return true; } });
+  assert.equal(out.applied, false);
+  assert.ok(started, "관리 기록이 생긴 뒤에는 백그라운드 갱신이 시작돼야 한다");
+});
+
+// 옛 master 기준 설치본(채널 기능 없음)은 dev 채널로 자동으로 옮기지 않는다. 사람이 직접 옮겨야 한다.
+test("RPL-481 옛 master 기준 설치본은 dev 채널로 자동으로 옮기지 않고 이유를 알린다", () => {
+  const f = fixture("rpl481-old-master");
+  git(f.clone, "checkout", "-q", "--detach", "origin/master");
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+  f.channel("dev");
+  const before = f.head();
+  const out = runAt(f);
+  assert.equal(out.applied, false);
+  assert.match(out.message, /아는 버전인지 확인되지 않음/);
+  assert.equal(f.head(), before);
 });
 
 fs.rmSync(tempRoot, { recursive: true, force: true });
