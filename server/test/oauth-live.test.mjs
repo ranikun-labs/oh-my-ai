@@ -147,7 +147,7 @@ describe("인증 실패 사용량 제한 (Bearer 검증 전, 인스턴스 메모
     let calls = 0;
     const verifyAccess = async () => { calls += 1; return { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" }; };
     const handler = createLambdaHandler(liveEnv(), {
-      verifyAccess, requestLimit: { serverPerMinute: 100, ipPerMinute: 2, now: () => 1_000_000 }, authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 },
+      verifyAccess, requestLimit: { serverPerMinute: 100, accountPerMinute: 2, now: () => 1_000_000 }, authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 },
     });
     const statuses = [];
     for (let i = 0; i < 3; i += 1) statuses.push((await handler(mcpEvent({ auth: "Bearer good", ip: "198.51.100.9" }))).statusCode);
@@ -583,3 +583,84 @@ function fakeStore({ issuedAt = NOW() - 10, accountId = ACCOUNT, account = { acc
     getAccountStatus: async () => account,
   };
 }
+
+// ---- 6. 인증된 계정별 정상 사용 한도 (RPL-667): IP가 아니라 검증된 계정으로 센다 ----
+describe("인증된 계정별 정상 사용 한도 (검증된 accountId로 센다)", () => {
+  const ACCOUNT_B = "acct-live-2";
+  const ACCOUNT_C = "acct-live-3";
+  const TOKENS = { a: ACCOUNT, b: ACCOUNT_B, c: ACCOUNT_C };
+  const verifyFor = tokens => async raw => (tokens[raw]
+    ? { ok: true, accountId: tokens[raw], clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" }
+    : { ok: false, status: 401 });
+  const limit = over => ({ serverPerMinute: 100, accountPerMinute: 2, ipPerMinute: 100, now: () => 1_000_000, ...over });
+  const make = (requestLimit, now) => createLambdaHandler(liveEnv(), {
+    verifyAccess: verifyFor(TOKENS), requestLimit: now ? { ...requestLimit, now } : requestLimit,
+    authFailureLimit: { perIpPerMinute: 50, now: () => 1_000_000 },
+  });
+  const call = async (h, token, ip) => h(mcpEvent({ auth: `Bearer ${token}`, ip }));
+  const codes = async (h, token, ip, n) => {
+    const out = [];
+    for (let i = 0; i < n; i += 1) out.push((await call(h, token, ip)).statusCode);
+    return out;
+  };
+
+  test("같은 IP의 두 계정은 서로 영향이 없다", async () => {
+    const h = make(limit());
+    assert.deepEqual(await codes(h, "a", "198.51.100.1", 3), [200, 200, 429]);
+    assert.deepEqual(await codes(h, "b", "198.51.100.1", 2), [200, 200]);
+  });
+
+  test("같은 계정의 여러 연결은 합산하고, IP를 바꿔도 같은 계정이면 합산한다", async () => {
+    const h = make(limit());
+    assert.equal((await call(h, "a", "198.51.100.2")).statusCode, 200);
+    assert.equal((await call(h, "a", "198.51.100.3")).statusCode, 200);
+    const third = await call(h, "a", "198.51.100.4");
+    assert.equal(third.statusCode, 429);
+    assert.match(third.headers["Retry-After"], /^[1-9][0-9]*$/);
+  });
+
+  test("한 계정이 계정 한도를 넘어 보내도 인스턴스 상한을 다 쓰지 못한다", async () => {
+    const h = make(limit({ serverPerMinute: 5 }));
+    assert.deepEqual(await codes(h, "a", "198.51.100.5", 10), [200, 200, 429, 429, 429, 429, 429, 429, 429, 429]);
+    assert.deepEqual(await codes(h, "b", "198.51.100.6", 2), [200, 200], "A의 거절은 인스턴스 상한을 쓰지 않았다");
+    assert.equal((await call(h, "c", "198.51.100.7")).statusCode, 200, "인스턴스 상한 5 중 4개만 쓰였다");
+  });
+
+  test("인스턴스 상한에 닿으면 계정이 남아도 거절하고 Retry-After를 준다", async () => {
+    const h = make(limit({ serverPerMinute: 3 }));
+    assert.deepEqual([await codes(h, "a", "198.51.100.8", 2), await codes(h, "b", "198.51.100.8", 1)].flat(), [200, 200, 200]);
+    const blocked = await call(h, "c", "198.51.100.8");
+    assert.equal(blocked.statusCode, 429);
+    assert.match(blocked.headers["Retry-After"], /^[1-9][0-9]*$/);
+  });
+
+  test("계정 항목 상한에 닿으면 새 계정만 거절하고, 이미 세고 있는 계정은 계속 센다", async () => {
+    const h = make(limit({ serverPerMinute: 100, accountMaxEntries: 2 }));
+    assert.equal((await call(h, "a", "198.51.100.9")).statusCode, 200);
+    assert.equal((await call(h, "b", "198.51.100.9")).statusCode, 200);
+    assert.equal((await call(h, "c", "198.51.100.9")).statusCode, 429, "새 계정은 상한에서 거절");
+    assert.equal((await call(h, "a", "198.51.100.9")).statusCode, 200, "이미 세고 있는 계정은 계속 센다");
+    assert.equal((await call(h, "a", "198.51.100.9")).statusCode, 429, "계정 한도 2에 닿았다");
+  });
+
+  test("창이 지나면 계정 카운터가 풀린다", async () => {
+    let t = 1_000_000;
+    const h = make(limit(), () => t);
+    assert.deepEqual(await codes(h, "a", "198.51.100.10", 3), [200, 200, 429]);
+    t += 60_000;
+    assert.equal((await call(h, "a", "198.51.100.10")).statusCode, 200);
+  });
+
+  test("인증 전 실패 차단은 그대로이고, 계정 카운터에는 들어가지 않는다", async () => {
+    let calls = 0;
+    const verifyAccess = async raw => { calls += 1; return raw === "a" ? { ok: true, accountId: ACCOUNT, clientId: CLIENT_ID, grantId: "g", scope: "mcp:read" } : { ok: false, status: 401 }; };
+    const h = createLambdaHandler(liveEnv(), {
+      verifyAccess, requestLimit: limit({ accountPerMinute: 1 }), authFailureLimit: { perIpPerMinute: 3, now: () => 1_000_000 },
+    });
+    const bad = [];
+    for (let i = 0; i < 4; i += 1) bad.push((await call(h, `x${i}`, "198.51.100.11")).statusCode);
+    assert.deepEqual(bad, [401, 401, 401, 429], "실패 한도 초과는 검증 전에 429");
+    assert.equal(calls, 3, "한도 초과 뒤에는 검증기를 부르지 않는다");
+    assert.equal((await call(h, "a", "203.0.113.200")).statusCode, 200, "실패는 계정 한도를 깎지 않는다");
+  });
+});
