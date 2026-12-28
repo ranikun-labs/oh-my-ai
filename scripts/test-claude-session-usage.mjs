@@ -848,7 +848,7 @@ check("queued: 도착 뒤 요청은 다음 깨어남 또는 다음 도착 전까
   assert.equal(qCause("unknown").requestsAfterArrival, 0);
 });
 
-check("queued: 요청이 0건인 도착 원인 항목도 뺀다(요청 합계는 그대로)", () => {
+check("queued: 요청이 0건이어도 도착이 있는 원인 항목은 남긴다(요청 합계는 그대로)", () => {
   const onlyArrival = qCause("remote_notification");
   assert.ok(onlyArrival, "remote_notification 항목 유지");
   assert.equal(onlyArrival.requests, 0);
