@@ -84,5 +84,12 @@ for (const [file, limit] of returnBudgets) {
     `${file}: 잘라내면 안 되는 항목이 빠짐`);
 }
 assert.match(fs.readFileSync(path.join(root, '.claude/agents/independent-reviewer.md'), 'utf8'), /BLOCKER, MAJOR/, 'reviewer: BLOCKER·MAJOR 보존 규칙이 없음');
+// FAILED와 실패한 테스트의 종료 코드도 잘라내면 안 된다.
+{
+  const reviewer = fs.readFileSync(path.join(root, '.claude/agents/independent-reviewer.md'), 'utf8');
+  const section = reviewer.slice(reviewer.indexOf('## Return budget'));
+  assert.match(section, /Never cut[^\n]*FAILED/, 'reviewer: FAILED 보존 규칙이 없음');
+  assert.match(section, /exit code of a failed test/, 'reviewer: 실패 테스트의 종료 코드 보존 규칙이 없음');
+}
 
 console.log(`Agent 정의 공통 검사 PASS: 정의 ${files.length}개, 합성 사례 ${cases.length + 2}개, 반환 분량 상한 ${returnBudgets.length}개. 런타임 도구 제한은 NOT_RUN.`);

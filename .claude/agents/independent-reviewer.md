@@ -30,4 +30,4 @@ Return the output in the order given by skills/agent-review/references/review-pr
 - Return at most 60 lines for the whole review of one fixed HEAD, in one combined return.
 - Keep the output order from the review prompt template (verdict, Delta table when applicable, Findings, summary table). Do not reorder it to save lines.
 - Do not repeat the prompt text, paste raw logs or diffs, or list things that were fine beyond one line.
-- Never cut BLOCKER, MAJOR, UNKNOWN, NOT_RUN, BLOCKED, the verdict, or the reviewed HEAD SHA to meet the budget. If they do not fit, exceed the budget instead and say so in the first line of the return.
+- Never cut BLOCKER, MAJOR, UNKNOWN, NOT_RUN, BLOCKED, FAILED, the exit code of a failed test, the verdict, or the reviewed HEAD SHA to meet the budget. If they do not fit, exceed the budget instead and say so in the first line of the return.
