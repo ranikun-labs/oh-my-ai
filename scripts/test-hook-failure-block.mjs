@@ -170,6 +170,43 @@ check("사용자가 고친 가드 훅은 덮어쓰지 않고 충돌로 남긴다
   assert.equal(fs.readFileSync(target, "utf8"), before);
 });
 
+// RPL-142: 작성·검수 Agent 모델 가드 훅(matcher ^(Agent|Task)$)도 같은 설치 규칙을 따른다. 설치는 한 번만 되고 재설치는 중복을 만들지 않는다.
+const agentGroups = (settings) => settings.hooks.PreToolUse.filter((group) => group.matcher === "^(Agent|Task)$");
+check("Agent 모델 가드 훅은 원본에 한 번만 있고 PreToolUse 명령으로 판정을 호출한다", () => {
+  const groups = agentGroups(source);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].hooks.length, 1);
+  assert.match(groups[0].hooks[0].command, /hook claude PreToolUse/);
+  assert.equal(groups[0].hooks[0].timeout, 5);
+});
+check("Agent 모델 가드 훅: 설치 전 설치본에 넣고 재설치해도 중복이 없다", () => {
+  const target = path.join(tmp, "agent-guard-fresh.json");
+  fs.writeFileSync(target, JSON.stringify({ theme: "user-theme" }));
+  assert.equal(installer("check", target), "incomplete");
+  installer("merge", target);
+  const merged = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(agentGroups(merged).length, 1);
+  assert.equal(merged.theme, "user-theme");
+  assert.equal(installer("check", target), "ready");
+  const once = fs.readFileSync(target, "utf8");
+  installer("merge", target);
+  assert.equal(fs.readFileSync(target, "utf8"), once, "재설치는 파일을 바꾸지 않아야 한다");
+  assert.equal(agentGroups(JSON.parse(fs.readFileSync(target, "utf8"))).length, 1);
+});
+check("Agent 모델 가드 훅: 옛 설치본(가드 그룹 없음)에 추가하고 사용자 Agent 훅은 남긴다", () => {
+  const target = path.join(tmp, "agent-guard-old.json");
+  const old = structuredClone(source);
+  old.hooks.PreToolUse = old.hooks.PreToolUse.filter((group) => group.matcher !== "^(Agent|Task)$");
+  const userAgentHook = { type: "command", command: "echo user-agent-hook", timeout: 2 };
+  old.hooks.PreToolUse.push({ matcher: "^Agent$", hooks: [userAgentHook] });
+  fs.writeFileSync(target, JSON.stringify(old));
+  installer("merge", target);
+  const merged = JSON.parse(fs.readFileSync(target, "utf8"));
+  assert.equal(agentGroups(merged).length, 1);
+  assert.deepEqual(merged.hooks.PreToolUse.find((group) => group.matcher === "^Agent$").hooks, [userAgentHook]);
+  assert.equal(installer("check", target), "ready");
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 assert.deepEqual(failures, [], `RPL-401 실패 ${failures.length}건`);
 console.log(`all ${passed} groups passed`);

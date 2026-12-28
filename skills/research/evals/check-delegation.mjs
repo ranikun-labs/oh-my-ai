@@ -9,7 +9,7 @@ const read = p => fs.readFileSync(path.join(root, p), 'utf8');
 const expected = [
   ['research-collector', 'haiku', 'medium'],
   ['research-analyst', 'opus', 'low'],
-  ['research-architect', 'opus', 'medium'],
+  ['research-architect', 'opus', 'low'],
 ];
 const allowed = 'Read, Grep, Glob, WebSearch, WebFetch';
 const denied = 'Agent, Bash, Write, Edit, NotebookEdit';
