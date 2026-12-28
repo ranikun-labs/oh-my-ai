@@ -1,14 +1,16 @@
 name: DEV Lambda auto deploy (OAuth, MCP)
 
-# RPL-647: dev에 push되면 바뀐 함수만 공통 재사용 워크플로로 DEV에 배포를 요청한다. 기본은 꺼짐.
-# - 켜기 스위치: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED가 정확히 'true'일 때만. 꺼져 있으면 배포 작업은 실행되지 않고
-#   summary 작업이 "배포 안 함(스위치 꺼짐)"을 남긴다. 건너뜀은 배포 성공으로 보이지 않는다.
-# - 배포 로직·입력·상태값의 정본: ranikun-labs/platform-infra 고정 커밋 b96bfd2d94648c154b809541d82973e96e29a23d
+# RPL-647: dev에 push될 때마다 스위치가 켜져 있으면 두 함수(OAuth, MCP)를 같은 커밋에서 시험·빌드하고 공통 배포 도구를 부른다. 기본은 꺼짐.
+# - 켜기 스위치: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED가 정확히 'true'일 때만. 꺼져 있으면 시험·빌드·배포를 시작하지 않고
+#   summary가 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
+# - 경로 필터는 없다. 무관한 push에서도 두 함수를 다시 확인한다. 같은 코드면 도구가 already_deployed로 끝낸다.
+# - 시험: baseline-all-tests.yml과 같은 명령(전체 scripts/test-*)을 같은 커밋에서 돌린다. 실패하면 빌드·배포하지 않는다.
+# - 배포 본체·입력·상태값의 정본: ranikun-labs/platform-infra 고정 커밋 b96bfd2d94648c154b809541d82973e96e29a23d
 #   (docs/dev-lambda-release.md 12절). 다른 커밋으로 바꾸려면 그 커밋의 문서를 다시 읽고 입력을 맞춘다.
-# - 호출자 자체는 push(dev)만 받는다. pull_request, fork, workflow_dispatch 경로가 없다.
+# - 호출자는 push(dev)만 받는다. pull_request, fork, workflow_dispatch 경로가 없다.
 # - 한 번 빌드한 ZIP과 manifest.txt를 같은 실행의 아티팩트로 넘긴다. 재빌드하지 않는다.
 # - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
-# - OAuth와 MCP는 서로 독립 작업이다. 한쪽이 실패해도 다른 쪽 결과를 summary가 따로 보여준다.
+# - OAuth와 MCP는 서로 독립 작업이다. 한쪽이 실패해도 summary가 함수별 줄을 따로 쓴다.
 # - 동시 실행의 줄 세우기(함수별, 취소 없음)는 재사용 워크플로의 concurrency가 맡는다. 여기서 같은 그룹 이름을 또 쓰지 않는다
 #   (호출자와 호출 대상이 같은 그룹을 쓰면 서로 기다리는 교착이 생길 수 있다).
 # 켜는 조건·순서·되돌리기·확인: server/deploy/README.md "DEV Lambda 자동 배포" 절.
@@ -21,70 +23,41 @@ on:
 permissions: {}
 
 jobs:
-  changes:
-    name: Changed paths (switch and path filter)
+  test:
+    # 스위치가 꺼져 있으면 시험도 돌리지 않는다(비용 없음).
+    name: All scripts/test-* on Node 22 (same commands as baseline-all-tests)
     if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
     permissions:
       contents: read
-    outputs:
-      oauth: ${{ steps.filter.outputs.oauth }}
-      mcp: ${{ steps.filter.outputs.mcp }}
     steps:
-      - name: Check out the pushed commit with history
+      - name: Check out the exact source head
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Decide which functions changed
-        id: filter
-        env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # 이전 dev 커밋을 알 수 없으면(새 브랜치, 강제 push 등) 두 함수 모두 배포 대상으로 본다. 빠뜨리는 것보다 안전하다.
-          if [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            echo "이전 커밋을 알 수 없어 두 함수를 모두 배포 대상으로 본다."
-            printf 'oauth=true\nmcp=true\n' >> "$GITHUB_OUTPUT"
-          else
-            git diff --name-only "$BEFORE" "$AFTER" > "$RUNNER_TEMP/changed.txt"
-            bash scripts/deploy/dev-lambda-changed.sh < "$RUNNER_TEMP/changed.txt" >> "$GITHUB_OUTPUT"
-          fi
-
-  test:
-    name: Tests for the Lambda builder and this workflow
-    needs: changes
-    if: ${{ needs.changes.outputs.oauth == 'true' || needs.changes.outputs.mcp == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the tested commit
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
+      - name: Expose origin/master to fixture clones
+        run: git branch --force master origin/master
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-
-      - name: Builder reproducibility and contract (offline)
-        run: node scripts/test-lambda-zip-repro.mjs
-
-      - name: Auto deploy workflow contract
-        run: node scripts/test-dev-lambda-auto-deploy-workflow.mjs
+      - name: Install ripgrep used by jira and skill fixtures
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep && rg --version | head -1
+      - name: Install the pinned YAML parser used by fixtures
+        run: npm ci --prefix .github/ci/yaml --ignore-scripts --no-audit --no-fund
+      - name: Run runner self-test and every discovered test
+        env:
+          # test-f4-rpl95 requires the RPL-95 storage module path (same wiring as f4-native-runtime-node22.yml).
+          F4_RPL95_USER_LOCAL_STATE_MODULE: ${{ github.workspace }}/scripts/lib/user-local-state.mjs
+        run: node scripts/ci/run-all-tests.mjs --timeout 300
 
   build-oauth:
     name: Build OAuth ZIP once (devai-oauth)
-    needs: [changes, test]
-    if: ${{ needs.changes.outputs.oauth == 'true' }}
+    needs: test
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -125,8 +98,8 @@ jobs:
 
   build-mcp:
     name: Build MCP ZIP once (devai-mcp)
-    needs: [changes, test]
-    if: ${{ needs.changes.outputs.mcp == 'true' }}
+    needs: test
+    if: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED == 'true' && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -205,7 +178,7 @@ jobs:
 
   summary:
     name: DEV Lambda auto deploy summary
-    needs: [changes, test, build-oauth, build-mcp, release-oauth, release-mcp]
+    needs: [test, build-oauth, build-mcp, release-oauth, release-mcp]
     if: ${{ always() && github.repository == 'ranikun-labs/oh-my-ai' && github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -213,9 +186,7 @@ jobs:
       contents: read
     env:
       SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
-      CHANGES_TEST: ${{ needs.test.result }}
-      OAUTH_CHANGED: ${{ needs.changes.outputs.oauth }}
-      MCP_CHANGED: ${{ needs.changes.outputs.mcp }}
+      TEST_RESULT: ${{ needs.test.result }}
       OAUTH_BUILD: ${{ needs.build-oauth.result }}
       MCP_BUILD: ${{ needs.build-mcp.result }}
       OAUTH_RESULT: ${{ needs.release-oauth.result }}
@@ -225,23 +196,25 @@ jobs:
     steps:
       - name: Report each function separately
         run: |
-          # 배포 성공은 deployed 또는 already_deployed뿐이다. 건너뜀·빈 상태·실패는 실패 또는 "배포 안 함"으로 적는다.
-          # 한 함수가 실패해도 다른 함수의 줄은 그대로 남기고, 마지막에 실패가 하나라도 있으면 실행을 실패로 끝낸다.
+          # 배포 성공은 deployed 또는 already_deployed뿐이다. 건너뜀·빈 상태·실패·취소는 실패 또는 "배포 안 함"으로 적는다.
+          # 함수마다 줄을 따로 쓰고, 실패가 하나라도 있으면 마지막에 실행을 실패로 끝낸다.
           fail=0
-          report() { # name changed build release state
-            local name="$1" changed="$2" build="$3" result="$4" state="$5" line
+          {
+            echo "### DEV Lambda auto deploy"
+            if [[ "$SWITCH" == "true" ]]; then echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 켜짐"; else echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): 꺼짐"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          report() { # name build release state
+            local name="$1" build="$2" result="$3" state="$4" line
             if [[ "$SWITCH" != "true" ]]; then
               line="배포 안 함 (스위치 꺼짐, 배포 성공 아님)"
-            elif [[ "$changed" != "true" ]]; then
-              line="배포 안 함 (이 함수 경로 변경 없음)"
-            elif [[ "$CHANGES_TEST" != "success" ]]; then
-              line="실패: 시험 결과 $CHANGES_TEST, 배포하지 않음"; fail=1
+            elif [[ "$TEST_RESULT" != "success" ]]; then
+              line="실패: 시험 작업 결과 $TEST_RESULT 때문에 배포하지 않음"; fail=1
             elif [[ "$build" != "success" ]]; then
-              line="실패: ZIP 빌드 결과 $build, 배포하지 않음"; fail=1
+              line="실패: ZIP 빌드 작업 결과 $build 때문에 배포하지 않음"; fail=1
             elif [[ "$result" == "success" && ( "$state" == "deployed" || "$state" == "already_deployed" ) ]]; then
               line="배포 완료 (상태: $state)"
             elif [[ "$result" == "success" && "$state" == "superseded" ]]; then
-              line="배포 안 함 (dev에 더 새 커밋이 있어 그 실행이 배포 대상, 이 실행은 별칭을 옮기지 않음)"
+              line="배포 안 함 (dev에 더 새 커밋이 있어 그 커밋의 실행이 두 함수를 모두 다시 확인한다. 이 실행은 별칭을 옮기지 않음)"
             elif [[ "$result" == "success" ]]; then
               line="실패: 배포 결과 상태가 비어 있거나 알 수 없음 ($state), 성공으로 보지 않음"; fail=1
             else
@@ -250,10 +223,6 @@ jobs:
             echo "- $name: $line"
             echo "- $name: $line" >> "$GITHUB_STEP_SUMMARY"
           }
-          {
-            echo "### DEV Lambda auto deploy"
-            echo "- 스위치(DEV_LAMBDA_RELEASE_ENABLED): $([[ "$SWITCH" == "true" ]] && echo 켜짐 || echo 꺼짐)"
-          } >> "$GITHUB_STEP_SUMMARY"
-          report devai-oauth "$OAUTH_CHANGED" "$OAUTH_BUILD" "$OAUTH_RESULT" "$OAUTH_STATE"
-          report devai-mcp "$MCP_CHANGED" "$MCP_BUILD" "$MCP_RESULT" "$MCP_STATE"
+          report devai-oauth "$OAUTH_BUILD" "$OAUTH_RESULT" "$OAUTH_STATE"
+          report devai-mcp "$MCP_BUILD" "$MCP_RESULT" "$MCP_STATE"
           exit "$fail"
