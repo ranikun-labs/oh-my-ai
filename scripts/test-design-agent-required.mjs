@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { decideResult } from "./design-agent/workflow.mjs";
 import {
-  cli, root, fresh, REQUEST, world, html, verdict, saysOutputs, fakeAi, good, pass, go, HINT, SORT, requiredWorld, full, says, say, need, unverified,
+  cli, root, fresh, REQUEST, statusOf, world, html, verdict, saysOutputs, fakeAi, good, pass, go, HINT, SORT, requiredWorld, full, says, say, need, unverified,
   EMPTY, setKind, about, SCOPE, shownBy, deliverableAreas, forge, claimed, answers, call,
 } from "./fixtures/design-agent/kit.mjs";
 
@@ -527,4 +527,27 @@ test("산출물: 전달 단계가 확인하지 않은 파일이 있으면 판정
   const steps = ["context", "knowledge", "produce", "render", "checks", "evaluate", "deliver"].map(id => ({ id, version: 1, status: "PASS" }));
   const decide = (deliverables, delivered) => decideResult({ steps: steps.map(step => (step.id === "deliver" ? { ...step, delivered } : step)), finalVersion: 1, openDefects: [], halt: null, deliverables });
   assert.deepEqual([decide(["index.html"], [{ file: "index.html" }]), decide(["index.html"], []), decide(["index.html"]), decide([], [])], ["DELIVERED", "INCOMPLETE", "INCOMPLETE", "INCOMPLETE"]);
+});
+
+// ---- 5차 재현(M3): 다른 결함으로 수정이 시작돼도 수정 요청에 확인 필요 항목과 "모름" 알림이 없다 ----
+test("5차 M3(가)(나): 다른 FAIL로 수정이 시작돼도 요청문에 확인하지 못한 필수 항목과 모름 알림이 없고, issue 알림은 있다", async () => {
+  const ai = fakeAi(
+    { html: html("<!--fake-over=1--><!--fake-contrast=1-->") },
+    { output: { ...verdict({ notices: [{ check: "contrast", view: "m375", verdict: "unknown", reason: "UNKNOWN대비문장" }, { check: "contrast", view: "d1440", verdict: "issue", reason: "ISSUE대비문장" }] }), missing: [say("empty.hint", "rephrased", "없는 인용"), say("sort", "rephrased", "없는 인용")] } },
+    { html: html(full) },
+    says(),
+  );
+  await need(ai);
+  const prompt = ai.calls[2].prompt;
+  assert.ok(!prompt.includes("<확인하지 못한 필수 항목>"), "(가) 확인하지 못한 필수 항목이 요청문에 있으면 안 된다");
+  assert.ok(!prompt.includes("UNKNOWN대비문장"), "(나) 모름 알림이 요청문에 있으면 안 된다");
+  assert.ok(prompt.includes("ISSUE대비문장"), "issue 알림은 요청문에 있어야 한다");
+});
+
+test("5차 ⑦: 확인 필요 항목과 모름 알림은 '남은 결함'과 섞이지 않고 '확인 필요:'로 보인다", async () => {
+  const ai = fakeAi({ html: html() }, { output: { ...verdict({ notices: [{ check: "contrast", view: "m375", verdict: "unknown", reason: "UNKNOWN대비문장" }] }), missing: [] } }, says());
+  const r = await need(ai);
+  const out = statusOf(r);
+  assert.match(out, /확인 필요: .*UNKNOWN대비문장/);
+  assert.ok(!out.split("\n").some(line => line.includes("남은 결함") && line.includes("UNKNOWN대비문장")), "모름 알림이 남은 결함 줄에 섞이면 안 된다");
 });
