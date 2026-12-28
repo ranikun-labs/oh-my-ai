@@ -335,3 +335,11 @@ test("필수 글자 수: 같은 목록이면 같은 크기다", () => {
   assert.equal(requiredChars(L, ["CF"]), requiredChars(L, ["CF"]));
   assert.ok(requiredChars(L, ["CF", "VF"]) > requiredChars(L, ["CF"]));
 });
+
+// 선택표 보정: CL은 18행부터(원문 18행 포함), UK는 3단계 발췌 표시를 머리에 단다.
+test("선택표: CL은 18행부터 싣고, UK는 3단계 발췌라고 적는다", () => {
+  const L = loadExternal();
+  const lines = fs.readFileSync(path.join(ROOT, "external-sources/design/impeccable/skill/reference/clarify.md"), "utf8").split("\n");
+  assert.ok(L.units.CL.text.startsWith(`[발췌 L18-29]\n${lines[17]}`), "18행부터 시작");
+  assert.ok(L.units.UK.text.startsWith("[3단계 발췌: 원문 과정 전체 중 3단계만 싣는다]"));
+});
