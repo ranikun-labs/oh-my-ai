@@ -55,6 +55,62 @@ const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const readError = status => Object.assign(new Error("SOURCE_READ_FAILED"), status ? { status } : {});
 
+// RPL-120: the decisions that the engine (runF4ExecuteOnce) and the read-only status list (f4-status.mjs) share. Each one
+// is pure, or reads only the file it is given. Nothing runs at import time. The engine calls them with its own inputs;
+// the status list calls the same functions with the stored records. Keep one copy, here.
+// TASK_ID is the pattern of f4-e2e-driver.mjs (the driver is an entry point, so it keeps its own copy; the status test
+// compares the two).
+export const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const distinctBranches = branches => new Set(branches).size === branches.length;
+
+// Per-task input rules, in the engine's order. Returns the refusal code or null.
+export function taskInputProblem(item, tasks) {
+  const task = Object.hasOwn(tasks, item.id) ? tasks[item.id] : null;
+  if (!isObject(task) || !BRANCH.test(task.branch ?? "") || !nonEmpty(task.promptFile)
+    || !path.isAbsolute(task.promptFile)) return "EXECUTION_TASK_INVALID";
+  if (!JIRA_KEY.test(nonEmpty(item.primaryJira) ? item.primaryJira : item.id)) return "JIRA_KEY_INVALID";
+  return null;
+}
+
+// The prompt text, or null when the file is missing, unreadable or empty.
+export function promptText(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
+  return nonEmpty(text) ? text : null;
+}
+
+// The Owner-recorded approvals of one task. The engine accepts exactly one entry that names a worktree.
+export const ownerApprovalsFor = (approvals, taskId) =>
+  Array.isArray(approvals) ? approvals.filter(entry => entry?.taskId === taskId) : [];
+
+// Engine step 1: is an Attempt damaged, given the last Attempt id of the run history (or null) and whether a file exists
+// when the Attempt is missing? A STARTING Attempt may be newer than the history (a crash in between), so it is not damaged.
+export function attemptDamaged(attempt, lastRun, fileExists) {
+  return attempt === null ? lastRun !== null || fileExists : attempt.state !== "STARTING" && attempt.attemptId !== lastRun;
+}
+
+// The engine's own RECOVERY_REQUIRED rule, read through the engine's inspect() on a one-off read-only view of the Attempt.
+// Constructing it does no I/O: it only binds the functions it is given.
+export function attemptNeedsRecovery(attempt) {
+  const engine = createF4AutoContinue({ ledger: { readAttempt: () => attempt }, approvedScope: { objectiveId: "inspect", items: [] },
+    readOwnerApproval: () => null, readWorktreeHead: () => null });
+  return engine.inspect("inspect").status === "RECOVERY_REQUIRED";
+}
+
+// Engine step 2: the first READY row that has no unmet dependency, or that already has an Attempt. `ready` is in the
+// Checkpoint's order: [{id, dependsOn}] with dependsOn already defaulted to []. Throws on a malformed dependsOn, as the
+// engine does. Returns {next, waiting}; `next` is null when none qualifies.
+export function chooseNextReady({ ready, done, goal, hasAttempt }) {
+  const waiting = [];
+  for (const { id, dependsOn } of ready) {
+    // A goal approval fixes the base commit before the predecessor ran, so it never covers a dependent task.
+    const unmet = goal ? dependsOn : dependsOn.filter(dep => !done.has(dep));
+    if (unmet.length === 0 || hasAttempt(id)) return { next: id, waiting };
+    waiting.push({ taskId: id, dependsOn: unmet });
+  }
+  return { next: null, waiting };
+}
+
 // The Checkpoint schema has no dependsOn, so the projection gets the scope without it, as the engine does for its own
 // saves. Only a well-formed value is removed: a malformed one stays, so the projection still rejects the scope.
 export function checkpointScope(objective) {
@@ -186,19 +242,17 @@ function loadConfig({ objective, execution, stateRoot, runDir, inputPath, tempor
   const prompts = {};
   const branches = {};
   for (const item of objective.items) {
-    const task = Object.hasOwn(tasks, item.id) ? tasks[item.id] : null;
-    if (!isObject(task) || !BRANCH.test(task.branch ?? "") || !nonEmpty(task.promptFile)
-      || !path.isAbsolute(task.promptFile)) return bad("EXECUTION_TASK_INVALID", { taskId: item.id });
-    if (!JIRA_KEY.test(nonEmpty(item.primaryJira) ? item.primaryJira : item.id)) {
-      return bad("JIRA_KEY_INVALID", { taskId: item.id });
-    }
+    const problem = taskInputProblem(item, tasks);
+    if (problem) return bad(problem, { taskId: item.id });
+    const task = tasks[item.id];
     guarded.push(task.promptFile);
     branches[item.id] = task.branch;
-    try { prompts[item.id] = fs.readFileSync(task.promptFile, "utf8"); } catch { prompts[item.id] = ""; }
-    if (!nonEmpty(prompts[item.id])) return bad("PROMPT_UNREADABLE", { taskId: item.id });
+    const text = promptText(task.promptFile);
+    if (text === null) return bad("PROMPT_UNREADABLE", { taskId: item.id });
+    prompts[item.id] = text;
   }
   // One branch must not stand for two tasks: one merged PR would then complete both.
-  if (new Set(Object.values(branches)).size !== objective.items.length) return bad("EXECUTION_TASK_INVALID");
+  if (!distinctBranches(Object.values(branches))) return bad("EXECUTION_TASK_INVALID");
   try {
     const writable = [worktree, ...temporaryRoots.map(physicalPath)];
     if (guarded.map(physicalPath).some(file => writable.some(root => isInside(root, file)))) {
@@ -435,8 +489,7 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
         if (now.code) { goalRefusal = now.code; throw new Error(now.code); }
         return gate.deriveTaskApproval(now, taskId);
       }
-      const { approvals } = readInput();
-      const found = Array.isArray(approvals) ? approvals.filter(entry => entry?.taskId === taskId) : [];
+      const found = ownerApprovalsFor(readInput().approvals, taskId);
       if (found.length !== 1 || !nonEmpty(found[0].worktreePath)) return null;
       return fs.realpathSync(found[0].worktreePath) === worktree ? found[0] : null;
     };
@@ -521,9 +574,8 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
       const attempt = ledger.readAttempt(taskId);
       const lastRun = ranBefore[taskId] ?? null;
       // Unreadable, removed, or an older copy. A STARTING Attempt may be newer than the history (crash in between).
-      const damaged = attempt === null
-        ? lastRun !== null || fs.existsSync(path.join(stateRoot, "f4-continue", `attempt-${taskId}.json`))
-        : attempt.state !== "STARTING" && attempt.attemptId !== lastRun;
+      const damaged = attemptDamaged(attempt, lastRun,
+        attempt === null && fs.existsSync(path.join(stateRoot, "f4-continue", `attempt-${taskId}.json`)));
       if (damaged) return finish("STOPPED", "ATTEMPT_RECORD_DAMAGED", { taskId, lastAttemptId: lastRun });
       if (attempt === null) continue;
       if (engine.inspect(taskId).status === "RECOVERY_REQUIRED") {
@@ -571,16 +623,9 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
     const first = project(null);
     if (!first.ok) return finish("STOPPED", first.reason ?? "CHECKPOINT_REJECTED");
     const done = new Set(doneIds(first.checkpoint));
-    const waiting = [];
-    let next = null;
-    for (const row of first.checkpoint.inventory.filter(entry => entry.scopeMember && entry.status === "READY")) {
-      if (executed.has(row.id)) continue;
-      const dependsOn = objective.items.find(item => item.id === row.id).dependsOn ?? [];
-      // A goal approval fixes the base commit before the predecessor ran, so it never covers a dependent task.
-      const unmet = goal ? dependsOn : dependsOn.filter(dep => !done.has(dep));
-      if (unmet.length === 0 || ledger.readAttempt(row.id) !== null) { next = row.id; break; }
-      waiting.push({ taskId: row.id, dependsOn: unmet });
-    }
+    const ready = first.checkpoint.inventory.filter(entry => entry.scopeMember && entry.status === "READY" && !executed.has(entry.id))
+      .map(row => ({ id: row.id, dependsOn: objective.items.find(item => item.id === row.id).dependsOn ?? [] }));
+    const { next, waiting } = chooseNextReady({ ready, done, goal, hasAttempt: id => ledger.readAttempt(id) !== null });
     const projected = next === null ? first : project(next);
     if (!projected.ok) return finish("STOPPED", projected.reason ?? "CHECKPOINT_REJECTED");
     if (!samePlan(current, projected.checkpoint)) {

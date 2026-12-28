@@ -11,7 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import os from "node:os";
 import { depsFor, fixture, git, pinned, TOKEN } from "./f4-execute-fixture.mjs";
+import { TASK_ID } from "./lib/f4-execute-wiring.mjs";
 import * as status from "./lib/f4-status.mjs";
 import { resolveLedgerAnchor } from "./lib/failure-ledger.mjs";
 
@@ -472,4 +474,101 @@ test("실제 엔진 상태의 체크포인트 권한이 넓으면 고치지 않�
   assert.equal(result.exitCode, 2);
   assert.deepEqual(JSON.parse(result.stdout), { status: "BLOCKED", code: "CHECKPOINT_UNREADABLE" });
   assert.equal(fs.statSync(file).mode & 0o777, 0o644, "상태 도구가 권한을 바꾸면 안 됨");
+});
+
+// RPL-120 defect 1: an earlier task with no dependsOn is picked by the engine (step 2 reads it as []) and refused at
+// dispatch (DEPENDENCY_UNKNOWN). The later READY task must not be shown as READY.
+test("결함1 연쇄: 앞 업무의 dependsOn이 없으면 엔진이 그 업무에서 멈추므로 뒤 READY는 확인 안 됨이다", () => {
+  const rows = status.classifyF4Tasks({
+    items: [{ id: "A" }, { id: "B", dependsOn: [] }],
+    inventory: [{ id: "A", status: "READY" }, { id: "B", status: "READY" }],
+    approvals: [ap({ taskId: "A" }), ap({ taskId: "B" })],
+    history: HISTORY_EMPTY,
+    worktree: { real: WT, head: HEAD },
+  });
+  // A is the engine's pick and stops there, so B is blocked (not merely behind A).
+  assert.deepEqual(rows.map(row => [row.category, row.code]), [["DEPENDENCY_WAIT", "DEPENDENCY_UNKNOWN"], ["UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]]);
+});
+
+// RPL-120 defect 2: engine step 1 calls inspect() for every task with an Attempt, DONE included. UNKNOWN and DISPATCHED
+// without runnerStatus need recovery (RECOVERY_REQUIRED), so the engine stops before the later READY task.
+function doneWithAttemptThenReady(record) {
+  return status.classifyF4Tasks({
+    items: [{ id: "A", dependsOn: [] }, { id: "B", dependsOn: [] }],
+    inventory: [{ id: "A", status: "DONE" }, { id: "B", status: "READY" }],
+    attempts: new Map([["A", { status: "ok", record: { taskId: "A", attemptId: "a1", ...record } }]]),
+    approvals: [ap({ taskId: "B" })],
+    history: { status: "ok", attempts: { A: "a1" } },
+    worktree: { real: WT, head: HEAD },
+  });
+}
+
+test("결함2 연쇄: 완료된 업무의 실행 기록이 UNKNOWN이면 엔진이 복구를 요구하므로 뒤 READY는 확인 안 됨이다", () => {
+  const rows = doneWithAttemptThenReady({ state: "UNKNOWN" });
+  assert.deepEqual(rows.map(row => row.category), ["DONE", "UNVERIFIED"], JSON.stringify(rows));
+});
+
+test("결함2 연쇄: 완료된 업무의 제출 기록(DISPATCHED, 실행 결과 없음)이면 뒤 READY는 확인 안 됨이다", () => {
+  const rows = doneWithAttemptThenReady({ state: "DISPATCHED" });
+  assert.deepEqual(rows.map(row => row.category), ["DONE", "UNVERIFIED"], JSON.stringify(rows));
+});
+
+// RPL-120 defect 3 (real engine): a missing prompt file makes the engine refuse before any Attempt. The status list
+// must not show the first READY task as READY.
+test("결함3 실제 엔진: 프롬프트 파일이 없으면 엔진은 PROMPT_UNREADABLE로 막고 도구도 준비됨으로 보지 않는다", async () => {
+  const f = await pinned({});
+  // Call 1 (no approval) stores the Checkpoint with A READY, so the status list has a READY row to judge.
+  assert.equal((await f.call()).code, "OWNER_APPROVAL_REQUIRED");
+  f.approve("A", "B", "C");
+  fs.rmSync(path.join(f.dir, "prompt-A.txt"));
+  const run = await f.call();
+  assert.deepEqual([run.status, run.code, run.taskId], ["BLOCKED", "PROMPT_UNREADABLE", "A"], JSON.stringify(run));
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const a = body.tasks.find(task => task.taskId === "A");
+  assert.notEqual(a.category, "READY", JSON.stringify(a));
+  assert.equal(a.code, "PROMPT_UNREADABLE");
+});
+
+// RPL-120 defect 4: the driver accepts TASK_ID /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/ (no colon, at most 64 characters).
+// The status list must refuse the same IDs as INPUT_INVALID instead of showing them.
+function invalidIdInput(id) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpl120-id-"));
+  const input = path.join(dir, "input.json");
+  fs.writeFileSync(input, JSON.stringify({ objective: { objectiveId: "RPL-120-ID", items: [{ id, dependsOn: [] }] },
+    execution: { worktreePath: dir } }));
+  return status.main(["--input", input, "--state-root", path.join(dir, "state"), "--json"], {});
+}
+
+test("결함4 업무 ID: 콜론이 든 ID는 엔진이 거부하므로 도구도 입력 오류로 거부한다", () => {
+  const result = invalidIdInput("a:b");
+  assert.equal(result.exitCode, 2, result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout), { status: "BLOCKED", code: "INPUT_INVALID" });
+});
+
+test("결함4 업무 ID: 65자 ID는 엔진이 거부하므로 도구도 입력 오류로 거부한다", () => {
+  const result = invalidIdInput("x".repeat(65));
+  assert.equal(result.exitCode, 2, result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout), { status: "BLOCKED", code: "INPUT_INVALID" });
+});
+
+test("드리프트: 업무 ID 규칙은 도구가 쓰는 엔진 모듈과 드라이버 소스(f4-e2e-driver.mjs)가 같다", () => {
+  const driver = fs.readFileSync(fileURLToPath(new URL("./f4-e2e-driver.mjs", import.meta.url)), "utf8");
+  assert.ok(driver.includes(`const TASK_ID = ${TASK_ID.toString()};`), "드라이버의 TASK_ID 줄이 엔진 모듈 규칙과 다름");
+});
+
+// RPL-120 defect 1 against the real engine: the engine picks A (missing dependsOn reads as []) and stops at dispatch.
+// The status list must not show B as READY.
+test("결함1 실제 엔진: 앞 업무의 dependsOn이 없으면 엔진은 멈추고 도구는 뒤 업무를 READY로 보지 않는다", async () => {
+  const f = await pinned({});
+  f.input(value => { delete value.objective.items[0].dependsOn; });
+  f.approve("A", "B", "C");
+  const run = await f.call();
+  assert.equal(run.status, "STOPPED", JSON.stringify(run));
+  assert.equal(run.code, "DEPENDENCY_UNKNOWN", JSON.stringify(run));
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"],
+    { env: depsFor(f.dir).env }).stdout);
+  const byId = Object.fromEntries(body.tasks.map(task => [task.taskId, [task.category, task.code]]));
+  assert.deepEqual(byId.A, ["DEPENDENCY_WAIT", "DEPENDENCY_UNKNOWN"]);
+  assert.deepEqual(byId.B, ["UNVERIFIED", "BLOCKED_BY_OTHER_TASK"]);
 });
