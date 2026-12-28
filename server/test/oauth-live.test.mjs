@@ -643,6 +643,14 @@ describe("인증된 계정별 정상 사용 한도 (검증된 accountId로 센�
     assert.equal((await call(h, "a", "198.51.100.9")).statusCode, 429, "계정 한도 2에 닿았다");
   });
 
+  test("기본 한도(계정 30, 인스턴스 120)에서도 거절된 요청은 인스턴스 상한을 쓰지 않는다", async () => {
+    // 계정 A가 200번 보내면 30번만 통과한다. 거절된 170번이 상한을 쓰면 B는 한 번도 통과하지 못한다.
+    const h = make({});
+    assert.equal((await codes(h, "a", "198.51.100.12", 200)).filter(c => c === 200).length, 30);
+    assert.equal((await codes(h, "b", "198.51.100.13", 31)).filter(c => c === 200).length, 30, "B는 A의 거절과 무관하게 30번 통과");
+    assert.equal((await call(h, "b", "198.51.100.13")).statusCode, 429);
+  });
+
   test("창이 지나면 계정 카운터가 풀린다", async () => {
     let t = 1_000_000;
     const h = make(limit(), () => t);

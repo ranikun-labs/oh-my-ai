@@ -17,11 +17,12 @@ export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 2
 export const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export const DEFAULT_SERVER_PER_MINUTE = 30; // 계약 §3.6 시범 전체 분당 30회
 export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 (후보, 코드 근사). 고정 토큰 모드에서만 쓴다
-// OAuth 모드(RPL-667): 인증된 계정별 분당 한도. 값은 예전 IP별 값과 같다.
-export const DEFAULT_ACCOUNT_PER_MINUTE = 20;
+// OAuth 모드(RPL-667): 인증된 계정별 분당 한도. 계약 3.6절의 "사용자당 분당 30회"를 따른다.
+export const DEFAULT_ACCOUNT_PER_MINUTE = 30;
 // OAuth 모드 인스턴스 전체 상한. 계정 한도와 별개의 보호다. 근거(lambda-pilot.sh·verify-access.mjs):
 //   동시 실행 2(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
-//   120회/분은 인스턴스당 2 rps, 읽기 약 6/s다. 한 계정은 계정 한도 20회만 쓸 수 있어 전체의 1/6을 넘지 못한다.
+//   120회/분은 인스턴스당 2 rps, 읽기 약 6/s다. 한 계정은 계정 한도 30회만 쓸 수 있어 전체의 1/4을 넘지 못한다.
+//   이 값은 제안이며 Owner 확인 전이다.
 export const DEFAULT_OAUTH_SERVER_PER_MINUTE = 120;
 // 계정 항목 수 상한(인스턴스 메모리). 상한에 닿으면 새 계정은 거절한다. 이미 세고 있는 계정은 계속 센다.
 export const DEFAULT_ACCOUNT_MAX_ENTRIES = 10_000;
