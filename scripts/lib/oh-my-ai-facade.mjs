@@ -21,7 +21,7 @@ import {
 import { runKnowledge } from "./knowledge.mjs";
 import { resolveUpdateChannel, updateChannelLines } from "./update-channel.mjs";
 import { redactGitError } from "./remote-redaction.mjs";
-import { autoUpdateResultLine, moveTo } from "./session-start-auto-update.mjs";
+import { autoUpdateResultLine, autoUpdateStatus, autoUpdateStatusLines, moveTo } from "./session-start-auto-update.mjs";
 import { docsRootReport, git as docsGit, loadRepoConfig, normalizeRemote, redactText, sanitizeUrl } from "./knowledge-resolve.mjs";
 import { nativeGuardState } from "../git-identity-guard.mjs";
 import { loadEffectiveMapping, resolveRule } from "./git-identity-policy.mjs";
@@ -759,6 +759,7 @@ function collectStatus(repoRoot, env) {
     config_sources: config.error ? {} : config.sources,
     branch_policy: branchPolicyView(),
     honesty,
+    auto_update: autoUpdateStatus({ env, channel: resolveUpdateChannel({ repoRoot, env }) }),
     checks,
     summary,
   };
@@ -822,6 +823,8 @@ function cmdStatus(repoRoot, env, args, { out }) {
     `  update.policy    ${h.settings["update.policy"].setting} → ${h.settings["update.policy"].effective}`,
     `  context.inject   ${h.settings["context.inject"].setting} → ${h.settings["context.inject"].effective}`,
     `  context.preload  ${JSON.stringify(h.settings["context.preload"].setting)} → ${h.settings["context.preload"].effective}`,
+    "  -- 자동 갱신 (원격은 부르지 않음) --",
+    ...autoUpdateStatusLines(s.auto_update),
     "  -- installed vs this source --",
     `  entrypoint ${BIN}    ${h.installed.entrypoints[BIN].label}`,
     `  entrypoint ${ALIAS}  ${h.installed.entrypoints[ALIAS].label}`,

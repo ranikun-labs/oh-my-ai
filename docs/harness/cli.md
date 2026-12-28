@@ -83,6 +83,13 @@ ohmyai status
   update.policy    CHECK → manual only (no automatic run path exists)
   context.inject   on → not effective: hooks not installed/other source
   context.preload  [] → not injected (empty list)
+  -- 자동 갱신 (원격은 부르지 않음) --
+  설치 SHA         확인 안 됨 (체크아웃 <설치본 SHA 12자리>)
+  대상 SHA         확인 안 됨
+  채널             미설정
+  방식             수동 · 자동 실행 동작 안 함
+  마지막 확인      기록 없음
+  마지막 결과      기록 없음
   -- installed vs this source --
   entrypoint ohmyai    absent
   entrypoint oh-my-ai  absent
@@ -113,6 +120,13 @@ ohmyai status
   - `not installed`: 두 훅이 모두 없다.
   - `확인 못 함`: 저장소 밖이거나 훅·매핑을 읽지 못했다. 함께 나오는 doctor 명령으로 확인한다.
 - `status --json` 에는 같은 내용이 `honesty` 객체로 들어 있다.
+- **자동 갱신**: `status --json` 의 `auto_update` 객체와 같은 내용이다. 로컬 기록과 이미 받아 둔 ref 만 읽는다.
+  - `installed_sha`: 자동 갱신이 설치까지 확인한 버전. 기록이 없으면 `null`(확인 안 됨)이다. `checkout_sha` 는 지금 체크아웃된 버전이고 설치됐다는 뜻이 아니다.
+  - `target_sha`: 채널 기준 ref 의 로컬 값. 채널을 정하지 않았거나 받아 둔 것이 없으면 `null` 이고 `target_note` 가 `확인 안 됨` 이다.
+  - `mode.value`: `auto`(자동)·`manual`(수동)·`off`(끔)·`unknown`(설정을 읽지 못함). `mode.active` 는 이 명령을 실행한 환경의 설정으로 자동 갱신이 도는지이고, 아니면 `mode.reason` 에 이유가 있다.
+  - `last_checked_at`: 마지막으로 확인을 시도한 시각.
+  - `last_result.outcome`: `success`(성공)·`failed`(실패)·`skipped`(건너뜀)·`deferred`(미룸). `reason` 에 이유가 있다. 미룸과 작업 트리·브랜치 때문에 건너뛴 결과는 상태 파일이 아니라 안내 기록(`auto-update-skip-notice` 의 `last_skip`)에 남는다.
+  - `update.policy` 줄의 `auto-run NOT IMPLEMENTED` 는 설정만으로는 실행되지 않는다는 뜻이다. 실제로 도는지는 `mode.active` 로 본다.
 
 - instruction drift: 원본 레포를 쓰지 않는다. 임시 디렉터리에 복사한 뒤 `render-instructions.sh`를 돌리고
   생성물 5개(`CLAUDE.md`, `claude/CLAUDE.md`, `AGENTS.md`, `MINE.md`, `skills/skill-index.json`)를 비교한다.
@@ -148,7 +162,10 @@ ohmyai status
 | `doctor --strict` | 누락·충돌·CLI 미준비·커밋 전 훅 미연결 | `doctor exit: ... (strict)` | 1 |
 
 - `WARN` 이 종료 0 인 이유: 원본 누락은 다시 설치해도 풀리지 않는다. 종료 코드로 성공을 판정하는 호출자가 재설치를 반복하지 않게 한다. 스크립트에서 엄격히 막으려면 `doctor --strict` 를 쓴다.
-- 고정(detached) 설치본의 자동 갱신은 켜 두었을 때(`OH_MY_AI_AUTO_UPDATE=1`) 새로 시작한 세션(훅 입력의 `source` 가 `startup`)에서만 한다. 재개·정리·압축·분기와 알 수 없는 시작 종류에서는 바꾸지 않는다.
+- 자동 갱신은 고정(detached) 설치본과 브랜치 설치본 모두 켜 두었을 때(`OH_MY_AI_AUTO_UPDATE=1`) 새로 시작한 세션(훅 입력의 `source` 가 `startup`)에서만 한다. 재개·정리·압축·분기와 알 수 없는 시작 종류에서는 바꾸지 않는다.
+- 브랜치 설치본도 고정 설치본과 같은 절차(임시 시험 → 백업 → 이동 → `make install-shared` → 확인, 실패하면 되돌림)로 갱신한다. 코드만 옮기고 설치를 빠뜨리지 않는다.
+  기본 브랜치에 있고, 작업 트리가 깨끗하고, 로컬 전용 커밋이 없을 때만 fast-forward 한다. 다른 Claude·Codex 프로세스가 있으면 미룬다. 실패하면 브랜치를 이전 커밋으로 되돌리고 추적 설정은 그대로 둔다.
+  이전 버전의 하네스가 코드만 옮기고 남긴 설치본은 다음 확인 때 지금 버전을 설치한다.
 - 이 자동 갱신은 종료 코드만 보지 않는다. `make install-shared` 가 0 으로 끝나고, 필수 Skill 원본이 모두 있고(`--missing-core`), `setup.sh --doctor --strict` 가 통과해야 `succeeded` 다.
   종료 0 이지만 덜 연결됐으면 `warn`, 설치 중 체크아웃이 바뀌었으면 `unknown` 이다. 0 이 아니면 이전 버전으로 되돌리고 `failed`, 되돌리지 못하면 `halted` 로 멈춘다.
   `warn` 과 `halted` 는 스스로 다시 설치하지 않는다. 빠진 이름은 새 세션의 Core Skill 안내와 `doctor` 로 확인하고, 해결한 뒤 `make install-shared` 를 실행한다.
@@ -163,10 +180,10 @@ ohmyai status
   | `failed` | 시험·전환·설치 실패, 또는 설치가 덜 됨(`warn`)·멈춤(`halted`) | `WARN` |
 
   - `channel_blocked`·`remote_unknown` 이어도 지금 버전을 다시 설치했을 수 있다(`reinstalled: true`). `install_status` 의 `succeeded` 는 설치가 끝났다는 뜻일 뿐 갱신됐다는 뜻이 아니다.
-  - 진행 중·미룸·미판정은 결과로 적지 않는다. 6시간 안에 다시 열어 확인하지 않은 세션은 앞선 결과와 그 시각을 그대로 둔다.
+  - 진행 중·미룸·미판정은 이 필드에 적지 않는다(미룸·건너뜀은 `status` 의 마지막 결과로 본다). 6시간 안에 다시 열어 확인하지 않은 세션은 앞선 결과와 그 시각을 그대로 둔다.
   - `updated`·`already_latest` 여도 설치가 확정되지 않았거나 그 뒤 설치본이 바뀌었으면 `WARN` 이다.
   - 표시용 값이다. 갱신·재시도 판단과 `doctor` 종료 코드에는 쓰지 않는다. 기록하지 못해도 세션은 그대로 시작한다.
-  - 브랜치 설치본처럼 관리 기록이 없으면 이 필드만 든 파일이 생긴다. `checkout_sha` 가 없으므로 자동 갱신의 관리 대상이 되지 않는다.
+  - 브랜치 설치본은 처음 옮기기 전까지 이 필드만 든 파일이 생긴다. 옮긴 뒤에는 `install_branch` 가 함께 적히며, 이 기록은 고정(detached) HEAD 의 관리 기록으로 쓰지 않는다.
 
 ## update 동작
 
