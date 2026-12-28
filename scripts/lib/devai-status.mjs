@@ -105,7 +105,7 @@ async function checkOne(service, { fetchImpl, timeoutMs, now }) {
 
     if (service.id === "mcp") {
       await discardBody(res);
-      if (MCP_RESPONDED_STATUSES.has(status)) return result(RESPONDED, status, "응답함");
+      if (MCP_RESPONDED_STATUSES.has(status)) return result(RESPONDED, status, "");
       return result(UNEXPECTED, status, "예상과 다른 상태 코드");
     }
 
@@ -123,7 +123,7 @@ async function checkOne(service, { fetchImpl, timeoutMs, now }) {
       const body = await readCapped(res, MAX_BODY_BYTES);
       if (body.tooLarge) return result(UNEXPECTED, status, "응답 크기 상한 초과");
       if (!/<html[\s>]/i.test(body.text)) return result(UNEXPECTED, status, "HTML이 아님");
-      return result(RESPONDED, status, "응답함");
+      return result(RESPONDED, status, "");
     }
 
     // oauth: JSON이고 issuer가 고정 값과 정확히 같아야 한다.
@@ -139,7 +139,7 @@ async function checkOne(service, { fetchImpl, timeoutMs, now }) {
       return result(UNEXPECTED, status, "JSON이 아님");
     }
     if (data.issuer !== DEVAI_OAUTH_ISSUER) return result(UNEXPECTED, status, "issuer 불일치");
-    return result(RESPONDED, status, "응답함");
+    return result(RESPONDED, status, "");
   } catch (error) {
     // 본문을 읽는 도중 끊기거나 시간이 지난 경우는 응답 없음으로 본다.
     const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
@@ -176,19 +176,22 @@ export function toDevaiJson(result) {
 export function formatDevaiText(result) {
   const lines = [`devai 연결 확인 (${result.checkedAt}, 읽기 전용)`];
   for (const service of result.services) {
-    const http = service.httpStatus === null ? "" : `HTTP ${service.httpStatus}, `;
-    lines.push(`- ${service.label}: ${STATE_TEXT[service.state]} (${http}${service.detail}, ${service.ms} ms)`);
+    // 응답함일 때는 상태 문구가 곧 사유라 세부 사유를 따로 붙이지 않는다.
+    const parts = [];
+    if (service.httpStatus !== null) parts.push(`HTTP ${service.httpStatus}`);
+    if (service.state !== RESPONDED) parts.push(service.detail);
+    parts.push(`${service.ms} ms`);
+    lines.push(`- ${service.label}: ${STATE_TEXT[service.state]} (${parts.join(", ")})`);
   }
   const states = result.services.map(service => service.state);
   if (states.every(state => state === NO_RESPONSE)) {
-    lines.push("인터넷 연결을 먼저 확인하세요. 세 곳 모두 응답이 없습니다(인터넷, 회사 프록시, 방화벽 설정을 확인).");
-  } else {
-    if (states.includes(NO_RESPONSE)) {
-      lines.push("응답 없음 항목은 이 PC의 인터넷·프록시·방화벽 설정 문제일 수 있습니다.");
-    }
-    if (states.includes(UNEXPECTED)) {
-      lines.push("예상과 다름 항목은 서비스 쪽 문제일 수 있습니다. 잠시 뒤 다시 확인하세요.");
-    }
+    // 셋 다 무응답이면 이 PC의 인터넷 연결이 먼저 의심된다.
+    lines.push("인터넷 연결을 먼저 확인하세요. 세 곳 모두 응답이 없습니다. 이 PC가 인터넷에 연결되어 있는지 확인한 뒤 다시 실행하세요.");
+  } else if (states.includes(NO_RESPONSE)) {
+    lines.push("해당 서비스 문제일 수 있음. 계속되면 이 PC의 방화벽·프록시 확인.");
+  }
+  if (states.includes(UNEXPECTED)) {
+    lines.push("예상과 다름 항목은 서비스 쪽 문제일 수 있습니다. 잠시 뒤 다시 확인하세요.");
   }
   lines.push("주의: '응답함'은 로그인이나 연결 성공을 뜻하지 않습니다.");
   return lines.join("\n");
