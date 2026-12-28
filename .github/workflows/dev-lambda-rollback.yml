@@ -112,18 +112,23 @@ jobs:
     steps:
       - name: Classify the rollback result
         run: |
-          # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다. SKIPPED와 BLOCKED는 성공이 아니다.
+          # 분류는 scripts/deploy/dev-lambda-classify.sh가 한다. SKIPPED는 되돌리지 않았다는 뜻이고 실패가 아니다. BLOCKED는 실패다.
           # 입력 검사 실패, 스위치 꺼짐, 재사용 워크플로 결과는 각각 다른 줄로 적고 실행 결과를 맞춘다.
           cls=""; text=""
           if [[ "$VALIDATE_RESULT" != "success" ]]; then
             cls=FAILED; text="입력 검사 결과 $VALIDATE_RESULT. 되돌리기를 시작하지 않았다"
           elif [[ "$SWITCH" != "true" ]]; then
-            cls=SKIPPED; text="되돌리기 안 함 (스위치 꺼짐, 되돌리기 완료 아님)"
+            cls=SKIPPED; text="되돌리지 않았다 (스위치 꺼짐). 되돌리기가 필요하면 README의 수동 별칭 절차를 따른다"
           else
             cls="$(bash scripts/deploy/dev-lambda-classify.sh "$ROLLBACK_RESULT" "$ROLLBACK_STATE")"
             case "$cls" in
               SUCCESS) text="되돌리기 완료 (상태: $ROLLBACK_STATE). 공개 응답은 확인하지 않았다" ;;
-              SKIPPED) text="되돌리기 안 함 (상태: $ROLLBACK_STATE)" ;;
+              SKIPPED)
+                if [[ "$ROLLBACK_STATE" == "already_at_target" ]]; then
+                  text="이미 그 버전임. 되돌리지 않음 (상태: already_at_target)"
+                else
+                  text="되돌리지 않음 (상태: ${ROLLBACK_STATE:-없음})"
+                fi ;;
               BLOCKED) text="쓰기 전에 멈춤 (상태: ${ROLLBACK_STATE:-없음}). 전제와 승인을 확인한다" ;;
               *) text="되돌리기 작업 결과 $ROLLBACK_RESULT, 상태 ${ROLLBACK_STATE:-없음}. 사람 확인 필요" ;;
             esac

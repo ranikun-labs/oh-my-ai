@@ -245,8 +245,8 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 
 | 표시 | 뜻 | 실행 결과 |
 |---|---|---|
-| SUCCESS | 새 버전 배포(`deployed`, `already_deployed`) 또는 되돌리기 완료(`rolled_back`, `already_at_target`) | 성공 |
-| SKIPPED | 더 새 커밋이 처리(`superseded`), 또는 스위치 꺼짐 | 성공 아님, 배포 안 함 |
+| SUCCESS | 새 버전 배포(`deployed`) 또는 되돌리기 완료(`rolled_back`) | 성공 |
+| SKIPPED | 같은 파일이 이미 배포돼 있어 새로 배포하지 않음(`already_deployed`), 이미 그 버전임(`already_at_target`, 되돌리지 않음), 더 새 커밋이 처리(`superseded`), 스위치 꺼짐 | 실패 아님, 배포·되돌리기 안 함(배포 성공이라고 적지 않는다) |
 | BLOCKED | 쓰기 전에 멈춤(`blocked_db_migration`, 빈 상태와 작업 실패). 켜기 전제나 승인 부족 | 실패 |
 | FAILED | 확인 실패로 되돌림(`reverted`), 사람 확인 필요(`deployed_unverified`, `failed_manual_required`), 시험·빌드 실패, 모르는 값 | 실패 |
 
@@ -281,6 +281,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
   2. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다.
   3. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다.
   4. 환경 `dev-lambda-devai-*`의 승인이 필요하면 승인한다.
+- 스위치가 꺼져 있으면 되돌리기 workflow는 SKIPPED로 끝나며 되돌리지 않는다. 스위치를 끈 상태에서 되돌려야 하면 자동 절차가 없으므로 별칭을 수동으로 옮긴다. 절차는 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/b96bfd2d94648c154b809541d82973e96e29a23d/docs/dev-lambda-release.md) 4절과 12.5절이다.
 - 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다.
 - 되돌리기 결과가 BLOCKED이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
 

@@ -215,7 +215,12 @@ jobs:
               cls="$(bash scripts/deploy/dev-lambda-classify.sh "$result" "$state")"
               case "$cls" in
                 SUCCESS) text="새 버전 배포 완료 (상태: $state)" ;;
-                SKIPPED) text="배포 안 함 (dev에 더 새 커밋이 있어 그 커밋의 실행이 두 함수를 모두 다시 확인한다. 이 실행은 별칭을 옮기지 않음)" ;;
+                SKIPPED)
+                  case "$state" in
+                    already_deployed) text="같은 파일이 이미 배포돼 있어 새로 배포하지 않음 (상태: already_deployed)" ;;
+                    superseded) text="배포 안 함 (dev에 더 새 커밋이 있어 그 커밋의 실행이 두 함수를 모두 다시 확인한다. 이 실행은 별칭을 옮기지 않음)" ;;
+                    *) text="배포 안 함 (상태: $state)" ;;
+                  esac ;;
                 BLOCKED) text="쓰기 전에 멈춤 (상태: ${state:-없음}). 켜기 전제나 승인을 확인한다" ;;
                 *) text="배포 작업 결과 $result, 상태 ${state:-없음}. 사람 확인 필요" ;;
               esac
