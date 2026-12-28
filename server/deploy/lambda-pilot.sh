@@ -507,8 +507,9 @@ read_document_state() {
   CUR_DOC_SINCE="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
   CUR_DOC_TOOLS="$(existing_var OHMYAI_DOCUMENT_HUB_TOOLS)"
   CUR_DOC_FUNCTION="$(existing_var OHMYAI_DOCUMENT_HUB_FUNCTION)"
+  CUR_MCP_AUTH="$(existing_var OAUTH_MCP_AUTH)"
 }
-CUR_DOC_NAMES=""; CUR_DOC_SCOPES=""; CUR_DOC_SINCE=""; CUR_DOC_TOOLS=""; CUR_DOC_FUNCTION=""
+CUR_DOC_NAMES=""; CUR_DOC_SCOPES=""; CUR_DOC_SINCE=""; CUR_DOC_TOOLS=""; CUR_DOC_FUNCTION=""; CUR_MCP_AUTH=""
 document_state() { printf '%s|%s|%s|%s|%s' "$CUR_DOC_NAMES" "$CUR_DOC_SCOPES" "$CUR_DOC_SINCE" "$CUR_DOC_TOOLS" "$CUR_DOC_FUNCTION"; }
 
 # 함수 코드나 설정을 쓰기 직전에 부른다. 배포하는 동안 누가 스위치를 끄거나 기준 시각을 올렸으면 옛 값으로 덮지 않고 멈춘다.
@@ -535,6 +536,8 @@ resolve_document_env() {
     names="$names $CUR_DOC_NAMES"
   fi
   for n in $names; do
+    # 셸에서 준 확인 날짜는 함수 환경의 설정이 아니므로 "모르는 설정"으로 막지 않는다. 함수 환경에 같은 이름이 있으면 아래에서 막는다 (PR 840).
+    if [ "$n" = OAUTH_DOCUMENT_NOTICE_DATE ] && [[ " $CUR_DOC_NAMES " != *" $n "* ]]; then continue; fi
     case "$n" in
       OAUTH_DOCUMENT_*|OHMYAI_DOCUMENT_*)
         case " $DOCUMENT_ENV_NAMES " in
@@ -576,7 +579,8 @@ resolve_document_env() {
     [ -n "$fn" ] || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_FUNCTION이 필요합니다. 아무것도 바꾸지 않았습니다."
     # 개인정보 안내 확인 기록은 처음 켜거나 함수 이름이 바뀔 때 요구한다. 이미 켜진 재배포는 면제한다 (RPL-633).
     # 면제는 도구 스위치·문서 권한·OAuth 모드·함수 이름이 모두 현재 함수와 같을 때만 인정한다.
-    if [ "$CUR_DOC_TOOLS" != "on" ] || [ "$CUR_DOC_SCOPES" != "on" ] || [ "$OAUTH_ON" -ne 1 ] || [ "$CUR_DOC_FUNCTION" != "$fn" ]; then
+    # 면제는 함수의 현재 값으로 판정한다: 도구·권한 스위치 on, OAuth 모드 on, 기준 시각이 올바르고, 함수 이름이 같을 때만 (PR 840).
+    if [ "$CUR_DOC_TOOLS" != "on" ] || [ "$CUR_DOC_SCOPES" != "on" ] || [ "$CUR_MCP_AUTH" != "on" ] || ! document_since_ok "$CUR_DOC_SINCE" || [ "$CUR_DOC_FUNCTION" != "$fn" ]; then
       [ -n "$DOCUMENT_NOTICE_DATE" ] \
         || die "문서 도구를 처음 켜려면 --document-notice-date YYYY-MM-DD(공개한 개인정보 안내의 시행일)가 필요합니다. 아무것도 바꾸지 않았습니다."
       document_notice_ok "$DOCUMENT_NOTICE_DATE" \
@@ -752,11 +756,20 @@ EOF
 }
 
 ensure_log_group() {
+  local cur
   if log_group_exists; then
     log "로그 그룹 존재: $LOG_GROUP (소유 확인 통과)"
     if ! log_group_pilot_owned; then
       # Terraform 소유(OAuth 모드)면 보관 기간을 바꾸지 않는다. 인프라 쪽 값이 정본이다 (RPL-446).
       log "인프라 소유 로그 그룹: 보관 기간은 기존 값을 그대로 둔다"
+      return 0
+    fi
+    # 자기 소유 그룹은 보관 기간이 있으면 배포마다 다시 쓰지 않는다. 없을 때만 설정한다 (만들다 실패한 뒤 재배포 복구 포함, PR 840).
+    cur="$(aws_probe aws_cli logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" \
+      --query "logGroups[?logGroupName=='$LOG_GROUP'].retentionInDays" --output text)" \
+      || die "로그 그룹 보관 기간을 읽지 못했습니다. 아무것도 바꾸지 않았습니다."
+    if [ -n "$cur" ] && [ "$cur" != None ]; then
+      log "로그 그룹 보관 기간 ${cur}일 유지 (바꾸지 않음)"
       return 0
     fi
   else

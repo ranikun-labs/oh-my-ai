@@ -559,6 +559,8 @@ test("M5: 패키지 입력에 추적되지 않은 파일이 있으면 배포하�
   }
   const repoScript = path.join(repo, "server", "deploy", "lambda-pilot.sh");
   fs.copyFileSync(SCRIPT, repoScript);
+  // lambda-pilot.sh는 같은 폴더의 개인정보 안내 확인 파일을 source한다 (RPL-633). 사본에도 실제 파일을 넣는다.
+  fs.copyFileSync(path.join(ROOT, "server", "deploy", "document-notice-check.sh"), path.join(repo, "server", "deploy", "document-notice-check.sh"));
 
   // 훅이 돌지 않도록 plumbing 명령으로 커밋을 만든다.
   const git = (args, input) => spawnSync("git", args, { cwd: repo, encoding: "utf8", input });

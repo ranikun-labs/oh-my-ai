@@ -126,7 +126,10 @@ case "$SVC:$SUB" in
   iam:create-role|iam:put-role-policy|iam:delete-role|iam:delete-role-policy)
     touch "$S/iam-write"; echo '{}' ;;
   logs:describe-log-groups)
-    if [ "$FAKE_LG_EXISTS" = "1" ] || [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
+    case "$*" in
+      *retentionInDays*) if [ "$FAKE_LG_EXISTS" = "1" ] || [ -f "$S/lg" ]; then echo "$FAKE_LOG_RET_DAYS"; fi ;;
+      *) if [ "$FAKE_LG_EXISTS" = "1" ] || [ -f "$S/lg" ]; then echo "$FAKE_LOG_GROUP"; fi ;;
+    esac ;;
   logs:list-tags-for-resource)
     # FAKE_LOG_TF=1이면 Terraform 소유 로그 그룹(RanikunRuntime 태그만 있음)을 흉내 낸다 (RPL-446).
     if [ "$FAKE_LOG_TF" = "1" ]; then
@@ -194,6 +197,7 @@ function run(ctx, args, { fnExists = 0, url = 0, extraEnv = {} } = {}) {
     FAKE_ROLE_NAME: NAME,
     FAKE_LOG_GROUP: `/aws/lambda/${NAME}`,
     FAKE_LG_EXISTS: "0",
+    FAKE_LOG_RET_DAYS: "",
     FAKE_LOG_TF: "0",
     FAKE_LOG_TF_VALUE: "password-dev",
     FAKE_PERM: "0",
@@ -742,4 +746,47 @@ test("문서 도구 확인 날짜가 미래이면 거부 메시지가 기준이 
   const r = run(setup(), [...DEPLOY, "--document-notice-date", todayUtc(1)], { extraEnv: { ...ONE, ...HUB } });
   assert.notEqual(r.status, 0, r.out);
   assert.match(r.out, /중단: .*UTC/);
+});
+
+// 셸에서 준 OAUTH_DOCUMENT_NOTICE_DATE는 함수 환경의 "모르는 설정"이 아니다. 함수 환경에 이 이름이 있으면 여전히 막는다 (PR 840 MINOR 1).
+test("셸에 OAUTH_DOCUMENT_NOTICE_DATE가 있어도 문서 기능을 안 쓰는 배포와 끄기는 된다 (함수 환경에 있으면 막는다)", () => {
+  const plain = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...ONE, OAUTH_DOCUMENT_NOTICE_DATE: NOTICE_OK } });
+  assert.equal(plain.status, 0, plain.out);
+  assert.deepEqual(hubKeys(plain.written), {});
+  const off = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), OAUTH_DOCUMENT_SCOPES: "off", OHMYAI_DOCUMENT_HUB_TOOLS: "off", OAUTH_DOCUMENT_NOTICE_DATE: NOTICE_OK } });
+  assert.equal(off.status, 0, off.out);
+  assert.deepEqual(hubKeys(off.written), { OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN });
+  const stored = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB, OAUTH_DOCUMENT_NOTICE_DATE: NOTICE_OK }) });
+  assert.notEqual(stored.status, 0, stored.out);
+  assert.match(stored.out, /모르는 문서 허브 설정/);
+  assert.doesNotMatch(stored.calls, WRITE);
+});
+
+// 이미 켜짐 면제 (PR 840 MINOR 2, MCP): 함수에 OAuth 모드가 켜져 있고 기준 시각이 올바를 때만 면제한다.
+test("문서 도구 재배포: 함수에 OAuth 모드가 없거나 기준 시각이 깨졌으면 이미 켜진 것으로 보지 않아 확인 기록을 요구한다", () => {
+  const noOauth = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...HUB }), ...ONE, ...HUB } });
+  assert.notEqual(noOauth.status, 0, noOauth.out);
+  assert.match(noOauth.out, /--document-notice-date/);
+  assert.doesNotMatch(noOauth.calls, WRITE);
+  const brokenSince = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB, OAUTH_DOCUMENT_SCOPES_SINCE: "broken" }), ...ONE, ...HUB } });
+  assert.notEqual(brokenSince.status, 0, brokenSince.out);
+  assert.match(brokenSince.out, /--document-notice-date/);
+  assert.doesNotMatch(brokenSince.calls, WRITE);
+  const same = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(same.status, 0, same.out);
+});
+
+// 기존 로그 그룹의 보관 기간은 배포마다 다시 쓰지 않는다 (PR 840 MINOR 3). 보관 기간이 없는 자기 소유 그룹만 설정한다.
+test("기존 로그 그룹에 보관 기간이 있으면 OAuth 모드도 MCP 모드도 바꾸지 않는다", () => {
+  const oauthRun = run(setup(), DEPLOY, { extraEnv: { ...ONE, FAKE_LG_EXISTS: "1", FAKE_LOG_RET_DAYS: "14" } });
+  assert.equal(oauthRun.status, 0, oauthRun.out);
+  assert.doesNotMatch(oauthRun.calls, /logs put-retention-policy/);
+  const mcpRun = run(setup(), DEPLOY, { extraEnv: { FAKE_LG_EXISTS: "1", FAKE_LOG_RET_DAYS: "14" } });
+  assert.equal(mcpRun.status, 0, mcpRun.out);
+  assert.doesNotMatch(mcpRun.calls, /logs put-retention-policy/);
+});
+test("기존 자기 소유 로그 그룹에 보관 기간이 없으면(만들다 실패한 뒤) 다시 배포할 때 OAuth 모드는 14일을 설정한다", () => {
+  const r = run(setup(), DEPLOY, { extraEnv: { ...ONE, FAKE_LG_EXISTS: "1", FAKE_LOG_RET_DAYS: "" } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.calls, /logs put-retention-policy .*--retention-in-days 14\b/);
 });
