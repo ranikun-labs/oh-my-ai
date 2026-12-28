@@ -78,12 +78,18 @@ if (boundary < 0) failures.push(`상세 절 경계가 없다: ${DETAIL_BOUNDARY}
 else if (boundary <= previous) failures.push(`상세 절 경계가 필수 항목 앞에 있다: ${DETAIL_BOUNDARY}`);
 else if (boundary > SAFE_BYTES) failures.push(`필수 영역 끝(${boundary})이 ${SAFE_BYTES}바이트를 넘는다`);
 
-// The whole quality section (RPL-482) must also fit under the real cap, so a Codex
-// load keeps all of it, not just the first lines. Checked only when the boundary exists.
+// The quality rules (RPL-482) must fit under the real cap, so a Codex load keeps every
+// rule. Measured to the end of the last "- " rule line, not the section end: the closing
+// "마지막 절 ..." notice repeats the top notice, so it is not a rule (cap check only).
 if (boundary >= 0) {
-  const qualityEndChar = text.indexOf("\n## ", lineStartChar(DETAIL_BOUNDARY) + 1);
-  const qualityEnd = toBytes(qualityEndChar < 0 ? text.length : qualityEndChar);
-  if (qualityEnd > CAP_BYTES) failures.push(`품질 기준 절 끝(${qualityEnd})이 상한 ${CAP_BYTES}바이트를 넘는다`);
+  const qualityStart = lineStartChar(DETAIL_BOUNDARY);
+  const qualityEndChar = text.indexOf("\n## ", qualityStart + 1);
+  const section = text.slice(qualityStart, qualityEndChar < 0 ? text.length : qualityEndChar);
+  const lastRuleAt = section.lastIndexOf("\n- ");
+  const lastRuleLineEnd = section.indexOf("\n", lastRuleAt + 1);
+  const rulesEndChar = qualityStart + (lastRuleLineEnd < 0 ? section.length : lastRuleLineEnd);
+  const rulesEnd = toBytes(rulesEndChar);
+  if (lastRuleAt < 0 || rulesEnd > CAP_BYTES) failures.push(`품질 기준 규칙 끝(${rulesEnd})이 상한 ${CAP_BYTES}바이트를 넘는다`);
 }
 
 for (const item of MUST_KEEP_LINES) {
