@@ -69,7 +69,7 @@ process.exitCode = views.some(v => v.checks.some(c => c.status === "NOT_RUN")) ?
 export const REQUEST = "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요 비밀문장-7731";
 export function world({ mutate = () => {}, files = {} } = {}) {
   const design = repo("design", {
-    "scripts/measure-screen.mjs": FAKE_TOOL, "docs/rules/writing.md": "# 문구 규칙\n짧게 쓴다.\n",
+    "scripts/measure-screen.mjs": FAKE_TOOL, "docs/rules/writing.md": "# 문구 규칙\n짧게 쓴다.\n", ...REQUIRED_FILES,
     "docs/cases/README.md": "| 사례 | 분류 | 문제 유형 태그 | 제품 | 검증 상태 |\n|---|---|---|---|---|\n| [a.md](a.md) | Use Case | 빈 상태 | 샘플 | 확인 |\n| [b.md](b.md) | Use Case | 빈 상태 | 다른앱 | 확인 |\n| [c.md](c.md) | Use Case | 결제 | 공통 | 확인 |\n",
     "docs/cases/a.md": "사례 본문 A\n", "docs/cases/b.md": "사례 본문 B\n", "docs/cases/c.md": "사례 본문 C\n",
   });
@@ -197,10 +197,15 @@ export const policyOf = w => `${path.basename(w.product)}:policy.md`;
 export const LEVEL = "## 1. 허용 화면\n### 1.2 면\n앞 절\n### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n## 2. 다음\n뒤 절-4402\n";
 export const EMPHASIS = "## 10. 강도\n### 10.3 Visual Rhythm\n간격\n#### 평면적으로 보일 때: 강약 고르기 (권장)\n강약 본문-5503\n### 10.4 다음\n";
 /** design-system에 파일을 더한 가상 제품 */
+// 필수 디자인 규칙이 읽히는 정본 조각. 실제 정본의 절 제목과 표 첫 칸을 흉내 낸다. 다른 시험이 같은 파일을 덮어써도 이 절은 뒤에 붙는다.
+export const REQUIRED_FILES = {
+  "docs/02-foundation.md": "# 02 Foundation (시험용)\n\n## 4. 레이어 (Surface)\n| 역할 | 토큰 | 쓰는 곳 |\n|---|---|---|\n| 작업 바탕 | `color.bg.work` | 설정·기능·문서 화면의 바탕 |\n\n## 6. 타이포 역할\n- 제목과 본문 글자의 역할을 나눈다.\n\n## 7. 행동 위계와 강조 (Action Emphasis)\n- 주 행동은 하나만 강하게 둔다.\n\n## 10. 표현 강도 규칙\n### 10.3 Visual Rhythm\n- 같은 뜻의 여백 단위를 반복한다.\n\n### 10.5 Composition Patterns\n- 정보 묶음마다 같은 구성을 쓴다.\n",
+  "docs/06-qa-checklist.md": "# 06 Design QA 체크리스트\n\n| ID | 영역 | 항목 | 확인 방법 | 기준 |\n|---|---|---|---|---|\n| H1 | 위계 | 페이지 머리 | 화면 확인 | 머리가 가장 큼 |\n| A1 | 행동 | 강조 버튼 수 | 세기 | 하나 |\n| C1 | 색 | 브랜드색 쓰는 곳 | 세기 | 0 |\n| D2 | 장식 | 같은 안내 반복 | 문구 검토 | 0 |\n| T1 | 일관성 | 토큰 변수 | CSS 검사 | 0 |\n",
+};
 export const withRules = (files, mutate = () => {}) => world({ mutate: (config, repos) => {
   for (const [file, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(repos.design, file)), { recursive: true });
-    fs.writeFileSync(path.join(repos.design, file), text);
+    fs.writeFileSync(path.join(repos.design, file), text + (REQUIRED_FILES[file] ? `\n${REQUIRED_FILES[file]}` : ""));
   }
   git(repos.design, "add", "-A");
   git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "rules", "--no-verify");

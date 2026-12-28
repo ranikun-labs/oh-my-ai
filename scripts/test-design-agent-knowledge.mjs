@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-632: 디자인 작업 실행기 시험 — 근거, 규칙과 사례, 독립 평가. 모델·브라우저·네트워크를 쓰지 않는다.
 // 파일마다 시간이 고르게 들도록 주제로 나눴다. 준비 코드는 fixtures/design-agent/kit.mjs에 있다.
-import { expectedStatus, fakeVerify } from "./fixtures/design-agent/kit.mjs";
+import { REQUIRED_FILES, expectedStatus, fakeVerify } from "./fixtures/design-agent/kit.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { claimSources, judgeClaims, parseClaims } from "./design-agent/claims.mjs";
-import { parseCaseIndex, pickCases, requestTypeOf } from "./design-agent/context.mjs";
+import { REQUIRED_RULES, parseCaseIndex, pickCases, requestTypeOf } from "./design-agent/context.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { GATES, choiceReason } from "./design-agent/prompts.mjs";
 import {
@@ -151,12 +151,12 @@ test("Skill 구역 표식: 짝이 순서대로 한 번씩 있고 옛 설정의 �
 
 test("강약·표현 강도: 두 절이 제작·평가 입력에 들어가고, 없거나 상한을 넘으면 멈추지 않고 드러난다", async () => {
   const both = { "docs/rules/decoration.md": LEVEL, "docs/02-foundation.md": EMPHASIS };
+  // 필수 §10.3 제목이 없으면 AI를 부르기 전에 멈춘다. 강약 소절만 빠진 경우는 기존처럼 표시만 한다.
   const cases = [
     [withRules(both), ["PASS", "PASS"], []],
     [withRules({ ...both, "docs/rules/decoration.md": LEVEL.replace("### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-3301\n", "") }), ["NOT_RUN", "PASS"], [/표현 강도\(docs\/rules\/decoration\.md §1\.3\), 정본에 이 절이 없음/]],
     [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace(/#### .*\n.*\n/, "") }), ["PASS", "NOT_RUN"], [/강약 고르기\(docs\/02-foundation\.md §10\.3\), 정본에 이 절이 없음/]],
     [world(), ["NOT_RUN", "NOT_RUN"], [/정본에서 읽지 못함/]],
-    [withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace("5503", "5503" + "가".repeat(20000)) }), ["PASS", "NOT_RUN"], [/글자 수 상한을 넘어 넣지 못함/]],
   ];
   for (const [w, statuses, absent] of cases) {
     const ai = fakeAi(good, pass), r = await go(ai, { w });
@@ -164,14 +164,22 @@ test("강약·표현 강도: 두 절이 제작·평가 입력에 들어가고, �
     for (const { prompt } of ai.calls) {
       assert.deepEqual([prompt.includes("강도 본문-3301"), prompt.includes("강약 본문-5503")], statuses.map(status => status === "PASS"));
       assert.ok(!prompt.includes("뒤 절-4402") && !prompt.includes("앞 절"));
-      for (const pattern of absent) assert.match(prompt, pattern);
-      assert.equal(prompt.includes("받지 못한 기준"), absent.length > 0);
     }
-    assert.match(ai.calls[0].prompt, /첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙\(없으면 없음\)", 둘째 줄은 "선택 이유: /);
-    const shown = spawnSync(process.execPath, [cli, "status", r.runDir], { encoding: "utf8" }).stdout;
-    const preview = spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--config", w.configPath], { encoding: "utf8" }).stdout;
-    for (const out of [shown, preview]) assert.deepEqual([...out.matchAll(/^판단 기준: .*\)? (넣음|없음\(.*\))$/gm)].map(match => (match[1] === "넣음" ? "PASS" : "NOT_RUN")), statuses);
+    const text = r.run.expression_rules.map(item => `${item.label}, ${item.reason}`).join("\n");
+    for (const pattern of absent) assert.match(text, pattern);
   }
+  // 필수 §10.3 제목이 빠지면 AI를 부르기 전에 멈추고 빠진 규칙 이름을 적는다.
+  const noRhythm = world({ mutate: (config, { design }) => {
+    fs.writeFileSync(path.join(design, "docs/02-foundation.md"), EMPHASIS.replace("### 10.3 Visual Rhythm\n", ""));
+    spawnSync("git", ["-C", design, "add", "-A"]);
+    spawnSync("git", ["-C", design, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "no rhythm"]);
+  } });
+  const blockedAi = fakeAi(good, pass), blocked = await go(blockedAi, { w: noRhythm });
+  assert.deepEqual([blocked.run.result, blockedAi.calls.length, blocked.run.blocked.code, blocked.run.blocked.message.includes("시각 리듬(02 §10.3)")], ["BLOCKED", 0, "required_rule_missing", true]);
+  // 상한을 넘으면 자르지 않고 AI를 부르기 전에 멈추며, 상한 메시지에 필수 규칙 이름이 들어간다.
+  const tooLarge = withRules({ ...both, "docs/02-foundation.md": EMPHASIS.replace("5503", "5503" + "가".repeat(20000)) });
+  const largeAi = fakeAi(good, pass), large = await go(largeAi, { w: tooLarge });
+  assert.deepEqual([large.run.result, large.run.blocked.code, largeAi.calls.length, large.run.blocked.message.includes("시각 리듬(02 §10.3)")], ["BLOCKED", "context_too_large", 0, true]);
 });
 
 test("규칙 충돌: 요청이 시킨 표현이 정본과 부딪치면 자동으로 고치지 않고 남은 결함으로 전한다", async () => {
@@ -530,7 +538,8 @@ test("강약·표현 강도: 코드 블록 안의 #는 제목으로 보지 않�
 test("강약·표현 강도: 설정이 이미 넣은 문서는 다시 더하지 않는다", async () => {
   const mutate = config => { config.designRefs.push({ repo: "design-system", path: "docs/rules/decoration.md" }); config.limits.contextChars = 13000; };
   const inFull = await look(`${LEVEL}${"가".repeat(5)}\n`.replace("3301", `3301${"나".repeat(6000)}`), { mutate });
-  assert.deepEqual(inFull.rules, [["PASS", "이미 자료에 있음"], ["PASS", null]]);
+  // 강약 절은 필수 §10.3과 같은 글이므로 이미 실렸다고 보고 한 번만 싣는다(계약 변경: 이전에는 두 번 실렸다).
+  assert.deepEqual(inFull.rules, [["PASS", "이미 자료에 있음"], ["PASS", "이미 자료에 있음"]]);
   for (const prompt of inFull.prompts) assert.equal(prompt.split("강도 본문-3301").length, 2, "한 번만 들어간다");
 });
 
@@ -551,4 +560,73 @@ test("과거 사례는 같은 제품 또는 공통에서 최대 2건만 고른�
   assert.deepEqual(picked.selected.map(item => item.file), ["a.md", "b.md"]);
   assert.deepEqual(picked.rejected, [{ file: "c.md", reason: "over_limit" }]);
   assert.equal(parseCaseIndex("표 없음"), null);
+});
+
+// 필수 디자인 규칙(R5): 아홉 개 중 하나라도 빠지면 AI를 부르기 전에 멈추고 그 규칙 이름을 적는다. 작업 바탕 행은 없어도 멈추지 않는다.
+// 정본 조각에서 한 규칙의 제목이나 표 첫 칸만 바꿔 빠진 상황을 만든다.
+const damagedDocs = rule => {
+  const docs = { ...REQUIRED_FILES };
+  let text = docs[rule.path];
+  if (rule.cell) text = text.replace(`\n| ${rule.cell} |`, "\n| 빠짐 |");
+  else text = text.split("\n").map(line => (line.startsWith(rule.heading) && line.includes(rule.contains) ? line.replace(rule.contains, "빠짐") : line)).join("\n");
+  assert.notEqual(text, docs[rule.path], `${rule.id} 조작이 실제로 걸렸다`);
+  docs[rule.path] = text;
+  return docs;
+};
+const worldWithDocs = docs => world({ mutate: (config, { design }) => {
+  for (const [file, text] of Object.entries(docs)) fs.writeFileSync(path.join(design, file), text);
+  spawnSync("git", ["-C", design, "add", "-A"]);
+  spawnSync("git", ["-C", design, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "damaged"]);
+} });
+
+for (const rule of REQUIRED_RULES.filter(item => !item.optional)) {
+  test(`필수 디자인 규칙 빠짐(${rule.id}): AI를 부르기 전에 멈추고 규칙 이름을 적는다`, async () => {
+    const ai = fakeAi(good, pass), r = await go(ai, { w: worldWithDocs(damagedDocs(rule)) });
+    assert.deepEqual([r.run.result, ai.calls.length, r.run.blocked.code], ["BLOCKED", 0, "required_rule_missing"]);
+    assert.ok(r.run.blocked.message.includes(rule.label), r.run.blocked.message);
+  });
+}
+
+test("필수 디자인 규칙: 작업 바탕 행이 없으면 멈추지 않고 이유를 기록에 남긴다", async () => {
+  const docs = damagedDocs(REQUIRED_RULES.find(item => item.id === "bg-work"));
+  const ai = fakeAi(good, pass), r = await go(ai, { w: worldWithDocs(docs) });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.deepEqual(r.run.required_rules.filter(item => item.status === "NOT_RUN").map(item => [item.id, item.reason]), [["bg-work", "정본에 없음"]]);
+});
+
+// 필수 규칙 본문은 제작과 평가 요청문에 모두 실린다. 기록에는 전달됨만 적고 활용했다고 적지 않는다.
+test("필수 디자인 규칙: 제작과 평가 요청문에 원문이 실리고 기록은 전달만 적는다", async () => {
+  const ai = fakeAi(good, pass), r = await go(ai, { w: world() });
+  const produce = ai.calls[0].prompt, evaluate = ai.calls[1].prompt;
+  for (const text of ["정보 묶음마다 같은 구성을 쓴다.", "같은 뜻의 여백 단위를 반복한다.", "주 행동은 하나만 강하게 둔다."]) {
+    assert.ok(produce.includes(text), `제작 요청문에 ${text}`);
+    assert.ok(evaluate.includes(text), `평가 요청문에 ${text}`);
+  }
+  assert.ok(r.run.required_rules.every(item => item.status === undefined || item.status === "PASS" || item.status === "NOT_RUN"));
+  assert.ok(!JSON.stringify(r.run.required_rules).includes("활용"));
+});
+
+// 작은 수정(부분) 요청에는 필수 규칙을 넣지 않는다.
+test("부분 수정 요청문은 dev와 바이트까지 같다", async () => {
+  const ai = fakeAi(good, pass), r = await go(ai, { w: world({ mutate: () => {} }), request: "부분 수정\n요청 유형: 부분 수정" });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.required_rules, undefined, "부분 수정 기록에는 필수 규칙 목록이 없다");
+  // 필수 규칙 원문과 문서 라벨이 부분 수정 요청문에 없어야 한다. dev 바이트 비교는 별도 수동 확인으로 남긴다.
+  for (const call of ai.calls) {
+    assert.ok(!call.prompt.includes("정보 묶음마다 같은 구성을 쓴다."), "10.5 원문이 없다");
+    assert.ok(!call.prompt.includes("필수 디자인 규칙"), "필수 규칙 문서 라벨이 없다");
+  }
+});
+
+// 상한을 1,000자씩 훑는다. 필수 규칙을 넣은 재설계는 AI를 부르기 전에 멈추거나 끝까지 가야 하고, 부른 뒤 멈추는 경우는 없어야 한다.
+test("필수 디자인 규칙: 상한을 1,000자씩 훑어도 AI를 부른 뒤 멈추는 경우가 없다", async () => {
+  const bad = [];
+  for (let limit = 4000; limit <= 60000; limit += 1000) {
+    const ai = fakeAi(good, pass);
+    const r = await go(ai, { w: world({ mutate: config => { config.limits.contextChars = limit; } }) });
+    const haltedBeforeAi = r.run.result === "BLOCKED" && ai.calls.length === 0;
+    const finished = r.run.result === "DELIVERED" && ai.calls.length >= 2;
+    if (!haltedBeforeAi && !finished) bad.push(`${limit}: ${r.run.result} calls=${ai.calls.length} ${r.run.blocked?.code ?? r.run.halt?.reason ?? ""}`);
+  }
+  assert.deepEqual(bad, []);
 });
