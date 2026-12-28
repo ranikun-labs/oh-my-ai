@@ -142,6 +142,18 @@ describe("자연어 4문장 → 절차 연결 fixture", () => {
   test("'결과를 이해하기 쉽게 정리해 줘'는 f1_report 또는 korean_writing으로 연결된다", () => {
     assert.ok(["f1_report", "korean_writing"].includes(top("결과를 이해하기 쉽게 정리해 줘")));
   });
+  // RPL-520: 'MCP라고 말하지 않은 일상 정리 요청'이 후보 0개가 되지 않는다. 개발 신호가 없으면 easy_explain이 첫 후보다.
+  test("말없이 정리하라는 일상 요청은 easy_explain으로 연결된다", () => {
+    for (const request of ["현상황 정리해봐", "지금까지 진행 상황 정리", "현재 상황 요약", "지금까지 한 것 정리해줘", "뭐가 남았어?"]) {
+      assert.equal(top(request), "easy_explain", request);
+    }
+  });
+  // RPL-520: 같은 글자가 들어간 다른 뜻(방 정리, 정리해고, 파일 정리 스크립트, 인사, 계산)은 일상 설명 절차로 잘못 걸리지 않는다.
+  test("'정리'가 들어간 다른 뜻의 요청과 인사·계산은 easy_explain으로 연결되지 않는다", () => {
+    for (const request of ["방 정리하는 법", "정리해고 뜻", "파일 정리 스크립트 짜줘", "안녕하세요", "3 더하기 5는?"]) {
+      assert.equal(route.runHarnessRoute({ request }).candidates.some(c => c.procedure === "easy_explain"), false, request);
+    }
+  });
   test("'이 설계에 문제가 있는지 검토해 줘'는 senior_preflight로 연결된다", () => {
     assert.equal(top("이 설계에 문제가 있는지 검토해 줘"), "senior_preflight");
   });
