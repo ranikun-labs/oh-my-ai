@@ -83,16 +83,16 @@ Review timing and report unit follow the run mode (`HARNESS_RUN_MODE`, `instruct
 
 Applies to every BLOCKED or OWNER_GATE Lane and to every early stop of the whole Goal. It adds no permission, scheduler or store; the record lives in the existing checkpoint.
 
-**Stop record.** For each stopped Lane write four facts: the reason with its evidence (the refusal text or result code), the resume condition as something a reader can check (for example "PR X is merged or closed", not "when ready"), who can satisfy it, and the last confirmed state (HEAD, PR, attempt). A Lane without a checkable resume condition is not recorded as stopped; write the condition as `UNKNOWN` with the missing fact.
+**Stop record.** For each stopped Lane write four facts: the reason with its evidence (the refusal text or result code), the resume condition as something a reader can check (for example "PR X is merged or closed", not "when ready"), who can satisfy it, and the last confirmed state (HEAD, PR, attempt). A record without a checkable resume condition is incomplete; if the condition cannot be determined, keep the Lane stopped and write it as `UNKNOWN` with the missing fact.
 
-**Keep the rest moving.** Delegate work that a permitted Agent or Writer can do, and record the reason when Main does it directly (a single lookup, no dispatch permission, or no capable Runtime). One stopped Lane never holds Main: select the next independent READY item.
+**Keep the rest moving.** Delegate work that a permitted Agent or Writer can do. Main handles directly only a single lookup or its own coordination work, and records the reason when it keeps other delegable read-only work. Writer work is never taken over (see "No Main takeover"): with no dispatch permission or no capable Runtime, record that Lane as BLOCKED with its resume condition. One stopped Lane never holds Main: select the next independent READY item.
 
 **On resume, before any new work:**
 1. Read the results that arrived while stopped: finished background tasks, Agent returns and queued messages.
 2. Query the live HEAD, PR, CI and Jira state again. A resumed session or Writer does not remember what happened after it stopped.
 3. For an action whose result is unknown (push, merge, comment, dispatch), look up the actual state first. If it cannot be determined, keep the Lane stopped; do not repeat the action.
 4. Recheck each resume condition. Return a Lane to READY only when its condition is met and its approval still covers the same scope and revision. An unchanged condition needs no new diagnosis.
-5. Continue with the same Writer after its identity and custody are verified. Do not start a second one.
+5. Continue with the same Writer after its identity and custody are verified. If it is unavailable, only an authorized succession or handoff applies ("No Main takeover"). Never run two Writers.
 
 A resume continues approved work only; a wake-up, notification or resumed session is not a new approval.
 
