@@ -19,7 +19,7 @@ const USAGE = `사용법
   node scripts/design-agent/cli.mjs verify <실행 폴더> [--json]
   node scripts/design-agent/cli.mjs status <실행 폴더> [--json]
 모델은 --model 또는 OH_MY_AI_DESIGN_MODEL, 강도는 --effort 또는 OH_MY_AI_DESIGN_EFFORT로 정한다.
-종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수, 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
+종료 코드: 0 완료, 3 완료(남은 결함 있음), 4 미검수(시험용·평가만 한 실행, 종류 불명 실행 포함), 5 시작 전 멈춤, 1 실패·기록 무효, 2 사용법 오류
 저장소 위치가 설정과 다르면 OH_MY_AI_DESIGN_REPOS_ROOT에 저장소들이 있는 폴더의 절대 경로를 적는다(폴더 이름은 설정과 같아야 한다).
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
@@ -75,7 +75,8 @@ function verdictLines({ status, run, runDir }) {
   const steps = Array.isArray(run.steps) ? run.steps : [], open = Array.isArray(run.open_defects) ? run.open_defects : [];
   const of = id => steps.find(step => step.id === id && step.version === run.final_version);
   const done = of("evaluate"), unusable = { INVALIDATED: "기록이 무효임", FAILED: "실패한 실행임" }[status];
-  const evaluated = !unusable && ["PASS", "FAIL"].includes(done?.status) && done.gates !== undefined, partial = status === "INCOMPLETE" ? `(멈추기 전 ${run.final_version}판까지의 결과)` : "";
+  // "멈추기 전"은 파이프라인이 실제로 멈춘 경우만 붙인다. 시험용 실행의 검증 상태 변경에는 붙이지 않는다.
+  const evaluated = !unusable && ["PASS", "FAIL"].includes(done?.status) && done.gates !== undefined, partial = run.result === "INCOMPLETE" ? `(멈추기 전 ${run.final_version}판까지의 결과)` : "";
   return [
     `규칙 준수: ${evaluated ? `${ruleCounts(open, of, version => steps.find(step => step.id === "evaluate" && step.version === version))}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : of("checks")?.defect_count > 0 ? `. 자동 측정에서 찾은 결함 ${of("checks").defect_count}건` : ""}`}`,
     `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
@@ -201,7 +202,9 @@ const openedNote = files => (files === undefined ? "" : files === null ? ", 연 
 
 /** record는 세 줄 요약에만 쓰는 기록이다. verify는 자세한 내용 없이 세 줄만 보여 준다. */
 function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
-  const lines = [LABEL[status] ?? status, ...verdictLines({ status, run: record, runDir })];
+  // 첫 줄에 실행 종류를 적는다. 시험용·평가만·종류 불명은 완료로 세지 않는다는 말을 먼저 보여 준다.
+  const FIRST = { test: "시험용 실행: 완료로 세지 않음(실제 실행기 실행이 아님)", evaluation_only: "평가만 한 실행: 완료로 세지 않음", unknown: `실행 종류 확인 안 됨: ${LABEL[status] ?? status}` };
+  const lines = [FIRST[kind] ?? LABEL[status] ?? status, ...verdictLines({ status, run: record, runDir })];
   if (run) {
     // 사람이 정할 규칙 충돌이 10건 제한에 가려지지 않게 먼저 보여 준다.
     const open = run.open_defects ?? [];
@@ -259,8 +262,6 @@ function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }
   // 실행 종류: 가짜 AI나 평가만 한 실행은 완료로 세지 않고, 옛 기록은 종류를 알 수 없다고 적는다.
-  if (kind === "test" || kind === "evaluation_only") lines.push(`시험용 실행(${kind === "test" ? "실제 Claude가 아닌 실행" : "평가만 한 실행"}): 완료로 세지 않습니다.`);
-  if (kind === "unknown") lines.push("실행 종류 확인 안 됨: 실행 도구와 실제 모델 기록이 없어 완료 여부를 판단할 수 없습니다.");
   if (reasons.length > 0) lines.push(`확인 결과: ${reasons.slice(0, 10).join(", ")}`);
   // 이 항목이 없던 이전 기록과 읽을 수 없는 기록에서도 같은 안내를 보여 준다.
   lines.push(`제품 적용: 확인하지 않음(NOT_RUN). ${PRODUCT_APPLICATION.reason}. 디자인 상태와 별개다.`, `  이어서 남길 것: ${PRODUCT_APPLICATION.record.join(", ")}. 틀은 skills/design/references/evidence.md의 "제품 적용 기록"`);
@@ -296,8 +297,9 @@ async function main(argv) {
     const runDir = path.resolve(options.paths[0]);
     const { status, reasons, run } = verifyRun(runDir);
     const kind = run ? runKind(run) : "unknown";
-    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, kind }, [summarize({ status, reasons, runDir, record: run, kind }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
-    else print({ status, product_application: PRODUCT_APPLICATION, reasons, run_dir: runDir, kind, run }, summarize({ status, reasons, run, runDir, kind }));
+    const shownReasons = [...reasons, ...(["test", "evaluation_only", "unknown"].includes(kind) ? ["not_production_run"] : [])];
+    if (options.command === "verify") print({ status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind }, [summarize({ status, reasons, runDir, record: run, kind }), ...conflictLines(run), ...outputLines(run), ...unmeasuredLines(run), ...adviceLines(run, runDir)].join("\n"));
+    else print({ status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind, run }, summarize({ status, reasons, run, runDir, kind }));
     return EXIT[status];
   }
   const common = { configPath: options.config, productId: options.product, screenId: options.screen };
@@ -330,7 +332,8 @@ async function main(argv) {
   });
   const checked = verifyRun(runDir);
   const kind = checked.run ? runKind(checked.run) : "unknown";
-  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: checked.reasons, run_dir: runDir, kind, run: checked.run }, summarize({ ...checked, runDir, kind }));
+  const shownReasons = [...checked.reasons, ...(["test", "evaluation_only", "unknown"].includes(kind) ? ["not_production_run"] : [])];
+  print({ status: checked.status, product_application: PRODUCT_APPLICATION, reasons: shownReasons, run_dir: runDir, kind, run: checked.run }, summarize({ ...checked, runDir, kind }));
   return EXIT[checked.status];
 }
 

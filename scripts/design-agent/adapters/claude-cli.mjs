@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { runProcess } from "../process.mjs";
 
+/** 이 실행기가 실제 실행으로 남기는 표시와 모델 이름 형식. 공용 코드는 이 값을 받아 쓴다. */
+export const RUNTIME = { id: "claude-cli", modelPattern: /^claude-[a-z0-9][a-z0-9.-]*$/ };
+
 export function buildArgs({ model, effort, maxUsd, schema, allowedTools }) {
   return [
     "-p", "--model", model, ...(effort ? ["--effort", effort] : []),

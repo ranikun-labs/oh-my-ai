@@ -11,6 +11,7 @@ import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { WORKFLOW, chooseVersion, comparable, decideResult, keptNote } from "./workflow.mjs";
+import { realRuntime } from "./adapters/runtimes.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -267,14 +268,18 @@ export function referenceUseValid(run) {
   return (run.reference_use ?? []).every(use => Array.isArray(use.images) && use.images.every(item => item.delivered === true && delivered.has(item.name) && states.includes(item.read)));
 }
 
-/** 실행 종류. 실제 Claude 실행(production)인지, 가짜 AI(test)나 평가만 한 실행(evaluation_only)인지, 옛 기록처럼 알 수 없는지(unknown)를 나눈다. runtime과 served_models를 함께 본다. */
+/** 실행 종류. 실행기 목록이 정한 실제 실행(production)인지, 시험용 실행(test)이나 평가만 한 실행(evaluation_only)인지, 알 수 없는지(unknown)·호출이 없는지(none)를 나눈다. runtime과 served_models를 함께 본다. */
 export function runKind(run) {
-  const calls = run.ai_calls ?? [];
-  const executed = calls.filter(call => call.status !== "NOT_RUN");
-  if (executed.length === 0 || executed.some(call => typeof call.runtime !== "string" || !Array.isArray(call.served_models))) return "unknown";
-  if (executed.some(call => call.runtime !== "claude-cli")) return "test";
-  if (executed.every(call => String(call.step).startsWith("evaluate"))) return "evaluation_only";
-  if (executed.some(call => call.served_models.length === 0)) return "unknown";
+  const executed = (run.ai_calls ?? []).filter(call => call.status !== "NOT_RUN");
+  if (executed.length === 0) return "none";
+  if (executed.some(call => typeof call.runtime !== "string" || !Array.isArray(call.served_models))) return "unknown";
+  if (executed.some(call => !realRuntime(call.runtime))) return "test";
+  // 모델 이름이 실행기의 형식과 다르면 알 수 없는 것이므로 시험용으로 본다.
+  if (executed.some(call => call.served_models.some(name => !realRuntime(call.runtime).modelPattern.test(name)))) return "test";
+  const produced = executed.filter(call => !String(call.step).startsWith("evaluate"));
+  if (produced.length === 0) return "evaluation_only";
+  // 제작 호출마다 형식이 맞는 모델이 하나 이상 있어야 실제 실행이다. 비었으면 판단하지 않는다.
+  if (produced.some(call => call.served_models.length === 0)) return "unknown";
   return "production";
 }
 
@@ -310,7 +315,9 @@ export function verifyRun(runDir) {
     if (reasons.length > 0) return invalid(reasons, run);
     const kind = runKind(run);
     // 가짜 AI나 평가만 한 실행은 결과가 완료여도 완료로 내지 않는다. 옛 기록은 종류를 모르니 결과를 바꾸지 않고 종류를 "확인 안 됨"으로 보여 준다.
-    if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && (kind === "test" || kind === "evaluation_only")) return { status: "INCOMPLETE", reasons: [], run };
+    // 새 형식 기록인데 종류를 판단할 수 없으면(모델 기록 없음) 완료로 내지 않는다. 옛 기록은 결과를 바꾸지 않는다.
+    const newStyle = (run.ai_calls ?? []).some(call => typeof call.runtime === "string");
+    if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && (kind === "test" || kind === "evaluation_only" || (kind === "unknown" && newStyle))) return { status: "INCOMPLETE", reasons: [], run };
     return { status: run.result, reasons: [], run };
   } catch { return invalid(["run_record_malformed"], run); }
 }
