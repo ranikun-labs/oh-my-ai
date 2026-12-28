@@ -284,7 +284,7 @@ export function parseReviewResponse(responseJson, changedPaths) {
 // API 실패 분류(RPL-541 MINOR-2). environment 는 명시 목록뿐이다.
 //  - environment·API_OR_USAGE: 잔액·한도 400(spend limit 등), 402, 429, 5xx(529 포함), 네트워크 오류.
 //  - environment·API_ACCESS: 401·403(접근 거절, 키·권한 문제라 같은 요청 반복으로 고쳐지지 않는다), 404(모델·주소 설정 또는 접근 문제).
-//  - environment·API_OR_USAGE: 408(시간 초과, RPL-541 수정으로 추가). 요청 내용이 아니라 환경 문제다.
+//  - environment·API_OR_USAGE: 408(시간 초과), 409(충돌), 425(너무 이른 요청)(RPL-541 수정으로 추가). 요청 내용이 아니라 잠시 뒤 나아질 수 있는 일시 오류다.
 //  - code·REQUEST_DEFECT: 그 밖의 4xx(400 invalid_request, 413, 422 등). 요청을 고쳐야 하므로 결함 반복 횟수에 센다.
 //  - code·UNCLASSIFIED: 상태 코드가 없는 예외({} 포함)와 그 밖의 상태 코드. 판정 불가이므로 결함으로 센다.
 // 결과의 invariantKey 는 고정 형식이다. 입력의 오류 메시지 원문은 결과에 싣지 않는다(키·내부 정보 노출 방지).
@@ -294,7 +294,7 @@ export function classifyApiFailure({ status, message, networkError } = {}) {
   if (!Number.isInteger(status)) return { failureClass: "code", kind: "UNCLASSIFIED", invariantKey: "auto-review:request:unclassified" };
   if (status === 400 && SPEND_LIMIT_RE.test(String(message ?? ""))) return environment("API_OR_USAGE", "auto-review:api:400");
   if (status === 402 || status === 429 || status === 529 || (status >= 500 && status <= 599)) return environment("API_OR_USAGE", `auto-review:api:${status}`);
-  if (status === 408) return environment("API_OR_USAGE", "auto-review:api:408");
+  if (status === 408 || status === 409 || status === 425) return environment("API_OR_USAGE", `auto-review:api:${status}`);
   if (status === 401 || status === 403 || status === 404) return environment("API_ACCESS", `auto-review:api:${status}`);
   if (status >= 400 && status <= 499) return { failureClass: "code", kind: "REQUEST_DEFECT", invariantKey: `auto-review:request:${status}` };
   return { failureClass: "code", kind: "UNCLASSIFIED", invariantKey: "auto-review:request:unclassified" };

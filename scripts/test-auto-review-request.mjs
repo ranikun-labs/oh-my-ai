@@ -383,6 +383,24 @@ await check("실패 분류 RPL-541: 408 은 environment API_OR_USAGE 이고 auto
   assert.equal(r.invariantKey, "auto-review:api:408");
 });
 
+// RPL-541 수정: 409(충돌)·425(너무 이른 요청)는 잠시 뒤 나아질 수 있는 일시 오류라 환경 문제다(408과 같은 분류).
+await check("실패 분류 RPL-541: 409·425 는 environment API_OR_USAGE 이고 auto-review:api:<status> 키를 가진다", () => {
+  for (const s of [409, 425]) {
+    const r = classifyApiFailure({ status: s });
+    assert.equal(r.failureClass, "environment", `status ${s}`);
+    assert.equal(r.kind, "API_OR_USAGE", `status ${s}`);
+    assert.equal(r.invariantKey, `auto-review:api:${s}`);
+  }
+});
+
+// RPL-541: 409·425 를 환경으로 옮긴 뒤에도 422 는 요청 결함(code·REQUEST_DEFECT)으로 남아야 한다.
+await check("실패 분류 RPL-541: 422 는 여전히 code·REQUEST_DEFECT 이고 auto-review:request:422 키를 가진다", () => {
+  const r = classifyApiFailure({ status: 422 });
+  assert.equal(r.failureClass, "code");
+  assert.equal(r.kind, "REQUEST_DEFECT");
+  assert.equal(r.invariantKey, "auto-review:request:422");
+});
+
 await check("실패 분류 MINOR-2: 상태 코드 없는 예외({} 포함)는 code 결함이고 unclassified 키를 가진다", () => {
   for (const x of [{}, { networkError: false }, { status: "400" }]) {
     const r = classifyApiFailure(x);
