@@ -146,7 +146,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 - 건수: `results`·`excluded`·`warnings` 각 50건(`server/src/tools/knowledge-resolve.mjs`). 넘으면 앞 50건만 주고 `truncated_results`의 해당 값을 `true`로 한다. `counts`는 자르기 전 전체 수다. 빠진 수는 `counts`에서 받은 항목 수를 빼면 나온다.
 - GitHub 읽기: 레포 4개가 GET 200회와 7초를 함께 쓴다. 요청 한 건은 4초까지다(`scripts/lib/knowledge-github.mjs`).
-- 서버 요청: 전체 분당 30회, IP별 분당 20회(`server/src/request-guard.mjs`). 이 도구만의 한도가 아니라 서버 전체 한도다. 인스턴스마다 따로 세므로 전체 합계는 보장하지 않는다. 기본으로는 시범 토큰(`pilotToken`)을 쓸 때만 켜진다.
+- 서버 요청: 전체 분당 30회, IP별 분당 20회(`server/src/request-guard.mjs`). 이 도구만의 한도가 아니라 서버 전체 한도다. 인스턴스마다 따로 세므로 전체 합계는 보장하지 않는다. 시범 토큰(`pilotToken`) 또는 OAuth 모드(외부 인증)에서 기본으로 켜지고, 둘 다 없는 로컬 루프백 기본 구성에서는 꺼진다.
 
 아직 없는 상한 (제안값, 미구현):
 
@@ -155,6 +155,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 - 건수 상한만으로는 이 크기를 지키지 못한다. 측정한 항목 평균 크기로 세 목록을 50건씩 채우면 약 53,000바이트다 `[추정]`.
 - 문서 허브의 `document_hub_search`도 32,768바이트다(`contracts/document-hub-tools.schema.json`의 `max_response_bytes`). 단위는 같지만 다른 API다. 숫자가 같은 것은 위 측정 결과이며, 넘을 때의 동작은 가져오지 않는다. 문서 허브는 자르지 않고 오류로 끝내고, 이 도구는 이미 있는 잘림 표시를 쓴다.
 - 넘으면 조용히 자르지 않는다. `excluded`, `warnings`, `results` 순서로 각 목록의 뒤 항목부터 항목 단위로 뺀다. 뺀 목록은 `truncated_results`를 `true`로 하고 `counts`는 전체 수를 유지한다. 한 줄 요약에는 빠진 수와 "`topic`·`repos`·`types`로 좁혀 달라"는 안내를 넣는다. `coverage`는 빼지 않는다. 그래도 넘으면 오류로 답한다.
+- `excluded`나 `results` 항목을 뺀 뒤에는 `effective_from_invalid` 경고를 응답에 남은 문서만으로 다시 만든다(§12.3의 3번). `counts.warnings`는 이렇게 다시 만든 경고 목록 전체의 자르기 전 수다.
 
 켜기 전 조건: 이 도구는 공개 허용 목록이 비어 있으면 모든 레포를 거부한다(기본값). 허용 목록을 채워 켜기 전에 바이트 상한과 초과 테스트를 구현하고, 그때의 문서로 크기를 다시 잰다. 이 절은 구현이나 활성화 승인이 아니다.
 
@@ -198,7 +199,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 - `.gitignore` 패턴의 호환 범위(하위 디렉터리 `.gitignore` 포함).
 - ADR-0003(온라인 판정으로 유효)은 §3·§5 요지만 확인했다. §6 이후 Ingestion·Lifecycle 절과 이 설계의 충돌 여부는 1단계 개정 때 전문을 확인한다.
 - 잠금 만료 시간, 토큰 재발급 안전 마진의 실제 값.
-- 응답 크기 상한과 잘라내기 규칙.
+- 응답 크기 상한과 잘라내기 규칙: 제안은 §7에 있다. 구현과 실제 서버 측정은 미확인이다.
 
 ## 11. 지금 확인된 사실 (근거)
 
