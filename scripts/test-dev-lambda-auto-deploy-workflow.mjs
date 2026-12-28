@@ -9,12 +9,15 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WF_REL = ".github/workflows/dev-lambda-auto-deploy.yml";
 const BASE_REL = ".github/workflows/baseline-all-tests.yml";
 const DOC_REL = "server/deploy/README.md";
+const ROLLBACK_REL = ".github/workflows/dev-lambda-rollback.yml";
+const REUSABLE_PIN = "ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@b96bfd2d94648c154b809541d82973e96e29a23d";
 const WF_TEXT = fs.readFileSync(path.join(ROOT, WF_REL), "utf8");
 const BASE_TEXT = fs.readFileSync(path.join(ROOT, BASE_REL), "utf8");
 const DOC = fs.readFileSync(path.join(ROOT, DOC_REL), "utf8");
@@ -28,7 +31,7 @@ try {
 const wf = YAML.parse(WF_TEXT);
 const base = YAML.parse(BASE_TEXT);
 
-const REUSABLE = "ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@b96bfd2d94648c154b809541d82973e96e29a23d";
+const REUSABLE = REUSABLE_PIN;
 const SWITCH = "vars.DEV_LAMBDA_RELEASE_ENABLED == 'true'";
 const GUARD = ["github.repository == 'ranikun-labs/oh-my-ai'", "github.event_name == 'push'", "github.ref == 'refs/heads/dev'"];
 const JOBS = ["test", "build-oauth", "build-mcp", "release-oauth", "release-mcp", "summary"];
@@ -181,36 +184,106 @@ test("run 본문에 ${{ }} 식이 없다 (값은 env로만 전달)", () => {
   }
 });
 
-test("summary: 스위치 꺼짐은 '배포 안 함', 시험·빌드 실패·취소는 이유와 함께 실패, 빈 상태는 실패", () => {
+test("summary: 분류는 classify 스크립트가 하고, 스위치 꺼짐은 SKIPPED, 시험·빌드 실패·취소는 실패 이유와 함께 FAILED", () => {
   const sumRun = runs(wf.jobs.summary).join("\n");
-  assert.match(sumRun, /배포 안 함 \(스위치 꺼짐, 배포 성공 아님\)/);
-  assert.match(sumRun, /실패: 시험 작업 결과 \$TEST_RESULT 때문에 배포하지 않음/);
-  assert.match(sumRun, /실패: ZIP 빌드 작업 결과 \$build 때문에 배포하지 않음/);
-  assert.match(sumRun, /"\$state" == "deployed" \|\| "\$state" == "already_deployed"/);
-  assert.match(sumRun, /결과 상태가 비어 있거나 알 수 없음/);
+  assert.match(sumRun, /scripts\/deploy\/dev-lambda-classify\.sh "\$result" "\$state"/);
+  assert.match(sumRun, /cls=SKIPPED; text="배포 안 함 \(스위치 꺼짐, 배포 성공 아님\)"/);
+  assert.match(sumRun, /cls=FAILED; text="시험 작업 결과 \$TEST_RESULT 때문에 배포하지 않음"/);
+  assert.match(sumRun, /cls=FAILED; text="ZIP 빌드 작업 결과 \$build 때문에 배포하지 않음"/);
+  assert.match(sumRun, /\[\[ "\$cls" == "BLOCKED" \|\| "\$cls" == "FAILED" \]\] && fail=1/);
   assert.match(sumRun, /exit "\$fail"/);
-  // superseded 문구는 실제 동작(다음 커밋의 실행이 두 함수를 모두 다시 확인)과 맞아야 한다.
   assert.match(sumRun, /그 커밋의 실행이 두 함수를 모두 다시 확인한다/);
-  // 시험·빌드 결과를 summary env로 받는다
   assert.equal(wf.jobs.summary.env.TEST_RESULT, "${{ needs.test.result }}");
 });
 
-test("운영 문서 절: 켜는 조건, 순서, 되돌리기, 확인 방법과 되돌리기 워크플로 없음 표시", () => {
+test("운영 문서 절: 켜는 조건, 순서, 되돌리기, 확인 방법, 결과 표시, 변수 위치", () => {
   const i = DOC.indexOf("## DEV Lambda 자동 배포");
   assert.ok(i >= 0, "운영 문서에 'DEV Lambda 자동 배포' 절 필요");
   const sec = DOC.slice(i).split(/\n## /)[0];
-  for (const key of ["켜는 조건", "켜는 순서", "되돌리기", "확인"]) assert.ok(sec.includes(key), `절에 '${key}' 필요`);
-  assert.match(sec, /되돌리기 호출 워크플로를 먼저 준비/);
-  assert.match(sec, /DEV_LAMBDA_RELEASE_ENABLED/);
+  for (const key of ["켜는 조건", "켜는 순서", "되돌리기", "확인 방법", "결과 표시"]) assert.ok(sec.includes(key), `절에 '${key}' 필요`);
+  for (const k of ["SUCCESS", "SKIPPED", "BLOCKED", "FAILED"]) assert.ok(sec.includes(k), `결과 표시 ${k}`);
+  assert.match(sec, /DEV Lambda rollback \(manual\)/);
+  assert.match(sec, /dev-lambda-rollback\.yml/);
   assert.match(sec, /DEV_LAMBDA_RELEASER_ROLE_ARN/);
   assert.match(sec, /환경 변수/);
   assert.match(sec, /dev-lambda-devai-oauth/);
   assert.match(sec, /dev-lambda-devai-mcp/);
   assert.match(sec, /검토자 유무는 Owner/);
+  assert.match(sec, /스위치보다 먼저 만든다/);
 });
 
+test("되돌리기 workflow: dispatch 전용, dev 한정, 제품 선택 두 개, mode=rollback, 같은 고정 커밋, 같은 스위치", () => {
+  const rb = YAML.parse(fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8"));
+  assert.deepEqual(Object.keys(rb.on), ["workflow_dispatch"]);
+  const inp = rb.on.workflow_dispatch.inputs;
+  assert.deepEqual(inp.product.options, ["devai-oauth", "devai-mcp"]);
+  assert.equal(inp.product.type, "choice");
+  assert.equal(inp.rollback_version.required, true);
+  assert.equal(inp.reason.required, true);
+  assert.deepEqual(Object.keys(inp).sort(), ["confirm_config_diff", "product", "reason", "rollback_version"]);
+  assert.deepEqual(rb.permissions, {});
+  const v = rb.jobs.validate;
+  assert.match(String(v.if), /github\.event_name == 'workflow_dispatch'/);
+  assert.match(String(v.if), /github\.ref == 'refs\/heads\/dev'/);
+  const r = rb.jobs.rollback;
+  assert.equal(r.uses, REUSABLE);
+  assert.deepEqual(r.needs, "validate");
+  assert.equal(r.with.mode, "rollback");
+  assert.equal(r.with.product, "${{ needs.validate.outputs.product }}");
+  assert.equal(r.with.rollback_version, "${{ needs.validate.outputs.rollback_version }}");
+  assert.equal(r.with.test_sha, undefined);
+  assert.equal(r.with.artifact_name, undefined);
+  assert.deepEqual(r.permissions, { contents: "read", actions: "read", "id-token": "write" });
+  assert.ok(String(r.if).includes(SWITCH), "배포와 같은 스위치");
+  for (const g of GUARD.slice(0, 1)) assert.ok(String(r.if).includes(g));
+  assert.match(String(r.if), /github\.event_name == 'workflow_dispatch'/);
+  for (const [name, job] of Object.entries(rb.jobs)) {
+    assert.equal(job.secrets, undefined, name);
+    if (name !== "rollback") assert.deepEqual(job.permissions, readOnly, name);
+  }
+  // 입력은 run 본문에 식으로 들어가지 않고 env로만 전달된다
+  for (const job of Object.values(rb.jobs)) for (const rr of runs(job)) assert.doesNotMatch(rr, /\$\{\{/);
+  const vr = runs(v).join("\n");
+  assert.match(vr, /\^\[1-9\]\[0-9\]\{0,8\}\$/, "버전 형식 검사");
+  assert.match(vr, /\^\[\^\[:cntrl:\]\]\{1,200\}\$/, "사유 한 줄·길이 검사");
+  assert.match(vr, /devai-oauth\|devai-mcp\)/);
+});
+
+test("되돌리기 workflow에 배포 workflow와 같은 pin, 같은 concurrency 이름 충돌 없음", () => {
+  const rbText = fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8");
+  assert.doesNotMatch(rbText, /dev-lambda-release-/);
+  assert.doesNotMatch(rbText, /cancel-in-progress:\s*true/);
+  for (const u of [...rbText.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1])) {
+    assert.match(u, /@[0-9a-f]{40}$/, u);
+  }
+});
+
+// 결과 분류: 값마다 하나씩
+const CLASSIFY = path.join(ROOT, "scripts/deploy/dev-lambda-classify.sh");
+const classify = (result, state) => {
+  const r = spawnSync("bash", [CLASSIFY, result, state], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+test("분류: deployed는 SUCCESS", () => assert.equal(classify("success", "deployed"), "SUCCESS"));
+test("분류: already_deployed는 SUCCESS", () => assert.equal(classify("success", "already_deployed"), "SUCCESS"));
+test("분류: rolled_back은 SUCCESS", () => assert.equal(classify("success", "rolled_back"), "SUCCESS"));
+test("분류: already_at_target은 SUCCESS", () => assert.equal(classify("success", "already_at_target"), "SUCCESS"));
+test("분류: superseded(성공 결과)는 SKIPPED, 성공이 아니다", () => assert.equal(classify("success", "superseded"), "SKIPPED"));
+test("분류: superseded라도 작업이 실패면 FAILED", () => assert.equal(classify("failure", "superseded"), "FAILED"));
+test("분류: blocked_db_migration(작업 실패)은 BLOCKED", () => assert.equal(classify("failure", "blocked_db_migration"), "BLOCKED"));
+test("분류: deployed_unverified는 FAILED", () => assert.equal(classify("failure", "deployed_unverified"), "FAILED"));
+test("분류: reverted는 FAILED", () => assert.equal(classify("failure", "reverted"), "FAILED"));
+test("분류: failed_manual_required는 FAILED", () => assert.equal(classify("failure", "failed_manual_required"), "FAILED"));
+test("분류: 빈 상태 + 작업 실패(쓰기 전 거절)는 BLOCKED", () => assert.equal(classify("failure", ""), "BLOCKED"));
+test("분류: 빈 상태 + 작업 성공은 성공으로 보지 않고 FAILED", () => assert.equal(classify("success", ""), "FAILED"));
+test("분류: 빈 상태 + 작업 취소는 FAILED", () => assert.equal(classify("cancelled", ""), "FAILED"));
+test("분류: 모르는 상태 값은 FAILED", () => assert.equal(classify("success", "something_new"), "FAILED"));
+test("분류: 성공 상태라도 작업이 취소되면 FAILED", () => assert.equal(classify("cancelled", "deployed"), "FAILED"));
+
 test("공개 파일에 계정 번호·역할 ARN·비밀 이름·함수 이름을 적지 않는다", () => {
-  for (const [rel, t] of [[WF_REL, WF_TEXT], [DOC_REL, DOC]]) {
+  const RB_TEXT = fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8");
+  for (const [rel, t] of [[WF_REL, WF_TEXT], [ROLLBACK_REL, RB_TEXT], [DOC_REL, DOC]]) {
     assert.doesNotMatch(t, /\b\d{12}\b/, `${rel}: 12자리 계정 번호 형태 금지`);
     assert.doesNotMatch(t, /arn:aws/, `${rel}: ARN 금지`);
     assert.doesNotMatch(t, /dev-platform-(oauth|mcp)|ranikun-(platform|finance|carelog)-dev/, `${rel}: 함수 이름 금지`);

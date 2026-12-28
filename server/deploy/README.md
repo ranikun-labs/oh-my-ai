@@ -236,10 +236,19 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 
 ## DEV Lambda 자동 배포 (RPL-647, 기본 꺼짐)
 
-- 대상: OAuth 함수(`devai-oauth`)와 MCP 함수(`devai-mcp`). 호출자는 `.github/workflows/dev-lambda-auto-deploy.yml`이다.
+- 대상: OAuth 함수(`devai-oauth`)와 MCP 함수(`devai-mcp`). 자동 배포 호출자는 `.github/workflows/dev-lambda-auto-deploy.yml`, 되돌리기 호출자는 `.github/workflows/dev-lambda-rollback.yml`이다.
 - 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `b96bfd2d`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
 - 동작: dev에 push될 때마다 스위치가 켜져 있으면 전체 시험(baseline과 같은 명령)을 돌리고, 같은 커밋에서 두 함수 ZIP을 한 번씩 빌드해 배포를 요청한다. 경로 필터는 없다. 바뀌지 않은 함수는 도구가 `already_deployed`로 끝낸다.
-- 스위치가 꺼져 있으면 시험·빌드·배포를 시작하지 않는다. summary에 "배포 안 함"만 남으며, 이는 배포 성공이 아니다.
+- 스위치가 꺼져 있으면 시험·빌드·배포·되돌리기를 시작하지 않는다. summary에 "SKIPPED"만 남으며, 이는 성공이 아니다.
+
+### 결과 표시
+
+| 표시 | 뜻 | 실행 결과 |
+|---|---|---|
+| SUCCESS | 새 버전 배포(`deployed`, `already_deployed`) 또는 되돌리기 완료(`rolled_back`, `already_at_target`) | 성공 |
+| SKIPPED | 더 새 커밋이 처리(`superseded`), 또는 스위치 꺼짐 | 성공 아님, 배포 안 함 |
+| BLOCKED | 쓰기 전에 멈춤(`blocked_db_migration`, 빈 상태와 작업 실패). 켜기 전제나 승인 부족 | 실패 |
+| FAILED | 확인 실패로 되돌림(`reverted`), 사람 확인 필요(`deployed_unverified`, `failed_manual_required`), 시험·빌드 실패, 모르는 값 | 실패 |
 
 ### 켜는 조건
 
@@ -248,14 +257,14 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 1. Owner가 켜기를 승인하고, 실계정 시험이 끝났다고 확인했다.
 2. 두 함수에 별칭 `live`가 있고 공개 API 연결이 `live`를 가리킨다. 지금은 별칭이 없어 재사용 워크플로가 쓰기 전에 멈춘다(platform-infra 문서 12.5절). 이 전환은 AWS 변경이라 Owner 승인 뒤 사람이 한다.
 3. 재사용 워크플로의 호출 역할, 신뢰 정책(환경 이름과 워크플로 커밋 고정), S3 아티팩트 버킷이 준비됐다(platform-infra 문서 5절·7절).
-4. 되돌리기 호출 워크플로를 먼저 준비한다. 지금 없다. 이 저장소에는 `mode=rollback`을 호출하는 워크플로가 없어, 되돌리기는 지금 이 저장소에서 실행할 수 없다. 이번 변경은 되돌리기 워크플로를 만들지 않는다.
-5. 환경 두 개(`dev-lambda-devai-oauth`, `dev-lambda-devai-mcp`)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다. 환경 설정은 다음과 같다.
+4. 환경 두 개(`dev-lambda-devai-oauth`, `dev-lambda-devai-mcp`)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다.
    - 배포 브랜치는 `dev`만 허용한다.
    - 필수 검토자 유무는 Owner가 정한다.
-6. 변수는 위치를 맞춰 넣는다.
-   - 저장소 변수(Settings → Variables, repository): `DEV_LAMBDA_RELEASE_ENABLED`(스위치, 마지막에 `true`), `DEV_LAMBDA_DEVAI_OAUTH_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_OAUTH_DB_APPLIED_SHA_PARAMETER`, `DEV_LAMBDA_DEVAI_MCP_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_MCP_DB_APPLIED_SHA_PARAMETER`. 이 값들은 호출자 작업이 읽는다. 비어 있으면 릴리스가 거절된다(fail closed).
-   - 환경 변수(각 `dev-lambda-devai-*` 환경): `DEV_LAMBDA_RELEASER_ROLE_ARN`, `DEV_LAMBDA_ARTIFACT_BUCKET`, `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`. 재사용 워크플로의 릴리스 작업이 환경을 지정해 읽는다.
-   - 스위치는 저장소 변수만 쓴다. 같은 이름을 환경에 두지 않는다.
+5. 되돌리기 워크플로(`dev-lambda-rollback.yml`)는 이 변경에 포함됐다. 켜기 전에 dev 브랜치에서 실행 가능한지 확인한다(함수 입력 검사 뒤 BLOCKED로 멈추는지 포함).
+6. 변수는 읽는 작업 위치에 맞춰 넣는다.
+   - 저장소 변수(repository): `DEV_LAMBDA_RELEASE_ENABLED`(스위치, 마지막에 `true`). 자동 배포와 되돌리기가 함께 읽는다. 같은 이름을 환경에 두지 않는다.
+   - 저장소 변수(repository): `DEV_LAMBDA_DEVAI_OAUTH_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_OAUTH_DB_APPLIED_SHA_PARAMETER`, `DEV_LAMBDA_DEVAI_MCP_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_MCP_DB_APPLIED_SHA_PARAMETER`. 호출자 작업이 `with`로 읽는다. 비어 있으면 릴리스가 거절된다(fail closed).
+   - 환경 변수(각 `dev-lambda-devai-*` 환경): `DEV_LAMBDA_RELEASER_ROLE_ARN`, `DEV_LAMBDA_ARTIFACT_BUCKET`, `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`. 재사용 워크플로의 배포·되돌리기 작업이 환경을 지정해 읽는다. 환경마다 값이 다를 수 있다.
 
 ### 켜는 순서
 
@@ -267,11 +276,17 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 ### 되돌리기
 
 - 자동 배포를 멈추려면 `DEV_LAMBDA_RELEASE_ENABLED`를 `true`가 아닌 값으로 바꾸거나 지운다. 다음 push부터 시험과 배포를 하지 않는다. 이미 배포된 코드는 그대로다.
-- 이미 배포된 버전을 되돌리는 경로는 지금 없다. 되돌리기 호출 워크플로를 준비하기 전까지는 platform-infra 문서 4절의 절차를 사람이 직접 따를 수 없다. 되돌리기 워크플로가 생기면 이 절을 고친다.
+- 이미 배포된 버전을 되돌리려면 `DEV Lambda rollback (manual)` workflow를 사람이 실행한다.
+  1. Actions에서 `DEV Lambda rollback (manual)`을 연다. Run workflow의 브랜치는 `dev`만 쓴다.
+  2. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다.
+  3. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다.
+  4. 환경 `dev-lambda-devai-*`의 승인이 필요하면 승인한다.
+- 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다.
+- 되돌리기 결과가 BLOCKED이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
 
 ### 확인 방법
 
-- Actions 실행의 `DEV Lambda auto deploy summary`에서 함수별 줄이 "배포 완료"여야 성공이다. "배포 안 함"은 배포가 일어나지 않았다는 뜻이다. "실패"는 확인이 필요하다는 뜻이다.
-- `aws lambda get-alias`로 `live`가 새 게시 버전을 가리키는지 읽기만 한다.
+- Actions 실행의 summary에서 함수별 줄이 SUCCESS여야 배포 또는 되돌리기가 끝난 것이다. SKIPPED와 BLOCKED는 성공이 아니다.
+- `aws lambda get-alias`로 `live`가 기대한 게시 버전을 가리키는지 읽기만 한다.
 - 공개 확인은 응답 형식만 본다. 로그인 성공이나 폐기된 토큰의 거부는 증명하지 않는다. Owner가 실제 로그인으로 확인한다.
 - 시험: `node scripts/test-dev-lambda-auto-deploy-workflow.mjs`(AWS 호출 없음).
