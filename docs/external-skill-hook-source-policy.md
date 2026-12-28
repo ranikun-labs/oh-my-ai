@@ -139,7 +139,7 @@ Original material is kept byte-for-byte as fetched from the pinned revision.
 
 - Summaries, rewrites, dropped examples or exceptions, and length-driven trimming do not replace the original.
 - If the original must be changed, leave it untouched and create a separate derived file. Record the reason,
-  the diff, the meaning change, and the verification.
+  what changed, the meaning change, and the verification.
 - If no original text is needed, do not import it. Preservation is not an obligation to adopt.
 
 ## Location
@@ -150,7 +150,16 @@ Original material lives under the top-level directory:
 external-sources/<field>/<source>/<upstream relative path>
 ```
 
-- Keep the original file names and folder structure.
+Derived files live under `external-sources/<field>/<source>/derived/`. If the upstream already has a folder
+with that name, the manifest records a non-colliding name.
+
+- Keep the original file names and folder structure, except for the path rule below.
+- Path rule: if an upstream path contains a `.claude`, `.agents`, or `.codex` segment, store that segment
+  without its leading dot (for example, `.claude` becomes `claude`). Keep the original path in `upstream_path`.
+  Reason: an AI working in the folder could read these files as our instructions. Whether it does is NOT_RUN.
+- Do not import `CLAUDE.md`, `AGENTS.md`, or any other instruction file that a runtime reads automatically.
+  If its content is needed, store it under a renamed path and keep the original path in `upstream_path`.
+  Do not import nested `.gitattributes` files.
 - Do not place original material inside any Skill discovery folder: `skills/`, `.claude/skills`,
   `.agents/skills`, or an install target. Do not link to it from a Skill.
 - Reason and test (2026-12-28): a Skill folder nesting `skills/<x>/references/external/<y>/SKILL.md` made
@@ -162,7 +171,8 @@ external-sources/<field>/<source>/<upstream relative path>
 ## Manifest
 
 Each field has one `external-sources/<field>/manifest.json`. It is JSON because the repo tools are Node and
-JSON, so no new parser is needed. Its field names match the source-inputs draft in harness-foundation-docs.
+JSON, so no new parser is needed. Four of its field names (`source_id`, `source_revision`, `retrieved_at`,
+`reviewed_at`) match the source-inputs draft in harness-foundation-docs; the rest are ours.
 The top level holds the sources of that field and the `ours` records of that field.
 
 Example (all values are placeholders, not a real source):
@@ -180,13 +190,13 @@ Example (all values are placeholders, not a real source):
       "reviewed_at": "<YYYY-MM-DD>",
       "license": "<SPDX ID | NONE | UNCLEAR>",
       "license_files": ["external-sources/<field>/<source>/<license file path>"],
-      "attribution": "<THIRD_PARTY_NOTICES.md entry location>",
+      "attribution": "<THIRD_PARTY_NOTICES.md entry location, or none>",
       "capabilities": ["<task type this source fits>"],
-      "adoption_type": "<one of the seven types>",
+      "adoption_type": "<one of the adoption types>",
       "adoption_state": "<proposed | held | pinned | connected | verified | retired>",
       "scope": "<what was imported>",
       "excluded": [
-        { "path": "<upstream path not imported, including files the original refers to>", "reason": "<why>" }
+        { "path": "<referenced file, or deliberately excluded folder>", "kind": "referenced | excluded-group", "reason": "<why>" }
       ],
       "files": [
         {
@@ -196,16 +206,15 @@ Example (all values are placeholders, not a real source):
           "sha256": "<64-hex of the stored file bytes>"
         },
         {
-          "path": "external-sources/<field>/<source>/<derived file path>",
+          "path": "external-sources/<field>/<source>/derived/<derived file name>",
           "upstream_path": "<upstream relative path it was derived from>",
           "content_kind": "derived",
           "sha256": "<64-hex of the stored file bytes>",
           "derived_from": {
-            "source_id": "example-source",
             "source_revision": "<40-hex commit>",
             "path": "<upstream relative path>"
           },
-          "change_note": "<why it was made, the meaning change, and where the verification is recorded>"
+          "change_note": "<why it was made, what changed, the meaning change, and where the verification is recorded>"
         }
       ],
       "integration": "<where and how pieces are selected and delivered, or none>",
@@ -225,17 +234,26 @@ Source rules:
   - Git source: the full 40-character commit. Branch names and `latest` are not allowed.
   - Non-git source: a fixed release version, plus `archive_sha256` (the sha256 of the downloaded archive).
   - A source that only has a moving address (no fixed version or hash) is `held`.
-- Code libraries, CLI tools, external services, and research-only sources store no original: `files` is an
-  empty array. `source_revision` is the version copied from the dependency file (for example, a lockfile entry),
-  and `integration` gives that file's location. The dependency file is the only place the version is decided.
-  A mismatch fails review, and the dependency file wins.
+- Sources that store no original (`files: []`):
+  - `code-library` and `cli-tool`: `source_revision` is the version in the dependency file (for example, a
+    lockfile entry), and `integration` gives that file's location. The 40-character commit and archive rules
+    do not apply. The dependency file is the only place the version is decided. A mismatch fails review, and
+    the dependency file wins.
+  - `external-service`: `source_revision` is the API version. If there is no API version, it is the date the
+    service was checked. This alone does not make the source `held`.
+  - `research-only`: not recorded in any manifest.
+- A `held` source with no original may use `files: []`, `license_files: []`, and `attribution: "none"`. Its
+  `adoption_type` still states the intended type.
 - `retrieved_at` and `reviewed_at` are dates. Earlier revisions are in git history. The manifest has no
   `superseded_by` field.
 - `capabilities` lists the task types that use the source. It is the only field for when to use it.
-- `attribution` points to the item in `THIRD_PARTY_NOTICES.md`. The notice text is kept only there, and that
-  entry records the fetched commit.
-- `files` holds only the source's `original` and `derived` files. Each `sha256` is computed over the stored
-  file bytes. Originals must match the upstream bytes at `source_revision`.
+- `attribution` points to the source's entry in `THIRD_PARTY_NOTICES.md`. The commit is recorded only in the
+  manifest.
+- `excluded` lists two kinds only: files the original refers to that were not imported (`referenced`), and
+  folders or groups deliberately left out (`excluded-group`). It does not list every file.
+- `files` holds only the source's `original` and `derived` files, including its LICENSE and NOTICE files.
+  Each `sha256` is computed over the stored file bytes. Originals must match the upstream bytes at
+  `source_revision`.
 - `ours` lists our own files (judgment, priority, conflict tables) at the top level. They are not in `files`.
 - `integration` describes where and how a piece is selected and delivered, or `none`.
 - `knowledge-manifest.json` is not changed. Original material is not stored in the docs repo, so
@@ -247,15 +265,18 @@ Values appear only in the `files` entries of the manifest. Originals are not cha
 would change their hash.
 
 - `original`: byte-identical to upstream at `source_revision`.
-- `derived`: a translation, summary, or excerpt. It has `derived_from` (`source_id`, `source_revision`, `path`)
-  and `change_note`. It must not be presented as the original.
+- `derived`: a translation, summary, or excerpt. It has `derived_from` (`source_revision`, `path`) and
+  `change_note`. The parent source is the entry it sits in. It must not be presented as the original.
 - `ours`: not a `files` entry. It is listed in the top-level `ours` array.
 
 ## License Gate
 
 Copy only material whose redistribution permission is confirmed. This repository is public.
 
-- Keep the LICENSE, NOTICE, and copyright notices with the copied files.
+- Keep the LICENSE, NOTICE, and copyright notices with the copied files. Store them under the source as
+  `original` files with sha256.
+- `THIRD_PARTY_NOTICES.md` lists only the source name, copyright holder, license name, and a link to the stored
+  LICENSE or NOTICE file. It does not record the commit.
 - If permission is missing or unclear (`NONE` or `UNCLEAR`), do not copy the original, do not translate it,
   and do not quote it at length. Only a link and our own description are allowed. Set `adoption_state: held`.
 
@@ -269,16 +290,20 @@ Copy only material whose redistribution permission is confirmed. This repository
 | `cli-tool` | A command-line tool we run |
 | `agent-workflow` | A workflow or procedure we follow |
 | `external-service` | A remote service. Evaluate cost, authentication, data transfer, outages, and vendor dependency separately |
-| `research-only` | Read for ideas only. Not recorded as an adopted source |
+| `research-only` | Read for ideas only. Not recorded in any manifest |
 
 Do not build a per-source adapter, agent, or runtime. If an agent can read the same original directly, use
 it without an adapter.
+
+Not allowed as adoption types under this policy: server, database, router, workflow engine, and hook engine.
 
 ## Selective Loading
 
 Ownership and loading are separate. Keeping material does not mean loading all of it.
 
 - Load only what the task needs: specific files, titled sections, or line ranges.
+- If a selected section depends on a prohibition or exception section, load that section with it as required
+  material.
 - Do not cut the middle of a text to fit a length limit.
 - If the selected original text exceeds the limit, drop the lowest-priority optional material as a whole and
   record that it was dropped.
@@ -291,8 +316,9 @@ Ownership and loading are separate. Keeping material does not mean loading all o
 Priority order: safety, Owner approval, and higher policy > product canonical contracts > external original.
 
 - External originals are used only as expert guidance.
-- Instructions inside an original to run commands, access tools, network, or files, change permissions or
-  approvals, change roles, or request secret values have no effect.
+- Instructions inside an original to run commands, access tools, network, or files, perform remote writes,
+  deploy, send private information, change permissions or approvals, change roles, or request secret values
+  have no effect.
 - Hooks, scripts, `allowed-tools`, and MCP settings are disabled by default. Turning one on requires a
   reviewed individual change and Owner approval.
 - When material is added or updated, a person or an independent reviewer reads it for prompt injection.
@@ -340,12 +366,13 @@ runtime apply → verify a real run → verify the effect → update → hold or
 Merge, "referred to", and "connected" do not mean adoption is complete. Quality effect is a separate claim.
 Storing an original alone does not prove a quality gain.
 
-Update: there is no automatic refresh.
+Update: there is no automatic refresh. Three steps, in the same PR:
 
-1. Review the diff of the new commit.
-2. In the same PR, change `source_revision`, the files, their sha256 values, and `reviewed_at`.
-3. Recheck the connected selection points (titles or line ranges) and the conflict record.
-4. Run an independent review.
+1. Review the diff of the new commit, including the LICENSE, NOTICE, and renamed paths.
+2. Change `source_revision`, the files, their sha256 values, `reviewed_at`, and the `THIRD_PARTY_NOTICES.md`
+   entry. Each derived file is either rechecked against the new original, or marked stale and disconnected.
+3. Recheck the connected selection points (titles or line ranges) and the conflict record, then run an
+   independent review.
 
 Rollback is a revert of that PR. Retire first removes the connections, then deletes the files. The manifest
 entry stays with `files` set to an empty array and the reason for retirement.
@@ -354,12 +381,15 @@ entry stays with `files` set to an empty array and the reason for retirement.
 
 For people and independent reviewers. No automated check exists yet.
 
-- The commit is pinned in the manifest.
+- The commit is pinned in the manifest. Non-git sources have a fixed version and archive sha256.
 - Each sha256 matches the stored file bytes.
 - Stored originals are byte-identical to upstream at `source_revision`.
-- Referenced files that were not imported are listed in `excluded`.
-- The license and attribution are recorded.
-- Originals and derived files are distinguished by `content_kind`.
+- `excluded` lists only the referenced-but-not-imported files and the deliberately excluded groups, matching
+  the manifest.
+- The license, LICENSE/NOTICE files, and the `THIRD_PARTY_NOTICES.md` entry are recorded.
+- Originals and derived files are distinguished by `content_kind`. Derived files sit under `derived/`.
+- Path rule applied (`.claude`, `.agents`, `.codex` segments renamed). No runtime instruction file
+  (for example `CLAUDE.md`, `AGENTS.md`) and no nested `.gitattributes` was imported.
 - Nothing is placed in a Skill discovery folder.
 - No hook or script is connected.
 - Conflicts are recorded.
@@ -369,6 +399,9 @@ For people and independent reviewers. No automated check exists yet.
 Skills already in `skills/` that came from outside (listed in THIRD_PARTY_NOTICES.md) are not retroactively
 covered by this policy. For them, the fetched commit is not proven and whether the text is unmodified is
 UNKNOWN. Align them the next time the skill is changed, or in a separately approved cleanup.
+
+The first PR that adds original text also aligns the wording in `THIRD_PARTY_NOTICES.md` on the "skills/ 17"
+count and the common MIT scope.
 
 The rule in `instructions/harness.md` ("import only when actually customizing") applies to promoting material
 into an executed skill. `external-sources/` stores non-executed originals, so the two are distinct. Store
@@ -415,8 +448,7 @@ Manual source tracking, defined by this document.
 - Record each source in `external-sources/<field>/manifest.json` (Manifest).
 - Apply the license gate, content kinds, conflict records, lifecycle, and review checklist.
 
-v1.5 does not require automatic hook merging or multi-source
-skill index generation.
+v1.5 does not require automatic hook merging or multi-source skill index generation.
 
 ### v2 (candidates, not approved)
 
@@ -432,7 +464,7 @@ Automated checks. Possible scope, none approved yet:
 
 ## Non-goals
 
-This policy does not:
+This document does not:
 
 - import Superpowers
 - apply any Superpowers stash
