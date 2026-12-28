@@ -1485,7 +1485,8 @@ try {
   // 상한 초과: 앞 50개 폴더 밖의 저장소는 보지 않으므로 unavailable 유지.
   const capParent = makeDir(path.join(parentSandbox, "cap"));
   for (let index = 0; index < 50; index += 1) {
-    makeDir(path.join(capParent, `a${String(index).padStart(2, "0")}`));
+    // The cap counts folders with a .git marker (RPL-120 review), so the decoys carry one.
+    makeDir(path.join(capParent, `a${String(index).padStart(2, "0")}`, ".git"));
   }
   markUnresolved(makeChildRepo(capParent, "zz"), "prior-session");
   assert.match(sessionStartFrom(capParent), /availability: unavailable \(worktree_identity_unavailable\)/);
@@ -1504,6 +1505,123 @@ try {
   pass("RPL-120 Git 저장소 안: 기존 동작 유지");
   } finally {
     fs.rmSync(parentSandbox, { recursive: true, force: true });
+  }
+}
+
+// RPL-120 follow-up (review MAJOR-1, MINOR-1..3): count unverified child repositories, other-runtime notices, name sanitizing, ancestor .git guard.
+{
+  const followSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "oh-my-ai-parent-followup."));
+  try {
+    const followXdg = path.join(followSandbox, "xdg");
+    const followEnv = { ...process.env, XDG_STATE_HOME: followXdg };
+    const makeDir = (directory) => {
+      fs.mkdirSync(directory, { recursive: true });
+      return directory;
+    };
+    const initRepo = (parent, name) => {
+      const directory = makeDir(path.join(parent, name));
+      runGit(directory, ["init", "-q"]);
+      return directory;
+    };
+    const makeChildRepo = (parent, name) => {
+      const directory = initRepo(parent, name);
+      runGit(directory, ["config", "user.email", "fixture@example.invalid"]);
+      runGit(directory, ["config", "user.name", "Fixture"]);
+      fs.writeFileSync(path.join(directory, "README.md"), `${name}\n`, "utf8");
+      runGit(directory, ["add", "README.md"]);
+      runGit(directory, ["commit", "-qm", "fixture"]);
+      return directory;
+    };
+    const markUnresolved = (repo, runtime) => {
+      const hookName = runtime === "codex" ? "codex" : "claude";
+      const result = runEntry(repo, followEnv, ["hook", hookName, "PostToolUse"], {
+        session_id: `${runtime}-follow-session`,
+        cwd: repo,
+        hook_event_name: "PostToolUse",
+        tool_name: runtime === "codex" ? "apply_patch" : "Edit",
+        tool_use_id: `${path.basename(repo)}-${runtime}-follow`,
+        tool_input: {},
+      });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const markClean = (repo) => {
+      markUnresolved(repo, "claude");
+      const result = runEntry(repo, followEnv, ["context-checkpoint", "resolve", "no-update", "--json"]);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    };
+    const sessionStartFrom = (cwd, runtime = "claude") => {
+      const result = runEntry(cwd, followEnv, ["hook", runtime, "SessionStart"], {
+        session_id: `${runtime}-follow-new-session`,
+        cwd,
+        hook_event_name: "SessionStart",
+        source: "startup",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout).systemMessage || "";
+    };
+
+    // MAJOR-1 A: 상한 50개는 .git이 있는 폴더 기준. 앞에 정리된 저장소 1개, 51번째 .git 폴더에 미해결 저장소.
+    const overflowParent = makeDir(path.join(followSandbox, "overflow"));
+    markClean(makeChildRepo(overflowParent, "a-clean"));
+    for (let index = 0; index < 49; index += 1) {
+      initRepo(overflowParent, `b${String(index).padStart(2, "0")}`);
+    }
+    markUnresolved(makeChildRepo(overflowParent, "z-unresolved"), "claude");
+    const overflowMessage = sessionStartFrom(overflowParent);
+    assert.match(overflowMessage, /하위 저장소: a-clean/);
+    assert.match(overflowMessage, /확인하지 못한 하위 저장소 1개/);
+    pass("RPL-120 follow-up A: 상한 밖 미해결 저장소를 침묵하지 않고 확인하지 못한 개수로 표시");
+
+    // MAJOR-1 B: 정리된 저장소 1개와 .git이 깨진 저장소 1개.
+    const brokenParent = makeDir(path.join(followSandbox, "broken"));
+    markClean(makeChildRepo(brokenParent, "alpha"));
+    makeDir(path.join(brokenParent, "broken-git", ".git"));
+    const brokenMessage = sessionStartFrom(brokenParent);
+    assert.match(brokenMessage, /하위 저장소: alpha/);
+    assert.match(brokenMessage, /확인하지 못한 하위 저장소 1개/);
+    pass("RPL-120 follow-up B: 깨진 .git 저장소를 확인 실패로 세고 침묵하지 않음");
+
+    // MAJOR-1 0개 + 실패: 저장된 상태를 못 찾으면 기존 unavailable 안내 유지.
+    const onlyBrokenParent = makeDir(path.join(followSandbox, "only-broken"));
+    makeDir(path.join(onlyBrokenParent, "broken-git", ".git"));
+    assert.match(sessionStartFrom(onlyBrokenParent), /availability: unavailable \(worktree_identity_unavailable\)/);
+    pass("RPL-120 follow-up: 상태를 하나도 못 찾고 실패가 있으면 unavailable 유지");
+
+    // MINOR-1: 이 런타임 기록은 없고 다른 런타임 미해결만 있으면 한 줄로 알린다.
+    const otherParent = makeDir(path.join(followSandbox, "other-runtime"));
+    markUnresolved(makeChildRepo(otherParent, "codex-only"), "codex");
+    const otherMessage = sessionStartFrom(otherParent, "claude");
+    assert.match(otherMessage, /다른 런타임의 미해결 Context Checkpoint: 1개/);
+    pass("RPL-120 follow-up MINOR-1: 다른 런타임의 미해결 개수를 한 줄로 알림");
+
+    // MINOR-2: 폴더 이름의 제어 문자는 치환하고 80자로 제한한다.
+    const nameParent = makeDir(path.join(followSandbox, "names"));
+    markUnresolved(makeChildRepo(nameParent, "bad\u0001name"), "claude");
+    markUnresolved(makeChildRepo(nameParent, `${"y".repeat(100)}`), "claude");
+    const nameMessage = sessionStartFrom(nameParent);
+    assert.doesNotMatch(nameMessage, /\u0001/);
+    assert.match(nameMessage, /bad name/);
+    assert.doesNotMatch(nameMessage, new RegExp("y".repeat(81)));
+    pass("RPL-120 follow-up MINOR-2: 제어 문자 치환과 이름 80자 제한");
+
+    // MINOR-3: 시작 폴더 자체에 .git이 있으면(git 실패) 하위 폴더 조회로 넘어가지 않는다.
+    const brokenTop = makeDir(path.join(followSandbox, "broken-top"));
+    makeDir(path.join(brokenTop, ".git"));
+    markClean(makeChildRepo(brokenTop, "alpha"));
+    const brokenTopMessage = sessionStartFrom(brokenTop);
+    assert.match(brokenTopMessage, /availability: unavailable \(worktree_identity_unavailable\)/);
+    assert.doesNotMatch(brokenTopMessage, /하위 저장소/);
+    pass("RPL-120 follow-up MINOR-3: 시작 폴더나 위에 .git이 있으면 하위 조회 없이 기존 안내");
+
+    // Codex 상위 폴더 사례: 자기 런타임 기록을 읽고, 다른 런타임 기록은 한 줄로 알림.
+    const codexParent = makeDir(path.join(followSandbox, "codex-parent"));
+    markUnresolved(makeChildRepo(codexParent, "codex-alpha"), "codex");
+    const codexMessage = sessionStartFrom(codexParent, "codex");
+    assert.match(codexMessage, /하위 저장소: codex-alpha/);
+    assert.match(codexMessage, /미해결 Context Checkpoint: 1개/);
+    pass("RPL-120 follow-up Codex: 상위 폴더에서 자기 런타임 상태를 안내");
+  } finally {
+    fs.rmSync(followSandbox, { recursive: true, force: true });
   }
 }
 

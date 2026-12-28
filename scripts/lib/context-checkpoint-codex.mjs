@@ -45,9 +45,9 @@ export function handleCodexCheckpointHook(eventName, rawInput, options = {}) {
       env: options.env,
       gitBudgetMs: hookGitBudgetMs(options.env),
     });
-    if (Array.isArray(notification.repositories)) {
-      const message = parentRepositoriesMessage(notification);
-      return { systemMessage: message, additionalContext: message };
+    if (notification.parent_scan) {
+      const message = parentScanMessage(notification);
+      return message ? { systemMessage: message, additionalContext: message } : {};
     }
     if (notification.availability !== "available") {
       return unavailableOutput(eventName, notification.reason_code);
@@ -131,15 +131,37 @@ function unavailableOutput(eventName, reasonCode) {
   };
 }
 
-function parentRepositoriesMessage({ repositories, more_repository_count: moreCount }) {
+function parentScanMessage({
+  repositories,
+  more_repository_count: moreCount,
+  unverified_repository_count: unverifiedCount,
+  other_runtime_unresolved_count: otherCount,
+  notify,
+  prior_unresolved_count: priorCount,
+  repository_name: repositoryName,
+}) {
   const labels = { review_needed: "검토 필요", clean: "정리됨" };
-  return [
-    "상위 폴더에서 시작해 Context Checkpoint 상태를 읽었습니다.",
-    "저장된 상태가 있는 하위 저장소가 여러 개라 하나를 고르지 않았습니다:",
-    ...repositories.map(repo => `- ${repo.name}: ${labels[repo.checkpoint_state] || "알 수 없음"}, 미해결 ${repo.unresolved_count ?? "알 수 없음"}개`),
-    moreCount > 0 ? `외 ${moreCount}개` : "",
-    "확인할 저장소 폴더에서 다시 시작하세요.",
-  ].filter(Boolean).join("\n");
+  const extra = [];
+  if (otherCount > 0) extra.push(`다른 런타임의 미해결 Context Checkpoint: ${otherCount}개`);
+  if (unverifiedCount > 0) extra.push(`확인하지 못한 하위 저장소 ${unverifiedCount}개`);
+  const lines = [];
+  if (repositories.length > 1) {
+    lines.push(
+      "상위 폴더에서 시작해 Context Checkpoint 상태를 읽었습니다.",
+      "저장된 상태가 있는 하위 저장소가 여러 개라 하나를 고르지 않았습니다:",
+      ...repositories.map(repo => `- ${repo.name}: ${labels[repo.checkpoint_state] || "알 수 없음"}, 미해결 ${repo.unresolved_count ?? "알 수 없음"}개`),
+      moreCount > 0 ? `외 ${moreCount}개` : "",
+      "확인할 저장소 폴더에서 다시 시작하세요.",
+    );
+  } else if (notify) {
+    lines.push(unresolvedMessage(priorCount, repositoryName));
+  } else if (extra.length > 0) {
+    lines.push(`하위 저장소: ${repositoryName} (상위 폴더에서 시작해 읽었습니다)`);
+  } else {
+    return "";
+  }
+  lines.push(...extra);
+  return lines.filter(Boolean).join("\n");
 }
 
 function unresolvedMessage(unresolvedCount, repositoryName) {
