@@ -15,7 +15,7 @@ import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { addLateMotionRules, lateMotionReserve, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
+import { addLateMotionRules, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
 import { ExternalError, externalBlock, resolveForm, selectExternal } from "./external.mjs";
@@ -174,7 +174,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading });
       // 수정 단계에서 생길 수 있는 가장 큰 필수 목록(폼·움직임 모두)과 우리 움직임 절 몫을 미리 잡는다. 넘으면 AI를 부르기 전에 멈춘다.
       const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading }).required;
-      const reserve = lateMotionReserve({ config, context });
+      // 움직임 절 몫은 제작 전 첫 호출에서 한 번만 잰다. 이후 단계는 아직 안 넣은 몫만 남겨 두고, 넣은 절은 base에서 이미 센다.
+      context.lateSizes ??= lateMotionSizes({ config, context });
+      const reserve = lateMotionPending({ sizes: context.lateSizes, context });
       const base = measureInput({ context, request, limit: Infinity }).chars - (context.externalChars ?? 0);
       // 상한·선택 오류(ExternalError)는 아래 haltOnExternal이 AI를 부르기 전 막힘(BLOCKED)으로 바꾼다.
       const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });

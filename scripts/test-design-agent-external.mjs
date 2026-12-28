@@ -206,7 +206,7 @@ test("폼 판별: 설정이 없으면 이미 싣는 화면 원본에서 폼을 �
 
 // ---- 독립 검수 지적(M1·M2·M3, 작은 지적) 재현 시험 ----
 import { ExternalError, formSignal, resolveForm, requiredChars } from "./design-agent/external.mjs";
-import { drawn, goal, recheckOf, REQUEST, verdict, withRules } from "./fixtures/design-agent/kit.mjs";
+import { drawn, git, goal, recheckOf, REQUEST, verdict, withRules } from "./fixtures/design-agent/kit.mjs";
 
 const EXPERT_IDS = ["motion-timing", "motion-reduced", "motion-forbidden"];
 const MOTION_HTML = "<style>.a{transition:opacity 1s}</style>";
@@ -342,4 +342,32 @@ test("선택표: CL은 18행부터 싣고, UK는 3단계 발췌라고 적는다"
   const lines = fs.readFileSync(path.join(ROOT, "external-sources/design/impeccable/skill/reference/clarify.md"), "utf8").split("\n");
   assert.ok(L.units.CL.text.startsWith(`[발췌 L18-29]\n${lines[17]}`), "18행부터 시작");
   assert.ok(L.units.UK.text.startsWith("[3단계 발췌: 원문 과정 전체 중 3단계만 싣는다]"));
+});
+
+// Delta 지적 M1(가): 상한을 1,000자씩 훑는다. 결과는 "AI 0회로 멈춤"이거나 "끝까지 진행"뿐이어야 한다.
+// 첫 시안에서만 폼과 움직임이 생기는 경우를 부분·재설계 모두 본다. 뒤늦은 움직임 절 몫을 두 번 빼면 여기서 걸린다.
+test("M1(가): 상한을 1,000자씩 훑어도 AI를 부른 뒤 멈추는 경우가 없다", async () => {
+  const DOC = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n" + "시간 본문-7101 ".repeat(200) + "\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n" + "감소 본문-7102 ".repeat(100) + "\n### 1.3 금지\n" + "금지 본문-7103 ".repeat(100) + "\n";
+  const draft = "<form></form><style>.a{transition:opacity 1s}</style>";
+  const bad = [];
+  for (const requestType of ["partial", "redesign"]) {
+    for (let limit = 13000; limit <= 42000; limit += 1000) {
+      const ai = fakeAi(drawn(1, draft), { output: verdict({ issues: [goal("여백")] }) }, drawn(2, draft), recheckOf());
+      const w = world({ mutate: (config, { design }) => {
+        config.externalGuidance = { enabled: true };
+        config.limits.contextChars = limit;
+        Object.assign(config.products.sample.screens.list, requestType === "partial" ? { requestType: "partial" } : { surface: "task" });
+        fs.mkdirSync(path.join(design, "docs/rules"), { recursive: true });
+        fs.writeFileSync(path.join(design, "docs/rules/motion.md"), DOC);
+        git(design, "add", "-A");
+        git(design, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "motion");
+      } });
+      const r = await go(ai, { w });
+      const halted = r.run.result === "BLOCKED" && ai.calls.length === 0;
+      const finished = r.run.result !== "BLOCKED" && !r.run.halt;
+      console.log("##", requestType, limit, ai.calls.length, r.run.result, r.run.halt?.step ?? "", r.run.external?.reserve_chars);
+      if (!halted && !finished) bad.push(`${requestType} ${limit}: AI ${ai.calls.length}회, ${r.run.result}, ${r.run.halt?.reason ?? ""}`.slice(0, 200));
+    }
+  }
+  assert.deepEqual(bad, [], "AI 0회로 멈춤 또는 끝까지 진행만 있어야 한다");
 });
