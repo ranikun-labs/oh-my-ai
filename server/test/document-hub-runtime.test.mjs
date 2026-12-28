@@ -11,8 +11,8 @@ import { createDocumentHubHandlers } from "../document-hub/tools.mjs";
 const contract = JSON.parse(fs.readFileSync(new URL("../../contracts/document-hub-tools.schema.json", import.meta.url), "utf8"));
 const errorValid = new AjvJsonSchemaValidator().getValidator(contract.error);
 const ALL = "mcp:read documents:read documents:create";
-const ALICE = { accountId: "acct-alice", clientId: "client", grantId: "grant", scope: ALL };
-const BOB = { ...ALICE, accountId: "acct-bob" };
+const ALICE = { accountId: "5a1e0c7e-0000-4000-8000-00000000a11c", clientId: "client", grantId: "grant", scope: ALL };
+const BOB = { ...ALICE, accountId: "5a1e0c7e-0000-4000-8000-0000000000b0" };
 const CAT = "3f9a1c2b-4d5e-4f70-8192-a3b4c5d6e7f8";
 const NOW = "2026-12-23T00:00:00.123456Z";
 const MINUTE = 60_000;
@@ -120,7 +120,7 @@ describe("나눠 읽기", () => {
     assert.equal(hub.calls.length, before);
     const past = ok(await run(hub, "get", { document_id: id, offset: 13000, expected_version: 1 }));
     assert.deepEqual([past.content, past.next_offset, past.total_chars], ["", null, 13000]);
-    hub.docs.get(`acct-alice/${id}`).version = 2;
+    hub.docs.get(`5a1e0c7e-0000-4000-8000-00000000a11c/${id}`).version = 2;
     assertError(await run(hub, "get", { document_id: id, offset: 12000, expected_version: 1 }), "VERSION_CONFLICT");
   });
 });
@@ -131,7 +131,7 @@ describe("재전송", () => {
     const first = ok(await run(hub, "create", newDoc()));
     assert.equal(first.replayed, false);
     hub.time = 60 * MINUTE;
-    hub.docs.get(`acct-alice/${first.document.id}`).version = 3;
+    hub.docs.get(`5a1e0c7e-0000-4000-8000-00000000a11c/${first.document.id}`).version = 3;
     const again = ok(await run(hub, "create", newDoc()));
     assert.deepEqual([again.replayed, again.document.id, again.document.version], [true, first.document.id, 3]);
     assert.equal(hub.docs.size, 1);
@@ -142,7 +142,7 @@ describe("재전송", () => {
     for (const [change, replayed] of [[() => {}, true], [(h, k) => { h.docs.get(k).version = 2; }, false], [(h, k) => h.docs.delete(k), false], [h => { h.time = 10 * MINUTE; }, false]]) {
       const hub = fakeHub();
       const first = ok(await run(hub, "create", newDoc()));
-      change(hub, `acct-alice/${first.document.id}`);
+      change(hub, `5a1e0c7e-0000-4000-8000-00000000a11c/${first.document.id}`);
       const second = ok(await run(hub, "create", newDoc({ request_id: "req-2" })));
       assert.equal(second.replayed, replayed);
       assert.equal(second.document.id === first.document.id, replayed);
@@ -178,7 +178,7 @@ describe("계정과 권한", () => {
       contractVersion: 1, operation: "document.create", caller: ALICE, requestId: "req-1",
       body: { title: "제목", categoryId: CAT, content: "본문" },
     });
-    for (const key of ["accountId", "owner_id", "overwrite", "document_id"]) assertError(await run(hub, "create", { ...newDoc(), [key]: "acct-bob" }), "INVALID_REQUEST");
+    for (const key of ["accountId", "owner_id", "overwrite", "document_id"]) assertError(await run(hub, "create", { ...newDoc(), [key]: "5a1e0c7e-0000-4000-8000-0000000000b0" }), "INVALID_REQUEST");
     assert.equal(hub.calls.length, 1);
   });
 
@@ -242,6 +242,8 @@ describe("허브 오류", () => {
   test("문제 항목과 기다릴 시간은 계약에 맞는 값만 전한다", async () => {
     const reply = extra => replying({ ok: false, ...extra });
     assertError(await run(reply({ error: "INVALID_REQUEST", field: "categoryId", message: "비밀" }), "create", ARGS.create), "INVALID_REQUEST", { field: "category_id" });
+    // 서버의 멱등 키 이름은 requestId다. 도구 입력 이름 request_id로 바꿔 알려 준다(계약 §8).
+    assertError(await run(reply({ error: "INVALID_REQUEST", field: "requestId", message: "비밀" }), "create", ARGS.create), "INVALID_REQUEST", { field: "request_id" });
     assertError(await run(reply({ error: "INVALID_REQUEST", field: "비밀" }), "create", ARGS.create), "INVALID_REQUEST");
     assertError(await run(reply({ error: "RATE_LIMITED", retryAfterSeconds: 7 }), "usage", {}), "RATE_LIMITED", { retry_after_seconds: 7 });
     for (const retryAfterSeconds of [0, 1.5, "7", null]) assertError(await run(reply({ error: "RATE_LIMITED", retryAfterSeconds }), "usage", {}), "RATE_LIMITED");
@@ -289,7 +291,7 @@ describe("응답과 기록", () => {
     ok(await run(fakeHub(), "create", newDoc({ title: secret, content: secret })));
     for (const [name, args] of [["create", newDoc({ title: secret, content: secret })], ["search", { query: secret }], ["search", { query: secret, [secret]: 1 }]]) {
       const text = JSON.stringify(await run(failing, name, args));
-      assert.equal(text.includes(secret) || text.includes("acct-"), false);
+      assert.equal(text.includes(secret) || text.includes(ALICE.accountId) || text.includes(BOB.accountId), false);
     }
     assert.deepEqual(written, []);
     assert.doesNotMatch(fs.readFileSync(new URL("../document-hub/tools.mjs", import.meta.url), "utf8"), /console\.|process\.std/);

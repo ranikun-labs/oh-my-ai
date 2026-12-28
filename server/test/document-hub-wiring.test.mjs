@@ -23,11 +23,11 @@ const OFF = {
 const ON = { ...OFF, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: FN };
 const BOTH = "mcp:read documents:read documents:create";
 const USERS = {
-  alice: { accountId: "acct-alice", clientId: "client-a", grantId: "grant-a", scope: BOTH },
-  bob: { accountId: "acct-bob", clientId: "client-b", grantId: "grant-b", scope: BOTH },
-  old: { accountId: "acct-old", clientId: "client-o", grantId: "grant-o", scope: "mcp:read" },
-  reader: { accountId: "acct-r", clientId: "client-r", grantId: "grant-r", scope: "mcp:read documents:read" },
-  writer: { accountId: "acct-w", clientId: "client-w", grantId: "grant-w", scope: "mcp:read documents:create" },
+  alice: { accountId: "5a1e0c7e-0000-4000-8000-00000000a11c", clientId: "client-a", grantId: "grant-a", scope: BOTH },
+  bob: { accountId: "5a1e0c7e-0000-4000-8000-0000000000b0", clientId: "client-b", grantId: "grant-b", scope: BOTH },
+  old: { accountId: "5a1e0c7e-0000-4000-8000-00000000001d", clientId: "client-o", grantId: "grant-o", scope: "mcp:read" },
+  reader: { accountId: "5a1e0c7e-0000-4000-8000-0000000000e2", clientId: "client-r", grantId: "grant-r", scope: "mcp:read documents:read" },
+  writer: { accountId: "5a1e0c7e-0000-4000-8000-0000000000f1", clientId: "client-w", grantId: "grant-w", scope: "mcp:read documents:create" },
 };
 const CAT = "3f9a1c2b-4d5e-4f70-8192-a3b4c5d6e7f8";
 const NOW = "2026-12-23T00:00:00Z";
@@ -234,11 +234,11 @@ describe("계정과 권한", () => {
     const handler = makeHandler();
     for (const name of HUB_TOOLS) {
       for (const key of ["accountId", "account_id", "caller", "scope", "ownerId"]) {
-        assertError(await call(handler, "alice", name, { ...ARGS[name], [key]: "acct-bob" }), "INVALID_REQUEST");
+        assertError(await call(handler, "alice", name, { ...ARGS[name], [key]: "5a1e0c7e-0000-4000-8000-0000000000b0" }), "INVALID_REQUEST");
       }
     }
     assert.equal(hub.calls.length, 0);
-    ok(await rpc(handler, "alice", "tools/call", { name: "document_hub_usage", arguments: {}, _meta: { accountId: "acct-bob" }, caller: USERS.bob }));
+    ok(await rpc(handler, "alice", "tools/call", { name: "document_hub_usage", arguments: {}, _meta: { accountId: "5a1e0c7e-0000-4000-8000-0000000000b0" }, caller: USERS.bob }));
     assert.deepEqual(hub.calls[0].request.caller, USERS.alice);
   });
 
@@ -351,7 +351,7 @@ describe("글과 안내", () => {
       next = part.next_offset === null ? null : { document_id: id, offset: part.next_offset, expected_version: part.document.version };
     }
     assert.ok(joined === content);
-    hub.docs.get(`acct-alice/${id}`).version = 2;
+    hub.docs.get(`5a1e0c7e-0000-4000-8000-00000000a11c/${id}`).version = 2;
     assertError(await call(handler, "alice", "document_hub_get", { document_id: id, offset: 12000, expected_version: 1 }), "VERSION_CONFLICT");
   });
 
