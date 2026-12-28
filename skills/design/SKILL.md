@@ -4,6 +4,7 @@ description: UI·화면·UX 카피·장식 그래픽·모션 작업을 만들거
 metadata:
   source: born-here
   tier: core
+  route: 화면·UI 제작·검수 작업
   summary: UI·UX 카피·장식 그래픽·모션의 제작과 규칙 기반 검수를 한 진입점으로 묶는 디자인 플레이북
   routing:
     visibility: optional

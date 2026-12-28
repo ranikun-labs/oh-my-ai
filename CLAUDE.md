@@ -209,6 +209,7 @@ This file is generated from the shared oh-my-ai instruction source.
 
 | 작업 | 붙는 것 |
 |------|---------|
+| 화면·UI 제작·검수 작업 | `design` 스킬 |
 | 반복 업무(toil) 감지·도구화 | `harness-automation` 스킬 (트리거는 반복 업무 자동화 섹션) |
 | 새 도메인·서비스 작업 시작 (context 없음) | `project-context` 스킬 (CREATE 모드) |
 | 설계·결정 맥락을 `docs/context/`에 저장·정리 요청 | `project-context` 스킬 (CREATE/UPDATE 모드) |
