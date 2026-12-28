@@ -32,7 +32,8 @@ export function repo(name, files) {
       fs.writeFileSync(path.join(made, file), text);
     }
     git(made, "add", "-A");
-    git(made, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init", "--no-verify");
+    // 자동 정리(maintenance/gc)를 끈다. 준비 저장소를 곧바로 복사하므로 정리가 파일을 옮기거나 지우는 틈을 없앤다.
+    git(made, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init", "--no-verify");
     prepared.set(key, made);
   }
   fs.cpSync(prepared.get(key), dir, { recursive: true, preserveTimestamps: true });
