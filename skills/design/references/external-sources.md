@@ -15,7 +15,7 @@
   - Emil: 원문 보관(MIT). 우리 요약에 일부 반영.
   - Vercel(web-interface-guidelines command.md): 원문 보관(정본 434b7f9 raw 주소의 sha256 일치, 같은 커밋 LICENSE 확인). 우리 요약에 일부 반영.
   - UI/UX Pro Max: 원문 보관(입력 폼·피드백 관련 CSV 1개, MIT). 참고 문서 1개는 보류.
-  - deslop-ui: 보류. 허가 표시가 없어 원문을 복사하지 않았다.
+  - deslop-ui: 원문 보관(MIT, 고정 버전 0215c2b, SKILL.md 1개와 LICENSE). 전달은 꺼짐, 선택 대상 아님. 옛 버전 cf18a312는 허가 표시가 없어 보관하지 않았다.
   - UIZZE: 보류(UNKNOWN). 원문을 확인하지 못해 복사하지 않았다. 고정된 버전과 주소를 확인하지 못해 manifest에도 항목을 두지 않았다.
 - 작업별 원문 선택과 요청문 주입은 아직 구현하지 않았다(다음 단계).
 
@@ -48,17 +48,17 @@
 | [vercel-labs/web-interface-guidelines](https://github.com/vercel-labs/web-interface-guidelines), `434b7f91364665f2f733b310ec54809bf8f37937` (글자가 같음을 확인한 다른 사본: vercel-labs/agent-skills `18e8440f8e9eebe072fe1617bf19af957e942a97`. 보관 원문의 정본은 이 가지다) | Vercel Labs (2025) | MIT (정본 LICENSE, raw 주소에서 직접 확인) | 나쁜 값으로 다시 재기. `skills/web-design-guidelines/references/command.md` 73~76행(긴 내용 처리, 빈 상태 처리, 짧음·보통·아주 긴 입력 예상)은 원본 `vercel-labs/web-interface-guidelines` `434b7f91364665f2f733b310ec54809bf8f37937`의 같은 줄과 글자 단위로 같다. 이 파일의 저작권자는 Vercel Labs(2025, MIT, `LICENSE`)이다 | 웹 디자인 지침의 나머지 문장 |
 | [leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill), `033b4aa63209158a6a8dd90c8a20bc2e782efbca` | Leonxlnx | MIT (`LICENSE`). README에 사진·글꼴은 별도 라이선스라는 문장이 있음(해당 파일은 확인하지 않음) | 제작 지침에 일부 반영(위 9종 상태와 같다. 줄 단위 위치는 아직 대조하지 않음) | 먼저 볼 것 하나를 뚜렷하게, 제목만 읽어도 이어지게는 비교 시험 대기. 사진·글꼴 자산은 가져오지 않음 |
 | [nextlevelbuilder/ui-ux-pro-max-skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), `6ee57c6a2942d0ab868b022229f5a20c306e9f9a` | Next Level Builder (2024) | MIT (`LICENSE`) | 없음 | 제목만 읽어도 이어지게는 비교 시험 대기 |
-| [gwevans/skills](https://github.com/gwevans/skills), `cf18a3126f4f20687a6a667b62dd0fbf161a2667` (`skills/deslop-ui/SKILL.md`) | 저작권 표기 없음 (저장소 소유 계정만 확인) | 허가 표시 없음. `LICENSE` 파일 404. README와 SKILL.md에 라이선스 문구 없음 | design-system 저장소 `docs/rules/motion.md` §1.11(불러오는 화면의 배치를 실제 화면과 맞춤). 원문 50행의 뼈대 아이디어(최종 배치에 맞춘 뼈대 하나)를 우리 문장으로 다시 씀. 원문 문장은 인용하지 않음 | 나머지 규칙은 전부 보류. 원문은 복사하지 않음 |
+| [gwevans/skills](https://github.com/gwevans/skills), `0215c2b578d84263fdcf993e3200d635beeb04e6` (`skills/deslop-ui/SKILL.md`) | Grant Evans (2026, LICENSE) | MIT (`LICENSE`, 고정 버전에서 확인). 옛 버전 `cf18a312`은 허가 표시가 없어 보관하지 않음 | 이전 검토 결과 유지(design-system 저장소 `docs/rules/motion.md` §1.11). 이번 보관과 무관 | 원문 규칙 채택 없음. 전달은 꺼짐. 원문 속 외부 디자인 도구 호출·더 지우기 지시는 실행하지 않음 |
 
 ## 출처 표시 문장
 
 - 짧은 한국어 제목 줄 고르기 규칙은 MIFB(Jakub Krehel, MIT)와 unslop(Damir Sokolovsky, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), 원본: https://github.com/heydamir/unslop)의 방법을 우리 말로 다시 쓴 것이다. 원문은 옮기지 않았다.
 - 나쁜 값으로 다시 재기 규칙은 emilkowalski/skills(Emil Kowalski, MIT), Vercel Labs의 웹 인터페이스 지침(MIT), impeccable(Paul Bakaus, Apache 2.0)에 있는 같은 방법을 참고해 우리 말로 다시 쓴 것이다. 어느 글을 보고 만들었는지는 증명되지 않는다. 원문 문장은 옮기지 않았다.
 - 지킬 것 전달 규칙은 impeccable(Paul Bakaus, Apache 2.0)의 `finish-reviewer.md` 34행과 `quieter.md` 28~29행의 방법을 참고해 우리 말로 다시 쓴 것이다. 고침별 판정(해결·일부·미해결)은 같은 방법이 원문에 있다(impeccable `.claude/skills/impeccable/reference/degraded/finish-reviewer.md` 36~38행 "Verdict Pass": 고침마다 resolved·partial·unresolved로 판정). 같은 38행의 "고친 뒤 새로 나빠진 것을 최대 3개 적기"와 "미해결·일부가 남으면 완료로 하지 않기"도 우리 재평가와 겹치는 방법이다. 우리 문장과 코드로 다시 썼다. 어느 글을 보고 만들었는지는 증명되지 않는다.
-- deslop-ui(https://github.com/gwevans/skills)는 허가 표시가 없어 라이선스를 확인하지 못했다. 원문을 복사하지 않았고, 허가를 확인하기 전에는 원문을 복사하지 않는다.
+- deslop-ui(https://github.com/gwevans/skills)의 옛 버전 cf18a312는 허가 표시가 없어 보관하지 않았다. 새 MIT 버전 0215c2b의 SKILL.md와 LICENSE만 보관했다. 보관은 자동 로딩·실행·규칙 채택 승인이 아니다.
 
 ## 확인하지 못한 것 (UNKNOWN)
 
 - Vercel 저작권자: 정본 LICENSE 기준 `Copyright (c) 2025 Vercel Labs`(raw 주소에서 직접 확인, sha256 6cd1609c…).
-- deslop-ui 라이선스: 확인되지 않음. 표시 의무가 법적으로 있는지는 판단하지 않는다.
+- deslop-ui 라이선스: 새 버전 LICENSE(MIT, Copyright (c) 2026 Grant Evans)를 고정 버전에서 확인했다. 법적 해석은 판단하지 않는다.
 - 비교 시험 대기 세 방법(먼저 볼 것 하나, 제목만 읽어도 이어짐, 제품다운 요소)의 반영 여부는 시험 뒤 결정한다.

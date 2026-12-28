@@ -132,6 +132,10 @@ export function checkRoot(repo) {
     if (x && x.sha256 && x.sha256 !== row.sha) errors.push(`보류 기록 sha256이 manifest와 다르다: ${key}`);
   }
 
+  // deslop-ui: 허가 표시가 없는 옛 버전(cf18a312)은 보관 목록에 다시 들어올 수 없다.
+  const deslop = m.sources.find((s) => s.source_id === 'deslop-ui');
+  if (deslop && (deslop.license !== 'MIT' || String(deslop.source_revision).startsWith('cf18a312'))) errors.push('deslop-ui: 허가 표시가 없는 옛 버전(cf18a312)은 보관하지 않는다');
+
   // 우리 기록 파일(ours)은 존재해야 하고 여기 등록돼야 한다.
   const oursPaths = new Set();
   for (const o of m.ours ?? []) {
@@ -190,7 +194,7 @@ export function checkRoot(repo) {
       if (!/(^|\/)(LICENSE|NOTICE\.md)$/.test(f.path)) originals++;
     }
   }
-  if (originals !== 18) errors.push(`원문 파일 수가 18이 아니다(${originals})`);
+  if (originals !== 19) errors.push(`원문 파일 수가 19가 아니다(${originals}): 우리 보관 목록(PR 838 원문 18 + deslop-ui 1)과 맞춰야 한다`);
   for (const src of m.sources) {
     for (const f of src.files ?? []) if (DEFERRED.includes(`${src.source_id}/${f.upstream_path}`)) errors.push(`보류 원문이 다시 들어왔다: ${f.path}`);
     for (const k of DEFERRED) {
@@ -255,6 +259,7 @@ try {
     ['보류 원문을 manifest에 다시 등록', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'impeccable') s.files.push({ path: `${BASE}/impeccable/skill/reference/harden.md`, upstream_path: 'skill/reference/harden.md', content_kind: 'original', sha256: '0'.repeat(64) }); }), '보류 원문이 다시 들어왔다'],
     ['보류 기록 sha256 한 글자 변경', (c) => { const f = join(c, BASE, 'deferred.md'); const s = readFileSync(f, 'utf8'); const t = s.replace('563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffc9', '563b741443912fe55de72d12b80f687b4a1e588ad074d2a22cc63bf99ebeffd'); if (t === s) throw new Error('대상 없음'); writeFileSync(f, t); }, '보류 기록 sha256이 manifest와 다르다'],
     ['보류 기록 URL을 main으로 변경', (c) => { const f = join(c, BASE, 'deferred.md'); const s = readFileSync(f, 'utf8'); const t = s.replace('/a80f04681feabc9dc5da8b0658a6abe35dc14d3d/skill/reference/harden.md', '/main/skill/reference/harden.md'); if (t === s) throw new Error('대상 없음'); writeFileSync(f, t); }, '보류 기록 URL에 고정 버전이 없다'],
+    ['deslop-ui 옛 버전 재등록', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'deslop-ui') s.source_revision = 'cf18a3126f4f20687a6a667b62dd0fbf161a2667'; }), 'deslop-ui: 허가 표시가 없는 옛 버전'],
     ['충돌 기록 파일 삭제', (c) => rmSync(join(c, BASE, 'conflicts.md')), '충돌 기록 파일 없음(ours)'],
     ['충돌 기록이 ours에 등록되지 않음', (c) => editManifest(c, (m) => { m.ours = []; }), '등록된 ours 기록을 가리키지 않는다'],
     ['conflicts가 등록되지 않은 경로를 가리킴', (c) => editManifest(c, (m) => { for (const s of m.sources) if (s.source_id === 'emil-skills') s.conflicts = 'external-sources/design/none.md'; }), '등록된 ours 기록을 가리키지 않는다'],
@@ -273,5 +278,5 @@ try {
   rmSync(tmp, { recursive: true, force: true });
 }
 
-if (failed === 0) console.log('ok: external-sources 원문 18개 해시·경로 규칙·고지·충돌 기록·보류 기록·탐색 폴더 비노출 확인 통과');
+if (failed === 0) console.log('ok: external-sources 원문 19개 해시·경로 규칙·고지·충돌 기록·보류 기록·탐색 폴더 비노출 확인 통과');
 process.exitCode = failed === 0 ? 0 : 1;

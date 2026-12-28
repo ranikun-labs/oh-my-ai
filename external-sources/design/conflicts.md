@@ -15,3 +15,8 @@
 
 ## ui-ux-pro-max-skill
 - `src/ui-ux-pro-max/data/ux-guidelines.csv` 141행(항목 번호 140, "Undo for Reversible Actions"): 일상 확인 대화상자 대신 되돌리기를 권한다. 쓰는 쪽: 우리 정본. 이유: 확인이 필요한 파괴 행동은 제품 계약의 확인 대화상자를 쓴다.
+
+## deslop-ui
+- `skills/deslop-ui/SKILL.md` 73~74행: 외부 디자인 도구(Paper·Figma·Subframe)와 디자인 MCP 호출을 지시한다. 쓰는 쪽: 우리 정본과 Owner 승인 경계. 이유: 원문 속 도구 호출은 실행하지 않는다.
+- `skills/deslop-ui/SKILL.md` 10행: 프로젝트 디자인 규칙이 충돌하면 프로젝트 규칙을 따른다고 적었다. 쓰는 쪽: 우리 정본. 나머지 규칙은 우리 정본과 항목별로 대조하지 않았다.
+- `skills/deslop-ui/SKILL.md` 56~58행 아래 "Consistency" 절의 "모든 형제 화면에 적용"과 "Process" 절의 "더 지우기"는 요청 범위 밖 변경을 지시한다. 쓰는 쪽: 요청 범위. 이유: 원문 지시는 실행하지 않는다.
