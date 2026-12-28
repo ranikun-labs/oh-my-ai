@@ -756,14 +756,14 @@ export function readReviewLenses(file = REVIEW_FILE) {
 /** 제작·수정에는 관점의 이름과 질문만 준다. 결함 신호와 해결 방법은 평가의 기준이라 미리 알려 주지 않는다. */
 export const lensQuestions = context => (context.lenses?.rows ?? []).map(([name, question]) => `- ${name}: ${question}`).join("\n");
 
-export function collectKnowledge({ config, context, request }) {
+export function collectKnowledge({ config, context, request, externalRoot }) {
   const { bundle, omitted, blind } = context, type = context.requestType.value;
   // 외부 전문 지침은 설정을 켰을 때만 읽는다. 꺼져 있으면 원문도 설정 검사도 하지 않는다.
   context.external = null;
   if (config.externalGuidance?.enabled === true) {
     try {
       const settings = checkExternalSettings({ config, screen: context.screen, requestType: type });
-      context.external = { loaded: loadExternal(), targetChars: settings.targetChars };
+      context.external = { loaded: loadExternal({ root: externalRoot }), targetChars: settings.targetChars };
     } catch (error) {
       if (error instanceof ExternalError) block(error.code, error.message);
       throw error;
@@ -847,7 +847,8 @@ export function collectKnowledge({ config, context, request }) {
 export function measureInput({ context, request, limit }) {
   const documents = context.bundle.documents();
   const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length, dataChars = dataBlock(context.data?.fields).length;
-  const chars = documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + dataChars + request.length;
+  // 외부 지침 블록은 실행 중 가장 큰 크기만큼 미리 잡아 둔다. 뒤늦은 움직임 절이 이 몫을 함께 본다.
+  const chars = (context.externalChars ?? 0) + documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + dataChars + request.length;
   const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...(dataChars > 0 ? [{ label: "(나쁜 값)", chars: dataChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
   if (chars > limit) throw Object.assign(new BlockedError("context_too_large", `넣을 자료가 ${chars}자로 상한 ${limit}자를 넘습니다.`), { detail });
   return detail;

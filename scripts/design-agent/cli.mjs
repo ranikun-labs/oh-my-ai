@@ -110,6 +110,11 @@ function dataLines(run) {
 }
 
 /** 수정 AI가 못 본 상태와 수정 전후 비교. 기록하지 않던 이전 실행에는 나오지 않는다. */
+/** 외부 전문 지침을 켠 실행만 한 줄씩 보여 준다. 넣은 것, 상한 때문에 뺀 것, 형식 판별을 적는다. */
+function externalLines(run) {
+  return (run.external?.prompts ?? []).map(item => `외부 지침(${item.step}): 넣음 ${item.delivered.map(part => part.id).join(", ") || "없음"}${item.dropped.length > 0 ? `, 상한으로 뺌 ${item.dropped.map(part => part.id).join(", ")}` : ""}, 폼 ${item.form === "unknown" ? "확인 안 함" : item.form ? "있음" : "없음"}${item.form_conflict ? "(설정과 화면이 다름)" : ""}. 읽음·활용은 확인하지 않음`);
+}
+
 function revisionLines(run) {
   const unseen = run.steps.filter(step => step.id === "revise" && step.states_without_image?.length > 0), compared = run.steps.findLast(step => step.id === "evaluate" && step.compared_views);
   const count = (...verdicts) => compared.compared_views.filter(item => verdicts.includes(item.verdict)).length;
@@ -237,7 +242,7 @@ function summarize({ status, run, runDir, reasons = [], record = run }) {
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
     if (keptLine(run.revision_note)) lines.push(keptLine(run.revision_note));
-    lines.push(...revisionLines(run), ...dataLines(run));
+    lines.push(...revisionLines(run), ...dataLines(run), ...externalLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
     if (run.final_version) lines.push(`시안 파일: ${path.join(runDir, `versions/v${run.final_version}/index.html`)} (제품 반영 승인 아님)`, `화면 이미지: ${path.join(runDir, `render/v${run.final_version}`)}`);
     // 목적지를 비교한 실행만 한계 한 줄을 붙인다(다른 실행은 바꾸지 않는다).
