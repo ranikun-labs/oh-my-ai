@@ -255,21 +255,25 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       },
       checks({ version }) {
         const { measured, exitCode, proposals } = versions[version];
-        const { defects, notices, notRun, required } = judgeMeasurement({ ...measured, exitCode });
+        const { defects, notices, notRun, required, limits = [] } = judgeMeasurement({ ...measured, exitCode });
+        // 못 잰 링크·제목은 완료를 막지 않고 남은 한계로 남긴다(내용 결정과 같은 방식).
+        const limitDefects = limits.map(reason => ({ id: "content", status: "NOTICE", area: "확인하지 못한 필수 링크·제목", reason, evidence: [], key: `contract-limit|${reason}`, fixable: false, carry: true }));
         if (notRun.length > 0) return { status: "NOT_RUN", reason: `required_check_not_run:${notRun.slice(0, 5).join(",")}`, detail: { not_run: notRun } };
         const exceptions = matchExceptions(proposals, defects);
         const { defects: claimDefects, ...claims } = judgeClaims({
           claims: versions[version].claims, previous: versions[version].previousClaims,
           sources: claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }), screens: Object.values(required.screens).map(screen => screen.text),
         });
-        const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs), ...contentDefects(context.content)];
+        const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs), ...contentDefects(context.content), ...limitDefects];
         Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
         return {
           status: all.length > 0 ? "FAIL" : "PASS", reason: defects.length > 0 ? "machine_defects_found" : claimDefects.length > 0 ? "claim_defects_found" : all.length > 0 && all.every(item => item.id === "content") ? "content_decision_needed" : all.length > 0 ? "deliverable_defects_found" : null, defects: all,
           detail: { defects_sha256: defectsDigest(defects), defect_count: defects.length, notice_count: notices.length, unmeasured: unmeasured(notices), exceptions_proposed: exceptions.matched.map(({ id, check, view, selector }) => ({ id, check, view, selector })), exceptions_ignored: exceptions.ignored,
             // 알림의 질문에는 제작 AI가 옮긴 자료 문장이 들어갈 수 있어 종류만 남긴다.
             claims: { ...claims, notices: claims.notices.map(({ id, code }) => ({ id, code })) },
-            ...(required.expected > 0 ? { required_not_found: required.missing.map(({ id, kind, states, views }) => ({ id, kind, states, views })) } : {}) },
+            ...(required.expected > 0 ? { required_not_found: required.missing.map(({ id, kind, states, views }) => ({ id, kind, states, views })) } : {}),
+            // 링크·제목 검사가 있을 때만 남는 한계. 도구가 보는 것만 본다.
+            ...(context.contractItems?.length > 0 ? { contract_visible_only: "도구가 보이는 링크만 본다. 카드 전체 링크·스크립트 이동 링크·iframe·shadow DOM은 못 볼 수 있어 '없음'으로 결함을 만들지 않는다." } : {}) },
         };
       },
       async evaluate({ version }) {

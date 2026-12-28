@@ -59,7 +59,7 @@ test("확인 안 함: 옛 도구·잘린 목록·목록에 없는 이름·여러
   assert.deepEqual(contractChecks({ id: "v" }, [t], "error").notRun, ["title-unmeasured:t"]);
   assert.deepEqual(contractChecks({ id: "v", visibleTitle: "가", visibleTitles: ["가", "나"] }, [t], "error").notRun, ["title-multiple:t"]);
   assert.deepEqual(contractChecks({ id: "v", visibleTitle: null }, [t], "error").notRun, ["title-missing:t"]);
-  assert.deepEqual(contractChecks({ id: "v", visibleTitle: "불러오지 못했…" }, [t], "error").notRun, ["title-cut:t"]);
+  assert.deepEqual(contractChecks({ id: "v", visibleTitle: "불러오", checks: [{ id: "text-ellipsis", findings: [{ selector: "body > h1", text: "불러오지 못했어요 다시 시도해 주세요" }] }] }, [t], "error").notRun, ["title-cut:t"]);
 });
 
 test("설정: 실행되는 주소와 잘못 붙은 선택 필드는 설정 단계에서 멈춘다", async () => {
@@ -93,4 +93,58 @@ test("수정 전후: 처음엔 맞던 목적지가 수정에서 깨지면 새 �
   const r = await go(ai, { w: linkWorld(() => orders) });
   assert.notEqual(r.run.result, "DELIVERED");
   assert.ok(ai.calls.at(-1).prompt.includes("[기계 검사 contract-link]") && ai.calls.at(-1).prompt.includes("실제 /orders/new"));
+});
+
+// ---- 2차 보완(실제 도구 원시 출력 모양) ----
+const realEllipsis = { id: "v", visibleTitle: "불러오", checks: [{ id: "text-ellipsis", level: "notice", status: "FAIL", findings: [{ selector: "body > h1", text: "불러오지 못했어요 다시 시도해 주세요", detail: "말줄임" }] }] };
+
+test("2차 제목: <br>로 나뉜 제목은 공백을 뺀 글로 같다고 보고, 말줄임은 도구의 text-ellipsis 결과로 안다", () => {
+  const t = { id: "t", text: "주문 목록", role: "title" };
+  assert.deepEqual(contractChecks({ id: "v", visibleTitle: "주문목록", checks: [] }, [t], "default"), { defects: [], notRun: [] });
+  assert.deepEqual(contractChecks(realEllipsis, [{ id: "t", text: TITLE, role: "title" }], "error").notRun, ["title-cut:t"]);
+  // 말줄임 글자가 있어도 도구가 잘리지 않았다고 하면 잘린 것이 아니다.
+  // "…"이 붙어 다른 제목이면 결함이다(잘림으로 넘기지 않는다).
+  assert.equal(contractChecks({ id: "v", visibleTitle: "불러오지 못했어요…", checks: [] }, [{ id: "t", text: TITLE, role: "title" }], "error").defects.length, 1);
+});
+
+test("2차 목적지: 빈 주소·#·?next=는 루트가 아니면 같다고 보지 않고, 끝 슬래시 한 개만 무시한다", () => {
+  const item = { id: "a", text: LINK, href: "/orders" };
+  const defectsFor = href => contractChecks({ id: "v", visibleLinks: [{ name: LINK, href }] }, [item], "default").defects.length;
+  assert.equal(defectsFor(""), 1);
+  assert.equal(defectsFor("#"), 1);
+  assert.equal(defectsFor("?next=/orders"), 1);
+  assert.equal(defectsFor("/orders/"), 0);
+  assert.equal(contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "/" }] }, [{ id: "r", text: LINK, href: "/" }], "default").defects.length, 0);
+  assert.equal(contractChecks({ id: "v", visibleLinks: [{ name: LINK, href: "" }] }, [{ id: "r", text: LINK, href: "/" }], "default").defects.length, 1);
+});
+
+test("2차 이름: 앞뒤 기호·공백은 무시하고, {{이름}} 자리표시는 아무 글자나 맞는다", () => {
+  const item = { id: "a", text: LINK, href: "/orders" };
+  assert.equal(contractChecks({ id: "v", visibleLinks: [{ name: `${LINK} >`, href: "/old" }] }, [item], "default").defects.length, 1, "기호를 떼고 같은 링크로 본다");
+  const title = { id: "t", text: "{{이름}} 님의 주문", role: "title" };
+  assert.equal(contractChecks({ id: "v", visibleTitle: "홍길동 님의 주문", checks: [] }, [title], "default").defects.length, 0);
+  assert.equal(contractChecks({ id: "v", visibleTitle: "다른 제목", checks: [] }, [title], "default").defects.length, 1);
+});
+
+test("2차 분류: 문장이 바뀌어도 되는 문구(meaning·flexible)에 제목 역할을 적으면 설정에서 멈춘다", async () => {
+  for (const cls of ["meaning", "flexible"]) {
+    const run = await go(fakeAi(claimed({}), says()), { w: linkWorld(source => [{ id: "t", state: "error", kind: "text", text: TITLE, role: "title", class: cls, source }]) });
+    assert.equal(run.run.blocked?.code, "config_invalid", cls);
+  }
+});
+
+test("2차 분류: 분류가 meaning이어도 목적지는 검사한다(건너뛰지 않음)", async () => {
+  const ai = fakeAi(claimed({}, `<a href="/orders/old">${LINK}</a>`), says());
+  const r = await go(ai, { w: linkWorld(source => [{ id: "a", state: "default", kind: "action", text: LINK, href: "/orders", class: "meaning", source }]) });
+  assert.ok(ai.calls[1].prompt.includes("[기계 검사 contract-link]") && ai.calls[1].prompt.includes("기대 /orders, 실제 /orders/old"), JSON.stringify(r.run.blocked ?? r.run.result));
+});
+
+test("2차 한계: 목적지를 재지 못하면 전체가 INCOMPLETE가 아니라 남은 한계로 끝난다", async () => {
+  // 이름이 화면에 보이지만 링크가 아니라 목록에 없음 → 확인 안 함
+  const ai = fakeAi(claimed({}, `<div>${LINK}</div>`), pass);
+  const r = await go(ai, { w: linkWorld(source => [{ id: "a", state: "default", kind: "action", text: LINK, href: "/orders", source }]) });
+  assert.notEqual(r.run.result, "INCOMPLETE");
+  assert.equal(r.run.result, "DELIVERED_WITH_LIMITS");
+  assert.ok(r.run.open_defects.some(item => item.reason.includes("link-not-listed")));
+  assert.match(r.step("checks").contract_visible_only, /보이는 링크만/);
 });

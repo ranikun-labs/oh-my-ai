@@ -129,7 +129,7 @@ export function contractBlock({ items = [], states = [], common } = {}) {
   return ["<콘텐츠 계약>", "분류와 상태의 뜻은 제품이 정했다. 제작 AI의 말이나 화면의 표시로 바뀌지 않는다.",
     ...Object.keys(rule).filter(name => used.has(name === "null" ? null : name)).map(name => `- ${CLASS_LABEL[name]}: ${rule[name]}`),
     ...(states.length > 0 ? ["상태의 뜻", ...states.map(({ state, outcome, meaning, next }) => `- ${state}: ${OUTCOME[outcome]}. ${meaning}${next ? ` 다음 행동: ${next}` : ""}`)] : []),
-    ...(items.length > 0 ? ["항목", ...byId(items).map(({ id, class: name, kind, states: at, text }) => `- ${id} [${CLASS_LABEL[name]}, ${kind === "action" ? "조작" : "문구"}, ${at.join("·")}] ${JSON.stringify(text)}`)] : []),
+    ...(items.length > 0 ? ["항목", ...byId(items).map(({ id, class: name, kind, states: at, text, href, role }) => `- ${id} [${CLASS_LABEL[name]}, ${kind === "action" ? "조작" : "문구"}, ${at.join("·")}] ${JSON.stringify(text)}${href !== undefined ? ` (기대 목적지: ${href})` : ""}${role === "title" ? " (이 상태 화면의 제목)" : ""}`)] : []),
     ...(common?.omitted.length > 0 ? [`일부러 뺀 공통 안내: ${common.omitted.map(item => `${item.id === "*" ? "전부" : item.id}(${item.reason})`).join(", ")}`] : []),
     "</콘텐츠 계약>"].join("\n");
 }

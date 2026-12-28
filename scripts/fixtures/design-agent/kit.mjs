@@ -41,7 +41,7 @@ export function repo(name, files) {
 
 // 가짜 측정 도구: HTML 안의 표식대로 결함을 낸다. clip=화면 넘침 수, same=상태별 화면이 같음.
 export const FAKE_TOOL = `const fakeLinks = h => [...h.matchAll(/<a\\b[^>]*?href="([^"]*)"[^>]*>([^<]*)<\\/a>/g)].map(m => ({ name: m[2].trim(), href: m[1] }));
-const fakeTitle = h => { const m = h.match(/<h1[^>]*>([^<]*)<\\/h1>/); return m ? m[1].trim() : null; };
+const fakeTitle = h => { const m = h.match(/<h1[^>]*>([\\s\\S]*?)<\\/h1>/); return m ? m[1].replace(/<br\\s*\\/?>/gi, "").replace(/<[^>]+>/g, "").trim() : null; };
 import fs from "node:fs"; import path from "node:path"; import { createHash } from "node:crypto"; import { fileURLToPath } from "node:url";
 const sha = v => createHash("sha256").update(v).digest("hex"); const [, , , configPath, , out] = process.argv;
 const bytes = fs.readFileSync(configPath); const cfg = JSON.parse(bytes); const html = fs.readFileSync(cfg.file, "utf8");
