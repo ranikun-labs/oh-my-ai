@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TYPES, judgeSnapshot, keywordsOf, sortByRelevance } from "./knowledge-core.mjs";
-import { createLocalSource } from "./knowledge-local.mjs";
+import { IgnoreCheckTimeoutError, createLocalSource } from "./knowledge-local.mjs";
 import { hasSshSecret, isAmbiguousRemote, redactGitError, sanitizeUrl } from "./remote-redaction.mjs";
 
 export { judge } from "./knowledge-core.mjs";
@@ -257,13 +257,18 @@ export function processRepo(repo, root, opts, keys) {
     const ex = extractTree(clone, coverage.manifest_sha, tmp, actualRemote);
     if (!ex.ok) return stop("unreachable", ex.error);
     // 판정은 코어가 한다. 임시 트리를 로컬 원천으로 넘기고, 코어가 낸 경고·상태를 레포 id와 함께 옮긴다.
-    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp), opts, keys });
+    // opts.ignoreTimeoutMs 는 시험에서만 줄인다. CLI 인자로는 받지 않는다.
+    const snap = judgeSnapshot({ repoId: repo.id, ref, source: createLocalSource(tmp, { ignoreTimeoutMs: opts.ignoreTimeoutMs }), opts, keys });
     for (const w of snap.warnings) warnings.push({ repo: repo.id, ...w });
     if (snap.state !== "ok") {
       coverage.state = snap.state;
       return { coverage, warnings, judged: null };
     }
     return { coverage, warnings, judged: snap.judged };
+  } catch (e) {
+    // 무시 규칙을 확인하지 못한 목록은 쓰지 않는다. 이 저장소만 확인 못 함으로 빼고 나머지는 계속한다.
+    if (e instanceof IgnoreCheckTimeoutError) return stop("unreachable", `${e.message}. 이 저장소의 문서는 확인하지 못했다('문서 없음'이 아니다)`);
+    throw e;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

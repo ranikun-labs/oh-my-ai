@@ -8,7 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { judge, normalizeRemote, redactText } from "./lib/knowledge-resolve.mjs";
+import { createLocalSource } from "./lib/knowledge-local.mjs";
+import { judge, normalizeRemote, processRepo, redactText } from "./lib/knowledge-resolve.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repoRoot, "scripts", "oh-my-ai.mjs");
@@ -589,6 +590,84 @@ test("임시 폴더를 만들 수 없으면 스택 없이 한 줄 오류와 exit
   assert.equal(r.out, "", "일부 결과를 출력했다");
   assert.equal(r.err.trim().split("\n").length, 1, r.err);
   assert.match(r.err, /^error: .*ENOENT.*TMPDIR/);
+});
+
+// ---------- stdin 끝이 오지 않는 환경 (RPL-608) ----------
+// 네트워크를 끈 Codex 샌드박스는 shutdown(2)을 막아, Node 가 input 으로 보낸 stdin 의 끝이 자식에게 가지 않는다.
+// PATH 앞에 둔 가짜 git 으로 흉내 낸다. pipe-hang: check-ignore 의 stdin 이 일반 파일이 아니면 멈춘다. always-hang: 항상 멈춘다.
+const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+function fakeGitPath(name, hangWhen) {
+  const dir = path.join(base, `fake-${name}`);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "git"), `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = check-ignore ] && ${hangWhen}; then exec sleep 60; fi\ndone\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  return `${dir}${path.delimiter}${process.env.PATH}`;
+}
+const PIPE_HANG = fakeGitPath("pipe-hang", "[ ! -f /dev/stdin ]");
+const ALWAYS_HANG = fakeGitPath("always-hang", "true");
+const ignoreRoot = path.join(base, "root-ignore");
+const ignoreRepo = makeRepo(ignoreRoot, ID, {
+  ".gitignore": "docs/adr/ADR-HIDDEN.md\n",
+  "docs/adr/ADR-SEEN.md": doc({ id: "ADR-SEEN", status: "accepted" }, "Seen"),
+});
+// 무시 규칙에 걸리지만 강제로 추적한 문서. 확인을 건너뛰면 목록과 어긋난다.
+fs.writeFileSync(path.join(ignoreRepo.work, "docs/adr/ADR-HIDDEN.md"), doc({ id: "ADR-HIDDEN", status: "accepted" }, "Hidden"));
+git(ignoreRepo.work, ["add", "-f", "docs/adr/ADR-HIDDEN.md"]);
+commitAndPush(ignoreRepo.work, "ignored but tracked");
+git(ignoreRepo.clone, ["fetch", "-q", "origin", "main"]);
+
+test("stdin 끝이 오지 않아도 resolve·show 가 멈추지 않고 결과가 같다(RPL-608)", () => {
+  const run = (args, PATH) => {
+    const r = spawnSync(process.execPath, [CLI, "knowledge", ...args, "--offline", "--root", ignoreRoot, "--repos", ID], {
+      encoding: "utf8", timeout: 15000, killSignal: "SIGKILL",
+      env: { ...process.env, TMPDIR: tmpDir, OHMYAI_KNOWLEDGE_REPO_CONFIG: configFor(ignoreRoot), PATH },
+    });
+    assert.equal(r.error, undefined, `멈췄다: ${r.error?.code}`);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const got = run(["resolve"], PIPE_HANG);
+  assert.equal(got, run(["resolve"], process.env.PATH));
+  assert.deepEqual(JSON.parse(got).results.map(r => r.id), ["ADR-SEEN"]);
+  assert.equal(JSON.parse(got).coverage[ID].state, "offline");
+  assert.equal(run(["show", "ADR-SEEN"], PIPE_HANG), run(["show", "ADR-SEEN"], process.env.PATH));
+  assert.deepEqual(fs.readdirSync(tmpDir), [], "임시 파일이 남았다");
+});
+
+// 이 프로세스 안에서 환경 변수를 잠시 바꿔 부른다.
+function withEnv(vars, fn) {
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test("무시 규칙 확인이 제한 시간에 걸리면 그 저장소를 확인 못 함으로 빼고 결과를 내지 않는다(RPL-608)", () => {
+  const opts = { offline: true, types: ["adr"], includeDraft: false, noPartial: false, ignoreTimeoutMs: 1000 };
+  const repo = { id: ID, remote: ignoreRepo.bare, branch: "main" };
+  const before = fs.readdirSync(tmpDir);
+  const r = withEnv({ PATH: ALWAYS_HANG, TMPDIR: tmpDir }, () => processRepo(repo, ignoreRoot, opts, []));
+  assert.equal(r.judged, null);
+  assert.equal(r.coverage.state, "unreachable");
+  assert.match(r.warnings.at(-1).message, /1초 안에 끝나지 않아.*'문서 없음'이 아니다/);
+  assert.deepEqual(fs.readdirSync(tmpDir), before, "임시 파일이 남았다");
+});
+
+test("임시 파일을 만들 수 없으면 기존 방식으로 거르고, 그때 멈추면 예외로 끝난다(RPL-608)", () => {
+  // 추적 중인 파일은 check-ignore 가 무시로 보지 않으므로 추적하지 않은 파일로 본다.
+  fs.writeFileSync(path.join(ignoreRepo.work, ".gitignore"), "local.md\n");
+  fs.writeFileSync(path.join(ignoreRepo.work, "local.md"), "# local\n");
+  const ignoredOf = (PATH, options) => withEnv({ PATH, TMPDIR: path.join(base, "no-such-dir") }, () => {
+    const source = createLocalSource(ignoreRepo.work, options);
+    return source.listMarkdown().filter(rel => source.isIgnored(rel, (_, m) => assert.fail(m)));
+  });
+  assert.deepEqual(ignoredOf(process.env.PATH), ["local.md"]);
+  assert.throws(() => ignoredOf(PIPE_HANG, { ignoreTimeoutMs: 1000 }), { code: "IGNORE_CHECK_TIMEOUT" });
 });
 
 fs.rmSync(base, { recursive: true, force: true });

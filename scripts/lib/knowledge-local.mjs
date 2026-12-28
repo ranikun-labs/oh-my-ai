@@ -1,11 +1,24 @@
 // RPL-357 2단계: 로컬 파일 원천 어댑터. fs 와 git check-ignore 를 쓴다. 로컬 CLI 와 resolve 의 임시 트리가 쓴다.
 // 기존 동작 유지: .gitignore 확인이 실패하면 경고만 남기고 거르지 않는다(fail-open). 서버 어댑터는 예외를 던진다(fail-closed).
+// 예외: 제한 시간에 걸리면 IgnoreCheckTimeoutError 를 던진다. 거르지 않은 목록을 정상 결과처럼 내지 않기 위해서다(RPL-608).
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 // 정본 후보에서 빼는 디렉터리: 원문 입력·템플릿·도구 디렉터리.
 const SKIP_DIRS = new Set([".git", "node_modules", "source-inputs", "templates", ".github"]);
+
+// 무시 판정 git 호출 하나의 제한 시간. 보통 1초 안에 끝난다.
+const IGNORE_TIMEOUT_MS = 30000;
+
+export class IgnoreCheckTimeoutError extends Error {
+  constructor(ms) {
+    super(`.gitignore 확인이 ${ms / 1000}초 안에 끝나지 않아 중단했다`);
+    this.name = "IgnoreCheckTimeoutError";
+    this.code = "IGNORE_CHECK_TIMEOUT";
+  }
+}
 
 // ---------- scan ----------
 
@@ -35,15 +48,44 @@ function walkMarkdown(root) {
   return out.sort();
 }
 
+// git 을 제한 시간 안에서 실행한다. 멈춘 자식이 SIGTERM 을 무시해도 끝나도록 SIGKILL 을 쓴다.
+function runGit(root, args, timeout, stdin) {
+  const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", ...stdin });
+  if (r.error?.code === "ETIMEDOUT") throw new IgnoreCheckTimeoutError(timeout);
+  return r;
+}
+
+// 목록을 임시 파일에 담아 자식의 stdin 으로 연결한다(RPL-608).
+// 네트워크를 끈 Codex 샌드박스는 shutdown(2)도 막는다. Node 의 input 은 소켓을 shutdown 해서 끝을 알리므로 자식이 끝없이 기다린다.
+// 파일은 끝이 저절로 정해진다. 임시 파일을 만들 수 없으면 기존 input 방식을 쓰고, 멈추면 제한 시간이 끊는다.
+function runGitWithStdin(root, args, timeout, text) {
+  let dir = null;
+  let fd = null;
+  try {
+    try {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "ohmyai-ignore-"));
+      const file = path.join(dir, "paths");
+      fs.writeFileSync(file, text);
+      fd = fs.openSync(file, "r");
+    } catch {
+      return runGit(root, args, timeout, { input: text });
+    }
+    return runGit(root, args, timeout, { stdio: [fd, "pipe", "pipe"] });
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+    if (dir !== null) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // git 이 무시하는 경로를 거른다. git 레포가 아니면 거르지 않고 경고만 남긴다.
-function gitIgnored(root, rels, warn) {
+function gitIgnored(root, rels, warn, timeout) {
   if (rels.length === 0) return new Set();
-  const inside = spawnSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" });
+  const inside = runGit(root, ["rev-parse", "--is-inside-work-tree"], timeout);
   if (inside.status !== 0) {
     warn(null, "not a git work tree: .gitignore filtering skipped");
     return new Set();
   }
-  const r = spawnSync("git", ["-C", root, "check-ignore", "--stdin", "-z"], { input: rels.join("\0"), encoding: "utf8" });
+  const r = runGitWithStdin(root, ["check-ignore", "--stdin", "-z"], timeout, rels.join("\0"));
   // exit 0: 일부 무시됨, 1: 무시 없음, 그 밖: 오류
   if (r.status !== 0 && r.status !== 1) {
     warn(null, `git check-ignore failed (exit ${r.status}): .gitignore filtering skipped`);
@@ -53,7 +95,7 @@ function gitIgnored(root, rels, warn) {
 }
 
 // 디렉터리 하나를 knowledge-core 의 파일 원천으로 감싼다. 무시 판정은 목록 전체를 check-ignore 에 한 번에 넘긴다.
-export function createLocalSource(root) {
+export function createLocalSource(root, { ignoreTimeoutMs = IGNORE_TIMEOUT_MS } = {}) {
   let all = [];
   let ignored = null;
   return {
@@ -68,7 +110,7 @@ export function createLocalSource(root) {
       return fs.existsSync(path.join(root, rel));
     },
     isIgnored(rel, report) {
-      if (ignored === null) ignored = gitIgnored(root, all, report);
+      if (ignored === null) ignored = gitIgnored(root, all, report, ignoreTimeoutMs);
       return ignored.has(rel);
     },
   };
