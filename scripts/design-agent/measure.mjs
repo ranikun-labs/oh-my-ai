@@ -32,7 +32,7 @@ export function buildViews({ product, screen, colors, required = [], content, da
   const [mainState, ...otherStates] = screen.states;
   const asked = content ? askedMeanings(content) : [];
   const expected = state => {
-    const items = required.filter(item => item.state === state).map(({ id, kind, text }) => ({ id, kind, text }));
+    const items = required.filter(item => item.state === state).map(({ id, kind, text, href, role }) => ({ id, kind, text, ...(href !== undefined ? { href } : {}), ...(role !== undefined ? { role } : {}) }));
     // 나쁜 값을 넣은 화면은 평소 화면의 글과 비교하므로 첫 화면의 글도 받는다.
     return items.length === 0 && (asked.some(item => item.states.includes(state)) || (state === mainState && data?.cases.length > 0)) ? [SCREEN_PROBE] : items;
   };
@@ -177,8 +177,38 @@ const externalRequests = result => result.blockedRequests.map(item => ({
  * 필수 문구·조작 중 화면에서 찾지 못한 것을 id별로 묶는다. 왜 없는지는 여기서 판단하지 않는다.
  * 설정이 요구했는데 도구가 이 검사를 하지 않았으면(옛 버전 등) 통과가 아니라 notRun이다.
  */
+/** 화면 제목·링크 목적지 계약. 측정하지 못한 것은 확인 안 함(notRun)으로 남기고, 원문과 다른 것만 결함으로 적는다. */
+const squeeze = value => String(value).replace(/\s+/g, " ").trim();
+export function contractChecks(view, items, state) {
+  const defects = [], notRun = [];
+  for (const item of items) {
+    if (item.href !== undefined) {
+      if (!Array.isArray(view.visibleLinks)) { notRun.push(`link-unmeasured:${item.id}`); continue; }
+      if (view.visibleLinksTruncated) { notRun.push(`link-truncated:${item.id}`); continue; }
+      const rows = view.visibleLinks.filter(row => row && squeeze(row.name ?? "") === squeeze(item.text));
+      // 이름이 목록에 없으면 없다고 단정하지 않는다(카드 전체 링크, 스크립트 이동 등을 못 볼 수 있다).
+      if (rows.length === 0) notRun.push(`link-not-listed:${item.id}`);
+      else if (rows.some(row => /…$/.test(row.name ?? ""))) notRun.push(`link-name-cut:${item.id}`);
+      for (const row of rows) {
+        const actual = typeof row.href === "string" ? row.href : null;
+        // 상대·절대 주소는 끝 슬래시 한 개만 무시하고 그 밖은 글자 그대로 비교한다.
+        const same = actual !== null && actual.replace(/\/$/, "") === item.href.trim().replace(/\/$/, "");
+        if (!same) defects.push({ check: "contract-link", view: view.id, selector: `"${item.text}"`, text: actual ?? "(주소 없음)", detail: `필수 링크 목적지가 다름. 기대 ${item.href}, 실제 ${actual ?? "주소 없음"}` });
+      }
+    }
+    if (item.role === "title") {
+      if (view.visibleTitle === undefined) { notRun.push(`title-unmeasured:${item.id}`); continue; }
+      if (Array.isArray(view.visibleTitles)) { notRun.push(`title-multiple:${item.id}`); continue; }
+      if (view.visibleTitle === null) { notRun.push(`title-missing:${item.id}`); continue; }
+      if (/…$/.test(view.visibleTitle)) { notRun.push(`title-cut:${item.id}`); continue; }
+      if (squeeze(view.visibleTitle) !== squeeze(item.text)) defects.push({ check: "contract-title", view: view.id, selector: "h1", text: view.visibleTitle, detail: `상태 ${state}의 제목이 원문과 다름. 기대 "${item.text}", 실제 "${view.visibleTitle}"` });
+    }
+  }
+  return { defects, notRun };
+}
+
 export function judgeRequired({ result, config }) {
-  const missing = new Map(), screens = {}, notRun = [];
+  const missing = new Map(), screens = {}, notRun = [], defects = [];
   let expected = 0;
   for (const wanted of config.views.filter(view => view.expectTexts?.length > 0 && !view.data)) {
     expected += wanted.expectTexts.filter(item => item.id !== SCREEN_PROBE.id).length;
@@ -195,6 +225,9 @@ export function judgeRequired({ result, config }) {
         // 실제로 보이는 조작의 이름. 도구가 주지 않았거나 잘렸으면 없는 이름을 확인할 수 없다.
         actions: Array.isArray(view.visibleActions) ? view.visibleActions.filter(name => typeof name === "string") : [],
       };
+      const contract = contractChecks(view, wanted.expectTexts.filter(item => item.id !== SCREEN_PROBE.id), wanted.expectAttrs["data-state"]);
+      defects.push(...contract.defects);
+      notRun.push(...contract.notRun.map(row => `${wanted.id}:${row}`));
       for (const id of new Set(findings.map(item => item.id).filter(item => item !== SCREEN_PROBE.id))) {
         const { kind, text } = wanted.expectTexts.find(item => item.id === id);
         const item = missing.get(id) ?? { id, kind, text, states: [], views: [], details: {} };
@@ -206,7 +239,7 @@ export function judgeRequired({ result, config }) {
       }
     }
   }
-  return { expected, missing: [...missing.values()], screens, notRun };
+  return { expected, missing: [...missing.values()], screens, notRun, defects };
 }
 
 /** 평가 AI가 화면마다 반드시 답하는 측정 알림. 로고·비활성 글자 같은 오탐이 있어 코드가 바로 불합격으로 올리지는 않는다. */
@@ -255,6 +288,8 @@ export function judgeMeasurement({ result, config, exitCode }) {
   for (const defect of defects) defect.key = `${defect.check}|${defect.selector}`;
   const required = judgeRequired({ result, config });
   notRun.push(...required.notRun);
+  defects.push(...required.defects);
+  for (const defect of required.defects) defect.key = `${defect.check}|${defect.selector}`;
   return { defects, notices, notRun, required };
 }
 

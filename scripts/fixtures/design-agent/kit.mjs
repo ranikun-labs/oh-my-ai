@@ -40,7 +40,9 @@ export function repo(name, files) {
 }
 
 // 가짜 측정 도구: HTML 안의 표식대로 결함을 낸다. clip=화면 넘침 수, same=상태별 화면이 같음.
-export const FAKE_TOOL = `import fs from "node:fs"; import path from "node:path"; import { createHash } from "node:crypto"; import { fileURLToPath } from "node:url";
+export const FAKE_TOOL = `const fakeLinks = h => [...h.matchAll(/<a\\b[^>]*?href="([^"]*)"[^>]*>([^<]*)<\\/a>/g)].map(m => ({ name: m[2].trim(), href: m[1] }));
+const fakeTitle = h => { const m = h.match(/<h1[^>]*>([^<]*)<\\/h1>/); return m ? m[1].trim() : null; };
+import fs from "node:fs"; import path from "node:path"; import { createHash } from "node:crypto"; import { fileURLToPath } from "node:url";
 const sha = v => createHash("sha256").update(v).digest("hex"); const [, , , configPath, , out] = process.argv;
 const bytes = fs.readFileSync(configPath); const cfg = JSON.parse(bytes); const html = fs.readFileSync(cfg.file, "utf8");
 const n = key => Number(html.match(new RegExp("fake-" + key + "=(\\\\d+)"))?.[1] ?? 0);
@@ -58,7 +60,7 @@ const views = cfg.views.map(v => { const png = Buffer.concat([Buffer.from([137,8
   checks.push({ id: "align-axis", level: "notice", status: "FAIL", findings: [{ selector: "main", detail: "축 차이" }] });
   for (const [mark, id] of [["contrast", "contrast"], ["color", "off-theme-color"]]) if (v.id === "m375" && n(mark)) checks.push({ id, level: "notice", status: "FAIL", findings: [{ selector: "p", detail: "대비 3.10:1" }] });
   if (v.id === "m375" && n("gradient")) checks.push({ id: "contrast", level: "notice", status: "PASS", findings: [], reason: "이미지·그라데이션 위 글자 2개는 재지 못함" });
-  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, checks, ...(v.expectTexts && !html.includes("fake-novisible") ? (html.includes("fake-cut") ? { visibleText: words.slice(0, 5), visibleTextTruncated: true, visibleActions: [], visibleActionsTruncated: true } : { visibleText: words, ...(html.includes("fake-noactions") ? {} : { visibleActions: [...html.matchAll(/<button(?: aria-label="([^"]*)")?>([^<]*)/g)].map(m => m[1] ?? m[2]) }) }) : {}) }; });
+  return { id: v.id, width: v.width, textScale: v.textScale, screenshot: v.id + ".png", screenshotSha256: sha(png), measured: { elements: 5, textElements: 3 }, visibleLinks: fakeLinks(html), visibleTitle: fakeTitle(html), checks, ...(v.expectTexts && !html.includes("fake-novisible") ? (html.includes("fake-cut") ? { visibleText: words.slice(0, 5), visibleTextTruncated: true, visibleActions: [], visibleActionsTruncated: true } : { visibleText: words, ...(html.includes("fake-noactions") ? {} : { visibleActions: [...html.matchAll(/<button(?: aria-label="([^"]*)")?>([^<]*)/g)].map(m => m[1] ?? m[2]) }) }) : {}) }; });
 const fail = views.flatMap(v => v.checks).filter(c => c.level === "fail" && c.status === "FAIL").length;
 fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool: "measure-screen", toolVersion: "1", toolSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))), inputSha256: sha(html), configSha256: sha(bytes), blockedRequests: n("ext") ? [{ view: "m375", url: "https://example.invalid/a.css" }] : [], views, summary: { fail, notice: 1, notRun: 0 } }));
 process.exitCode = views.some(v => v.checks.some(c => c.status === "NOT_RUN")) ? 2 : fail ? 1 : 0;`;
