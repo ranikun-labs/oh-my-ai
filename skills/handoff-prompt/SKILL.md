@@ -318,3 +318,7 @@ Handoff를 받는 하위 세션이 Order 세션과 주고받는 방식이다. �
 - 민감 정보 포함 여부 재확인 후 저장
 
 `docs/context/`에 그대로 저장하지 않는다. `docs/context/`는 human-confirmed 장기 맥락 전용이다.
+
+## Main 복구 체크포인트
+
+큰 단계가 끝나거나 압축·자원 부족 조짐이 보이면, Main 자신의 역할·승인·검수 HEAD·진행 중 작업자는 [`references/main-recovery-checkpoint.md`](references/main-recovery-checkpoint.md)의 기록 틀로 남긴다. 이 기록은 작업자 인계문과 별개이며, 승인·병합 권한·작업자 승계를 만들지 않는다.
