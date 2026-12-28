@@ -180,7 +180,7 @@ done
       fs.mkdirSync(capture);
       fs.writeFileSync(path.join(bin, "aws"), "#!/bin/sh\nexit 97\n", { mode: 0o755 });
       const file = path.join(dir, "run.sh");
-      fs.writeFileSync(file, body + STUBS + 'main deploy --account 000000000000 --name fake-fn\n');
+      fs.writeFileSync(file, body + STUBS + 'main deploy --account 000000000000 --name fake-fn' + (exists ? '' : ' --reserved-concurrency 2') + '\n');
       // 스크립트는 같은 폴더의 개인정보 안내 확인 파일을 source한다 (RPL-633). 실제 파일을 같은 폴더에 둔다. 없으면 스크립트가 멈춘다.
       fs.copyFileSync(path.join(repoRoot, "server", "deploy", "document-notice-check.sh"), path.join(dir, "document-notice-check.sh"));
       // 호출자의 환경변수(실제 토큰·배포 설정)는 물려주지 않는다.
