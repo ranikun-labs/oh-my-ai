@@ -21,7 +21,7 @@ export const DEFAULT_IP_PER_MINUTE = 20;     // 계약 §3.6 IP별 분당 20회 
 // Open Beta 시범값(Owner 승인 2026-12-28, harness-foundation-docs DEC-218). 계약 3.6절의 기존 사용자별 값과 같다. 인스턴스 메모리 근사다.
 export const DEFAULT_ACCOUNT_PER_MINUTE = 30;
 // OAuth 모드 인스턴스 전체 상한. 계정 한도와 별개의 보호다. 근거(lambda-pilot.sh·verify-access.mjs):
-//   동시 실행 2(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
+//   동시 실행 5(RESERVED_CONCURRENCY), 인증된 요청 한 건은 저장소 읽기 최대 3회, 시간 제한 10초.
 //   120회/분은 인스턴스당 2 rps, 읽기 약 6/s다. 한 계정은 계정 한도 30회만 쓸 수 있어 전체의 1/4을 넘지 못한다.
 //   Open Beta 시범값(Owner 승인 2026-12-28, harness-foundation-docs DEC-218)이다. 호출량·429 응답률·비용으로 재평가한다.
 export const DEFAULT_OAUTH_SERVER_PER_MINUTE = 120;
