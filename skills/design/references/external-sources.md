@@ -31,7 +31,7 @@
 | [vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills), `18e8440f8e9eebe072fe1617bf19af957e942a97` | UNKNOWN (LICENSE 파일 없음: 404). README 맨 아래 License 항목에 "MIT"만 있음 | MIT (README 표기만 확인) | 나쁜 값으로 다시 재기. `skills/web-design-guidelines/references/command.md` 73~76행(긴 내용 처리, 빈 상태 처리, 짧음·보통·아주 긴 입력 예상)은 원본 `vercel-labs/web-interface-guidelines` `434b7f91364665f2f733b310ec54809bf8f37937`의 같은 줄과 글자 단위로 같다. 이 파일의 저작권자는 Vercel Labs(2025, MIT, `LICENSE`)이다 | 웹 디자인 지침의 나머지 문장 |
 | [leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill), `033b4aa63209158a6a8dd90c8a20bc2e782efbca` | Leonxlnx | MIT (`LICENSE`). README에 사진·글꼴은 별도 라이선스라는 문장이 있음(해당 파일은 확인하지 않음) | 없음 | 먼저 볼 것 하나를 뚜렷하게, 제목만 읽어도 이어지게는 비교 시험 대기. 사진·글꼴 자산은 가져오지 않음 |
 | [nextlevelbuilder/ui-ux-pro-max-skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill), `6ee57c6a2942d0ab868b022229f5a20c306e9f9a` | Next Level Builder (2024) | MIT (`LICENSE`) | 없음 | 제목만 읽어도 이어지게는 비교 시험 대기 |
-| [gwevans/skills](https://github.com/gwevans/skills), `cf18a3126f4f20687a6a667b62dd0fbf161a2667` (`skills/deslop-ui/SKILL.md`) | 저작권 표기 없음 (저장소 소유 계정만 확인) | 허가 표시 없음. `LICENSE` 파일 404. README와 SKILL.md에 라이선스 문구 없음 | design-system 저장소 `docs/rules/motion.md` §1.11(불러오는 화면의 배치를 실제 화면과 맞춤). 원문 50행 "Use one skeleton that matches the final layout"과 같은 아이디어를 우리 문장으로 다시 씀 | 나머지 규칙은 전부 보류. 원문은 복사하지 않음 |
+| [gwevans/skills](https://github.com/gwevans/skills), `cf18a3126f4f20687a6a667b62dd0fbf161a2667` (`skills/deslop-ui/SKILL.md`) | 저작권 표기 없음 (저장소 소유 계정만 확인) | 허가 표시 없음. `LICENSE` 파일 404. README와 SKILL.md에 라이선스 문구 없음 | design-system 저장소 `docs/rules/motion.md` §1.11(불러오는 화면의 배치를 실제 화면과 맞춤). 원문 50행의 뼈대 아이디어(최종 배치에 맞춘 뼈대 하나)를 우리 문장으로 다시 씀. 원문 문장은 인용하지 않음 | 나머지 규칙은 전부 보류. 원문은 복사하지 않음 |
 
 ## 출처 표시 문장
 
