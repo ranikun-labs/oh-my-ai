@@ -124,9 +124,10 @@ function ok(result) {
 }
 function assertError(result, code, extra = {}) {
   assert.equal(result.isError, true);
-  assert.deepEqual(JSON.parse(result.content[0].text), {
-    tool_schema_version: 1, status: "error", code, next_action: contract.error_actions[code], ...extra,
-  });
+  // 안내 문구는 도구별로 다를 수 있다(생성 도구 재정의). 문구 정확성은 각 테스트가 따로 확인한다.
+  const { next_action, ...rest } = JSON.parse(result.content[0].text);
+  assert.deepEqual(rest, { tool_schema_version: 1, status: "error", code, ...extra });
+  assert.equal(typeof next_action, "string");
 }
 const outage = name => (name.endsWith("create") ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
 const shortContext = (ms) => { const end = Date.now() + ms; return { getRemainingTimeInMillis: () => end - Date.now() }; };
@@ -325,7 +326,10 @@ describe("허브 호출이 실패할 때", () => {
       assert.ok(context.getRemainingTimeInMillis() > 500, `남은 ${context.getRemainingTimeInMillis()}ms`);
     }
     hub.calls = [];
-    assertError(await call(handler, "alice", "document_hub_create", newDoc(), shortContext(900)), "RESULT_UNKNOWN");
+    // 보내기 전에 시간이 없었으므로 저장되지 않았다(RPL-633). 허브는 부르지 않는다.
+    const notSent = await call(handler, "alice", "document_hub_create", newDoc(), shortContext(900));
+    assertError(notSent, "TEMPORARILY_UNAVAILABLE");
+    assert.ok(JSON.parse(notSent.content[0].text).next_action.startsWith("이번 요청은 저장되지 않았습니다"));
     assert.equal(hub.calls.length, 0);
   });
 
@@ -417,7 +421,8 @@ describe("글과 안내", () => {
     for (const [intercept, code, remaining] of cases) {
       written.length = 0;
       hub.intercept = intercept;
-      assertError(await create(remaining && shortContext(remaining)), "RESULT_UNKNOWN");
+      // 보내기 전 시간 부족(HUB_NO_TIME)은 저장되지 않았다. 보낸 뒤의 실패는 결과 모름이다.
+      assertError(await create(remaining && shortContext(remaining)), code === "HUB_NO_TIME" ? "TEMPORARILY_UNAVAILABLE" : "RESULT_UNKNOWN");
       assert.equal(written.length, 1, code);
       const [method, line, ...rest] = written[0];
       assert.deepEqual([method, rest], ["log", []]);

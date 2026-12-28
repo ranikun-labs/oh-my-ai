@@ -163,8 +163,13 @@ function hubError(reply, tool) {
   return new ToolError(reply.error, extra);
 }
 
-function errorResult(code, extra) {
-  const error = { tool_schema_version: contract.tool_schema_version, status: "error", code, next_action: contract.error_actions[code], ...extra };
+/** 도구별 안내가 있으면 그것을, 없으면 공통 안내를 쓴다. 생성 도구의 재생·확정 실패 문구가 여기서 갈린다. */
+function actionFor(tool, code) {
+  return tool.error_actions?.[code] ?? contract.error_actions[code];
+}
+
+function errorResult(code, extra, action = contract.error_actions[code]) {
+  const error = { tool_schema_version: contract.tool_schema_version, status: "error", code, next_action: action, ...extra };
   return { isError: true, content: [{ type: "text", text: JSON.stringify(error) }] };
 }
 
@@ -227,9 +232,11 @@ export function createDocumentHubHandlers({ hub, timeoutMs = HUB_TIMEOUT_MS, onH
         return await run(args, caller, remainingMs);
       } catch (error) {
         const known = error instanceof ToolError ? error : new ToolError("TEMPORARILY_UNAVAILABLE");
-        // 생성은 저장됐을 수도 있으므로 "일시 오류"라고 하지 않는다.
-        const code = spec.creates && known.code === "TEMPORARILY_UNAVAILABLE" ? "RESULT_UNKNOWN" : known.code;
-        return errorResult(code, known.extra);
+        // 허브로 한 번도 보내지 않았으면(응답 시간 부족) 이번 요청은 저장되지 않았다.
+        const notSent = error instanceof HubError && error.code === "HUB_NO_TIME";
+        // 보낸 뒤의 일시 오류는 저장됐을 수도 있으므로 "일시 오류"라고 하지 않는다.
+        const code = spec.creates && known.code === "TEMPORARILY_UNAVAILABLE" && !notSent ? "RESULT_UNKNOWN" : known.code;
+        return errorResult(code, known.extra, actionFor(tool, code));
       }
     }];
   }));

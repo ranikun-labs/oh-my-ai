@@ -114,8 +114,24 @@ test("오류 코드마다 고정 안내가 있고, 도구는 정의된 코드만
     // 저장 여부를 모른다는 오류는 생성 도구에만 있다.
     const creates = EXPECTED[t.name][1];
     for (const code of ["RESULT_UNKNOWN", "IDEMPOTENCY_KEY_REUSED"]) assert.equal(t.error_codes.includes(code), creates, `${t.name} ${code}`);
-    // 생성 도구가 "일시 오류"라고만 하면 저장되지 않은 것으로 읽힌다. RESULT_UNKNOWN만 쓴다.
-    assert.equal(t.error_codes.includes("TEMPORARILY_UNAVAILABLE"), !creates, t.name);
+    // 모든 도구가 일시 오류를 가진다. 생성은 허브에 보내기 전 시간 부족이면 "저장되지 않았다"(TEMPORARILY_UNAVAILABLE 재정의)이고,
+    // 보낸 뒤에는 RESULT_UNKNOWN이다(RPL-633).
+    assert.ok(t.error_codes.includes("TEMPORARILY_UNAVAILABLE"), t.name);
+    // 도구별 안내 재정의는 생성 도구에만 있고, 그 도구의 오류 목록 안에서만 쓴다.
+    const overrides = t.error_actions ?? {};
+    assert.equal(Object.keys(overrides).length > 0, creates, `${t.name} 재정의`);
+    for (const code of Object.keys(overrides)) assert.ok(t.error_codes.includes(code), `${t.name} ${code}`);
+    if (creates) {
+      assert.ok(overrides.TEMPORARILY_UNAVAILABLE.startsWith("이번 요청은 저장되지 않았습니다"), t.name);
+      // 재생(앞서 저장된 뒤 지워진 자원)은 저장되지 않았다고 말하지 않는다.
+      if (overrides.CATEGORY_NOT_FOUND && t.name === "document_hub_category_create") assert.equal(overrides.CATEGORY_NOT_FOUND.includes("저장되지 않았습니다"), false, t.name);
+      // 확인 전에 거부되는 오류는 같은 request_id의 앞선 요청을 알 수 없다고 말하고, 새 request_id를 쓰라고 하지 않는다.
+      for (const code of ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST"]) {
+        if (!overrides[code]) continue;
+        assert.ok(overrides[code].includes("같은 request_id로 앞서"), `${t.name} ${code}`);
+        assert.equal(overrides[code].includes("새 request_id"), false, `${t.name} ${code}`);
+      }
+    }
     // 쓰기 중단은 생성 도구만 받는다. 읽기 도구는 일시 오류로 거른다(RPL-633 WRITES_PAUSED).
     assert.equal(t.error_codes.includes("WRITES_PAUSED"), creates, `${t.name} WRITES_PAUSED`);
   }

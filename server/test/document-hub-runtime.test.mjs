@@ -74,7 +74,10 @@ function assertError(result, code, extra = {}) {
   assert.equal(result.structuredContent, undefined);
   const error = JSON.parse(result.content[0].text);
   assert.equal(errorValid(error).valid, true);
-  assert.deepEqual(error, { tool_schema_version: 1, status: "error", code, next_action: contract.error_actions[code], ...extra });
+  // 안내 문구는 도구별로 다를 수 있다(생성 도구 재정의). 문구 정확성은 각 테스트가 따로 확인한다.
+  const { next_action, ...rest } = error;
+  assert.deepEqual(rest, { tool_schema_version: 1, status: "error", code, ...extra });
+  assert.equal(typeof next_action, "string");
 }
 function ok(result) {
   assert.equal(result.isError, undefined, result.content[0].text);
@@ -229,7 +232,10 @@ describe("허브 오류", () => {
   test("계약에 있는 오류는 그대로, 인증 오류는 재연결로, 나머지는 일시 오류나 결과 모름으로 바꾼다", async () => {
     for (const tool of contract.tools) {
       const name = tool.name.replace("document_hub_", "");
-      for (const code of tool.error_codes) assertError(await run(replying({ ok: false, error: code }), name, ARGS[name]), code);
+      for (const code of tool.error_codes) {
+        // 허브가 보낸 뒤의 일시 오류는 생성에서 결과 모름이다(RPL-633). 보내지 않은 경우는 아래 테스트가 따로 본다.
+        assertError(await run(replying({ ok: false, error: code }), name, ARGS[name]), code === "TEMPORARILY_UNAVAILABLE" ? outageCode(name) : code);
+      }
       for (const error of ["UNAUTHENTICATED", "DEV_AI_NOT_GRANTED"]) assertError(await run(replying({ ok: false, error }), name, ARGS[name]), "RECONNECT_REQUIRED");
       const broken = [undefined, null, "x", {}, { ok: "true", result: {} }, { ok: true }, { ok: true, result: {} }, { ok: true, result: { items: [null] } },
         { ok: false }, { ok: false, error: "TEMPORARILY_UNAVAILABLE" }, { ok: false, error: "constructor" }, { ok: false, error: "비밀 내부 오류" }];
@@ -344,5 +350,99 @@ describe("쓰기 일시 중단 (WRITES_PAUSED)", () => {
     assert.equal(result.replayed, false);
     assert.equal(real.docs.size, 1);
     assert.equal(hub.calls.at(-1).requestId, "req-1");
+  });
+});
+
+// RPL-633: 생성 안내 문구. 보내지 않은 생성(시간 부족)·확정 실패는 "이번 요청은 저장되지 않았습니다"로 시작한다.
+// 재생(같은 request_id로 앞서 저장된 뒤 지워진 자원)과 조회 실패는 이 시작 문구를 쓰지 않는다.
+describe("생성 안내 문구 (RPL-633)", () => {
+  const text = result => JSON.parse(result.content[0].text).next_action;
+  const NOT_SAVED = "이번 요청은 저장되지 않았습니다";
+  const SAME_ID = "같은 request_id로 앞서 보낸 요청의 저장 여부는 알 수 없습니다";
+
+  test("문서 생성의 확정 실패(한도·용량·크기·쓰기 중단·허브 닫힘·요청 재사용·카테고리 없음)는 저장되지 않았다는 말로 시작한다", async () => {
+    for (const code of ["DOCUMENT_LIMIT_REACHED", "STORAGE_QUOTA_EXCEEDED", "DOCUMENT_TOO_LARGE", "WRITES_PAUSED", "DOCUMENT_HUB_CLOSED", "IDEMPOTENCY_KEY_REUSED", "CATEGORY_NOT_FOUND"]) {
+      const result = await run(replying({ ok: false, error: code }), "create", newDoc({ title: "제목", content: "본문" }));
+      assertError(result, code);
+      assert.ok(text(result).startsWith(NOT_SAVED), code);
+    }
+  });
+
+  test("카테고리 생성의 확정 실패(한도·이름 충돌·쓰기 중단)는 저장되지 않았다는 말로 시작한다", async () => {
+    for (const code of ["CATEGORY_LIMIT_REACHED", "CATEGORY_NAME_CONFLICT", "WRITES_PAUSED"]) {
+      const result = await run(replying({ ok: false, error: code }), "category_create", ARGS.category_create);
+      assertError(result, code);
+      assert.ok(text(result).startsWith(NOT_SAVED), code);
+    }
+  });
+
+  test("재생(앞서 저장된 뒤 지워진 자원)과 조회 실패는 저장되지 않았다고 말하지 않는다", async () => {
+    const doc = await run(replying({ ok: false, error: "DOCUMENT_NOT_FOUND" }), "create", newDoc({ title: "제목", content: "본문" }));
+    assertError(doc, "DOCUMENT_NOT_FOUND");
+    assert.equal(text(doc).includes(NOT_SAVED), false);
+    assert.match(text(doc), /새로 만들지 않았습니다/);
+    const category = await run(replying({ ok: false, error: "CATEGORY_NOT_FOUND" }), "category_create", ARGS.category_create);
+    assertError(category, "CATEGORY_NOT_FOUND");
+    assert.equal(text(category).includes(NOT_SAVED), false);
+    assert.match(text(category), /새로 만들지 않았습니다/);
+    const lookup = await run(replying({ ok: false, error: "VERSION_CONFLICT" }), "get", ARGS.get);
+    assertError(lookup, "VERSION_CONFLICT");
+    assert.equal(text(lookup).includes(NOT_SAVED), false);
+  });
+
+  test("허브에 보낸 뒤 일시 오류면 저장 여부를 모르므로 RESULT_UNKNOWN이다", async () => {
+    const result = await run(replying({ ok: false, error: "TEMPORARILY_UNAVAILABLE" }), "create", newDoc({ title: "제목", content: "본문" }));
+    assertError(result, "RESULT_UNKNOWN");
+    assert.equal(text(result), contract.error_actions.RESULT_UNKNOWN);
+  });
+
+  test("허브에 보내기 전에 시간이 없으면(보내지 않음) 허브를 부르지 않고 저장되지 않았다고 안내한다", async () => {
+    for (const [name, args] of [["create", newDoc({ title: "제목", content: "본문" })], ["category_create", ARGS.category_create]]) {
+      const hub = replying({ ok: true, result: {} });
+      const result = await createDocumentHubHandlers({ hub }).get(`document_hub_${name}`)(args, ALICE, 0);
+      assertError(result, "TEMPORARILY_UNAVAILABLE");
+      assert.equal(hub.calls.length, 0, name);
+      assert.ok(text(result).startsWith(NOT_SAVED), name);
+      assert.ok(text(result).includes(SAME_ID), name);
+    }
+  });
+
+  test("허브에 보낸 뒤 시간이 지나면(보냄 후 시간 초과) 한 번 보낸 것이므로 RESULT_UNKNOWN이다", async () => {
+    const hub = { calls: [], async call(request) { this.calls.push(request); return new Promise(() => {}); } };
+    const result = await createDocumentHubHandlers({ hub, timeoutMs: 10 }).get("document_hub_create")(newDoc({ title: "제목", content: "본문" }), ALICE);
+    assertError(result, "RESULT_UNKNOWN");
+    assert.equal(hub.calls.length, 1);
+    assert.equal(text(result), contract.error_actions.RESULT_UNKNOWN);
+  });
+
+  test("조회 도구는 시간이 없어도 저장 안내 없이 일시 오류다", async () => {
+    const result = await createDocumentHubHandlers({ hub: replying({ ok: true, result: {} }) }).get("document_hub_get")(ARGS.get, ALICE, 0);
+    assertError(result, "TEMPORARILY_UNAVAILABLE");
+    assert.equal(text(result).includes(NOT_SAVED), false);
+  });
+
+  test("확인 전에 거부되는 생성 오류는 같은 request_id의 앞선 요청을 알 수 없다고 말하고, 새 request_id를 쓰라고 하지 않는다", async () => {
+    for (const code of ["RATE_LIMITED", "RECONNECT_REQUIRED", "INVALID_REQUEST", "DOCUMENT_TOO_LARGE"]) {
+      const result = await run(replying({ ok: false, error: code }), "create", newDoc({ title: "제목", content: "본문" }));
+      assert.ok(text(result).includes(SAME_ID), code);
+      assert.equal(text(result).includes("새 request_id"), false, code);
+    }
+  });
+
+  test("같은 request_id로 내용을 고쳐 보내면, 앞서 저장된 요청이 있을 때만 충돌로 거부된다", async () => {
+    const hub = fakeHub();
+    const handler = createDocumentHubHandlers({ hub }).get("document_hub_create");
+    assert.notEqual((await handler(newDoc({ content: "처음 글" }), ALICE)).isError, true);
+    const conflict = await handler(newDoc({ content: "고친 글" }), ALICE);
+    assertError(conflict, "IDEMPOTENCY_KEY_REUSED");
+    assert.ok(text(conflict).startsWith(NOT_SAVED));
+  });
+
+  test("입력 오류로 거부된 요청은 기록을 남기지 않아 같은 request_id로 고쳐 보내면 저장된다", async () => {
+    const hub = fakeHub();
+    const handler = createDocumentHubHandlers({ hub }).get("document_hub_create");
+    assertError(await handler(newDoc({ title: "" }), ALICE), "INVALID_REQUEST", { field: "title" });
+    assert.equal(hub.calls.length, 0);
+    assert.notEqual((await handler(newDoc(), ALICE)).isError, true);
   });
 });
