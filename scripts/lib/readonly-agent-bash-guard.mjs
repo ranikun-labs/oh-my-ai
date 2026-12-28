@@ -306,8 +306,8 @@ function configEntries(file) {
     if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
     const header = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line);
     if (header) { section = header[1].toLowerCase(); sub = header[2] ?? null; continue; }
-    const key = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=|$)/.exec(line);
-    if (key) out.push({ name: `${section}${sub !== null ? `.${sub}` : ""}.${key[1].toLowerCase()}`.toLowerCase() });
+    const key = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$/.exec(line);
+    if (key) out.push({ name: `${section}${sub !== null ? `.${sub}` : ""}.${key[1].toLowerCase()}`.toLowerCase(), value: key[2] ?? "" });
   }
   return out;
 }
@@ -324,6 +324,9 @@ const DANGEROUS_CONFIG = [
   /^uploadpack\./,
   /^remote\..+\.(uploadpack|receivepack|vcs|promisor)$/,
   /^credential(\..+)?\.helper$/,
+  /^gpg(\..+)?\.program$/,
+  /^url\..+\.insteadof$/,
+  /^url\..+\.pushinsteadof$/,
 ];
 function unsafeConfig(repo) {
   const dirs = repoDirs(repo);
@@ -331,6 +334,8 @@ function unsafeConfig(repo) {
   for (const f of files) {
     for (const e of configEntries(f)) {
       if (DANGEROUS_CONFIG.some(re => re.test(e.name))) return true;
+      // ext:: 전송은 명령을 실행한다. 원격 주소에 있으면 fetch·ls-remote가 명령을 띄운다.
+      if (/(^|\s)ext::/i.test(e.value ?? "")) return true;
     }
   }
   return false;

@@ -191,6 +191,17 @@ check("MAJOR-2: 저장소 설정 실행형 항목(fsmonitor)이 있으면 거부
   assert.equal(isAllowed(`git -C ${REPO_OK} status --short`, ROOT), true, "정상 저장소는 통과");
   assert.equal(fs.existsSync(MARKER), false, "판정이 fsmonitor 명령을 실행했다");
 });
+check("MAJOR-2 보강: ext:: 원격 주소와 gpg.program 설정이 있는 저장소는 fetch·ls-remote를 포함해 거부된다", () => {
+  const REPO_EXT = makeRepo("ext");
+  const marker2 = path.join(SANDBOX, "marker-from-ext-remote");
+  git(REPO_EXT, ["config", "remote.origin.url", `ext::sh -c 'echo ran > ${marker2}'`]);
+  assert.equal(isAllowed("git fetch origin", REPO_EXT), false, "ext:: 원격 fetch");
+  assert.equal(isAllowed("git ls-remote origin", REPO_EXT), false, "ext:: 원격 ls-remote");
+  assert.equal(fs.existsSync(marker2), false, "판정이 ext:: 명령을 실행했다");
+  const REPO_GPG = makeRepo("gpg");
+  git(REPO_GPG, ["config", "gpg.program", path.join(SANDBOX, "fsmonitor.sh")]);
+  assert.equal(isAllowed("git log --oneline -1", REPO_GPG), false, "gpg.program 설정");
+});
 check("MAJOR-3: 비밀 후보 이름(.npmrc, 인증 파일)과 허용 범위 밖(/proc, /sys, /dev) 경로는 거부된다", () => {
   assert.equal(isAllowed(`cat ${REPO_SECRET}/nested/.npmrc`, ROOT), false);
   assert.equal(isAllowed(`grep -r ${FAKE_SECRET} ${REPO_SECRET}`, ROOT), false, "재귀 읽기가 비밀 파일을 만남");
