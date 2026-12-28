@@ -204,7 +204,11 @@ function run(ctx, args, { fnExists = 0, url = 0, extraEnv = {} } = {}) {
     FAKE_DESC: `src=${HEAD_SHA}`,
     ...extraEnv,
   };
-  const result = spawnSync("bash", [SCRIPT, ...args], { env, encoding: "utf8" });
+  // RPL-667: 시범 함수가 아닌 함수를 새로 만들 때는 동시 실행 값을 명시해야 한다. 새로 만드는 deploy 호출에만 5를 붙인다.
+  // 재배포(fnExists=1)와 옵션을 직접 준 호출에는 붙이지 않는다.
+  const needsConc = args[0] === "deploy" && fnExists === 0 && !args.includes("--reserved-concurrency");
+  const finalArgs = needsConc ? [...args, "--reserved-concurrency", "5"] : args;
+  const result = spawnSync("bash", [SCRIPT, ...finalArgs], { env, encoding: "utf8" });
   const calls = fs.existsSync(ctx.log) ? fs.readFileSync(ctx.log, "utf8") : "";
   const written = fs.existsSync(ctx.envFile) ? JSON.parse(fs.readFileSync(ctx.envFile, "utf8")).Variables : null;
   return { status: result.status, out: result.stdout + result.stderr, calls, written };
@@ -285,6 +289,9 @@ test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값�
   for (const bad of ["http://oauth.example.invalid", "https://oauth.example.invalid/", "https://oauth.example.invalid?x=1", "https://u@oauth.example.invalid"]) {
     const r = run(setup(), DEPLOY, { extraEnv: { ...ONE, OAUTH_ISSUER: bad } });
     assert.notEqual(r.status, 0, bad);
+    // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+    assert.match(r.out, /중단:/);
+    assert.doesNotMatch(r.out, /reserved-concurrency/);
     assert.doesNotMatch(r.calls, WRITE, bad);
     assert.equal(r.written, null, bad);
     assert.equal(r.out.includes(bad), false);
@@ -365,6 +372,9 @@ test("문서 허브: 빠지거나 틀린 설정은 쓰기 전에 중단하고 �
     for (const [label, extraEnv, opts = {}] of cases) {
       const r = run(setup(), [command, ...DEPLOY.slice(1)], { ...opts, extraEnv });
       assert.notEqual(r.status, 0, `${command} ${label}`);
+      // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+      assert.match(r.out, /중단:/);
+      assert.doesNotMatch(r.out, /reserved-concurrency/);
       assert.match(r.out, /중단: .*DOCUMENT/, `${command} ${label}`);
       assert.doesNotMatch(r.calls, WRITE, label);
       assert.equal(r.written, null, label);
@@ -405,6 +415,9 @@ test("문서 허브: 마지막 확인과 쓰기 사이에 바뀌면 AWS가 쓰�
     const ctx = setup();
     const r = run(ctx, DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), FAKE_CHANGE_AT: at, FAKE_CHANGE: "OHMYAI_DOCUMENT_HUB_TOOLS=" } });
     assert.notEqual(r.status, 0, at);
+    // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+    assert.match(r.out, /중단:/);
+    assert.doesNotMatch(r.out, /reserved-concurrency/);
     assert.match(r.out, /중단: .*그 사이 바뀌었/, at);
     assert.equal(fs.existsSync(path.join(ctx.state, "fn-env.json")), false, `${at}: 설정을 덮었다`);
   }
@@ -420,6 +433,9 @@ test("문서 허브: 허용 호스트를 맞추는 두 번째 쓰기도 바뀐 �
     const ctx = setup();
     const r = run(ctx, args, { ...opts, extraEnv: { ...extraEnv, FAKE_CHANGE_AT: "lambda add-permission", FAKE_CHANGE: "OAUTH_DOCUMENT_SCOPES_SINCE=1700000001" } });
     assert.notEqual(r.status, 0);
+    // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+    assert.match(r.out, /중단:/);
+    assert.doesNotMatch(r.out, /reserved-concurrency/);
     assert.match(r.out, /중단: .*문서 허브 설정이 배포하는 동안 바뀌었/);
     const writes = r.calls.split("\n").filter(c => /--environment/.test(c));
     assert.equal(writes.length, 1, "두 번째 설정 쓰기가 없어야 한다");
@@ -457,6 +473,9 @@ test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 �
     delete extra[omit];
     const r = run(ctx, DEPLOY, { extraEnv: extra });
     assert.notEqual(r.status, 0, `${omit} 누락인데 성공했다`);
+    // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+    assert.match(r.out, /중단:/);
+    assert.doesNotMatch(r.out, /reserved-concurrency/);
     assert.doesNotMatch(r.calls, WRITE, `${omit} 누락: 쓰기 호출이 있었다`);
     assert.doesNotMatch(r.calls, IAM_WRITE, `${omit} 누락: IAM 쓰기 호출이 있었다`);
     assert.equal(r.written, null, `${omit} 누락: 환경 파일이 만들어졌다`);
@@ -476,6 +495,9 @@ test("ON 형식 오류: https 아님·query 포함·테이블 이름 오류·플
     const ctx = setup();
     const r = run(ctx, DEPLOY, { extraEnv: { ...ONE, ...bad } });
     assert.notEqual(r.status, 0, JSON.stringify(bad));
+    // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+    assert.match(r.out, /중단:/);
+    assert.doesNotMatch(r.out, /reserved-concurrency/);
     assert.doesNotMatch(r.calls, WRITE, JSON.stringify(bad));
     assert.doesNotMatch(r.calls, IAM_WRITE, JSON.stringify(bad));
     assert.equal(r.written, null, JSON.stringify(bad));
@@ -489,6 +511,9 @@ test("ON 역할 미지정: 생성되는 기본 역할로는 OAuth를 켜지 않�
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME], { extraEnv: ONE });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
 });
@@ -497,6 +522,9 @@ test("ON 함수 이름 기본값: --name 없이 켜면 중단한다 (기본값 �
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--role-arn", ROLE_ARN], { extraEnv: ONE });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
 });
 
@@ -505,6 +533,9 @@ test("--role-arn 계정이 --account와 다르면 AWS를 부르기 전에 중단
   const wrong = `arn:aws:iam::999999999999:role/${NAME}`;
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--role-arn", wrong], { extraEnv: ONE });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.equal(r.calls, "", "AWS 호출이 한 건도 없어야 한다");
 });
 
@@ -532,6 +563,9 @@ test("지정한 역할 ARN과 실제 역할이 다르면 쓰기 전에 중단한
   // fake는 역할 이름 FAKE_ROLE_NAME으로 ARN을 만든다. 다른 이름을 주면 실제 ARN과 달라진다.
   const r = run(ctx, DEPLOY, { extraEnv: { ...ONE, FAKE_ROLE_NAME: "other-role-name" } });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
 });
@@ -553,6 +587,9 @@ test("B1 경계: 같은 TF 로그 그룹이라도 태그 값이 다르면 OAuth 
   const ctx = setup();
   const r = run(ctx, DEPLOY, { extraEnv: { ...ONE, ...TF_LOG, FAKE_LOG_TF_VALUE: "other-runtime" } });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
 });
@@ -561,6 +598,9 @@ test("B1 경계: OAuth를 끈 기본 경로는 TF 소유 로그 그룹을 여전
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME], { extraEnv: TF_LOG });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.match(r.out, /이 스크립트가 만든 리소스가 아닙니다/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
@@ -590,6 +630,9 @@ test("B2/B3: --no-function-url에 허용 호스트가 없으면 쓰기 전에 �
   const ctx = setup();
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--no-function-url"]);
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
   assert.equal(r.written, null);
@@ -599,6 +642,9 @@ test("B2: --no-function-url인데 Function URL이 이미 있으면 쓰기 전에
   const ctx = setup();
   const r = run(ctx, NO_URL_DEPLOY, { url: 1 });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
   assert.equal(r.written, null);
@@ -609,6 +655,9 @@ test("B2/B3 값 검사: 허용 호스트 형식이 틀리면 쓰기 전에 중�
   const bad = "bad host;drop";
   const r = run(ctx, ["deploy", "--account", ACCOUNT, "--name", NAME, "--allowed-hosts", bad]);
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.equal(r.out.includes(bad), false, "오류 문구에 입력 값이 나오면 안 된다");
 });
@@ -632,6 +681,9 @@ test("B2 보강: --no-function-url인데 이전 공개 호출 권한이 남아 �
   const ctx = setup();
   const r = run(ctx, NO_URL_DEPLOY, { extraEnv: { FAKE_PERM: "1" } });
   assert.notEqual(r.status, 0);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.doesNotMatch(r.calls, WRITE);
   assert.doesNotMatch(r.calls, IAM_WRITE);
   assert.equal(r.written, null);
@@ -665,6 +717,9 @@ test("문서 도구 켜기: 확인 기록이 없거나 형식이 틀리면 AWS�
         const r = run(setup(), [command, ...DEPLOY.slice(1), ...extra], { ...opts, extraEnv });
         const tag = `${command} ${label} ${extra.join(" ")}`;
         assert.notEqual(r.status, 0, tag);
+        // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+        assert.match(r.out, /중단:/);
+        assert.doesNotMatch(r.out, /reserved-concurrency/);
         assert.match(r.out, /중단: .*--document-notice-date|중단: .*notice|중단: .*시행일/, tag);
         assert.doesNotMatch(r.calls, WRITE, tag);
         assert.equal(r.written, null, tag);
@@ -745,6 +800,9 @@ test("로그 그룹을 새로 만들 때 OAuth 모드는 보관 14일, MCP 모�
 test("문서 도구 확인 날짜가 미래이면 거부 메시지가 기준이 UTC라고 밝힌다", () => {
   const r = run(setup(), [...DEPLOY, "--document-notice-date", todayUtc(1)], { extraEnv: { ...ONE, ...HUB } });
   assert.notEqual(r.status, 0, r.out);
+  // 원래 사유로 거부됐는지 확인한다 (새 동시성 옵션 검사에 걸려 우연히 멈추지 않았다)
+  assert.match(r.out, /중단:/);
+  assert.doesNotMatch(r.out, /reserved-concurrency/);
   assert.match(r.out, /중단: .*UTC/);
 });
 

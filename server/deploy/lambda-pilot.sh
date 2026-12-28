@@ -117,7 +117,7 @@ usage() {
   deploy        배포 (여러 번 실행해도 같은 상태). 정지(동시 실행 0) 중이면 중단한다. 동시 실행 값은 바꾸지 않는다
   status        함수·URL·동시 실행·로그 보관·역할·Budgets 상태 (토큰 값은 가린다)
   stop          긴급 정지: 동시 실행 0 (확인 없이 바로 실행)
-  resume        정지 해제: 동시 실행 2 (--reserved-concurrency로 바꿀 수 있다)
+  resume        정지 해제: 시범 함수는 동시 실행 2, 시범 함수가 아니면 --reserved-concurrency 필수 (공개 함수는 5)
   delete-url    Function URL과 공개 호출 권한 2개 제거
   destroy       함수·URL·로그 그룹·역할·Budgets 삭제 (확인 문구 또는 --yes 필요)
   fetch-token   Lambda 환경변수의 토큰을 로컬 파일에 쓴다 (stdout에는 아무것도 쓰지 않는다)
@@ -128,6 +128,7 @@ usage() {
   --region R         기본 ap-northeast-2 (또는 LAMBDA_PILOT_REGION)
   --profile P        AWS 프로필 (또는 LAMBDA_PILOT_PROFILE)
   --name N           기본 ranikun-remote-harness-pilot (또는 LAMBDA_PILOT_NAME)
+  --reserved-concurrency N  최초 생성과 resume에만. 1~10 정수. 시범 함수가 아니면 필수 (공개 함수는 5). 재배포·stop에는 거부한다.
   --budget-email E   Budgets 알림 수신 이메일. 없으면 Budgets 단계를 건너뛰고 경고한다.
   --budget-low USD   낮은 기준 월 예산, 기본 1
   --budget-high USD  높은 기준 월 예산, 기본 5
