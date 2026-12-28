@@ -127,3 +127,69 @@ test("중단: 필수 전문 지침이 입력 상한을 넘으면 AI를 부르지
   assert.equal(ai.calls.length, 0);
   assert.match(JSON.stringify(r.run), /external_required_over_limit/);
 });
+
+// 실행 전체 시험: 원문이 어긋나면 AI를 한 번도 부르지 않고 이름 있는 이유로 멈춘다.
+const runWith = (root, fn) => {
+  const ai = fakeAi(good, pass);
+  return go(ai, { w: withExternal(), externalRoot: root }).then(r => ({ ai, r })).finally(() => fn?.());
+};
+test("실행 전체: 원본 누락·변조·버전 불일치·선택표 깨짐·우선 문단 없음은 AI 호출 0회로 멈춘다", async () => {
+  const cases = [
+    ["external_source_missing", root => fs.rmSync(path.join(root, CF_FILE))],
+    ["external_source_hash_mismatch", root => edit(root, CF_FILE, text => text + "\n변조")],
+    ["external_selection_invalid", root => edit(root, selectionPath, text => text.replace(/"impeccable": "[0-9a-f]{40}"/, `"impeccable": "${"0".repeat(40)}"`))],
+    ["external_selection_invalid", root => edit(root, selectionPath, () => "{ 깨짐")],
+    ["external_priority_missing", root => edit(root, "external-sources/design/external-priority.md", () => "")],
+  ];
+  for (const [code, break_] of cases) {
+    const root = copyRoot();
+    break_(root);
+    const { ai, r } = await runWith(root);
+    assert.equal(ai.calls.length, 0, `${code}: AI 호출 0회`);
+    assert.equal(r.run.result, "BLOCKED", code);
+    assert.match(JSON.stringify(r.run.halt), new RegExp(code), code);
+  }
+});
+
+test("실행 중 원본이 바뀌어도 시작 때 읽은 내용을 쓴다(다시 읽지 않는다)", async () => {
+  const root = copyRoot();
+  const original = loadExternal({ root }).units.CF.text;
+  const ai = fakeAi(() => { edit(root, CF_FILE, text => text + "\n실행 중 변경"); return good; }, pass);
+  const r = await go(ai, { w: withExternal(), externalRoot: root });
+  assert.ok(ai.calls[0].prompt.includes(original), "제작 요청문은 시작 때의 원문이다");
+  assert.ok(!ai.calls[0].prompt.includes("실행 중 변경"), "바뀐 내용이 섞이지 않는다");
+  assert.equal(r.run.result !== "BLOCKED" ? "ran" : "blocked", "ran");
+});
+
+test("CLI 요약: 켠 실행은 넣은 지침과 뺀 지침, 폼 판별을 한 줄씩 보여 준다", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: withExternal() });
+  const out = spawnSync(process.execPath, [path.join(ROOT, "scripts/design-agent/cli.mjs"), "status", r.runDir], { encoding: "utf8" }).stdout;
+  assert.match(out, /외부 지침\(produce-v1\): 넣음 CF/);
+  assert.match(out, /읽음·활용은 확인하지 않음/);
+});
+
+test("예약: 외부 지침 몫이 상한을 차지하면 뒤늦은 움직임 절은 이유와 함께 NOT_RUN이다", async () => {
+  const { addLateMotionRules } = await import("./design-agent/context.mjs");
+  const MOTION_DOC = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n";
+  const bundle = { add: () => ({ text: MOTION_DOC }), documents: () => [] };
+  const context = { bundle, expert: [], expertLate: [], content: { states: [] }, colors: [], product: { modes: [] }, request: "화면", externalChars: 1e6 };
+  const config = { designSystem: { repo: "/x/design-system" }, limits: { contextChars: 1e5 } };
+  const rows = addLateMotionRules({ config, context, request: "화면", html: "<style>.a{transition: opacity 1s}</style>", version: 1 });
+  assert.ok(rows.length > 0 && rows.every(row => row.status === "NOT_RUN" && row.reason === "글자 수 상한을 넘어 넣지 못함"), JSON.stringify(rows));
+});
+
+test("꺼짐: 원문 폴더가 없어도 실행이 같고, 원문 위치를 열어 보지 않는다", async () => {
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: world(), externalRoot: path.join(os.tmpdir(), "no-such-external-root") });
+  assert.equal(r.run.result, "DELIVERED");
+  assert.equal(r.run.external, undefined);
+});
+
+test("폼 판별: 설정이 없으면 이미 싣는 화면 원본에서 폼을 찾는다", async () => {
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: world({ files: { "screen.tsx": "export default () => <form><input name=\"a\" /></form>;\n" }, mutate: config => { config.externalGuidance = { enabled: true }; config.limits.contextChars = 120000; Object.assign(config.products.sample.screens.list, { surface: "task" }); } }) });
+  assert.equal(r.run.external?.prompts[0]?.form, true, JSON.stringify(r.run.external?.prompts[0]?.form));
+  assert.ok(r.run.external.prompts[0].required.includes("FR"));
+});
