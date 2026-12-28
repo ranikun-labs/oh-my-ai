@@ -421,6 +421,19 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 | 별도 실행기·Coordinator 추가 금지 | 추가 없음 | 충족 |
 | 실제 환경 승인 Goal 한 건 관측 | 실제 Codex App Server에서 확인 안 함 | NOT_RUN(WSL 기기 필요) |
 
+## 전역 Codex 지침 사전 검사 (RPL-120)
+
+Codex 자식 프로세스를 띄우기 전에 전역 공통 지침(`AGENTS.override.md`가 내용이 있으면 그 파일, 없으면 `AGENTS.md`)을 검사한다. 검사 폴더는 자식이 받는 환경의 `CODEX_HOME`, 없으면 `HOME/.codex`다. 읽기 전용·Writer·RESUME 모두 같은 검사를 지난다.
+
+- `INSTRUCTIONS_MISSING`: 파일이 없거나, 일반 파일이 아니거나, 읽을 수 없거나, 비어 있다.
+- `INSTRUCTIONS_INCOMPLETE`: UTF-8이 아니거나, 1 MiB를 넘거나, 필수 절이나 필수 줄이 없거나 본문이 비었거나, 하네스 원본의 앞부분만 있다. `missing`에 빠진 절 이름이나 줄 접두사가 들어간다.
+- `INSTRUCTIONS_CHANGED`: exec 실행 직전 동기 재검사에서 파일 이름이나 해시가 달랐다. 자식 프로세스는 exec로 시작하지 않는다.
+- 결과에 `instructions`(파일 이름, sha256, 원본과 같은지)가 붙는다. 실패는 자식을 띄우기 전이라 자식 프로세스가 0개다.
+- 필수 절 목록(`REQUIRED_INSTRUCTION_SECTIONS`)과 필수 줄 접두사는 `scripts/lib/codex-instruction-check.mjs`에 한 곳만 있다. `scripts/test-codex-agents-size.mjs`의 MUST_KEEP과 맞는지 계약 시험(`scripts/test-codex-instruction-check.mjs`)이 확인한다.
+- 해결: 전역 지침을 설치한다(`make install-shared`). 사용자 파일을 쓴다면 필수 절과 줄을 모두 넣는다.
+- 한계: 이 검사는 지침 파일이 준비됐음만 확인한다. Codex가 실제로 로딩했는지는 증명하지 않는다. 끄는 환경 변수나 요청 옵션은 없다.
+- 검사: `node scripts/test-codex-instruction-check.mjs`.
+
 ## 상태 목록 (RPL-120)
 
 `scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 저장소별 실행 이력, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다. 자식 프로세스는 작업 폴더 경로를 읽을 수 있을 때만 `git rev-parse` 두 번(저장소 공통 경로 1회, HEAD 1회)이고, 그 밖에는 없다.
