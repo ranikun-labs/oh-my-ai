@@ -147,7 +147,7 @@ ADR-0009 §3.1 입력 계약은 `offline: bool`(기본 false, 로컬 `origin/*` 
 
 - 건수: `results`·`excluded`·`warnings` 각 50건(`server/src/tools/knowledge-resolve.mjs`). 넘으면 앞 50건만 주고 `truncated_results`의 해당 값을 `true`로 한다. `counts`는 자르기 전 전체 수다. 빠진 수는 `counts`에서 받은 항목 수를 빼면 나온다.
 - GitHub 읽기: 레포 4개가 GET 200회와 7초를 함께 쓴다. 요청 한 건은 4초까지다(`scripts/lib/knowledge-github.mjs`).
-- 서버 요청(`server/src/request-guard.mjs`). 이 도구만의 한도가 아니라 서버 전체 한도다. 인스턴스마다 따로 세므로 전체 합계는 보장하지 않는다. 시범 토큰(`pilotToken`) 모드는 전체 분당 30회와 IP별 분당 20회를 쓴다. OAuth 모드는 인증된 계정별 분당 30회(묶음 요청은 담긴 메시지 수만큼 센다)와 인스턴스 전체 분당 120회(Open Beta 시범값, Owner 승인 2026-12-28, harness-foundation-docs DEC-218, 인스턴스 메모리 근사)를 쓴다. 둘 다 없는 로컬 루프백 기본 구성에서는 꺼진다.
+- 서버 요청(`server/src/request-guard.mjs`). 이 도구만의 한도가 아니라 서버 전체 한도다. 인스턴스마다 따로 세므로 전체 합계는 보장하지 않는다. 시범 토큰(`pilotToken`) 모드는 전체 분당 30회와 IP별 분당 20회를 쓴다. OAuth 모드는 인증된 계정별 분당 30회(묶음 요청은 담긴 메시지 수만큼 센다)와 인스턴스별 분당 120회를 쓴다. 두 값은 Open Beta 시범값이며(Owner 승인 2026-12-28, harness-foundation-docs DEC-218) 인스턴스 메모리 근사다. 둘 다 없는 로컬 루프백 기본 구성에서는 꺼진다.
 
 아직 없는 상한 (제안값, 미구현):
 
