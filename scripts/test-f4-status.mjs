@@ -611,3 +611,43 @@ test("드리프트: 업무 ID 규칙은 자동 연속 모듈(f4-auto-continue.mj
   const source = fs.readFileSync(fileURLToPath(new URL("./lib/f4-auto-continue.mjs", import.meta.url)), "utf8");
   assert.ok(source.includes(`const TASK_ID = ${TASK_ID.toString()};`), "자동 연속 모듈의 TASK_ID 줄이 엔진 모듈 규칙과 다름");
 });
+
+// RPL-120 N1: an input refusal must not hide a stored record. A DONE or RESULT_WAIT task keeps its category; a task that
+// is STARTING keeps "사람 확인 필요". The refusal still blocks every READY row.
+test("N1 입력 오류가 있어도 완료된 업무는 DONE으로 남고, 다른 준비 업무는 READY가 아니다", () => {
+  const rows = status.classifyF4Tasks({
+    items: [{ id: "A", dependsOn: [] }, { id: "B", dependsOn: [] }],
+    inventory: [{ id: "A", status: "DONE" }, { id: "B", status: "READY" }],
+    approvals: [{ taskId: "B", revision: HEAD, worktreeReal: WT }],
+    history: HISTORY_EMPTY,
+    worktree: { real: WT, head: HEAD },
+    inputProblems: new Map([["A", "PROMPT_UNREADABLE"]]),
+  });
+  assert.equal(rows[0].category, "DONE", JSON.stringify(rows));
+  assert.notEqual(rows[1].category, "READY", JSON.stringify(rows));
+});
+
+test("N1 입력 오류가 있어도 실행 중(STARTING) 업무는 사람 확인 필요로 남고, 다른 준비 업무는 READY가 아니다", () => {
+  const rows = status.classifyF4Tasks({
+    items: [{ id: "A", dependsOn: [] }, { id: "B", dependsOn: [] }],
+    inventory: [{ id: "A", status: "READY" }, { id: "B", status: "READY" }],
+    attempts: new Map([["A", { status: "ok", record: { taskId: "A", attemptId: "a1", state: "STARTING" } }]]),
+    approvals: [{ taskId: "B", revision: HEAD, worktreeReal: WT }],
+    history: { status: "ok", attempts: { A: "a1" } },
+    worktree: { real: WT, head: HEAD },
+    inputProblems: new Map([["A", "EXECUTION_CODEX_INVALID"]]),
+  });
+  assert.deepEqual([rows[0].category, rows[0].code], ["NEEDS_PERSON", "RUNNING_OR_INTERRUPTED"], JSON.stringify(rows));
+  assert.notEqual(rows[1].category, "READY", JSON.stringify(rows));
+});
+
+test("N1 실제 엔진: 결과 대기 업무의 프롬프트 파일을 지워도 결과 대기는 그대로 보인다", async () => {
+  const f = await pinned({});
+  f.approve("A");
+  assert.equal((await f.call()).status, "TASK_FINISHED");
+  fs.rmSync(path.join(f.dir, "prompt-A.txt"));
+  const body = JSON.parse(status.main(["--input", f.file("input.json"), "--state-root", f.file("state"), "--json"], depsFor(f.dir)).stdout);
+  const byId = Object.fromEntries(body.tasks.map(task => [task.taskId, [task.category, task.code]]));
+  assert.deepEqual(byId.A, ["RESULT_WAIT", "SOURCE_NOT_DONE"], JSON.stringify(byId));
+  assert.notEqual(byId.B[0], "READY", JSON.stringify(byId));
+});

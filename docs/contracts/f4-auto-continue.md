@@ -426,7 +426,7 @@ Owner가 목표 하나를 한 번 승인하면, 그 안의 **서로 무관한** 
 `scripts/f4-status.mjs`는 F4 업무가 지금 멈춰 있는 이유를 읽기 전용으로 보여준다. 저장된 체크포인트, Attempt 파일, 저장소별 실행 이력, 입력 파일만 읽고 아무것도 쓰지 않는다. 잠금·폴더 생성·권한 변경·네트워크를 쓰지 않는다. 자식 프로세스는 작업 폴더 경로를 읽을 수 있을 때만 `git rev-parse` 두 번(저장소 공통 경로 1회, HEAD 1회)이고, 그 밖에는 없다.
 엔진과 같은 판단은 `scripts/lib/f4-execute-wiring.mjs`의 공유 함수를 두 쪽이 함께 쓴다(입력 검사 `loadConfig`, Checkpoint의 dependsOn 형식 규칙, 업무 ID 규칙, Owner 승인 선택, 실행 기록 손상 판정, 복구 필요 판정, 다음 업무 선택). 입력 검사는 네트워크·잠금·쓰기가 없어 상태 목록도 그대로 호출한다. 드라이버(`f4-e2e-driver.mjs`)와 자동 연속 모듈(`f4-auto-continue.mjs`)의 업무 ID 규칙은 보호 파일이라 그대로 두고, 같은 규칙인지 테스트가 확인한다.
 아직 복사해 둔 규칙과 이유: 선행 업무 판정(엔진의 `dependencyBlock`은 내보내져 있지 않은 보호 파일 안에 있다), 승인 HEAD·작업 폴더 비교(엔진의 `checkOwnerApproval`도 같은 이유), objectiveId 형식(드라이버와 같은 값을 쓰고 테스트가 확인하지는 않는다), 파일 이름과 실행 이력 스키마(엔진 저장 모듈은 잠금을 잡고 쓰므로 읽기 전용 도구가 부를 수 없다). 파일 이름은 드리프트 테스트가 묶는다.
-이 도구는 목표 범위 변경(scopeRevision·owner·업무 제거)과 승인 기록의 scope 형식을 확인하지 않는다. 엔진은 목표 범위 변경을 체크포인트와 비교하고, Runner는 승인 scope 형식을 검사하지만, 이 도구는 그 검사를 옮기지 않았다. 엔진의 승인 게이트(`f4-auto-continue.mjs`의 `checkOwnerApproval`)는 내보내져 있지 않고 보호 파일이라 고치지 않았다. `runDir`은 입력 파일의 값만 읽고 실제 폴더 상태는 확인하지 않는다. 출력의 `notChecked` 문구도 같은 내용이다.
+이 도구는 목표 범위 변경(scopeRevision·owner·업무 제거), 승인 기록의 scope 형식, 목표 정의 형식(source, scopeRevision, 업무 항목 키)을 확인하지 않는다. 이 항목들은 준비됨으로 보일 수 있고, 그때도 엔진은 같은 검사로 멈춘다. 엔진은 목표 범위 변경을 체크포인트와 비교하고, Runner는 승인 scope 형식을 검사하지만, 이 도구는 그 검사를 옮기지 않았다. 엔진의 승인 게이트(`f4-auto-continue.mjs`의 `checkOwnerApproval`)는 내보내져 있지 않고 보호 파일이라 고치지 않았다. `runDir`은 입력 파일의 값만 읽고 실제 폴더 상태는 확인하지 않는다. 출력의 `notChecked` 문구도 같은 내용이다.
 
 ```
 node scripts/f4-status.mjs --input <입력 파일> --state-root <상태 폴더> [--json]
