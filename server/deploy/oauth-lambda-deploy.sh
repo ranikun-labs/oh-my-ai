@@ -601,6 +601,10 @@ resolve_document_scopes() {
     [[ "$OAUTH_DOC_ACCOUNTS" =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] \
       || die "문서 권한을 켜려면 OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES(허용 계정 해시 목록)가 필요하고 형식이 맞아야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
     log "문서 허브: 허용 계정 $(printf '%s\n' "$OAUTH_DOC_ACCOUNTS" | tr ',' '\n' | sort -u | wc -l | tr -d ' ')개"
+    # 이미 켜진 함수의 목록이 바뀌었는지 값 없이 알린다(RPL-633).
+    if [ -n "$CUR_ACCOUNTS" ]; then
+      if [ "$OAUTH_DOC_ACCOUNTS" = "$CUR_ACCOUNTS" ]; then log "허용 계정 목록: 그대로"; else log "허용 계정 목록: 바뀜"; fi
+    fi
   else
     OAUTH_DOC_ACCOUNTS=""
   fi

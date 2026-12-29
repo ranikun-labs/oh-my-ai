@@ -1012,3 +1012,16 @@ test("RPL-545 읽기 실패: 허용 호스트 환경변수를 읽지 못하면 �
   const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_CONF_ERR_KEY: "REMOTE_HARNESS_ALLOWED_HOSTS", FAKE_PERM_SIDS: BOTH_PERMS } });
   assertRefused(r);
 });
+
+test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바뀜', 같으면 '그대로'를 값 없이 알린다 (RPL-633)", () => {
+  const NEW_LIST = ["e".repeat(64)].join(",");
+  const changed = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: NEW_LIST } });
+  assert.equal(changed.status, 0, changed.out);
+  assert.match(changed.out, /허용 계정 목록: 바뀜/);
+  assert.equal(changed.out.includes(NEW_LIST), false, "값을 출력하지 않는다");
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.status, 0, kept.out);
+  assert.match(kept.out, /허용 계정 목록: 그대로/);
+  assert.equal(kept.out.includes(HUB_ACCOUNTS), false, "값을 출력하지 않는다");
+});
+

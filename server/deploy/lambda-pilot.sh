@@ -586,6 +586,10 @@ resolve_document_env() {
     accounts_list_ok "$accounts" \
       || die "OHMYAI_DOCUMENT_HUB_TOOLS를 켜려면 OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES(허용 계정 해시 목록)가 필요하고 형식이 맞아야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
     log "문서 허브: 허용 계정 $(accounts_list_count "$accounts")개"
+    # 이미 켜진 함수의 목록이 바뀌었는지 값 없이 알린다(RPL-633).
+    if [ -n "$CUR_DOC_ACCOUNTS" ]; then
+      if [ "$accounts" = "$CUR_DOC_ACCOUNTS" ]; then log "허용 계정 목록: 그대로"; else log "허용 계정 목록: 바뀜"; fi
+    fi
   fi
   if [ "$OAUTH_ON" -ne 1 ] && { [ "$scopes" = "on" ] || [ "$tools" = "on" ]; }; then
     die "OAuth 모드가 꺼져 있는데 문서 허브 설정이 켜져 있습니다. 함께 끄려면 OAUTH_DOCUMENT_SCOPES=off와 OHMYAI_DOCUMENT_HUB_TOOLS=off를 직접 주세요. 아무것도 바꾸지 않았습니다."

@@ -1252,3 +1252,20 @@ test("문서 권한 켜기: 허용 계정 목록이 없거나 틀리면 AWS를 �
     if (list) assert.equal(out.includes(list), false, "값을 출력하지 않는다");
   }
 });
+
+test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바뀜', 같으면 '그대로'를 값 없이 알린다 (RPL-633)", () => {
+  const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
+  const old = String(Math.floor(Date.now() / 1000) - 9000);
+  const current = { [S]: "on", [T]: old, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: "c".repeat(64) };
+  const NEW_LIST = "e".repeat(64);
+  const changed = runWithFunction(current, { OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: NEW_LIST });
+  const outChanged = changed.stdout + changed.stderr;
+  assert.equal(changed.status, 0, outChanged);
+  assert.match(outChanged, /허용 계정 목록: 바뀜/);
+  assert.equal(outChanged.includes(NEW_LIST), false, "값을 출력하지 않는다");
+  const kept = runWithFunction(current, {});
+  const outKept = kept.stdout + kept.stderr;
+  assert.equal(kept.status, 0, outKept);
+  assert.match(outKept, /허용 계정 목록: 그대로/);
+});
+
