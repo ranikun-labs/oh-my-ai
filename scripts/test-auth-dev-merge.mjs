@@ -52,6 +52,9 @@ const KEPT = [
   // 시험 폴더 안의 SQL·비밀값·자바 마이그레이션·설정
   "platform-core/identity/src/test/resources/db/migration/V1__auth.sql", "platform-core/identity/src/test/java/db/migration/V1__AuthTest.java",
   "e2e/fixtures/auth-secret.json", "e2e/secrets/auth.spec.ts", "src/test/resources/auth.pem", "e2e/auth.env",
+  // 제품 코드, 비밀값 시험, 병합·경계 검증 장치, 자모가 분리된(NFD) 이름
+  "src/main/java/com/x/PermissionTest.java", "a/src/main/kotlin/x/AuthTest.kt", "src/x/AuthTest.java", "a/src/test/kotlin/x/SdkSecretNonExposureTest.kt", "src/lib/secret-leak.test.ts",
+  "e2e/auth-gate.spec.ts", "src/lib/auth-boundary.test.ts", "docs/runbooks/auth-merge.md", `docs/runbooks/auth-${"정책".normalize("NFD")}.md`,
   // 모양이 다르거나 벗어난 경로
   "docs/runbooks/auth.sh", "docs/runbooks/../contracts/auth.md", "/docs/runbooks/auth.md", "docs/runbooks//auth.md", "docs\\runbooks\\auth.md", "docs/runbooks/./auth.md",
   "src/lib/devai-auth/client.ts", ".github/workflows/auth.test.mjs", "hooks/auth.test.mjs", "scripts/ci/auth.md",
@@ -94,6 +97,11 @@ check("B: 등록 저장소의 로그인 코드 PR 은 보안 검수와 체크 �
   assert.equal(v.mergeMethod, "rebase");
   assert.equal(v.authDevMerge, true);
 });
+check("B: 코드·시험·스타일·화면 뼈대·안내서가 섞인 정상 로그인 PR 은 계속 통과한다", () => {
+  const v = verify({ files: [...LOGIN, "src/lib/devai-auth/client.test.ts", "src/pages/beta/OAuthPages.tsx", "e2e/auth-ui.spec.ts", "src/styles/auth-frame.css", "src/styles/globals.css", "src/app/AppRouter.tsx", "src/constants/routes.ts", "src/i18n/messages/ko.ts", "docs/runbooks/dev-ai-auth-config.md"] });
+  assert.equal(v.ok, true, v.message);
+  assert.equal(v.authDevMerge, true);
+});
 check("B: isOwnerConfirmPath 는 로그인 코드에 계속 true 다", () => assert.equal(MB.isOwnerConfirmPath(LOGIN[0], policy), true));
 check("B: 등록된 저장소는 oh-my-ai-fe 하나다", () => assert.deepEqual(policy.delta.auth_dev_merge.map((e) => e.repo), [FE]));
 for (const base of ["main", "release", "epic/RPL-1-x"]) check(`B: ${base} 대상은 거부`, () => assert.equal(verify({ files: LOGIN, base }).ok, false));
@@ -107,13 +115,18 @@ const entry = policy.delta.auth_dev_merge?.[0] ?? {};
 const { dev_auto_publish: _omit, ...noFlag } = entry;
 for (const [name, list] of Object.entries({
   "dev_auto_publish true": [{ ...entry, dev_auto_publish: true }], "dev_auto_publish 누락": [noFlag], "dev_auto_publish 문자열": [{ ...entry, dev_auto_publish: "false" }], "dev_auto_publish null": [{ ...entry, dev_auto_publish: null }],
-  "키 없음": undefined, "키가 객체": { 0: entry }, "basis 빈 값": [{ ...entry, basis: " " }], "path_globs 빈 배열": [{ ...entry, path_globs: [] }], "path_globs 문자열": [{ ...entry, path_globs: "src/**" }],
+  "키 없음": undefined, "키가 객체": { 0: entry }, "basis 빈 값": [{ ...entry, basis: " " }], "path_globs 빈 배열": [{ ...entry, path_globs: [] }], "companion_globs 누락": [(({ companion_globs: _c, ...r }) => r)(entry)], "companion_globs 가 와일드카드로 시작": [{ ...entry, companion_globs: ["**"] }], "path_globs 문자열": [{ ...entry, path_globs: "src/**" }],
   "모르는 키": [{ ...entry, extra: 1 }], "다른 항목이 깨짐": [entry, { repo: PS }], "같은 저장소 두 번": [entry, entry], "와일드카드로 시작하는 글롭": [{ ...entry, path_globs: ["**"] }],
 })) ownerConfirm(`정책 ${name}`, { pol: withDelta({ auth_dev_merge: list }) });
 for (const f of [
   "config/review-policy.json", ".github/workflows/pr-verify.yml", "scripts/ci/x.mjs", "docs/contracts/dev-ai-v0.1-integration-spec.md", "docs/contracts/auth-contract.md", "docs/adr/0001.md", "docs/decision-log.md", "AGENTS.md", "CLAUDE.md",
   "src/constants/consent-permissions.ts", "src/lib/db/migration/v1.ts", "src/lib/secret-store.ts", ".env.example", "src/lib/key.pem", "wrangler.jsonc",
   "src/lib/payment/client.ts", "src/pages/billing/Page.tsx", "src/pages/admin/AuthAdminPage.tsx", "src/lib/devai-auth/roles.ts", "src/lib/devai-auth/authorization.ts", "src/lib/beta-api/authz.ts", "src/lib/devai-auth/userRole.ts",
+  "scripts/deploy-build.mjs", "scripts/legal-hash.mjs", "package.json", "pnpm-lock.yaml", "vite.config.ts", "index.html", ".github/CODEOWNERS", "docs/deploy/cloudflare.md", "docs/nav-map.md",
+  "src/lib/devai-auth/acl.ts", "src/lib/devai-auth/userAcl.ts", "src/lib/devai-auth/ACLProvider.tsx", "src/lib/devai-auth/iam.ts", "src/lib/devai-auth/access-control.ts", "src/lib/devai-auth/accessControl.ts",
+  "src/lib/devai-auth/credentials.json", "src/lib/devai-auth/credentials.ts", "src/lib/devai-auth/api-key.ts", "src/lib/devai-auth/apiKey.ts", "src/lib/devai-auth/privateKey.ts", "src/lib/beta-api/charge.ts",
+  "src/lib/devai-auth/data.json", "src/lib/devai-auth/x.config.ts", "src/lib/devai-auth/x.d.ts", "src/pages/beta/x.html", "src/constants/__fixtures__/legal-hub-off.json", "src/constants/signup-open.ts", "src/constants/terms.ts",
+  "src/components/beta/LegalDocumentView.tsx", "src/prerender/manifest.ts", "src/test/setup.ts", "src/main.tsx", "src/lib/document-hub/mock.ts",
   "server/auth/session.ts", "src/lib/other/auth.ts", "src/lib/devai-auth/../../x.ts", "src/lib/devai-auth/a\\tb.ts",
 ]) ownerConfirm(`섞인 파일 ${f}`, { files: [...LOGIN, f] });
 check("B: 이전 이름만 위험한 rename 도 Owner 확인(파일 목록 텍스트부터)", () => {
@@ -123,6 +136,15 @@ check("B: 이전 이름만 위험한 rename 도 Owner 확인(파일 목록 텍�
 ownerConfirm("보안 표시 없음", { comments: [comment({ Scope: null })] }, /Scope: security/);
 ownerConfirm("보안 표시 값이 다름", { comments: [comment({ Scope: "general, security 제외" })] }, /Scope: security/);
 ownerConfirm("보안 기록 뒤에 표시 없는 최신 기록", { comments: [comment(), comment({ Scope: null })] }, /Scope: security/);
+const NO_SCOPE = comment({ Scope: null }).body;
+const raw = (body) => ({ comments: [{ author_association: "MEMBER", body }] });
+ownerConfirm("빈 줄 뒤의 Scope 예시", raw(`${NO_SCOPE}\nFindings: 없음\n\nScope: security`), /Scope: security/);
+ownerConfirm("코드 블록 안의 Scope 예시", raw(`${NO_SCOPE}\n\`\`\`\nScope: security\n\`\`\``), /Scope: security/);
+ownerConfirm("설명 문장 뒤의 Scope 예시", raw(`${NO_SCOPE}\n아래 줄을 넣으면 됩니다\nScope: security`), /Scope: security/);
+ownerConfirm("기록 앞의 Scope 예시", raw(`Scope: security\n\n${NO_SCOPE}`), /Scope: security/);
+check("B: 기록 묶음 안이면 Findings 뒤나 CRLF 여도 Scope 를 읽는다", () => {
+  for (const body of [`${NO_SCOPE}\nFindings: 없음\nScope: security`, comment().body.replaceAll("\n", "\r\n")]) assert.equal(verify({ files: LOGIN, ...raw(body) }).ok, true, body);
+});
 ownerConfirm("검수 기록 없음", { comments: [] });
 ownerConfirm("다른 HEAD 의 기록", { comments: [comment({ HEAD: BASE })] });
 ownerConfirm("보안 표시가 다른 HEAD 기록에만 있음", { comments: [comment({ HEAD: BASE }), comment({ Scope: null })] }, /Scope: security/);

@@ -217,26 +217,27 @@ Knowledge: <후보 n건 | 없음>
 | 종류 | 조건 |
 |---|---|
 | 일반 안내서 | `guide_globs` 안의 `.md` 파일 |
-| 일반 시험 파일 | `test_globs` 안에 있고 이름이 `.test.*`·`.spec.*`·`*Test.java`·`*Test.kt` 모양이다. 이름에 `migration`·`secret`이 든 폴더 안이면 빼지 않는다 |
+| 일반 시험 파일 | `test_globs` 안에 있고 이름이 `.test.*`·`.spec.*`·`*Test.java`·`*Test.kt` 모양이다(Java·Kotlin은 `src/test/` 안만). 이름에 `migration`이 든 폴더, 경로에 `secret`이 든 파일, `src/main/` 아래 파일은 빼지 않는다 |
 
 - 보호 규칙 파일, 신뢰 루트, `owner_confirm_paths`는 먼저 판정하며 이 예외를 받지 않는다. `boundary_paths`에 든 파일(`docs/contracts/**`, `scripts/test-*.mjs` 등)도 받지 않는다.
-- 이름에 계약·정책·거버넌스·ADR·결정·보안·가드·승인·규칙을 뜻하는 단어가 있으면 예외가 없다.
+- 이름에 계약·정책·거버넌스·ADR·결정·보안·가드·게이트·경계·병합·승인·규칙을 뜻하는 단어가 있으면 예외가 없다. 한글은 NFC로 맞춘 뒤 비교한다.
+- F4 목표의 보호 경로 검사(`scripts/lib/f4-goal-approval.mjs`)도 같은 판정 함수를 쓰므로 이 예외가 적용된다. 8.2절은 적용되지 않는다.
 - 상위 이동(`..`)·절대 경로·빈 구간·역슬래시가 있으면 예외가 없다. 정책 키가 없거나 형식이 틀리면 예외가 전부 꺼진다.
 - 이 저장소(oh-my-ai)의 `server/test/**`는 등록하지 않았다. 검수 기록만으로 인증 시험을 통과시키지 않기로 정한 기존 시험(RPL-533, `scripts/test-owner-ask-merge.mjs`)이 있어, 바꾸려면 Owner가 따로 정한다.
 - 시험 파일 예외를 쓴 PR은 검수 모드와 무관하게 같은 HEAD의 `MERGE_READY` 기록이 있어야 한다(인증 시험을 검수 없이 약화하지 못하게).
 
 ### 8.2 로그인·인증 코드 PR
 
-`delta.auth_dev_merge`에 등록된 저장소만 대상이다. 항목은 `repo`, `path_globs`, `dev_auto_publish`(정확히 `false`), `basis`다. 형식이 하나라도 틀리면 등록이 전부 꺼진다. 아래를 모두 만족할 때만 Owner 확인 없이 병합하고, 하나라도 빠지면 지금처럼 Owner 확인이다.
+`delta.auth_dev_merge`에 등록된 저장소만 대상이다. 항목은 `repo`, `path_globs`(로그인·인증 경로), `companion_globs`(함께 바꿔도 되는 일반 화면·시험 경로), `dev_auto_publish`(정확히 `false`), `basis`다. 형식이 하나라도 틀리면 등록이 전부 꺼진다. 아래를 모두 만족할 때만 Owner 확인 없이 병합하고, 하나라도 빠지면 지금처럼 Owner 확인이다.
 
 1. 같은 저장소의 작업 브랜치에서 `dev`로 가는 열린 PR이고 rebase 병합이다. main 대상, 에픽, 동기화, 포크는 아니다.
 2. Owner 확인 파일이 모두 `auth` 단어 때문에만 걸렸고 `path_globs` 안이다.
-3. PR의 모든 파일(이름을 바꾸기 전 경로 포함)에 권한·마이그레이션·비밀값·결제·관리자·역할·인가를 뜻하는 이름, 배포 설정, 규칙·계약 파일이 없다. OAuth 동의와 구분이 애매한 `authorization`·`grant`도 Owner 확인이다.
+3. PR의 모든 파일(이름을 바꾸기 전 경로 포함)이 `path_globs`나 `companion_globs` 안의 코드·스타일 파일이거나 8.1절의 일반 안내서다. 빌드·배포 스크립트, 의존성, 설정, JSON은 목록 밖이므로 Owner 확인이다. 목록 안이어도 권한·접근 제어·마이그레이션·비밀값·키·결제·관리자·역할·인가·법률 문구를 뜻하는 이름이 있으면 Owner 확인이다. OAuth 동의와 구분이 애매한 `authorization`·`grant`도 Owner 확인이다.
 4. 파일 목록이 완전하다.
 5. 같은 HEAD의 최신 신뢰 기록이 `MERGE_READY`이고 `Scope: security` 줄이 있다.
 6. 같은 HEAD의 체크 런이 1개 이상이고 모두 성공·건너뜀·중립이며, 실제 성공이 1개 이상이다. `pr-finish`도 같다(commit status만으로는 통과하지 않는다).
 
-보안 검수 표시는 보안 관점으로 독립 검수한 Reviewer의 기록에만 넣는다. 3절 형식에 한 줄을 더한다.
+보안 검수 표시는 보안 관점으로 독립 검수한 Reviewer의 기록에만 넣는다. 3절 형식의 `Reviewer:` 줄 바로 아래에 한 줄을 더한다. `Review:` 줄부터 `키: 값` 줄이 끊기지 않고 이어진 묶음에서만 읽으며, 빈 줄이나 설명 문장 뒤의 줄은 읽지 않는다.
 
 ```
 Scope: security
@@ -257,5 +258,6 @@ Scope: security
 
 - `dev_auto_publish`는 사람이 적은 값이다. 가드는 배포 서비스의 실제 설정을 확인하지 못한다.
 - 이름으로 판정한다. 권한·결제 로직이 평범한 이름의 파일에 들어 있으면 가드는 모른다. 보안 검수에서 확인한다.
+- 필수 체크의 이름은 확인하지 않는다. 있는 체크가 모두 통과했는지만 보므로, 필수 체크가 아예 실행되지 않은 경우는 서버의 보호 규칙이 막아야 한다.
 - `Scope: security`는 검수가 실제로 보안을 봤다는 증명이 아니다(3절과 같은 한계).
 - 되돌리기: `auth_dev_merge`를 빈 배열로 하고 `owner_confirm_name_exceptions`를 지우면 이전 판정으로 돌아간다.
