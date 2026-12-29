@@ -70,7 +70,7 @@ function base(extra) {
     finding_details_omitted: null,
     // RPL-541 DELTA: 검수 범위. kind 는 FULL(PR 전체) 또는 DELTA(이전 검수 HEAD 이후 변경분)다.
     scope: null,
-    // RPL-541 품질: 맥락 부족 목록(INCONCLUSIVE 일 때만 채운다), PR 목적 상태(본문 원문은 없다), diff 문맥 줄 수.
+    // RPL-541 품질: 맥락 부족 목록(결과가 나온 뒤 채운다. 맥락이 없으면 빈 배열, 호출 전에 막히면 null), PR 목적 상태(본문 원문은 없다), diff 문맥 줄 수.
     missing_context: null,
     purpose: null,
     diff_context: null,
@@ -290,7 +290,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   // 입력 상한(명시 필드 overLimit)을 넘었을 때만 문맥을 3줄로 줄여 한 번 더 만든다. 그래도 넘으면 BLOCKED, 호출 0회.
   if (built.blocked && built.overLimit) {
     const second = loadPatches(DIFF_CONTEXT_FALLBACK_LINES);
-    if (!second.ok) return out({ status: "BLOCKED", reason: second.reason, diff_context: { lines: null, fallback: true, exhausted: true } });
+    if (!second.ok) return out({ status: "BLOCKED", reason: `3줄 복귀 실패(${second.reason})`, diff_context: { lines: null, fallback: true, failed: true } });
     built = requestFor(second.files);
     ctx.diff_context = built.blocked ? { lines: null, fallback: true, exhausted: true } : { lines: DIFF_CONTEXT_FALLBACK_LINES, fallback: true };
   }
@@ -349,7 +349,9 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
     const c = parsed.counts;
     // RPL-541 품질: 맥락 목록이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE 다. 못 본 부분이 있는 HEAD 가 DELTA 기준점이 되지 않게 하고, 지적과 verdict 는 그대로 보인다.
     const hasMissing = parsed.missingContext.length > 0;
-    const inconclusiveReason = parsed.verdict === "BLOCKED"
+    // 사유는 verdict 가 아니라 확정 결함(blocker+major) 유무로 고른다.
+    const confirmedDefects = parsed.counts.blocker + parsed.counts.major > 0;
+    const inconclusiveReason = !confirmedDefects
       ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요"
       : "확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요";
     return out({
@@ -453,6 +455,7 @@ function diffContextLine(r) {
   const d = r.diff_context;
   if (!d) return "- diff 문맥: UNKNOWN(요청을 만들지 못함)";
   if (d.exhausted === true) return "- diff 문맥: 10줄·3줄 모두 입력 상한 초과(요청을 만들지 않음, 호출 0회)";
+  if (d.failed === true) return "- diff 문맥: 3줄 복귀 실패(git 오류, 요청을 만들지 않음, 호출 0회)";
   if (!Number.isInteger(d.lines)) return "- diff 문맥: UNKNOWN";
   return d.fallback ? `- diff 문맥: ${d.lines}줄 (입력 상한 초과로 10줄에서 복귀)` : `- diff 문맥: ${d.lines}줄`;
 }

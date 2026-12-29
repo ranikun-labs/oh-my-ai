@@ -864,6 +864,12 @@ await check("정책 로드: JSON 형식이 틀리면 null(내용을 노출하지
   }
 });
 
+// RPL-541 품질 후속 2: 표시 정리 뒤 빈 맥락 항목은 형식 오류다.
+await check("응답 검증: 보이지 않는 문자·백틱만 있는 맥락 항목은 ERROR(표시 정리 뒤 빈 항목)", () => {
+  assert.equal(parseReviewResponse(apiResponse(verdict({ verdict: "BLOCKED", missing_context: ["\u200b", "`"] })), ["docs/a.md"]).status, "ERROR");
+  assert.equal(parseReviewResponse(apiResponse(verdict({ verdict: "BLOCKED", missing_context: ["\u200b", "정상 맥락"] })), ["docs/a.md"]).status, "ERROR");
+});
+
 if (failures > 0) {
   console.log(`FAILED: ${failures}`);
   process.exit(1);
