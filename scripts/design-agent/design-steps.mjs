@@ -18,7 +18,7 @@ import {
 import { addLateMotionRules, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { runWorkflow } from "./workflow.mjs";
-import { ExternalError, externalBlock, resolveForm, selectExternal } from "./external.mjs";
+import { ExternalError, externalBlock, resolveForm, screenSignals, selectExternal } from "./external.mjs";
 import { limitKey } from "./human.mjs";
 
 /** 수정 AI에게 주는 그림의 상한. 넘친 상태는 기록과 요약에 남긴다. */
@@ -171,9 +171,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const resolved = resolveForm({ setting: context.screen.form, html: [html ?? "", sourceText].join("\n") });
       const motion = Boolean(facts.motionCode || facts.motionAsked || (html !== null && motionFacts(html).none === false));
       const loading = context.screen.states.includes("loading");
-      const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading });
+      const signals = screenSignals([request, sourceText, html ?? ""].join("\n"));
+      const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading, ...signals });
       // 수정 단계에서 생길 수 있는 가장 큰 필수 목록(폼·움직임 모두)과 우리 움직임 절 몫을 미리 잡는다. 넘으면 AI를 부르기 전에 멈춘다.
-      const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading }).required;
+      const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading, ...signals }).required;
       // 움직임 절 몫은 제작 전 첫 호출에서 한 번만 잰다. 이후 단계는 아직 안 넣은 몫만 남겨 두고, 넣은 절은 base에서 이미 센다.
       context.lateSizes ??= lateMotionSizes({ config, context });
       const reserve = lateMotionPending({ sizes: context.lateSizes, context });
@@ -182,7 +183,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });
       const empty = plan.required.length === 0 && plan.help.length === 0;
       if (!empty) context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
-      run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, motion_read: html === null ? "해당 없음" : motionFacts(html).status, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
+      run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, motion_read: html === null ? "해당 없음" : motionFacts(html).status, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, irrelevant: block.irrelevant, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
       return empty ? "" : block.text;
     };
     // 그림은 맥락 단계가 고른 것만 쓴다. 고르지 않았으면 빈 목록이라 요청문과 작업 폴더가 예전과 같다.
