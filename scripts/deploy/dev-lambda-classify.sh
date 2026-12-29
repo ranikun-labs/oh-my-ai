@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DEV Lambda 배포·되돌리기 결과 분류(RPL-647). 사용법: dev-lambda-classify.sh <작업 result> <deploy_state>
-# 출력: SUCCESS | SKIPPED | BLOCKED | FAILED 중 하나. 정의: platform-infra 고정 커밋 b96bfd2d의 dev-lambda-release.yml
+# 출력: SUCCESS | SKIPPED | BLOCKED | FAILED 중 하나. 정의: platform-infra 고정 커밋 ffa9bed의 dev-lambda-release.yml
 # outputs.deploy_state 설명(12.2절과 같은 값).
 #   SUCCESS: deployed(새 버전 배포), rolled_back(되돌리기 완료)
 #   SKIPPED (작업 result가 success일 때만, 실패로 만들지 않는다. 배포 성공으로도 적지 않는다):
