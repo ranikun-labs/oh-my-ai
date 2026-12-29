@@ -846,7 +846,8 @@ export function readonlyDenyMessage(role, verdict) {
   const reason = CODE_KO[verdict.code] ?? "허용 목록 밖의 명령입니다";
   const who = verdict.name ? `막힌 명령: ${verdict.name}` : "막힌 명령: (해석 불가)";
   return `읽기 전용 Agent(${role})의 Bash 호출을 거부했습니다. ${who}. 사유: ${reason}. `
-    + "허용되는 대안: git show·diff·log·grep, 파일 cat·head·sed -n·grep, gh api GET·gh pr view 같은 단순 조회 명령 한 개씩. "
+    + "허용되는 대안: git show·diff·log·grep, 파일 cat·head·sed -n·grep, gh api GET 같은 단순 조회 명령 한 개씩. "
+    + "시험이 필요하면 직접 실행하지 말고, 시험 내용·실행 명령·기대 결과를 '실행 요청'으로 Main에게 돌려주세요. "
     + "막히면 우회하지 말고 확인하지 못함(UNKNOWN/BLOCKED)으로 보고하세요.";
 }
 
