@@ -1,13 +1,14 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
-import { EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
+import { COPY_KIND, INTRO_KIND, VOICE_KIND, EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
-import { PLAN_ITEMS, PLAN_RULES, QUALITY, QUALITY_RULES, answerRecord, judgePlan, judgeQuality, planDefects, planEvaluateBlock, qualityDefects, revisePlanBlock } from "./plan.mjs";
+import { copyBlock, copyDefects, copyEvaluateBlock, copyRecord, judgeCopy } from "./copy.mjs";
+import { PLAN_ITEMS, PLAN_RULES, planCopyRules, QUALITY, QUALITY_RULES, answerRecord, judgePlan, judgeQuality, planDefects, planEvaluateBlock, qualityDefects, revisePlanBlock } from "./plan.mjs";
 
 const KIND_LABEL = {
-  [PATTERN_KIND]: "화면 기본 구성", [PATTERN_CHECK_KIND]: "화면 기본 구성 확인", nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [REQUIRED_KIND]: "필수 디자인 규칙", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
+  [COPY_KIND]: "UX 문구 규칙", [INTRO_KIND]: "소개 문구 절차(후보, 필수 아님)", [VOICE_KIND]: "제품 말투·용어", [PATTERN_KIND]: "화면 기본 구성", [PATTERN_CHECK_KIND]: "화면 기본 구성 확인", nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [REQUIRED_KIND]: "필수 디자인 규칙", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
 };
 
 function renderDocuments(documents) {
@@ -125,9 +126,9 @@ export function producePrompt({ context, request, craft = "", external = "", ref
     "너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 시안을 만든다.",
     "먼저 사용자 목적과 정보 우선순위를 정하고, 현재 화면의 기능을 빠뜨리지 않으면서 위계·배치·문구를 개선한다.",
     ...(context.requestType?.value === "partial" ? ["이번 요청은 부분 수정이다. 요청한 곳만 고치고 나머지 구역의 구성·문구·표현은 현재 화면 그대로 둔다."] : []),
-    ...(planned ? [PLAN_RULES, ROLE_LIMITS.replace("- index.html, claims.json", "- plan.json, index.html, claims.json"), HTML_RULES.replace("index.html 파일 하나만", "화면은 index.html 파일 하나로만")] : [ROLE_LIMITS, HTML_RULES]), TITLE_RULES, CLAIM_RULES,
+    ...(planned ? [PLAN_RULES + planCopyRules(context.copy), ROLE_LIMITS.replace("- index.html, claims.json", "- plan.json, index.html, claims.json"), HTML_RULES.replace("index.html 파일 하나만", "화면은 index.html 파일 하나로만")] : [ROLE_LIMITS, HTML_RULES]), TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
-    ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."),
+    ...lensBlock(context, "HTML을 쓰기 전에 하나씩 답을 정하고 만든다."), ...copyBlock(context.copy),
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...(craft ? [craft] : []), ...(external ? [external] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
@@ -135,7 +136,7 @@ export function producePrompt({ context, request, craft = "", external = "", ref
   ].join("\n\n");
 }
 
-const DEFECT_LABEL = { plan: "구조안 대조", quality: "UX 품질", visual: "시각 판단" };
+const DEFECT_LABEL = { plan: "구조안 대조", quality: "UX 품질", visual: "시각 판단", copy: "콘텐츠", "copy-quality": "문구 의견" };
 const describeDefect = defect => (defect.check
   ? `- [기계 검사 ${defect.check}] 화면 ${defect.view}, 요소 ${defect.selector || "(페이지)"} ${defect.text ? `"${defect.text}"` : ""} ${defect.detail}${defect.exceptionId ? ` (예외 제안 ${defect.exceptionId})` : ""}`
   : `- [${defect.id === "claim" ? "근거 확인" : defect.id === "content" ? "콘텐츠 계약" : DEFECT_LABEL[defect.id] ? DEFECT_LABEL[defect.id] : `평가 ${defect.id}`}] ${defect.area ? `${defect.area}: ` : ""}${defect.reason}`);
@@ -164,7 +165,7 @@ export function revisePrompt({ context, request, defects, images, plan = null, w
     required.length ? `<빠진 필수 항목>\n적힌 상태의 화면에 모두 되살린다. 되살릴 때 그 상태의 뜻을 전하던 제목이나 문장을 지우거나 밀어내지 않는다. 원문을 쓰거나 같은 뜻과 같은 행동을 분명히 보여 준다. {{ }} 자리는 알맞은 예시 값으로 채운다.\n${required.map(missingLine).join("\n")}\n</빠진 필수 항목>` : "",
     plan ? revisePlanBlock(plan) : "", ROLE_LIMITS, HTML_RULES, TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 결함에 적히지 않은 표현 판단은 바꾸지 않는다. 바꿔야 결함이 풀리면 마지막 설명에 "선택 이유: "로 시작하는 한 줄을 적는다.', '- 고치면서 구역의 순서나 가장 먼저 볼 것이 바뀌었으면 마지막 설명에 "구성: "으로 시작하는 한 줄을 새로 적는다.']),
-    ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."),
+    ...lensBlock(context, "고치기 전에 읽고, 고친 곳이 이 질문의 답을 나쁘게 바꾸지 않게 한다. 결함에 없는 곳을 고칠 이유는 아니다."), ...copyBlock(context.copy),
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...(craft ? [craft] : []), ...(external ? [external] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
@@ -212,14 +213,15 @@ const KEEP = list(object({ view: text, what: text }));
 const OUTPUTS = list(object({ id: text, verdict: choice("none", "separate", "unknown"), quote: text, reason: text }));
 const PLAN = list(object({ id: text, verdict: choice("same", "different", "not_visible"), requirement: choice("ok", "plan_conflict", "result_conflict", "unknown"), evidence: list(text), reason: text }));
 const QUALITY_ANSWER = list(object({ id: text, verdict: choice("meets", "below", "unknown"), evidence: list(text), reason: text }));
+const COPY_ANSWER = list(object({ id: text, verdict: choice("meets", "below", "unknown"), screen: text, source: text, evidence: list(text), reason: text }));
 /** 별도 결과물을 요청했는지는 언제나 답하게 한다. 필수 항목을 정한 화면, 등록하지 않은 제품 자료가 있는 실행에서만 그 답을 요구한다. */
-export const evaluationSchema = (withRequired, withGaps = false, withMeanings = false, withBefore = false, withKeep = false, withPlan = false) => object({ ...EVALUATION, outputs: OUTPUTS, ...(withRequired ? { missing: MISSING } : {}), ...(withGaps ? { context: CONTEXT } : {}), ...(withMeanings ? { meanings: MEANINGS } : {}), ...(withBefore ? { compared: COMPARED } : {}), ...(withKeep ? { keep: KEEP } : {}), ...(withPlan ? { plan: PLAN, quality: QUALITY_ANSWER } : {}) });
+export const evaluationSchema = (withRequired, withGaps = false, withMeanings = false, withBefore = false, withKeep = false, withPlan = false, withCopy = false) => object({ ...EVALUATION, outputs: OUTPUTS, ...(withRequired ? { missing: MISSING } : {}), ...(withGaps ? { context: CONTEXT } : {}), ...(withMeanings ? { meanings: MEANINGS } : {}), ...(withBefore ? { compared: COMPARED } : {}), ...(withKeep ? { keep: KEEP } : {}), ...(withPlan ? { plan: PLAN, quality: QUALITY_ANSWER } : {}), ...(withCopy ? { content: COPY_ANSWER } : {}) });
 
 /** 평가 AI에 주는 형식. id를 실제로 물은 값으로 좁혀 다른 이름으로 답하지 못하게 한다. 받은 답은 위의 넓은 형식으로 읽는다. */
-export const askedSchema = ({ words, gaps, missing, meanings = [], before = [], withKeep = false, withPlan = false }) => {
+export const askedSchema = ({ words, gaps, missing, meanings = [], before = [], withKeep = false, withPlan = false, copy = [] }) => {
   const asks = (schema, ids) => ({ ...schema, items: { ...schema.items, properties: { ...schema.items.properties, id: choice(...ids) } } });
-  const { properties, ...rest } = evaluationSchema(missing !== null, gaps.length > 0, meanings.length > 0, before.length > 0, withKeep, withPlan);
-  return { ...rest, properties: { ...properties, outputs: asks(OUTPUTS, [WHOLE, ...words]), ...(missing?.length > 0 ? { missing: asks(MISSING, missing) } : {}), ...(gaps.length > 0 ? { context: asks(CONTEXT, gaps) } : {}), ...(meanings.length > 0 ? { meanings: asks(MEANINGS, meanings) } : {}), ...(before.length > 0 ? { compared: asks(COMPARED, before) } : {}), ...(withPlan ? { plan: asks(PLAN, Object.keys(PLAN_ITEMS)), quality: asks(QUALITY_ANSWER, Object.keys(QUALITY)) } : {}) } };
+  const { properties, ...rest } = evaluationSchema(missing !== null, gaps.length > 0, meanings.length > 0, before.length > 0, withKeep, withPlan, copy.length > 0);
+  return { ...rest, properties: { ...properties, outputs: asks(OUTPUTS, [WHOLE, ...words]), ...(missing?.length > 0 ? { missing: asks(MISSING, missing) } : {}), ...(gaps.length > 0 ? { context: asks(CONTEXT, gaps) } : {}), ...(meanings.length > 0 ? { meanings: asks(MEANINGS, meanings) } : {}), ...(before.length > 0 ? { compared: asks(COMPARED, before) } : {}), ...(withPlan ? { plan: asks(PLAN, Object.keys(PLAN_ITEMS)), quality: asks(QUALITY_ANSWER, Object.keys(QUALITY)) } : {}), ...(copy.length > 0 ? { content: asks(COPY_ANSWER, copy) } : {}) } };
 };
 const CONTEXT_RULES = `빠진 제품 자료 판정
 - <빠진 제품 자료>는 제품 설정에 등록되지 않은 자료다. 자료마다 "이 자료가 없어서 이 화면에서 실제로 정하지 못한 판단이 무엇인가"를 스스로 묻고, context에 정확히 한 번 답한다.
@@ -262,7 +264,7 @@ const mustAnswer = notice => ANSWER_REQUIRED.includes(notice.check);
  */
 export function evaluationDocuments(context) {
   // 같은 파일의 절과 확인할 것은 한 문서로 합쳐진다. 평가에는 확인할 것 글만 넣는다.
-  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND, REQUIRED_KIND, PATTERN_CHECK_KIND])
+  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND, REQUIRED_KIND, PATTERN_CHECK_KIND, COPY_KIND, VOICE_KIND])
     .map(doc => doc.kinds.includes(PATTERN_KIND) && context.screenPatternCheck ? { ...doc, kinds: [PATTERN_CHECK_KIND], text: context.screenPatternCheck } : doc);
   const style = doc => /\.(?:css|scss|less)$/i.test(doc.label) && doc.kinds.every(kind => ["shell", "screen"].includes(kind));
   const documents = all.filter(doc => !style(doc));
@@ -319,6 +321,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
 - 점수를 매기지 않는다. 다른 관점이 좋다는 이유로 결함을 낮추거나 빼지 않는다.
 ${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n")}
 </렌더 검토 관점>`] : []),
+    ...copyBlock(context.copy), ...copyEvaluateBlock(context.copy),
     ...(plan ? [planEvaluateBlock(plan), QUALITY_RULES] : []),
     ...(recheck.length > 0 ? [`<고쳐졌는지 확인할 목록>
 앞선 판의 화면을 두고 나온 지적이다. 지금 화면에 대한 결론이 아니다. 고쳐졌다고도 남아 있다고도 미리 보지 말고 이미지에서 하나씩 확인한다. 남아 있으면 지금 화면을 근거로 다시 적고, 고쳐졌으면 적지 않는다. 여기에 없는 문제도 화면 처음부터 끝까지 똑같이 찾는다.
@@ -405,6 +408,13 @@ export function judgeMissing(answers, { missing, screens, inRequest, classes = {
   return { judged, defects: [...defects, ...decisions] };
 }
 
+const ENTITY = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&nbsp;": " " };
+const pageText = html => html.replace(/<!--[\s\S]*?-->|<style\b[\s\S]*?<\/style>|<\/?[a-z][^>]*>/gi, "").replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, found => ENTITY[found]);
+/**
+ * 근거로 댄 이미지의 화면에 그 글자가 있는지. 보이는 글자를 잰 화면은 그 글자에서, 재지 않은 화면은 시안 파일의 글에서 찾는다.
+ * 파일의 글은 그 순간 보였다는 증거가 아니다. 이미지에서 봤다는 답과 함께만 쓴다.
+ */
+export const shownOn = (screens, html) => (quote, files) => files.some(file => { const screen = screens[file.replace(/\.png$/, "")]; return quoted(quote, screen && !screen.textCut ? screen.text : pageText(html)); });
 // 실행기가 넣게 한 시안 표시줄은 화면의 내용이 아니다.
 const ownText = text => text.replace(/(?:시안\s*[—–-]\s*)?제품\s*반영\s*승인\s*아님|가상\s*데이터/g, "\n|\n");
 /** 뜻을 지킬 항목마다 답을 하나로 모은다. 겹치면 나쁜 쪽을 쓴다. "유지"는 인용한 글자가 적힌 상태의 화면 모두에 있어야 인정한다. */
@@ -448,15 +458,15 @@ export function judgeCompared(answers, views, readFiles) {
 }
 
 /** 평가 답을 코드로 다시 검사한다. 모든 항목이 한 번씩 있고 근거 이미지가 실제로 있어야 한다. */
-export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [], meanings = [], screens = {}, classes = {}, meant = [], before = [], recheck = [], askKeep = false, withPlan = false }) {
+export function acceptEvaluation(answer, { images, exceptions, readFiles, required = null, request = "", claimNotices = [], gaps = [], notices = [], words = [], foundOutputs = [], earlier = [], meanings = [], screens = {}, classes = {}, meant = [], before = [], recheck = [], askKeep = false, withPlan = false, copy = [], inProduct = () => false, html = "" }) {
   const asksCompare = before.length + recheck.length > 0;
   // 따로 물은 답(별도 결과물, 빠진 항목, 빠진 자료)이 통째로 빠진 것은 평가 전체의 형식 오류가 아니다. 물은 것에 답이 없다고 본다. 버린 첫 답에서 이어받은 것은 근거 파일에 함께 남긴다.
-  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [], ...(required !== null ? { missing: answer.missing ?? [] } : {}), ...(gaps.length > 0 ? { context: answer.context ?? [] } : {}), ...(meanings.length > 0 ? { meanings: answer.meanings ?? [] } : {}), ...(asksCompare ? { compared: answer.compared ?? [] } : {}), ...(askKeep ? { keep: answer.keep ?? [] } : {}), ...(withPlan ? { plan: answer.plan ?? [], quality: answer.quality ?? [] } : {}) };
+  const output = answer === null || typeof answer !== "object" || Array.isArray(answer) ? answer : { ...answer, outputs: answer.outputs ?? [], ...(required !== null ? { missing: answer.missing ?? [] } : {}), ...(gaps.length > 0 ? { context: answer.context ?? [] } : {}), ...(meanings.length > 0 ? { meanings: answer.meanings ?? [] } : {}), ...(asksCompare ? { compared: answer.compared ?? [] } : {}), ...(askKeep ? { keep: answer.keep ?? [] } : {}), ...(withPlan ? { plan: answer.plan ?? [], quality: answer.quality ?? [] } : {}), ...(copy.length > 0 ? { content: answer.content ?? [] } : {}) };
   // 이미지를 열지 않고 적은 판정은 근거가 없다. 이번 판의 이미지를 모두 연 기록이 있어야 한다.
   if (!Array.isArray(readFiles)) throw new UnverifiedError("evaluation_read_record_missing");
   const unread = images.filter(image => !readFiles.includes(image));
   if (unread.length > 0) throw new FormatError(`evaluation_images_not_read:${unread.join(",")}`);
-  const errors = schemaErrors(output, evaluationSchema(required !== null, gaps.length > 0, meanings.length > 0, asksCompare, askKeep, withPlan), "evaluation");
+  const errors = schemaErrors(output, evaluationSchema(required !== null, gaps.length > 0, meanings.length > 0, asksCompare, askKeep, withPlan, copy.length > 0), "evaluation");
   if (errors.length > 0) throw new FormatError(`evaluation_schema:${errors.slice(0, 5).join(",")}`);
   // 앞선 판의 그림은 지금 화면의 근거가 아니다. 그것만 적었으면 아래에서 근거 없음이 된다.
   for (const item of [...output.gates, ...output.issues]) item.evidence = item.evidence.filter(file => !before.some(view => beforeName(view) === file));
@@ -489,8 +499,9 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
   const fixes = judgeFixes(asksCompare ? output.compared : [], recheck.map((_, index) => fixId(index))).map((item, index) => ({ ...item, key: recheck[index].key, area: recheck[index].area }));
   // 구조안과 품질의 답은 결함을 더하기만 한다. "같음"이나 "맞음"이 다른 결함을 없애지 않는다.
   const planAnswers = withPlan ? judgePlan(output.plan, { images, readFiles }) : [], qualityAnswers = withPlan ? judgeQuality(output.quality, { images, readFiles }) : [];
+  const copyAnswers = judgeCopy(output.content, { ids: copy, images, readFiles, onScreen: shownOn(screens, html), inSource: inProduct });
   const defects = [
-    ...planDefects(planAnswers), ...qualityDefects(qualityAnswers),
+    ...copyDefects(copyAnswers), ...planDefects(planAnswers), ...qualityDefects(qualityAnswers),
     ...lost.defects, ...meaningDefects(contentAnswers, meanings, images),
     // 남은 결함에 더하기만 한다. "나빠지지 않음"은 다른 결함을 없애지 않는다.
     ...compared.filter(item => item.verdict !== "none").map(({ id, verdict, reason }) => ({ id: "notice", status: "NOTICE", area: `${verdict === "worse" ? "수정 뒤 나빠짐" : "수정 뒤 나빠졌는지 확인하지 못함"} ${id}`, reason: verdict === "unanswered" ? "평가 AI의 답이 없거나, 앞선 그림을 열지 않았거나, 이유가 없음" : reason, evidence: [`${id}.png`], key: `compared|${id}`, fixable: false })),
@@ -503,5 +514,5 @@ export function acceptEvaluation(answer, { images, exceptions, readFiles, requir
     // 근거 알림과 대비·승인되지 않은 색 알림은 "알 수 없음"도 확인되지 않은 채로 전달한다.
     ...[...[...noticeAnswers, ...claimRows].filter(item => item.verdict !== "ok"), ...output.notices.filter(notice => !answered(notice) && (notice.verdict === "issue" || notice.verdict === "unknown"))].map(notice => ({ id: "notice", status: "NOTICE", area: `${notice.check} ${notice.view}`, reason: notice.reason, evidence: images.filter(image => image === `${notice.view}.png`), key: `notice|${notice.check}|${notice.view}`, fixable: false, answer: notice.verdict, unsure: notice.verdict !== "issue" })),
   ];
-  return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared, fixes, ...(withPlan ? { planned: { plan_answers: answerRecord(planAnswers), quality_answers: answerRecord(qualityAnswers) } } : {}), keep: askKeep ? keepOf(output.keep, images) : [] };
+  return { adopted, defects, output: earlier.length > 0 ? { ...output, first_attempt_outputs: earlier } : output, readFiles, judged: lost.judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared, fixes, ...(withPlan ? { planned: { plan_answers: answerRecord(planAnswers), quality_answers: answerRecord(qualityAnswers) } } : {}), ...(copy.length > 0 ? { copied: copyRecord(copyAnswers) } : {}), keep: askKeep ? keepOf(output.keep, images) : [] };
 }

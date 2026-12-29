@@ -134,6 +134,8 @@ export const planAnswers = ({ schema }, seen, output) => {
   const rows = (key, over) => [...(output[key] ?? []), ...schema.properties[key].items.properties.id.enum.filter(id => !output[key]?.some(row => row.id === id)).map(id => ({ id, evidence: [/^m\d/, /^d\d/].map(shape => seen.find(name => shape.test(name))), reason: "이미지에서 봄", ...over }))];
   return { ...output, plan: rows("plan", { verdict: "same", requirement: "ok" }), quality: rows("quality", { verdict: "meets" }) };
 };
+/** 콘텐츠를 물었는데 시험이 답을 정하지 않은 항목은 "맞음"으로 답한다. 답이 없는 경우는 noCopyAnswers로 시험한다. */
+export const copyAnswers = ({ schema }, seen, output) => ({ ...output, content: [...(output.content ?? []), ...schema.properties.content.items.properties.id.enum.filter(id => !output.content?.some(row => row.id === id)).map(id => ({ id, verdict: "meets", screen: "", source: "", evidence: [seen.find(name => /^m\d/.test(name))], reason: "이미지에서 봄" }))] });
 export const NO_CLAIMS = JSON.stringify({ additions: [], quotes: [] });
 /** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. claims.json은 기본으로 빈 목록을 쓰고 oldFormat이면 쓰지 않는다. 구조안을 요구받으면 plan.json도 쓰고 noPlan이면 쓰지 않는다. */
 export function fakeAi(...answers) {
@@ -154,7 +156,8 @@ export function fakeAi(...answers) {
       // 고칠 항목(fix:)을 물었는데 시험이 답을 정하지 않았으면 "해결"로 답한다. 답이 없는 경우는 noFix로 시험한다.
       const asked = request.schema?.properties.compared?.items.properties.id.enum.filter(id => id.startsWith("fix:")) ?? [], given = spec.output?.compared ?? [];
       const compared = asked.length === 0 || spec.noFix || !spec.output?.gates ? spec.output : { ...spec.output, compared: [...given, ...asked.filter(id => !given.some(row => row.id === id)).map(id => ({ id, verdict: "fixed", reason: "지금 화면에서 고쳐짐" }))] };
-      const output = compared?.gates && request.schema?.properties.plan && !spec.noPlanAnswers ? planAnswers(request, calls.at(-1).seen, compared) : compared;
+      const planned = compared?.gates && request.schema?.properties.plan && !spec.noPlanAnswers ? planAnswers(request, calls.at(-1).seen, compared) : compared;
+      const output = planned?.gates && request.schema?.properties.content && !spec.noCopyAnswers ? copyAnswers(request, calls.at(-1).seen, planned) : planned;
       return { status: "OK", output: output ?? "끝", servedModels: ["fake-model"], costUsd: 0.1, ms: 1, denials: 0, readFiles: calls.at(-1).seen, ...spec.result };
     },
   };
