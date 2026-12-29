@@ -1978,17 +1978,33 @@ check("FX-MP-083 RPL-502: repo lookup is AI_INSTRUCTIONS_DIR only when set, else
   assert.match(text, /ROOT"\)\/ai-instructions" .*CLAUDE_PROJECT_DIR.* "\/home\/user\/ai-instructions"/);
 });
 
+// 실패 진단은 한 줄로 만든다(runner는 오류의 첫 줄만 출력한다). 승인자 값은 가리고 임시 경로는 이름만 남긴다.
+const maskFixture = s => String(s ?? "").split(APPROVAL.approved_by).join("***").split(sandbox).join("<sandbox>");
+const oneLine = (s, max = 300) => maskFixture(s).replace(/\s+/g, " ").trim().slice(-max);
+const CHECKOUT_LABELS = ["HEAD", "symbolic-ref", "status", "diff --cached", "worktree list", "refs/heads"];
+
 check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the approved policy and leave no worktree behind", () => {
   const fx = policyRepoFixture("cloud-concurrent", jsonText(basePolicy({ policy_version: "v1" })));
   onWorkBranch(fx);
   const before = checkoutState(fx.repo);
   const iso = installIso("cloud-concurrent");
   const script = path.join(root, CLOUD_FILES[0]);
+  const approvedEnv = approve(fx);
   const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
-    { encoding: "utf8", env: { TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...iso.env, ...approve(fx), AI_INSTRUCTIONS_DIR: fx.repo } });
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
-  assert.deepEqual(checkoutState(fx.repo), before);
+    { encoding: "utf8", env: { TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...iso.env, ...approvedEnv, AI_INSTRUCTIONS_DIR: fx.repo } });
+  const installed = fs.existsSync(iso.defaultFile) ? fs.readFileSync(iso.defaultFile, "utf8") : null;
+  const after = checkoutState(fx.repo);
+  const problems = [];
+  if (r.status !== 0) problems.push(`exit expected=0 actual=${r.status} signal=${r.signal}`);
+  if (installed !== fx.text) problems.push(`installed file differs: expected_bytes=${fx.text.length} actual_bytes=${installed === null ? "missing" : installed.length}`);
+  CHECKOUT_LABELS.forEach((label, i) => {
+    if (before[i] !== after[i]) problems.push(`${label} changed: expected=${oneLine(before[i], 120)} actual=${oneLine(after[i], 120)}`);
+  });
+  if (problems.length) {
+    const approved = approvedEnv[APPROVED_ENV].slice(0, 12);
+    const worktrees = git(fx.repo, ["worktree", "list", "--porcelain"]).split("\n").filter(l => l.startsWith("worktree "));
+    throw new Error(`FX-MP-084 ${problems.join("; ")}; approved_commit=${approved}; leftover_worktrees=${worktrees.length} [${worktrees.map(l => oneLine(l, 120)).join(" | ")}]; stdout_tail="${oneLine(r.stdout)}"; stderr_tail="${oneLine(r.stderr)}"`);
+  }
 });
 
 // ---------- RPL-475: only the exact commit the Owner approved is installed ----------
