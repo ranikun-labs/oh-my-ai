@@ -179,8 +179,11 @@ await check("응답 검증: MERGE_READY 인데 missing_context 가 있으면 ERR
   assert.equal(parseReviewResponse(apiResponse(verdict({ missing_context: ["x"] })), ["docs/a.md"]).status, "ERROR");
 });
 
-await check("응답 검증: CHANGES_REQUIRED 인데 missing_context 가 있으면 ERROR(모순)", () => {
-  assert.equal(parseReviewResponse(apiResponse(verdict({ verdict: "CHANGES_REQUIRED", major: 1, missing_context: ["x"] })), ["docs/a.md"]).status, "ERROR");
+await check("응답 검증: CHANGES_REQUIRED 는 확정 지적과 함께 missing_context 를 허용한다(OK, 맥락 목록 유지)", () => {
+  const r = parseReviewResponse(apiResponse(verdict({ verdict: "CHANGES_REQUIRED", major: 1, missing_context: ["x"] })), ["docs/a.md"]);
+  assert.equal(r.status, "OK");
+  assert.equal(r.verdict, "CHANGES_REQUIRED");
+  assert.deepEqual(r.missingContext, ["x"]);
 });
 
 await check("응답 검증: missing_context 필드가 없거나 배열·문자열이 아니면 ERROR, 빈 문자열·4개 이상도 ERROR", () => {

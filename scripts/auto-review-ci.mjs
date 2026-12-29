@@ -3,7 +3,7 @@
 // 원칙:
 // - 결과는 병합 자격 없는 advisory 다(advisory:true, receipt_recorded:false). 검수 영수증(review-receipt)을 쓰지 않는다.
 // RPL-541 품질: PR 제목·본문은 이벤트 파일(GITHUB_EVENT_PATH)에서만 읽는 '목적'이며 작성자의 주장이다. API 로 다시 읽지 않고, 결과·코멘트·로그에 본문을 싣지 않는다.
-// RPL-541 품질: diff 문맥은 -U10 이 기본이고, 요청이 입력 상한을 넘을 때만 -U3 로 다시 만든다. 판정 BLOCKED(맥락 부족)는 INCONCLUSIVE(판정 불가)로 기록하며 정상 완료가 아니다.
+// RPL-541 품질: diff 문맥은 -U10 이 기본이고, 요청이 입력 상한을 넘을 때만 -U3 로 다시 만든다. 맥락 목록(missing_context)이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE(판정 불가)로 기록하며 정상 완료가 아니다.
 // - 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL).
 // - 인증은 Workload Identity Federation(WIF)만 쓴다. GitHub OIDC 요청 토큰 → JWT → Anthropic 단기 access token 교환 → Bearer 로 Messages 호출. 장기 API Key 는 읽지도 쓰지도 않는다.
 // - 토큰 교환은 모든 가드(보호 경로·모델·입력)를 통과한 뒤에만 한다. 교환 재시도 0회, 토큰은 디스크에 쓰지 않는다.
@@ -347,11 +347,14 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
     }
     const c = parsed.counts;
-    // RPL-541 품질: BLOCKED 는 맥락 부족으로 판정 불가다. 정상 완료(COMPLETED)가 아니라 INCONCLUSIVE 로 기록하고, 같은 HEAD 재호출은 워크플로 중복 확인이 막는다.
-    const inconclusive = parsed.verdict === "BLOCKED";
+    // RPL-541 품질: 맥락 목록이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE 다. 못 본 부분이 있는 HEAD 가 DELTA 기준점이 되지 않게 하고, 지적과 verdict 는 그대로 보인다.
+    const hasMissing = parsed.missingContext.length > 0;
+    const inconclusiveReason = parsed.verdict === "BLOCKED"
+      ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요"
+      : "확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요";
     return out({
-      status: inconclusive ? "INCONCLUSIVE" : "COMPLETED",
-      reason: inconclusive ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요" : parsed.reason,
+      status: hasMissing ? "INCONCLUSIVE" : "COMPLETED",
+      reason: hasMissing ? inconclusiveReason : parsed.reason,
       api_calls: 1,
       verdict: parsed.verdict,
       findings: c,
