@@ -22,7 +22,7 @@ const CENTRAL_BLOCK_RE = new RegExp(
     "auth", "permission", "rbac", "iam", "oauth", "oidc", "jwt", "jwk", "token", "secret", "password", "credential",
     "identity", "trust", "admin", "session", "login", "blacklist", "grant", "revok", "revoc",
     // 삭제·파기·정책·부트스트랩 계열
-    "migration", "schema", "erase", "withdraw", "delete", "destroy", "purge", "policy", "policies", "bootstrap",
+    "migration", "schema", "eras", "releas", "terraform", "withdraw", "delete", "destroy", "purge", "policy", "policies", "bootstrap",
     "deploy", "security", "cors", "csp",
     // 경로·확장자: CI 설정 전체, Terraform·HCL 설정, 스키마·인증서·키 파일
     "\\.github/", "\\.tf$", "\\.tfvars", "\\.hcl", "\\.sql$", "\\.pem$", "\\.key$", "(^|/)terraform/",
@@ -113,6 +113,6 @@ export function decideCentralRun({ repo, pr, depth, head, facts, paths, priorRun
   const key = centralDedupeKey(parsed.input);
   if (priorRuns === null || !Array.isArray(priorRuns)) reasons.push("이전 실행 조회 실패(중복 여부 확인 불가)");
   // 이전 실행이 실패로 끝났어도 유료 호출이 있었는지 단순하게 구분할 수 없으므로 의심스러우면 막는다(한계: NOT_RUN 재실행도 막힌다).
-  else if (priorRuns.length > 0) reasons.push("같은 저장소·PR·HEAD·깊이의 이전 실행이 있음(중복 호출 방지, 실패 실행 포함)");
+  else if (priorRuns.length > 0) reasons.push("같은 저장소·PR·HEAD의 이전 실행이 있음(중복 호출 방지, 실패 실행 포함)");
   return { call: reasons.length === 0, reasons, dedupeKey: key };
 }

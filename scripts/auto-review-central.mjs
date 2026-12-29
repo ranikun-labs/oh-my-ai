@@ -83,8 +83,8 @@ export async function readChangedFiles({ fetchImpl, token, repo, pr }) {
 // - total_count 가 없거나 1000 을 넘거나 조회 중 바뀌면 null. 모은 수가 total_count 와 다르면 null.
 // - 현재 실행 자신이 목록에 없으면 null. 실행 ID 가 중복이면 null.
 // - 같은 저장소·PR·HEAD 를 가진 이전 실행(깊이 무관, 현재보다 작은 실행 번호)이 있으면 그 ID 목록을 돌려준다(호출 금지 사유).
-// - 실행 이름이 예상 형식(central:저장소#PR@HEAD:깊이)이 아니면 무시하지 않고 null 로 막는다.
-const RUN_TITLE_RE = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/;
+// - central: 로 시작하지 않는 실행 이름은 null 로 막는다. central: 로 시작하고 형식이 틀린 이름은 건너뛴다(위 주석 참고).
+export const RUN_TITLE_RE = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/;
 const RUN_PAGE_MAX = 10;
 export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRunId }) {
   const cur = Number(currentRunId);
@@ -112,8 +112,10 @@ export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRun
     if (r.id === cur) continue;
     const title = r.display_title;
     if (typeof title !== "string" || !title.startsWith("central:")) return null;
+    // 형식이 틀린 central: 이름은 건너뛴다. 실행 이름과 입력 검사가 같은 원본 값을 쓰고, 정규식이 허용 입력을 모두 받으므로
+    // 그런 실행은 호출 전에 거절되어 유료 호출이 없었다(시험으로 고정). 대소문자·공백 정규화는 하지 않는다.
     const m = RUN_TITLE_RE.exec(title);
-    if (!m) return null;
+    if (!m) continue;
     // 이전 실행은 현재보다 작은 실행 번호만 센다. 같은 키는 concurrency 로 직렬화되고, 재실행은 run_attempt 로 막히므로
     // 먼저 돈 실행이 나중 실행을 막지 않게 한다(두 번 눌러도 호출은 한 번). 나중 번호 실행은 전수 확인 대상이지만 이전 실행이 아니다.
     if (`central:${m[1]}#${m[2]}@${m[3]}` === headKey && r.id < cur) blocking.push(String(r.id));
