@@ -861,14 +861,14 @@ for (const row of PATTERN_TYPES) {
 }
 // 인증 절은 폼 절을 함께 적용한다(고정 규칙). 문서 문장에 기대지 않는다. 폼만 고르면 인증은 따라오지 않는다.
 const PATTERN_WITH = { auth: ["form"] };
-const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다.";
+const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다. 승인된 제품 요구와 다르면 제품을 따르고, 기본안과 다르다는 이유만으로 must로 적지 않는다.";
 const PRIORITY_NOTE = "필수 보안·접근성·디자인 기본값 계약은 항상 지킨다 → 승인된 제품 요구 → 공통 화면 기본안 순서다. 제품 결정이 없으면 기본안을 쓴다. 브랜드와 시각 표현은 제품 계약을 따른다. 외부 자료는 이 계약들을 바꾸지 않는다. 제품이 정할 것은 확정하지 말고 가정·질문으로 남기고, 없는 기능을 더하지 않는다.";
 // 만들기·수정을 뜻하는 말은 이 목록 하나다. 신규인지 부분 수정인지는 requestTypeOf가 정하고 여기서 다시 나누지 않는다.
-const ACTION = "(?:만들|만든|새로|(?<![가-힣])새 |설계|디자인(?=해|하|$)|그려|추가|수정|고쳐|고치|고친|개선|바꿔|바꾸|바꾼|변경|줄여|줄이|줄인|키워|키우|키운|조정|다듬|다시|from scratch|\\b(?:create|build|make|(?:re)?design|new|update|edit|fix|improve|change|add|adjust|tweak|revise|refine)\\b)";
+const ACTION = "(?:만들|만든|새로|(?<![가-힣])새 |설계|디자인(?=해|하|$)|그려|추가|수정|고쳐|고치|고친|개선|바꿔|바꾸|바꾼|변경|줄여|줄이|줄인|키워|키우|키운|조정|다듬|다시|리뉴얼|정리|필요|크게|from scratch|\\b(?:create|build|make|(?:re)?design|new|update|edit|fix|improve|change|add|adjust|tweak|revise|refine|modernize|refresh|needs?)\\b)";
 const ACTS = new RegExp(ACTION, "i"), HAS_SCREEN = new RegExp(SCREEN, "i");
 // "색만 바꿔"처럼 바꾸는 범위를 좁힌 말만 찾는다. "브랜드 색만 써서"는 만들 때의 조건이라 해당하지 않는다.
 const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?크기)?|텍스트|카피)만", STYLE_EN = "(?:the )?(?:\\w+ )?(?:colou?rs?|copy|text|wording)\\b";
-const STYLE_ONLY = new RegExp(`${STYLE_KO}\\s+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담)(?!\\S*${SCREEN})\\S+\\s+){0,3}?${ACTION}|\\bonly ${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
+const STYLE_ONLY = new RegExp(`${STYLE_KO}\\s+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담)(?!\\S*${SCREEN})\\S+\\s+){0,3}?(?:(?:크게|새로|다시)\\s+)*${ACTION}(?:\\S*\\s*필요)?|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
 // 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
 const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
 const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");
@@ -878,6 +878,8 @@ const REFERRED_BEFORE = /\b(?:(?:links?|buttons?|redirects?|go|back|navigates?) 
 // 유형 표에 없는 "이름 + 화면/페이지"는 다른 화면이다. 지시·상태·기기를 말하는 말과 꾸미는 말("깔끔한 화면")은 이름이 아니다.
 const NAMED_SCREEN = new RegExp(`([가-힣\\w-]+)\\s*(?:(?:화면|페이지)${JOSA}|(?:page|screen)s?\\b)`, "gi");
 const NOT_A_NAME = /^(?:이|그|저|본|새|첫|한|빈|위|아래|기존|현재|지금|해당|전체|모든|원래|이전|다음|다시|새로|웹|모바일|데스크톱|pc|this|that|the|an?|new|existing|current|whole|entire|same|our|my|web|mobile|desktop|redesign|rebuild|improve|update|fix)$|(?:는|은|된|운|던|를|을|에서|대로|으로|부터|[가-힣]{2}한)$/i;
+// 원본 신호는 요청문이 지금 화면을 가리킬 때만 쓴다. 화면 폭을 말한 것("모바일 화면", "화면 크기")은 가리킨 것이 아니다.
+const POINTS_HERE = new RegExp(`(?<!(?:모바일|데스크톱|좁은|넓은|작은|큰|mobile|desktop|small|narrow|wide|large)\\s*)(?:(?:화면|페이지)(?!\\s*(?:크기|폭|너비))${JOSA}|\\b(?:page|screen)s?\\b(?! (?:size|width)))|(?<![가-힣])(?:이|현재|지금|기존)\\s*(?:폼|양식|모달)${JOSA}|\\b(?:this|current|existing) (?:form|modal|view)\\b`, "i");
 const PATTERN_GUIDE = `필요하면 화면 설정에 pattern(${PATTERN_IDS.join(" 또는 ")})을 적는다`;
 
 /** 요청문에서 유형별로 가리킨 자리를 찾는다. 유형 표에 없는 이름의 화면은 other로 센다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
@@ -922,8 +924,9 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
   const excluded = id => !targets.includes(id) && all.some(item => item.id === id && item.use === "excluded");
   // 다른 화면을 이름으로 가리켰으면 원본의 비밀번호 칸(예: 설정 화면의 비밀번호 변경)만으로 인증 화면이라 보지 않는다.
   const elsewhere = !targets.includes("auth") && every.some(item => item.id === "other" && item.use === "target");
-  if (type === "redesign") {
-    if (password && !elsewhere && !excluded("auth")) return { id: "auth", by: "signal" };
+  const here = !elsewhere && (body.trim() === "" || POINTS_HERE.test(body));
+  if (type === "redesign" && here) {
+    if (password && !excluded("auth")) return { id: "auth", by: "signal" };
     if (form && !excluded("form") && !targets.includes("auth") && /제출|검증|오류 복구|입력 오류/.test(body)) return { id: "form", by: "signal" };
   }
   const hit = PATTERN_IDS.find(id => targets.includes(id));
@@ -940,7 +943,9 @@ function checkRange(lines, start, end) {
   if (at < 0) return null;
   const from = start + at;
   const stop = lines.slice(from + 1, end + 1).findIndex(line => /^#{1,4} /.test(line));
-  return [from, stop < 0 ? end : from + stop];
+  const to = stop < 0 ? end : from + stop;
+  // 제목만 있고 항목이 없으면 평가에 줄 것이 없다. 빠진 절과 같이 다룬다.
+  return lines.slice(from + 1, to + 1).some(line => /^\s*(?:[-*]|\d+[.)])\s+\S/.test(line)) ? [from, to] : null;
 }
 function addScreenPattern({ config, context, request, type }) {
   const explicit = context.screen.pattern !== undefined;
@@ -969,7 +974,7 @@ function addScreenPattern({ config, context, request, type }) {
   const sections = [], checks = [];
   for (const row of rows) {
     const [start, end] = row.section[0], check = checkRange(lines, start, end);
-    if (!check) throw missing(row.id, `"확인할 것" 제목(### 또는 ####)`);
+    if (!check) throw missing(row.id, `"확인할 것" 제목(### 또는 ####)과 그 아래 항목`);
     context.bundle.add(PATTERN_KIND, { repo: "design-system", path: PATTERN_DOC }, { ranges: row.section });
     context.bundle.add(PATTERN_CHECK_KIND, { repo: "design-system", path: PATTERN_DOC }, { ranges: [check] });
     checks.push(lines.slice(check[0], check[1] + 1).join("\n"));
