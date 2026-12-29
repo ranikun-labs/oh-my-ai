@@ -52,7 +52,7 @@ test("unsafe sandbox", () => expectBlocked(buildCodexExecArgs({ ...request, sand
 test("new argv", () => assert.deepEqual(buildCodexExecArgs(request), {
   status: "READY",
   argv: ["exec", "--json", "--skip-git-repo-check", "-m", request.model, "-c", "model_reasoning_effort=low",
-    "-s", "read-only", "-C", request.cwd, "-o", request.outputLastMessagePath, "-"],
+    "--service-tier", "default", "-s", "read-only", "-C", request.cwd, "-o", request.outputLastMessagePath, "-"],
   spawnCwd: request.cwd,
 }));
 for (const sandbox of ["read-only", "workspace-write"]) {
@@ -60,8 +60,8 @@ for (const sandbox of ["read-only", "workspace-write"]) {
     const result = buildCodexExecArgs({ ...request, mode: "RESUME", resumeThreadId: threadId, sandbox });
     assert.deepEqual(result, { status: "READY", argv: ["exec", "resume", threadId, "--json",
       "--skip-git-repo-check", "-m", request.model, "-c", "model_reasoning_effort=low", "-c",
-      `sandbox_mode=${sandbox}`, "-o", request.outputLastMessagePath, "-"], spawnCwd: request.cwd });
-    for (const forbidden of ["-s", "-C", "--sandbox", "--cd",
+      "service_tier=default", "-c", `sandbox_mode=${sandbox}`, "-o", request.outputLastMessagePath, "-"], spawnCwd: request.cwd });
+    for (const forbidden of ["-s", "-C", "--service-tier", "--sandbox", "--cd",
       "private prompt"]) assert.ok(!result.argv.includes(forbidden));
   });
 }
@@ -131,7 +131,7 @@ const expectedEffective = { sessionId: threadId, turnId: "00000000-0000-0000-000
   turnIds: ["00000000-0000-0000-0000-000000000002"],
   completedTurnIds: ["00000000-0000-0000-0000-000000000002"], model: request.model,
   effort: "low", sandbox: { type: "read-only" },
-  cwd: request.cwd, modelProvider: "openai" };
+  cwd: request.cwd, modelProvider: "openai", selectedMode: "UNKNOWN" };
 test("fixture settings", () => assert.deepEqual(effective, expectedEffective));
 test("resume uses last context",
   () => assert.deepEqual(extractEffectiveSettings(fixture("rollout-realistic-resume.jsonl")),
@@ -176,6 +176,20 @@ for (const [field, value, code] of [["model", "other", "MODEL_MISMATCH"], ["effo
   ["modelProvider", "other", "MODEL_PROVIDER_MISMATCH"], ["effort", "UNKNOWN", "EFFECTIVE_SETTINGS_UNKNOWN"]]) {
   test(code, () => expectIndeterminate(outcome({ effective: { ...effective, [field]: value } }), code));
 }
+const settingsLine = (tier, threadIdOf = threadId) => "\n" + JSON.stringify({ type: "event_msg", payload: {
+  type: "thread_settings_applied", thread_id: threadIdOf, thread_settings: { service_tier: tier } } });
+for (const [lines, mode] of [[settingsLine("priority"), "fast"], [settingsLine("fast"), "fast"], [settingsLine("default"), "standard"],
+  [settingsLine(undefined), "standard"], [settingsLine("flex"), "OTHER"], [settingsLine(7), "UNKNOWN"],
+  [settingsLine("priority") + settingsLine("default"), "standard"],
+  [settingsLine("default") + settingsLine("priority", "another-thread"), "standard"]]) {
+  test("saved tier to policy mode", () => assert.equal(
+    extractEffectiveSettings(fixture("rollout-terra-low.jsonl") + lines).selectedMode, mode));
+}
+test("fast argv", () => {
+  const { argv } = buildCodexExecArgs({ ...request, modelMode: "fast" });
+  assert.equal(argv[argv.indexOf("--service-tier") + 1], "fast");
+});
+test("unknown model mode", () => expectBlocked(buildCodexExecArgs({ ...request, modelMode: "flex" }), "MODEL_MODE_INVALID"));
 test("fallback model",
   () => expectIndeterminate(
     outcome({ effective: extractEffectiveSettings(fixture("rollout-sol-fallback.jsonl")) }), "MODEL_MISMATCH"));

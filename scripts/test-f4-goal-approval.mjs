@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { exitCodeOf } from "./f4-e2e-driver.mjs";
 import { childResult, depsFor, git, NODE, pinned, readJson, until, writeJson } from "./f4-execute-fixture.mjs";
 import { buildCodexExecArgs } from "./lib/cross-runtime-codex-exec.mjs";
+import { CAPABILITIES_FILE } from "./lib/model-policy.mjs";
 import { budgetProblem, createGoalApprovalGate, GOAL_ACTIONS, GOAL_APPROVAL_SCHEMA, goalApprovalDigest, goalEnvironmentDigest, goalItemsDigest, isSharedImpactPath,
   pathsOverlap, promptDigest } from "./lib/f4-goal-approval.mjs";
 
@@ -162,6 +163,37 @@ test("승인 뒤 프롬프트·모델 정책·Codex 설정이 바뀌면 멈춘�
   fs.appendFileSync(f.file("config/oh-my-ai/model-policy.json"), " ");
   assert.equal((await f.call()).code, "GOAL_RUNTIME_CHANGED");
   assert.equal(f.spawns(), 0);
+});
+
+// RPL-120: 모드는 모델·강도와 같은 자리(approved_scope.runtime)에서 승인된다. 생략은 standard이고 기존 승인 해시가 그대로다.
+test("승인된 모드로만 실행하고, 승인 뒤 모드가 바뀌면 멈춘다", async () => {
+  const fastOnly = f => {
+    for (const name of ["config/oh-my-ai/model-policy.json", `config/oh-my-ai/${CAPABILITIES_FILE}`]) {
+      const text = fs.readFileSync(f.file(name), "utf8");
+      writeJson(f.file(name), JSON.parse(text.replaceAll('"standard":true', '"standard":false').replaceAll('"fast":false', '"fast":true')
+        .replaceAll('"mode":"standard"', '"mode":"fast"').replaceAll('["standard"]', '["standard","fast"]')));
+    }
+  };
+  const f = await goalFixture({ prepare: fastOnly, change: v => { v.approved_scope.limits.max_runs = 1; } });
+  const setMode = mode => f.input(value => { value.execution.codex.modelMode = mode; });
+  setMode("fast");
+  assert.equal((await f.call()).code, "GOAL_RUNTIME_CHANGED", "승인은 모드를 적지 않아 standard다");
+  setMode("turbo");
+  assert.equal((await f.call()).code, "EXECUTION_CODEX_INVALID");
+  f.approveGoal(v => { v.approved_scope.runtime.modelMode = "turbo"; });
+  setMode("fast");
+  assert.equal((await f.call()).code, "GOAL_APPROVAL_INVALID");
+  f.approveGoal(v => { v.approved_scope.runtime.modelMode = "fast"; });
+  setMode("standard");
+  assert.equal((await f.call()).code, "GOAL_RUNTIME_CHANGED");
+  f.input(value => { delete value.execution.codex.modelMode; });
+  assert.equal((await f.call()).code, "GOAL_RUNTIME_CHANGED");
+  assert.equal(f.spawns(), 0);
+  setMode("fast");
+  const r = await f.call();
+  assert.equal(f.spawns(), 1, JSON.stringify(r));
+  const { argv } = readJson(f.file("record.json"));
+  assert.equal(argv[argv.indexOf("--service-tier") + 1], "fast");
 });
 
 test("의존 업무는 목표 승인으로 실행하지 않는다. 선행이 DONE이어도 건별 승인이 필요하다", async () => {

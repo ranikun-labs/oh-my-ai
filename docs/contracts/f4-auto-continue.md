@@ -313,9 +313,14 @@
 | `stateBinding` | 상태 폴더 고정값. 첫 호출이 `STATE_BINDING_REQUIRED`와 `observedStateBinding`을 돌려주면 운영자가 한 번 복사한다 |
 | `jira` | `cloudId`, `ownerAccountId`, `approvalLine`(Owner 댓글의 본문 문단에서 한 줄 전체가 같아야 승인으로 읽는 문구. 인용·코드·목록·취소선·멘션이 든 줄은 승인으로 읽지 않음) |
 | `github` | `repository`, `base`(이 브랜치로 병합된 PR만 완료 근거) |
-| `codex` | `configuredExecutablePath`, `model`, `effort`, `timeoutMs`, `usageCeilingPercent`, `writerCommit?` |
+| `codex` | `configuredExecutablePath`, `model`, `effort`, `modelMode?`(`standard`\|`fast`, 생략하면 `standard`), `timeoutMs`, `usageCeilingPercent`, `writerCommit?` |
 | `tasks.<id>` | `branch`(업무마다 다름), `promptFile` |
 
+- **모델 모드 (RPL-120)**: `modelMode`는 모델 정책의 mode다. 실행기는 요청한 모드 그대로 정책에 묻고, 거부되면(`MODE_DISABLED`) 다른 모드로 바꾸지 않는다. 다른 값은 `EXECUTION_CODEX_INVALID`다.
+  - 새 실행은 항상 `--service-tier`를 붙인다(`standard`는 `default`, `fast`는 `fast`). 사용자 `config.toml`의 `service_tier`가 모드를 바꾸지 못한다. 이 옵션은 codex-cli 0.180.0에서 확인했다. 옵션이 없는 옛 버전은 실행이 실패한다.
+  - 재개(`codex exec resume`)는 이 옵션을 받지 않고 대화에 저장된 tier를 이어 쓴다. 저장된 tier가 요청과 다르면 `RESUME_MODE_MISMATCH`, 저장 기록이 없는데 `fast`를 요청하면 `RESUME_MODE_UNKNOWN`으로 시작 전에 멈춘다.
+  - 실행 뒤 rollout에 저장된 tier가 요청과 다르면 `MODE_MISMATCH`(INDETERMINATE)다. 결과의 `effective.selectedMode`는 대화가 고른 tier이고 기록이 없으면 `UNKNOWN`이다. 서버가 실제로 적용한 tier는 Codex 기록에 없어 `effectiveMode`는 항상 `UNKNOWN`이다.
+  - 목표 승인에서는 `approved_scope.runtime.modelMode`가 입력과 같아야 한다(`GOAL_RUNTIME_CHANGED`). 둘 다 생략하면 `standard`이고 기존 승인 해시가 그대로다. 건별 승인은 모델·강도와 마찬가지로 모드를 담지 않으며, 정책 검사만 적용된다.
 - **Jira 인증**: 환경 변수 `F4_JIRA_READ_EMAIL`, `F4_JIRA_READ_TOKEN`만 읽는다. 읽기 범위 토큰(`read:jira-work`)을 쓴다. 요청은 `api.atlassian.com`에 GET만 보내고 리다이렉트를 따르지 않는다. 토큰은 Codex 환경, 증거, 상태 파일에 넣지 않는다. GitHub는 운영자의 `gh` 로그인으로 GET만 한다.
 - **실행 잠금**: 같은 저장소·작업 폴더·상태 폴더에서는 한 프로세스만 진행한다. 같은 로컬 저장소에 잠금을 하나 더 두어, 작업 폴더나 상태 폴더가 달라도 `--execute` Writer는 동시에 하나다(RPL-229). 겹치면 `EXECUTE_ALREADY_RUNNING`이다. 같은 호스트의 죽은 프로세스가 남긴 잠금은 이어받는다. 그래서 다른 `--execute` 호출이 선행 업무의 DONE을 바꾸는 동안 다음 Writer가 시작되는 일이 없다.
 - **DONE 불변**: 저장된 DONE이 출처에서 DONE이 아니게 되면 `DONE_REGRESSED`로 멈추고 Checkpoint를 바꾸지 않는다.

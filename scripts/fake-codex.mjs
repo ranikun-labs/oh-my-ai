@@ -110,9 +110,14 @@ if (process.env.CODEX_HOME && args.includes("-o")) {
   const context = id => JSON.stringify({ type: "turn_context", payload: { turn_id: id, model, effort,
     sandbox, cwd: args.includes("-C") ? value("-C") : process.cwd() } }) + "\n" +
     JSON.stringify({ type: "event_msg", payload: { type: "task_complete", turn_id: id } }) + "\n";
+  // Codex 0.180.0 saves the thread's selected service tier in the rollout ("fast" is saved as "priority"). A resume keeps
+  // the saved one. FAKE_CODEX_TIER: "echo" saves the requested tier, another value saves that value, unset saves nothing.
+  const tier = process.env.FAKE_CODEX_TIER === "echo" ? value("--service-tier") : process.env.FAKE_CODEX_TIER;
+  const settings = tier === undefined ? "" : JSON.stringify({ type: "event_msg", payload: { type: "thread_settings_applied",
+    thread_id: thread, thread_settings: { model, service_tier: tier === "fast" ? "priority" : tier } } }) + "\n";
   if (!resume || !existsSync(file)) {
     writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: thread, model_provider: "openai" } }) +
-      "\n" + context("turn-1") + (scenario === "new-two-turns" ? context("turn-2") : ""));
+      "\n" + settings + context("turn-1") + (scenario === "new-two-turns" ? context("turn-2") : ""));
   } else if (scenario !== "stale") {
     appendFileSync(file, context("turn-2") + (scenario === "two-turns" ? context("turn-3") : ""));
   }

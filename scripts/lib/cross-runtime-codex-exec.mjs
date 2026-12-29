@@ -3,7 +3,7 @@
 // neither enforces sandboxing nor decides writer authority. attemptBoundary
 // NOT_ACQUIRED/NOT_RUN means this module acquired and executed nothing.
 import path from "node:path";
-import { EFFORT_LEVELS, resolveModelSelection } from "./model-policy.mjs";
+import { EFFORT_LEVELS, MODES, resolveModelSelection } from "./model-policy.mjs";
 
 export const RUNNER_PRECONDITIONS = Object.freeze([
   "realpath_executable_outside_worktree",
@@ -27,6 +27,14 @@ const ALLOWED_ENV = new Set([
   "HTTP_PROXY", "NO_PROXY",
 ]);
 
+// RPL-120: the model policy mode -> Codex service tier. Codex documents "fast" as Fast mode and "default" as Standard.
+const SERVICE_TIER = Object.freeze({ standard: "default", fast: "fast" });
+
+// The policy mode a request asks for ("mode" is already NEW or RESUME). Only an absent field means standard.
+export function requestedModelMode(request) {
+  return request?.modelMode === undefined ? "standard" : request.modelMode;
+}
+
 function blocked(code) {
   return { status: "BLOCKED", code, attemptBoundary: { ...ATTEMPT_BOUNDARY } };
 }
@@ -40,6 +48,8 @@ export function buildCodexExecArgs(request, platform = process.platform) {
   if (!nonempty(model) || !/^[A-Za-z0-9][\w.:-]*$/.test(model) || !EFFORT_LEVELS.includes(effort)) {
     return blocked("MODEL_OR_EFFORT_MISSING");
   }
+  const modelMode = requestedModelMode(request);
+  if (!MODES.includes(modelMode)) return blocked("MODEL_MODE_INVALID");
   const paths = platform === "win32" ? path.win32 : path.posix;
   if ([cwd, outputLastMessagePath].some(value =>
     !nonempty(value) || value.startsWith("-") || !paths.isAbsolute(value))) {
@@ -55,13 +65,17 @@ export function buildCodexExecArgs(request, platform = process.platform) {
   const common = ["--json", "--skip-git-repo-check", "-m", model, "-c", `model_reasoning_effort=${effort}`, ...confined];
   let argv;
   if (mode === "NEW") {
-    argv = ["exec", ...common, "-s", sandbox, "-C", cwd, "-o", outputLastMessagePath, "-"];
+    // Always explicit: without the flag, service_tier in the user's config.toml would decide.
+    argv = ["exec", ...common, "--service-tier", SERVICE_TIER[modelMode], "-s", sandbox, "-C", cwd, "-o", outputLastMessagePath, "-"];
   } else {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (typeof resumeThreadId !== "string" || !uuid.test(resumeThreadId)) {
       return blocked("RESUME_ID_INVALID");
     }
-    argv = ["exec", "resume", resumeThreadId, ...common, "-c", `sandbox_mode=${sandbox}`, "-o",
+    // `codex exec resume` rejects --service-tier and keeps the tier saved in the thread. The config value counts only
+    // for a thread without a saved one. The runner compares the saved tier with the request before it starts.
+    argv = ["exec", "resume", resumeThreadId, ...common, "-c", `service_tier=${SERVICE_TIER[modelMode]}`,
+      "-c", `sandbox_mode=${sandbox}`, "-o",
       outputLastMessagePath, "-"];
   }
   return { status: "READY", argv, spawnCwd: cwd };
@@ -82,7 +96,9 @@ export function buildPolicyCheckedCodexExecArgs(request, {
     runtimeCapabilities,
     requireModelEvidence: true,
   });
-  return verdict.status === "ALLOW" ? invocation : blocked(verdict.code);
+  if (verdict.status !== "ALLOW") return blocked(verdict.code);
+  // The argv carries the request's mode, so the checked mode must be the same one.
+  return mode === requestedModelMode(invocationRequest) ? invocation : blocked("MODEL_MODE_MISMATCH");
 }
 
 function normalizeExecutablePath(value, paths, platform) {
