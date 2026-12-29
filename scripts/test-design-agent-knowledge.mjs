@@ -336,7 +336,7 @@ test("부분 수정: 전략 자료가 없어도 묻지 않고 완료되며, 전�
   const small = fakeAi(good, pass), r = await go(small, { w: world(skills), request });
   assert.ok(!/비공개-6620|-6101/.test(small.calls[0].prompt) && small.calls[0].prompt.includes("-6102") && small.calls[0].prompt.includes("문구 규칙") && small.calls[0].prompt.includes("요청한 곳만 고치고"));
   assert.deepEqual([r.run.result, r.run.request_type, r.run.omitted_sources.map(item => [item.kind, item.reason, item.chars > 0])], ["DELIVERED", { value: "partial", source: "request" }, [["strategy", "not_needed_for_partial", true], ["skill", "not_for_request_type", true]]]);
-  assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("6101"));
+  assert.ok(!fs.readFileSync(path.join(r.runDir, "run.json"), "utf8").includes("전체 절차-6101"), "뺀 자료의 본문은 기록에 남지 않는다(run id의 무작위 16진수와 겹치지 않도록 본문으로 확인)");
   assert.match(shownBy("status", r.runDir).stdout, /요청 유형: 부분 수정\(요청문에 적힘\)\n {2}뺀 자료: .*strategy\.md \d+자/);
   const wide = fakeAi(good, pass);
   await go(wide, { w: world(skills) });
@@ -731,14 +731,22 @@ test("화면 기본 구성: 설정이 먼저, 없으면 원본·요청 신호로
   assert.deepEqual(patternFor({ setting: "auth", source: "", request: "" }), { id: "auth", by: "setting" });
   assert.throws(() => patternFor({ setting: "login", source: "", request: "" }), { code: "config_invalid" });
   assert.deepEqual(patternFor({ setting: undefined, source: "<input type=\"password\" />", request: "" }), { id: "auth", by: "signal" });
-  assert.deepEqual(patternFor({ setting: undefined, source: "<button>Google로 로그인</button>", request: "주문 목록을 고쳐 주세요" }), { id: null, by: "none" }, "문구 한 단어만으로 인증 절을 고르지 않는다");
-  assert.deepEqual(patternFor({ setting: undefined, source: "<form><input /></form>", request: "로그인 없이 보는 안내를 쉽게" }), { id: null, by: "none" }, "로그인 없이라는 말은 인증 화면이 아니다");
+  assert.equal(patternFor({ setting: undefined, source: "<button>Google로 로그인</button>", request: "주문 목록을 고쳐 주세요" }).id, null, "문구 한 단어만으로 인증 절을 고르지 않는다");
+  assert.equal(patternFor({ setting: undefined, source: "<form><input /></form>", request: "로그인 없이 보는 안내를 쉽게" }).id, null, "로그인 없이라는 말은 인증 화면이 아니다");
   assert.deepEqual(patternFor({ setting: undefined, source: "", request: "로그인 화면을 새로 만든다" }), { id: "auth", by: "request" }, "원본 없이 요청문만으로 새 화면을 만들면 켠다");
   assert.deepEqual(patternFor({ setting: undefined, source: "", request: "회원가입 페이지를 새로 설계한다" }), { id: "auth", by: "request" });
   for (const request of ["로그인 화면은 제외하고 주문 목록을 새로 만든다", "로그인 없이 보는 안내를 새로 만든다", "로그인 화면으로 가는 링크만 새로 추가한다"]) {
     assert.equal(patternFor({ setting: undefined, source: "", request }).id, null, request);
   }
-  assert.equal(patternFor({ setting: undefined, source: "", request: "로그인 화면을 고쳐 주세요" }).id, null, "만들기 표현이 없으면 애매해서 켜지 않는다");
+  const SENTENCES = [
+    ["로그인 화면을 처음부터 만들어 줘", "auth"], ["기존 로그인 화면을 수정해 줘", "auth"], ["회원가입 화면을 만들어 줘", "auth"],
+    ["로그인 화면은 제외하고 만들어 줘", null], ["설정 화면을 개선해 줘", null], ["기존 화면의 색상만 수정해 줘", null],
+    ["create a login page from scratch", "auth"], ["update the existing login page", "auth"], ["build a sign-up screen", "auth"],
+    ["everything except the login page", null], ["improve the settings page", null], ["only change the colors", null],
+  ];
+  for (const [request, want] of SENTENCES) assert.equal(patternFor({ setting: undefined, source: "", request }).id, want, request);
+  assert.equal(patternFor({ setting: undefined, source: "<input type=\"password\" />", request: "기존 화면의 색상만 수정해 줘" }).id, null, "색·문구만 바꾸면 입력칸이 있어도 전달하지 않는다");
+  assert.equal(patternFor({ setting: undefined, source: "", request: "로그인 화면 얘기만 해요" }).id, null, "만들기·수정 표현이 없으면 애매해서 켜지 않는다");
 });
 
 test("화면 기본 구성: 로그인 화면은 제작에 인증 절을, 평가에 그 절의 확인할 것만 받는다. 신호 없는 화면은 넣지 않는다", async () => {
@@ -750,7 +758,7 @@ test("화면 기본 구성: 로그인 화면은 제작에 인증 절을, 평가�
   assert.equal(r.run.screen_pattern?.id, "auth");
   assert.equal(r.run.screen_pattern?.status, "PASS");
   assert.deepEqual(r.run.screen_pattern?.sections.map(row => [row.id, row.by]), [["auth", "signal"], ["form", "auth 선택 시 고정 규칙(함께 적용)"]], "인증 절을 고르면 폼 절도 고정 규칙으로 함께 준다");
-  assert.ok(produce.includes("제품의 확정 요구가 공통 기본안보다 먼저다"), "제작 요청문에 우선순위 안내가 절과 함께 들어간다");
+  assert.ok(produce.includes("필수 보안·접근성·디자인 기본값 계약은 항상 지킨다"), "제작 요청문에 우선순위 안내가 절과 함께 들어간다");
   assert.ok(produce.includes("쓸 부품") && produce.includes("주 행동은 로그인 하나다"), "제작 요청문에 인증 절 전체가 들어간다");
   assert.ok(evaluate.includes("헤더와 본문에 같은 인증 행동이 중복되는가"), "평가 요청문에 확인할 것이 들어간다");
   assert.ok(!evaluate.includes("주 행동은 로그인 하나다") && !evaluate.includes("쓸 부품") && evaluate.includes("[조작] 로그인 실패 뒤 입력이 남는가?"), "평가에는 확인할 것만 넣는다");
@@ -766,7 +774,9 @@ test("화면 기본 구성: 폼만 고르면 인증은 따라오지 않고, 부�
   const partialExplicit = await go(fakeAi(good, pass), { w: cfg({ pattern: "auth" }), request: "요청 유형: 부분 수정\n제목 글자 크기를 조금 줄인다" });
   assert.equal(partialExplicit.run.screen_pattern?.status, "PASS", "명시 설정이면 부분 수정에도 전달한다");
   const partialPlain = await go(fakeAi(good, pass), { w: cfg(), request: "요청 유형: 부분 수정\n로그인 화면 제목을 조금 줄인다" });
-  assert.equal(partialPlain.run.screen_pattern?.status, "NOT_RUN", "설정이 없는 부분 수정은 넣지 않는다");
+  assert.equal(partialPlain.run.screen_pattern?.status, "PASS", "부분 수정이라도 요청 대상이 그 화면 유형이면 전달한다");
+  const partialStyle = await go(fakeAi(good, pass), { w: cfg(), request: "요청 유형: 부분 수정\n로그인 화면 색만 바꾼다" });
+  assert.equal(partialStyle.run.screen_pattern?.status, "NOT_RUN", "색만 바꾸는 부분 수정은 넣지 않는다");
   assert.throws(() => patternFor({ setting: "login", source: "", request: "" }), { code: "config_invalid" });
 });
 
@@ -777,6 +787,16 @@ test("화면 기본 구성: 정본 문서가 없으면 멈추지 않고 이유�
     git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "문서 제거");
   } });
   const r = await go(fakeAi(good, pass), { w, request: "요청 유형: 새화면·재설계\n로그인 화면을 새로 만든다" });
-  assert.deepEqual([r.run.screen_pattern?.status, r.run.screen_pattern?.reason], ["NOT_RUN", "전달 안 함: 정본 문서 없음"]);
+  assert.deepEqual([r.run.screen_pattern?.status, r.run.screen_pattern?.reason], ["NOT_RUN", "화면 기본 구성을 전달하지 못함: 정본 문서 없음"]);
+  assert.match(shownBy("status", r.runDir).stdout, /화면 기본 구성을 전달하지 못함/, "상태 출력에도 눈에 띄게 남긴다");
   assert.notEqual(r.run.result, "BLOCKED", "문서가 없어도 제작을 막지 않는다");
+});
+
+test("화면 기본 구성: 설정에 유형을 적었는데 문서가 없거나 절·제목이 없으면 멈추고 어느 제목인지 알린다", async () => {
+  const login = "export default () => <form><input type=\"password\" /></form>;\n";
+  const explicit = await go(fakeAi(good, pass), { w: world({ files: { "screen.tsx": login }, mutate: (config, repos) => { config.limits.contextChars = 200000; Object.assign(config.products.sample.screens.list, { pattern: "auth" }); git(repos.design, "rm", "-q", "docs/rules/screen-patterns.md"); git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "문서 제거"); } }), request: "요청 유형: 새화면·재설계\n로그인 화면을 새로 만든다" });
+  assert.deepEqual([explicit.run.result, explicit.run.blocked?.code], ["BLOCKED", "pattern_doc_missing"], "설정으로 정했는데 문서가 없으면 멈춘다");
+  const section = await go(fakeAi(good, pass), { w: world({ files: { "screen.tsx": login }, mutate: (config, repos) => { config.limits.contextChars = 200000; fs.writeFileSync(path.join(repos.design, "docs/rules/screen-patterns.md"), "## 폼 제출·검증·오류 복구 {#form}\n### 확인할 것\n- 오류 뒤 입력이 남는가?\n"); git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "절 제거"); } }), request: "요청 유형: 새화면·재설계\n로그인 화면을 새로 만든다" });
+  assert.deepEqual([section.run.result, section.run.blocked?.code], ["BLOCKED", "pattern_section_missing"]);
+  assert.match(section.run.blocked.message, /\{#auth\}/, "빠진 제목을 메시지에 적는다");
 });
