@@ -87,11 +87,11 @@ export function askFromSentence(sentence) {
 }
 
 // 모델에게 재점검을 요구하는 block 사유(RPL-555 #536). Stop decision:"block"의 reason은 Claude에게 계속할 이유로 전달된다.
-export const OWNER_HANDOFF_BLOCK_REASON = "실행 가능한 실무를 Owner 질문으로 넘긴 것으로 보입니다. 승인된 READY 업무가 남았는지 한 번 재점검하세요. 남았으면 질문 대신 다음 READY를 계속 실행하고, 필수 Owner Gate만 묶어 보고하세요. 남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요. 앞 답변에서 이미 보고한 결정과 대상·HEAD가 그대로면 질문과 상태 보고를 다시 쓰지 말고 \"결정 대기: <결정 이름>\"만 덧붙이세요. 새 결정이나 바뀐 대상이 있으면 그것만 새로 물으세요.";
+export const OWNER_HANDOFF_BLOCK_REASON = "실행 가능한 실무를 Owner 질문으로 넘긴 것으로 보입니다. 승인된 READY 업무가 남았는지 한 번 재점검하세요. 남았으면 질문 대신 다음 READY를 계속 실행하고, 필수 Owner Gate만 묶어 보고하세요. 남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요. 이전 턴에 이미 물은 결정이고 결정·대상·HEAD·조건이 그대로면 질문과 상태 보고를 다시 쓰지 말고 \"결정 대기: <결정 이름>\"만 덧붙이세요. 이번 턴에 처음 물은 결정이면 마지막 답변에 핵심 결과와 질문을 한 번만 남기세요. 승인 철회나 만료를 포함해 바뀐 것이 있으면 바뀐 점을 적고 다시 물으세요.";
 
 export const OWNER_HANDOFF_REPORT_WARNING = "[HARNESS:owner-handoff] 개별 Lane 차단을 전체 종료 사유로 보고했을 수 있습니다. §6.2.2와 5종 종료 사유를 확인하고 읽기 전용 업무와 독립 READY를 계속하세요.";
 
-export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 승인 범위 안의 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다. 앞 답변에 이 기록이 이미 있고 바뀐 것이 없으면 다시 쓰지 말고 \"변경 없음\"과 READY가 없는 근거만 한 줄로 적으세요.";
+export const OWNER_HANDOFF_REPORT_BLOCK_REASON = "보고형 조기 종료로 보입니다. 개별 차단은 해당 Lane만 BLOCKED로 두고, 승인 범위 안의 읽기 전용 업무와 다른 Track을 재탐색하세요. 전체 종료하려면 5종 사유와 기록 필드를 적고 마치세요. 5종은 시간 한도, 승인 READY 소진, 사용량·Runtime 한도, 필수 안전상 전체 중단, Owner 명시 중단입니다. 기록 필드는 종료 사유, 남은 READY·BLOCKED·OWNER_GATE 개수, 사용 시간과 한도입니다. 이전 턴에 이 기록을 이미 보고했고 바뀐 것이 없으면 다시 쓰지 말고 \"변경 없음\"과 READY가 없는 근거만 한 줄로 적으세요. 이번 턴에 처음이면 핵심 결과와 기록을 마지막 답변에 남기세요.";
 
 // 마지막 문단이 보고형 조기 종료(차단 + 종료, 정당 사유 없음)인지 본다. 정적 문장 패턴이며 Runtime 강제 증명이 아니다.
 // 한 문장에서 실제 차단 단어를 찾는다. CI 대기 제외, 차단 단어 뒤 3어절 안의 부정어는 그 차단을 부정한다.

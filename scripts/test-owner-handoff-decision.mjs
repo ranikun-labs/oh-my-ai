@@ -198,7 +198,9 @@ ok("OH-RPL555 재질문 억제 문구: 두 안내 모두 READY 재점검 지시�
   assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("승인된 READY 업무가 남았는지 한 번 재점검하세요"));
   assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요."));
   assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("\"결정 대기: <결정 이름>\"만 덧붙이세요."));
-  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("새 결정이나 바뀐 대상이 있으면 그것만 새로 물으세요."));
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("이번 턴에 처음 물은 결정이면 마지막 답변에 핵심 결과와 질문을 한 번만 남기세요."));
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("승인 철회나 만료를 포함해 바뀐 것이 있으면 바뀐 점을 적고 다시 물으세요."));
+  assert.ok(OWNER_HANDOFF_REPORT_BLOCK_REASON.includes("이번 턴에 처음이면 핵심 결과와 기록을 마지막 답변에 남기세요."));
   assert.ok(OWNER_HANDOFF_REPORT_BLOCK_REASON.includes("READY"), "report reason must keep READY terms");
   assert.ok(OWNER_HANDOFF_REPORT_BLOCK_REASON.includes("\"변경 없음\"과 READY가 없는 근거만 한 줄로 적으세요."));
 });
