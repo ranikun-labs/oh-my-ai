@@ -75,6 +75,9 @@ export const claimSources = ({ documents, request, facts }) => [
 const findSource = (sources, name) => sources.find(item => item.label === name.trim())
   ?? sources.find(item => item.label.includes(":") && (name.includes(item.label) || item.label.slice(item.label.indexOf(":") + 1) === name.trim()));
 
+/** 구조안의 인용이 요청문(request)이나 넣어 준 자료(source)에 실제로 있는지. */
+export const supportedBy = sources => (basis, quote) => sources.some(item => (item.label === REQUEST) === (basis === "request") && contains(item.text, quote));
+
 /** 이름이 보이는 화면마다 바로 옆에 "제안"이 있어야 표시한 것이다. 화면 글자를 받지 못했으면 null이다. */
 function proposalShown(name, screens) {
   const wanted = squash(name), seen = screens.map(squash).filter(text => text.includes(wanted));

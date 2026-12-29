@@ -127,8 +127,15 @@ export const verdict = (over = {}) => ({
 });
 /** 물은 낱말마다 같은 답을 하는 평가. 인용은 요청문 전체다. */
 export const saysOutputs = (value, quote) => call => ({ output: verdict({ outputs: [...call.prompt.match(/<물을 낱말>([\s\S]*?)<\/물을 낱말>/)[1].matchAll(/{"id":"([^"]+)"}/g)].map(([, id]) => ({ id, verdict: value, quote: quote ?? call.prompt.match(/<요청>\n([\s\S]*?)\n<\/요청>/)[1], reason: "요청문을 읽음" })) }) });
+/** 가짜 제작 전 구조안. 칸별로 덮어쓰거나(items) 전체 칸(over)을 바꾼다. */
+export const planOf = (items = {}, over = {}) => JSON.stringify({ decision: "proceed", items: ["purpose", "action", "order", "flow", "desktop", "mobile"].map(id => ({ id, text: `${id} 내용`, basis: ["order", "desktop", "mobile"].includes(id) ? "design" : "assumption", quote: "", ...items[id] })), assumptions: [], questions: [], ...over });
+/** 구조안 대조와 품질을 물었는데 시험이 답을 정하지 않은 칸은 "같음·맞음"으로 답한다. 답이 없는 경우는 noPlanAnswers로 시험한다. */
+export const planAnswers = ({ schema }, seen, output) => {
+  const rows = (key, over) => [...(output[key] ?? []), ...schema.properties[key].items.properties.id.enum.filter(id => !output[key]?.some(row => row.id === id)).map(id => ({ id, evidence: [/^m\d/, /^d\d/].map(shape => seen.find(name => shape.test(name))), reason: "이미지에서 봄", ...over }))];
+  return { ...output, plan: rows("plan", { verdict: "same", requirement: "ok" }), quality: rows("quality", { verdict: "meets" }) };
+};
 export const NO_CLAIMS = JSON.stringify({ additions: [], quotes: [] });
-/** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. claims.json은 기본으로 빈 목록을 쓰고 oldFormat이면 쓰지 않는다. */
+/** 호출 순서대로 답하는 가짜 AI. 답은 함수(request)이거나 {html, files}·{output}·{status}. claims.json은 기본으로 빈 목록을 쓰고 oldFormat이면 쓰지 않는다. 구조안을 요구받으면 plan.json도 쓰고 noPlan이면 쓰지 않는다. */
 export function fakeAi(...answers) {
   const calls = [];
   return {
@@ -141,11 +148,13 @@ export function fakeAi(...answers) {
       if (spec.html !== undefined) {
         fs.writeFileSync(path.join(request.workDir, "index.html"), spec.html);
         if (!spec.oldFormat && !fs.existsSync(path.join(request.workDir, "claims.json"))) fs.writeFileSync(path.join(request.workDir, "claims.json"), NO_CLAIMS);
+        if (!spec.noPlan && request.prompt.includes("제작 전 구조안(plan.json)")) fs.writeFileSync(path.join(request.workDir, "plan.json"), planOf());
       }
       for (const [name, body] of Object.entries(spec.files ?? {})) fs.writeFileSync(path.join(request.workDir, name), body);
       // 고칠 항목(fix:)을 물었는데 시험이 답을 정하지 않았으면 "해결"로 답한다. 답이 없는 경우는 noFix로 시험한다.
       const asked = request.schema?.properties.compared?.items.properties.id.enum.filter(id => id.startsWith("fix:")) ?? [], given = spec.output?.compared ?? [];
-      const output = asked.length === 0 || spec.noFix || !spec.output?.gates ? spec.output : { ...spec.output, compared: [...given, ...asked.filter(id => !given.some(row => row.id === id)).map(id => ({ id, verdict: "fixed", reason: "지금 화면에서 고쳐짐" }))] };
+      const compared = asked.length === 0 || spec.noFix || !spec.output?.gates ? spec.output : { ...spec.output, compared: [...given, ...asked.filter(id => !given.some(row => row.id === id)).map(id => ({ id, verdict: "fixed", reason: "지금 화면에서 고쳐짐" }))] };
+      const output = compared?.gates && request.schema?.properties.plan && !spec.noPlanAnswers ? planAnswers(request, calls.at(-1).seen, compared) : compared;
       return { status: "OK", output: output ?? "끝", servedModels: ["fake-model"], costUsd: 0.1, ms: 1, denials: 0, readFiles: calls.at(-1).seen, ...spec.result };
     },
   };

@@ -539,7 +539,7 @@ export function collectContext({ config, reader, productId, screenId, request = 
   for (const [index, { field }] of fields.entries()) if (!hasField(bundle.add("required", screen.dataFields[index].source, { inject: false }).text, field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
   // 첫 번째 상태에 보이지 않는 칸은 넣어 볼 화면이 없다. 시안에 새로 만들게 하지 않는다.
   const shown = fields.filter(item => item.states === null || item.states.includes(screen.states[0]));
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, uxPlan: uxPlanNeed(request, requestType), blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -897,6 +897,17 @@ function mentionsOf(sentence) {
   }
   return found;
 }
+/** 바꾸는 범위를 색·문구로 좁힌 요청인지. 좁힌 말을 지우고도 만들기·수정이 남으면("새로 만들고 문구만 다듬어") 아니다. */
+function styleOnly(body) {
+  const narrowed = body.replace(STYLE_ONLY, "");
+  return narrowed !== body && !ACTS.test(narrowed);
+}
+/** 제작 전 구조안을 요구할지와 그 이유. 부분 수정과 색·문구만 바꾸는 요청에는 요구하지 않는다. */
+export function uxPlanNeed(request, requestType) {
+  if (requestType.value === "partial") return { required: false, reason: "partial" };
+  if (styleOnly(request.replace(REQUEST_TYPE_LINE, ""))) return { required: false, reason: "style_only" };
+  return { required: true, reason: "redesign" };
+}
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
  * 신규·재설계(requestTypeOf의 판정)는 원본 신호(비밀번호 입력칸, 폼+제출)도 본다. 부분 수정은 요청 의도만 본다.
@@ -913,9 +924,7 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
   const seen = password || form || all.length > 0 || /로그인|회원 ?가입|비밀번호|\b(?:log[ -]?in|sign[ -]?(?:in|up)|password)\b/i.test(body);
   const none = reason => ({ id: null, by: "none", reason: seen ? `${reason}. ${PATTERN_GUIDE}` : reason, ...(seen ? { notice: true } : {}) });
 
-  // 좁힌 말을 지우고도 만들기·수정이 남으면("새로 만들고 문구만 다듬어") 범위를 좁힌 요청이 아니다.
-  const narrowed = body.replace(STYLE_ONLY, "");
-  if (narrowed !== body && !ACTS.test(narrowed)) return none("색·문구만 바꾸는 요청이라 전달하지 않음");
+  if (styleOnly(body)) return none("색·문구만 바꾸는 요청이라 전달하지 않음");
 
   // 만들기·수정을 말한 문장에서 찾는다. 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다.
   const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
