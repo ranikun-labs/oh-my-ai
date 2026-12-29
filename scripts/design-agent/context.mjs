@@ -539,7 +539,7 @@ export function collectContext({ config, reader, productId, screenId, request = 
   for (const [index, { field }] of fields.entries()) if (!hasField(bundle.add("required", screen.dataFields[index].source, { inject: false }).text, field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
   // 첫 번째 상태에 보이지 않는 칸은 넣어 볼 화면이 없다. 시안에 새로 만들게 하지 않는다.
   const shown = fields.filter(item => item.states === null || item.states.includes(screen.states[0]));
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, uxPlan: uxPlanNeed(request, requestType), blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, uxPlan: uxPlanNeed(request, requestType), copy: copyNeed(request, requestType, screen.intro), blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -855,7 +855,10 @@ const PATTERN_IDS = PATTERN_TYPES.map(row => row.id);
 // 명사 뒤에는 조사나 띄어쓰기만 온다. "페이지네이션", "양식장"을 화면으로 읽지 않는다.
 const JOSA = "(?=$|[^가-힣]|[은는이가을를에의도만과와로들인입]|으로|부터|까지|하고|처럼|랑)";
 const SCREEN = `(?:(?:화면|페이지|폼|양식|모달)${JOSA}|(?:page|screen|form|view|modal)s?\\b)`;
-for (const row of PATTERN_TYPES) {
+// 소개 화면은 기본 구성 절이 없어 위 표에 넣지 않는다. 가리킨 자리를 찾는 방법만 같이 쓰며, 로그인·폼과 함께 켜질 수 있다.
+const INTRO_TYPE = { id: "intro", ko: "랜딩|(?<!자기 ?)소개", en: "landing|introduct(?:ion|ory)|intro", alone: ["랜딩", "landing"] };
+const HOME_SCREEN = new RegExp(`(?<![가-힣])홈 ?${SCREEN}|\\bhome ?(?:page|screen)\\b`, "i");
+for (const row of [...PATTERN_TYPES, INTRO_TYPE]) {
   const alone = row.alone ? `|(?<![가-힣])(?:${row.alone[0]})${JOSA}|\\b(?:${row.alone[1]})\\b` : "";
   row.target = new RegExp(`(?:(?<![가-힣])(?:${row.ko})|\\b(?:${row.en}))[ -]*${SCREEN}${alone}`, "gi");
 }
@@ -871,7 +874,13 @@ const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?�
 // "만"과 동작 사이에는 어떻게 바꿀지를 꾸미는 말만 온다. 그 사이에서 말이 끝나면(줄바꿈·문장 부호, "많아서", "맞추고") 뒤의 동작은 색·문구에 대한 것이 아니다. "밝고 선명하게"는 꾸미는 말이다.
 // 그대로 두거나 빼라는 말은 바꾸는 범위가 아니라 지킬 것이다. 애매하면 좁힌 요청으로 보지 않는다.
 const KEEPS = "유지|그대로|남기|남겨|두고|제외|빼", CLAUSE_END = "\\S*(?:[.!?。,]|서|요|니다|는데|지만)[ \\t]|\\S*고[ \\t]+(?!\\S*게[ \\t])";
-const STYLE_ONLY = new RegExp(`${STYLE_KO}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
+const onlyKo = noun => `${noun}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?`;
+const STYLE_ONLY = new RegExp(`${onlyKo(STYLE_KO)}|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
+// 배치·간격만 바꾸는 요청도 같은 방식으로 찾는다. 구조안을 받을지는 바꾸지 않고, 문구 규칙을 넣지 않는 데만 쓴다.
+const LAYOUT_ONLY = new RegExp(`${onlyKo("(?:배치|간격|여백|정렬|위치|레이아웃|크기)만")}|\\bonly ${ACTION} (?:the )?(?:\\w+ )?(?:layout|spacing|padding|alignment|position)\\b`, "gi");
+// 문구를 고치라는 말. "문구 색을", "문구를 크게"처럼 모양을 바꾸는 말과 "문구를 담은 상자를"처럼 다른 것을 고치는 말은 아니다.
+const COPY_WORD = "(?:문구|카피|안내문|텍스트)", LOOKS = "\\S*(?:색|크기|크게|작게|굵|위치|위로|아래로|왼쪽|오른쪽|가운데|간격|정렬|배치)|키워|키우|키운";
+const COPY_EDIT = new RegExp(`${COPY_WORD}(?:을|를|은|는|도|만|까지)?[ \\t]+(?!${LOOKS})${ACTION}(?!\\S*지[ ]?(?:말|마|않))|${COPY_WORD}(?:을|를|은|는|도|만|까지)[ \\t]+(?:(?!${KEEPS}|${LOOKS}|담)(?!${CLAUSE_END})(?!\\S*[을를][ \\t])(?!\\S*${SCREEN})\\S+[ \\t]+){1,3}?(?!${LOOKS})${ACTION}(?!\\S*지[ ]?(?:말|마|않))|(?<!(?:don't|do not|never) (?:only )?)\\b(?:rewrite|(?:only )?${ACTION}(?: only)?) (?:the )?(?:\\w+ )?(?:copy|wording|text)\\b(?! ?(?:colou?r|size|style|align|position|field|box|input))`, "i");
 // 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
 const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
 const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");
@@ -886,10 +895,10 @@ const POINTS_HERE = new RegExp(`(?<!(?:모바일|데스크톱|좁은|넓은|작�
 const PATTERN_GUIDE = `필요하면 화면 설정에 pattern(${PATTERN_IDS.join(" 또는 ")})을 적는다`;
 
 /** 요청문에서 유형별로 가리킨 자리를 찾는다. 유형 표에 없는 이름의 화면은 other로 센다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
-function mentionsOf(sentence) {
+function mentionsOf(sentence, types = PATTERN_TYPES) {
   let rest = sentence;
   const found = [];
-  for (const { id, target } of [...PATTERN_TYPES, { id: "other", target: NAMED_SCREEN }]) {
+  for (const { id, target } of [...types, { id: "other", target: NAMED_SCREEN }]) {
     rest = rest.replace(target, (text, ...groups) => {
       if (id === "other" && NOT_A_NAME.test(groups[0])) return text;
       const at = groups.find(Number.isInteger), before = sentence.slice(0, at), after = sentence.slice(at + text.length);
@@ -911,6 +920,37 @@ export function uxPlanNeed(request, requestType) {
   if (styleOnly(request.replace(REQUEST_TYPE_LINE, ""))) return { required: false, reason: "style_only" };
   return { required: true, reason: "redesign" };
 }
+/** 요청문이 가리킨 화면. 만들기·수정을 말한 문장에서 찾고, 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다. */
+function pointedAt(request, types = PATTERN_TYPES) {
+  const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/), every = sentences.flatMap(text => mentionsOf(text, types));
+  const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
+  const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
+  return { every, targets: pool.flatMap(text => mentionsOf(text, types)).filter(item => item.use === "target").map(item => item.id) };
+}
+
+const INTRO_GUIDE = "소개 화면이면 화면 설정에 intro: true를 적는다";
+/** 소개 화면인지. 설정에 적었거나 요청문이 소개·랜딩 화면을 대상으로 가리킨 경우만이다. "홈 화면"은 소개인지 앱 홈인지 알 수 없어 안내만 남긴다. */
+function introFor(setting, request) {
+  if (setting !== undefined) return { on: setting, by: "setting" };
+  const { every, targets } = pointedAt(request, [INTRO_TYPE]);
+  if (targets.includes("intro")) return { on: true, by: "request" };
+  const off = reason => ({ on: false, by: "none", reason: `${reason}. ${INTRO_GUIDE}`, notice: true });
+  if (every.some(item => item.id === "intro")) return off("소개 화면을 제외하거나 본보기·링크로 말했거나 만들 대상인지 애매해 소개 문구 절차를 전달하지 않음");
+  if (HOME_SCREEN.test(request)) return off("홈 화면이 소개 화면인지 앱의 홈인지 알 수 없어 소개 문구 절차를 전달하지 않음");
+  return { on: false, by: "none", reason: "소개 화면 신호 없음" };
+}
+/** 문구 규칙과 콘텐츠 평가를 넣을지. 새 화면·재설계와 문구를 고치라는 요청에만 넣는다. 애매하면 넣지 않고 안내를 남긴다. */
+export function copyNeed(request, requestType, setting) {
+  if (setting !== undefined && typeof setting !== "boolean") block("config_invalid", "화면의 intro는 true 또는 false입니다.");
+  const body = request.replace(REQUEST_TYPE_LINE, ""), plan = uxPlanNeed(request, requestType);
+  const on = reason => ({ on: true, reason, intro: introFor(setting, request) });
+  if (COPY_EDIT.test(body)) return on(plan.required ? "redesign" : "copy_edit");
+  const rest = body.replace(STYLE_ONLY, "").replace(LAYOUT_ONLY, "");
+  const reason = !plan.required ? plan.reason : rest !== body && !ACTS.test(rest) ? "layout_only" : null;
+  if (reason === null) return on("redesign");
+  const said = body.match(new RegExp(`(?:${COPY_WORD}|글자만)(.*)`)), kept = said && (new RegExp(`^\\S*\\s*(?:${KEEPS})`).test(said[1]) || EXCLUDED_AFTER.test(said[1]));
+  return { on: false, reason, ...(said && !kept ? { notice: '문구를 고치라는 요청인지 확실하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 문구를 고치려면 "문구를 고쳐 줘"처럼 적는다' } : {}) };
+}
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
  * 신규·재설계(requestTypeOf의 판정)는 원본 신호(비밀번호 입력칸, 폼+제출)도 본다. 부분 수정은 요청 의도만 본다.
@@ -922,17 +962,13 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
     return { id: setting, by: "setting" };
   }
   const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
-  const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/);
-  const every = sentences.flatMap(mentionsOf), all = every.filter(item => item.id !== "other");
+  const body = request.replace(REQUEST_TYPE_LINE, ""), { every, targets } = pointedAt(request);
+  const all = every.filter(item => item.id !== "other");
   const seen = password || form || all.length > 0 || /로그인|회원 ?가입|비밀번호|\b(?:log[ -]?in|sign[ -]?(?:in|up)|password)\b/i.test(body);
   const none = reason => ({ id: null, by: "none", reason: seen ? `${reason}. ${PATTERN_GUIDE}` : reason, ...(seen ? { notice: true } : {}) });
 
   if (styleOnly(body)) return none("색·문구만 바꾸는 요청이라 전달하지 않음");
 
-  // 만들기·수정을 말한 문장에서 찾는다. 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다.
-  const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
-  const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
-  const targets = pool.flatMap(mentionsOf).filter(item => item.use === "target").map(item => item.id);
   const excluded = id => !targets.includes(id) && all.some(item => item.id === id && item.use === "excluded");
   // 다른 화면을 이름으로 가리켰으면 원본의 비밀번호 칸(예: 설정 화면의 비밀번호 변경)만으로 인증 화면이라 보지 않는다.
   const elsewhere = !targets.includes("auth") && every.some(item => item.id === "other" && item.use === "target");
@@ -999,6 +1035,61 @@ function addScreenPattern({ config, context, request, type }) {
   return { id, by, status: "PASS", path: PATTERN_DOC, sections, chars: after - before };
 }
 
+// ---- 문구: UX 문구 규칙, 소개 문구 후보 절차, 제품 말투. 문구를 다루는 요청에만 원문 그대로 넣는다. ----
+
+export const COPY_KIND = "copy-rule", INTRO_KIND = "copy-intro", VOICE_KIND = "voice";
+const COPY_DOC = "docs/rules/ux-writing.md";
+export const COPY_RULES = [
+  { id: "tone", label: "UX 문구 말투", path: COPY_DOC, heading: "## 1. ", contains: "말투" },
+  { id: "states", label: "UX 문구 상태별 틀", path: COPY_DOC, heading: "## 2. ", contains: "상태" },
+  { id: "banned", label: "UX 문구 금지어", path: COPY_DOC, heading: "## 3. ", contains: "금지어" },
+];
+// 정식 규칙이 아니라 제안 문서의 한 절이다. 제목 번호와 역할 표가 있는지만 보고 본문 내용에는 기대지 않는다.
+export const INTRO_RULE = { id: "intro", label: "소개 문구 절차(후보)", path: "docs/proposals/2026-12-ds-v2/content/design/content-design-system.md", heading: "#### A4-2.", contains: "" };
+
+/** 규칙 절에서 제품별 근거 표와 근거·해결·알려진 미충족 같은 적용 기록, 검사 명령 줄을 뺀 줄 범위. 남긴 줄은 원문 그대로다. */
+function ruleLines(lines, [start, end]) {
+  const keep = [];
+  let table = null, dropped = false;
+  for (let index = start; index <= end; index += 1) {
+    const line = lines[index];
+    if (line.startsWith("|")) { table ??= line.split("|")[1].trim() === "근거" ? "record" : "rule"; if (table === "rule") keep.push(index); continue; }
+    table = null;
+    if (/^- (?:\*\*)?(?:근거|해결|알려진 미충족|Owner 결정 예외)|^- `\[grep\]`/.test(line)) dropped = true; else if (!/^\s+\S/.test(line)) dropped = false;
+    if (!dropped && line.trim() !== "") keep.push(index);
+  }
+  // 빈 줄만 사이에 둔 줄은 한 덩어리로 묶는다.
+  return keep.reduce((ranges, index) => { const last = ranges.at(-1); if (last && lines.slice(last[1] + 1, index).every(line => line.trim() === "")) last[1] = index; else ranges.push([index, index]); return ranges; }, []);
+}
+
+/** 문구 자료를 넣고 무엇을 왜 넣거나 넣지 않았는지 돌려준다. 정본이 없거나 상한을 넘으면 이유를 남기고, 설정에 직접 적은 것이면 멈춘다. */
+function addCopy({ config, context, request, add }) {
+  const { copy, bundle, product, screen } = context;
+  if (!copy.on) return;
+  const limit = config.limits.contextChars, size = () => measureInput({ context, request, limit: Infinity }).chars, voices = product.voice ?? [];
+  if (!Array.isArray(voices)) block("config_invalid", "voice는 목록이어야 합니다.");
+  const had = bundle.documents().length;
+  for (const source of voices) if (!hasBody(bundle.add(VOICE_KIND, source, { inject: false }).text, "policy")) block("voice_missing", `제품 말투·용어 자료에 내용이 없습니다: ${source.path}`);
+  for (const source of voices) add(VOICE_KIND, source);
+  copy.voice = bundle.documents([VOICE_KIND]).length > 0 ? "given" : "none";
+  if (bundle.documents().length > had && size() > limit) block("context_too_large", `제품 말투·용어 자료를 넣으면 입력 상한(${limit}자)을 넘습니다(${size()}자). 자르지 않고 멈춥니다.`);
+  const plainStates = screen.states.length === 1 && screen.states[0] === "default" && context.content.states.length === 0;
+  const put = (kind, rule, { by, explicit = false, pick = (_, range) => [range] }) => {
+    const row = { id: rule.id, label: rule.label, path: rule.path, by }, absent = (reason, code) => { if (explicit) block(code, `설정에 적은 ${rule.label}을 넣지 못했습니다: ${reason}(${rule.path}).`); return { ...row, status: "NOT_RUN", reason }; };
+    let file;
+    try { file = bundle.add(kind, { repo: "design-system", path: rule.path }, { inject: false }); } catch (error) { if (!(error instanceof BlockedError)) throw error; return absent("정본 문서 없음", "intro_doc_missing"); }
+    const lines = linesOf(file.text), found = sectionFor(lines, rule), ranges = found && pick(lines, found[0]);
+    const body = ranges?.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n") ?? "";
+    if (!hasBody(body, "policy") || (kind === INTRO_KIND && !body.split("\n").some(line => TABLE_SEP.test(line.trim())))) return absent("정본에 이 절이나 표가 없음", "intro_section_missing");
+    const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && !doc.partial);
+    if (!already && size() + body.length + 20 * ranges.length > limit) return absent("글자 수 상한을 넘어 넣지 못함", "context_too_large");
+    bundle.add(kind, { repo: "design-system", path: rule.path }, { ranges });
+    return { ...row, status: "PASS", reason: already ? "이미 자료에 있음" : null, sha: file.sha, ranges, sha256: sha256(body), chars: body.length };
+  };
+  copy.sections = COPY_RULES.map(rule => rule.id === "states" && plainStates ? { id: rule.id, label: rule.label, path: rule.path, status: "SKIPPED", reason: "화면에 기본 상태만 있음" } : put(COPY_KIND, rule, { by: copy.reason, pick: ruleLines }));
+  if (copy.intro.on) copy.sections.push(put(INTRO_KIND, INTRO_RULE, { by: copy.intro.by, explicit: copy.intro.by === "setting" }));
+}
+
 // ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
 
 const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/evidence.md", import.meta.url));
@@ -1061,6 +1152,7 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   // 사례는 참고 자료다. 판단 기준을 먼저 넣고 남은 자리에 넣는다.
   context.expression = addExpressionRules({ config, context, request });
   context.expert = addExpertRules({ config, context, request });
+  addCopy({ config, context, request, add });
   let experience = { status: "SKIPPED", reason: "case_index_not_configured", selected: [], rejected: [] };
   if (config.caseIndex) {
     try {

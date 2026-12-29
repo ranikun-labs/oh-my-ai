@@ -9,7 +9,8 @@ import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
-import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { copyDefects, copyIds, copyRecord, judgeCopy } from "./copy.mjs";
+import { GATES, shownOn, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { PLAN_FILE, answerRecord, judgePlan, judgeQuality, planDefects, qualityDefects, readPlan } from "./plan.mjs";
 import { STOPPED_NOTE, WORKFLOW, chooseVersion, comparable, decideResult, keptNote, onlyVisualLeft } from "./workflow.mjs";
 import { realRuntime } from "./adapters/runtimes.mjs";
@@ -86,6 +87,20 @@ function checkContent(dir, run, version, { screens }) {
   } catch { return [`content_v${version}:judgement_unreadable`]; }
 }
 
+/** 콘텐츠를 물은 실행이면 저장된 답과 화면 글(측정한 글, 없으면 시안 파일)로 다시 판정한다. 정본 원문은 기록에 없어 구절이 있었는지만 기록된 결과를 쓴다. 묻지 않던 이전 실행은 그대로 둔다. */
+function checkCopy(dir, run, version, { screens }) {
+  const step = run.steps.find(item => item.id === "evaluate" && item.version === version && ["PASS", "FAIL"].includes(item.status)), ids = copyIds(run.copy);
+  if (!step) return [];
+  if (ids.length === 0) return step.copy_answers === undefined ? [] : [`copy_v${version}:judgement_changed`];
+  try {
+    const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${version}.json`))), images = run.steps.find(item => item.id === "render" && item.version === version).views.map(view => `${view}.png`);
+    const judged = judgeCopy(output.content, { ids, images, readFiles: step.images_read, onScreen: shownOn(screens, readRegular(path.join(dir, `versions/v${version}/index.html`)).toString("utf8")), inSource: (_, index) => step.copy_answers.find(item => item.index === index)?.sourced === true }), defects = copyDefects(judged);
+    const keys = run.selection && { [run.selection.from]: run.selection.inputs.before, [run.selection.to]: run.selection.inputs.after }[version];
+    const same = JSON.stringify(copyRecord(judged)) === JSON.stringify(step.copy_answers) && !(defects.length > 0 && step.status === "PASS") && (!keys || defects.every(item => keys.includes(item.key)));
+    return same && (version !== run.final_version || defects.every(item => run.open_defects.some(open => open.key === item.key && open.status === item.status))) ? [] : [`copy_v${version}:judgement_changed`];
+  } catch { return [`copy_v${version}:judgement_unreadable`]; }
+}
+
 /** 앞선 판과 비교한 실행이면 저장된 답으로 다시 계산한다. 비교하지 않던 이전 실행은 그대로 둔다. */
 function checkCompared(dir, run, step) {
   if (step?.compared_views === undefined) return [];
@@ -147,7 +162,7 @@ export function checkFiles(dir, run) {
     if (measured.problems.length > 0) { reasons.push(...measured.problems.map(problem => `measurement_v${step.version}:${problem}`)); continue; }
     const judged = judgeMeasurement({ ...measured, exitCode: tool?.exit });
     if (judged.notRun.length > 0 || defectsDigest(judged.defects) !== step.defects_sha256) reasons.push(`measurement_v${step.version}:judgement_changed`);
-    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known), ...checkContent(dir, run, step.version, judged.required), ...checkCompared(dir, run, run.steps.find(item => item.id === "evaluate" && item.version === step.version)));
+    reasons.push(...checkRequired(dir, run, step.version, judged.required), ...checkClaims(dir, run, step, known), ...checkContent(dir, run, step.version, judged.required), ...checkCopy(dir, run, step.version, judged.required), ...checkCompared(dir, run, run.steps.find(item => item.id === "evaluate" && item.version === step.version)));
   }
   return reasons;
 }
@@ -217,7 +232,7 @@ function planKept(dir, run) {
   if (!produced?.plan) return !stored && produced?.status !== "PASS" && steps.length === 0;
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   try {
-    const { plan } = produced, saved = readPlan(readRegular(path.join(dir, file)), basis => ["request", "source"].includes(basis));
+    const { plan } = produced, saved = readPlan(readRegular(path.join(dir, file)), basis => ["request", "source"].includes(basis), run.copy);
     // 인용이 모두 맞다고 보고 읽은 값보다 기록이 더 강할 수는 없다. 같거나, 확인되지 않아 가정으로 낮아진 것이다.
     const items = plan.items.length === saved.items.length && saved.items.every(({ id, said, basis }, index) => { const row = plan.items[index]; return row.id === id && row.said === said && (row.basis === basis || (row.basis === "assumption" && ["request", "source"].includes(said))); });
     if (!items || plan.path !== file || plan.sha256 !== stored?.sha256 || plan.decision !== saved.decision || plan.assumptions !== saved.assumptions.length || plan.questions !== saved.questions.length || !["yes", "no", "unknown"].includes(plan.written_before_html)) return false;
