@@ -377,14 +377,18 @@ test("사례: 같은 화면에서 나온 것은 빼고, 다른 제품은 태그 
   assert.deepEqual(produce.match(/[^\n]*-6303/g).length, 3);
   assert.ok(!/제목-6303|비밀 화면|내부 기록|세부-6303|버린 대안/.test(produce) && produce.includes("다른 제품 사례의 원리"));
   // 요청문에는 없고 화면 자료에만 있는 낱말은 다른 제품과의 관련으로 치지 않는다.
-  assert.deepEqual((await go(fakeAi(good, pass), { w: withCases(caseRow("far", "빈 상태, start", "다른앱", "-"), files) })).run.experience.selected, []);
+  const none = await go(fakeAi(good, pass), { w: withCases(caseRow("far", "빈 상태, start", "다른앱", "-"), files) });
+  assert.deepEqual([none.run.experience.selected, none.run.experience.reason], [[], "no_matching_case"], "진짜 맞는 사례가 없으면 그대로 no_matching_case");
   const broken = await go(fakeAi(good, pass), { w: withCases(caseRow("far", "빈 상태, 주문 목록", "다른앱", "-"), { "far.md": "- 사용자 문제: 하나뿐\n" }) });
   assert.deepEqual([broken.run.experience.selected, broken.run.experience.rejected[0].reason], [[], "principle_fields_missing"]);
+  assert.equal(broken.run.experience.reason, "no_matching_case", "상한이 아닌 이유로 빠지면 상한으로 적지 않는다");
   assert.match(shownBy("status", broken.runDir).stdout, /과거 사례: 0건/);
   const small = await go(fakeAi(good, pass), { w: withCases(index, files), request: "요청 유형: 부분 수정\n주문 목록의 빈 상태" });
   assert.deepEqual(small.run.experience.selected.map(item => item.file), ["own.md"], "부분 수정에는 가까운 사례 하나만 넣는다");
   const long = await go(fakeAi(good, pass), { w: withCases(index, { ...files, "own.md": "긴 글 ".repeat(8000) }) });
   assert.deepEqual([long.run.result, long.run.experience.rejected.find(item => item.file === "own.md").reason], ["DELIVERED", "over_char_limit"], "자리가 없으면 자르지 않고 빼고 적는다");
+  const limitOnly = await go(fakeAi(good, pass), { w: withCases(caseRow("own", "빈 상태", "샘플", "샘플/detail"), { "own.md": "긴 글 ".repeat(8000) }) });
+  assert.deepEqual([limitOnly.run.experience.status, limitOnly.run.experience.reason], ["SKIPPED", "over_char_limit"], "맞는 사례가 전부 글자 수로 빠지면 최상위 이유도 상한이다");
 });
 
 test("사례: 한 글자 낱말이 든 태그는 다른 낱말의 일부나 흩어진 낱말에 걸리지 않고, 구절이 붙어 나올 때만 맞는다", () => {
