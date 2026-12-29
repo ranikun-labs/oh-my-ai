@@ -16,7 +16,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { isProtectedAutoPath } from "./lib/auto-review.mjs";
+import { isAdvisoryBlockedPath } from "./lib/auto-review.mjs";
 import { buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
@@ -235,8 +235,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   }
   if (fullNames.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
 
-  // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다.
-  const prot = fullNames.filter((p) => (policy === undefined ? isProtectedAutoPath(p) : isProtectedAutoPath(p, policy)));
+  // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다. RPL-541 DESIGN: 판정은 참고 검수 허용 목록을 반영한 isAdvisoryBlockedPath 다.
+  const prot = fullNames.filter((p) => (policy === undefined ? isAdvisoryBlockedPath(p) : isAdvisoryBlockedPath(p, policy)));
   if (prot.length > 0) {
     return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
   }

@@ -107,6 +107,45 @@ export function isProtectedAutoPath(p, policy = defaultPolicy()) {
   });
 }
 
+// RPL-541 DESIGN: 참고용 CI AI 검수(라벨 경로)의 입력 허용 목록. 정본은 이 코드 상수다.
+// 병합 보호·필수 독립 검수·AUTO 증거 인정과 다른 경계다(docs/contracts/auto-review.md §1). 목록을 넓히려면 시험과 계약을 같이 고친다.
+export const ADVISORY_ALLOWED_PATHS = Object.freeze([
+  "scripts/test-design-agent.mjs",
+  "scripts/test-design-agent-content.mjs",
+  "scripts/test-design-agent-copy.mjs",
+  "scripts/test-design-agent-craft.mjs",
+  "scripts/test-design-agent-defects.mjs",
+  "scripts/test-design-agent-expert.mjs",
+  "scripts/test-design-agent-external.mjs",
+  "scripts/test-design-agent-knowledge.mjs",
+  "scripts/test-design-agent-link.mjs",
+  "scripts/test-design-agent-plan.mjs",
+  "scripts/test-design-agent-required.mjs",
+  "scripts/test-design-agent-truth.mjs",
+]);
+const ADVISORY_ALLOWED_SET = new Set(ADVISORY_ALLOWED_PATHS);
+
+// 참고 검수 입력 차단 판정. true 면 차단(BLOCKED)이다. 기존 isProtectedAutoPath 를 바꾸지 않고, 그 결과를 한 번 더 좁히기만 한다.
+// isProtectedAutoPath 가 false 면 false. true 여도 아래를 모두 만족할 때만 false(허용)다.
+//   (1) 경로가 허용 목록과 글자 하나 다르지 않게 같다(글롭·접두어·대소문자 변형 금지)
+//   (2) 정책이 정상 객체다  (3) isOwnerConfirmPath 가 false 다. 예외가 나면 차단(fail-closed).
+// policy 를 생략하면 기본 정책, null 이면 차단이다.
+export function isAdvisoryBlockedPath(p, policy = defaultPolicy()) {
+  if (!isProtectedAutoPath(p, policy)) return false;
+  if (typeof p !== "string" || !ADVISORY_ALLOWED_SET.has(p)) return true;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) return true;
+  try {
+    // 정책 owner_confirm_paths 에 파일(또는 글롭)이 직접 적혀 있으면 차단한다. isOwnerConfirmPath 는 테스트 글롭(owner_confirm_test_globs)에 든 파일을 예외로 빼므로, 명시 등록을 따로 본다.
+    const listed = policy.delta?.owner_confirm_paths;
+    if (!Array.isArray(listed) || listed.some((g) => typeof g !== "string" || globOf(g).test(p))) return true;
+    return isOwnerConfirmPath(p, policy) !== false;
+  } catch {
+    return true;
+  }
+}
+// merge-boundary.mjs 의 globToRe 와 같은 뜻(** 는 여러 세그먼트, * 는 한 세그먼트). 그 모듈은 이 함수를 내보내지 않으므로 여기에 같은 규칙을 둔다.
+const globOf = (glob) => new RegExp(`^${glob.split("**").map((part) => part.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")).join(".*")}$`);
+
 // 실행 전 가드. 반환: { run, reason, blocked: [사유...] }. 모든 조건을 다 본 뒤 결정한다(사유를 빠뜨리지 않기 위해).
 export function guardAutoReview(input = {}) {
   const blocked = [];
