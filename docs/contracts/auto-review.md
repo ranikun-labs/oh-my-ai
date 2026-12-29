@@ -8,15 +8,15 @@
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
 - 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 또는 `ai-review-deep` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 이 코멘트는 병합 가드가 읽는 `Review:` 검수 기록이 아니다.
-- 라벨 경로(CI)의 범위: 이 경로는 §2의 `HARNESS_AUTO_REVIEW`·위임 범위(scope·id·owner)와 §4의 예산·독립성 가드를 쓰지 않는다. 실제로 쓰는 것은 보호 경로 판정, 모델 설정 확인, 입력 상한, WIF 설정 확인, 호출 1회·재시도 0회다. 워크플로는 라벨을 단 사람을 확인하지 않는다. Owner 승인 관문은 Environment `ai-review`의 승인자 설정이다. 그 설정 상태의 정본은 RPL-541이며, 라벨을 붙이기 전에 화면으로 확인한다(이 문서는 상태를 단정하지 않는다). 승인을 거절하면 job이 실패로 끝나 ERROR 체크가 남고, 그 체크 때문에 pr-finish 병합이 멈출 수 있다. 월 한도는 운영 예산 상한이며, 코드와 워크플로는 금액을 실시간으로 차단하지 않는다(코드가 막는 것은 회당 입력·출력 상한과 호출 1회다). 실제 교환·호출은 이 문서 작성 시점에 NOT_RUN이며, 실제 실행 여부는 RPL-541과 워크플로 실행 기록으로 확인한다.
+- 라벨 경로(CI)의 범위: 이 경로는 §2의 `HARNESS_AUTO_REVIEW`·위임 범위(scope·id·owner)와 §4의 예산·독립성 가드를 쓰지 않는다. 실제로 쓰는 것은 보호 경로 판정, 모델 설정 확인, 입력 상한, WIF 설정 확인, 호출 1회·재시도 0회다. 워크플로는 라벨을 단 사람을 확인하지 않는다. Owner 승인 관문은 Environment `ai-review`의 승인자 설정이다. 그 설정 상태의 정본은 RPL-541이며, 라벨을 붙이기 전에 화면으로 확인한다(이 문서는 상태를 단정하지 않는다). 승인을 거절하면 job이 실패로 끝나 ERROR 체크가 남고, 그 체크 때문에 pr-finish 병합이 멈출 수 있다. 월 한도는 운영 예산 상한이며, 코드와 워크플로는 금액을 실시간으로 차단하지 않는다(코드가 막는 것은 회당 입력·출력 상한과 호출 1회다). 라벨 경로의 실제 교환·호출은 2026-12-29 첫 실증(PR #803)에서 1회 성공했다(§1). 다른 경로(AUTO 등)의 실제 호출은 0회(NOT_RUN)다. 이후 실행 여부는 RPL-541과 워크플로 실행 기록으로 확인한다.
 - 라벨별 검수 깊이(RPL-541 라벨, 기존 워크플로·스크립트 재사용):
 
-  | 라벨 | 용도 | 모델 변수 | 추론 강도 변수 | 강도 기본값 |
+  | 라벨 | 용도 | 모델 이름(secret) | 추론 강도 변수 | 강도 기본값 |
   | --- | --- | --- | --- | --- |
-  | `ai-review` | 가벼운 추가 검수 | `AI_REVIEW_MODEL` | `AI_REVIEW_EFFORT` | medium(스크립트 기본) |
-  | `ai-review-deep` | 어려운 추가 검수 | `AI_REVIEW_DEEP_MODEL` | `AI_REVIEW_DEEP_EFFORT` | low |
+  | `ai-review` | 가벼운 추가 검수 | `AI_REVIEW_MODEL` (secret) | `AI_REVIEW_EFFORT` | medium(스크립트 기본) |
+  | `ai-review-deep` | 어려운 추가 검수 | `AI_REVIEW_DEEP_MODEL` (secret) | `AI_REVIEW_DEEP_EFFORT` | low |
 
-  - 새 변수는 `AI_REVIEW_DEEP_MODEL`(형식 `claude-…`)과 `AI_REVIEW_DEEP_EFFORT`(low·medium·high) 두 개다. 같은 Environment `ai-review`에 두고, 둘 다 secret이 아니다. 모델 ID는 공개 문서·코드·커밋에 적지 않는다.
+  - 새 설정은 secret `AI_REVIEW_DEEP_MODEL`(형식 `claude-…`)과 variable `AI_REVIEW_DEEP_EFFORT`(low·medium·high) 두 개다. 같은 Environment `ai-review`에 둔다. 모델 이름은 secrets로 읽어 공개 로그에서 가린다. 모델 ID는 공개 문서·코드·커밋에 적지 않는다.
   - `AI_REVIEW_DEEP_MODEL`이 비었거나 없으면 워크플로가 `UNSET`을 넘기고, 스크립트가 "모델 미설정(AI_REVIEW_MODEL)"으로 NOT_RUN(호출 0회)이 된다. 가벼운 모델로 조용히 바뀌지 않는다.
   - 두 라벨은 같은 job·같은 Environment를 쓴다(승인 우회 경로 없음). 라벨 조건은 `ai-review` 또는 `ai-review-deep`만 통과하고, 다른 라벨·포크·기본 브랜치가 아닌 base는 거부한다.
   - 같은 HEAD는 라벨 종류와 무관하게 먼저 실행된 검수 1건만 남는다(STARTED·COMPLETED·ERROR·BLOCKED가 있으면 재호출 0회, NOT_RUN만 재실행 가능). 다른 라벨을 붙여도 다시 호출하지 않는다. 다시 보려면 새 HEAD(새 커밋)가 필요하다.
@@ -30,9 +30,9 @@
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
 - 식별자와 설정의 구분(RPL-541 로그 가림 수정):
   - secrets(Environment `ai-review`, 로그 가림 목적, 장기 API Key가 아니다. 식별자이며 인증 값이 아니다): 필수 2개 `ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`, 선택 2개 `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다)·`ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 검수 호출 step의 env에만 전달된다. vars로 되돌리는 fallback은 없다.
-  - variables(Environment `ai-review`): 필수 1개 `AI_REVIEW_MODEL`, 선택 3개 `AI_REVIEW_EFFORT`(low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다)·`AI_REVIEW_DEEP_MODEL`·`AI_REVIEW_DEEP_EFFORT`(기본 low). 모델·강도 값은 라벨 식으로 계산해 호출 step에 넘기고, 같은 모델 값을 이전 검수 찾기 step에도 넘긴다(기준점 비교용이며 그 step은 호출하지 않는다).
+  - 모델 이름(secrets, Environment `ai-review`): 필수 `AI_REVIEW_MODEL`(가벼운 검수), 선택 `AI_REVIEW_DEEP_MODEL`(어려운 검수, 비면 UNSET이 되어 NOT_RUN). 강도(variables, Environment `ai-review`): 선택 `AI_REVIEW_EFFORT`(low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다)·`AI_REVIEW_DEEP_EFFORT`(기본 low). 모델·강도 값은 라벨 식으로 계산해 호출 step에 넘기고, 모델 이름은 이전 검수 찾기 step에도 같은 식으로 넘긴다(기준점 비교용이며 그 step은 호출하지 않는다). 로그 가림은 로그에만 적용된다. PR 코멘트의 `- 요청 모델` 줄은 그대로 남아 기준점 비교에 쓰인다.
   - 필수 secrets가 비면 교환·호출 없이 NOT_RUN이다. 선택 secrets 2개만 비면 그 필드를 빼고 교환을 시도하고, 거절되면 모델 호출 0회로 실패한다.
-  - 병합 전에 secrets 4개(필수 2 + 선택 2)를 먼저 등록하고, 이전 실행을 확인한 뒤 옛 variables의 같은 이름 4개를 지운다. 식별자를 variables로 안내하지 않는다.
+  - 병합 전에 secrets를 먼저 등록한다(식별자 4개, 모델 이름 2개). 옛 variables(같은 이름의 식별자 4개와 모델 이름 2개)는 새 방식으로 실제 검수가 정상 동작한 것을 확인한 뒤 지운다. 식별자를 variables로 안내하지 않는다.
   - 옛 실행 재실행 금지: 식별자가 vars로 공개 로그에 남은 옛 실행은 재실행하지 않는다. 옛 워크플로가 다시 돌아 값이 다시 노출될 수 있다.
   - 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
 - 첫 실증 결과(2026-12-29, PR #803, 작은 PR 1건): 실행 https://github.com/ranikun-labs/oh-my-ai/actions/runs/52443099766 에서 Environment 승인, WIF 인증, 모델 응답, PR 댓글 작성이 각 1회 성공했다. `pull_request_target` 허용도 이 실행으로 확인했다(이전 무료 실행 52435287142는 labeled 이벤트로 시작하되 Job이 skipped였다). 이는 연결이 된다는 증거일 뿐 검수 품질 입증이 아니다(작은 PR 1건).
@@ -43,7 +43,7 @@
   - 필수 식별자(secrets, `ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`) 또는 OIDC 요청 환경 없음: 교환·호출 없이 NOT_RUN, 정상 종료(설정 전 기본 상태).
   - OIDC 요청 실패·토큰 교환 거절(401 등)·네트워크 오류·응답 형식 오류: Messages 호출 0회, 상태 NOT_RUN(사유에 `WIF 인증 실패`), 프로세스는 실패 종료(초록으로 숨기지 않음). NOT_RUN이라 같은 HEAD 재실행은 막지 않는다.
   - 교환 재시도는 0회다. 토큰 교환 응답·요청 토큰·JWT·access token은 디스크에 쓰지 않고 결과·코멘트·로그에 싣지 않는다(scrub).
-- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review`의 secrets 4개·variables 설정, federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. WIF 식별자는 secrets로 등록해야 한다(variables 금지: 공개 로그에 보인다). 필수 secrets 2개가 없으면 교환·호출 없이 NOT_RUN으로 끝난다.
+- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review`의 secrets 6개(식별자 4·모델 이름 2)와 variables 2개(강도), federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. WIF 식별자는 secrets로 등록해야 한다(variables 금지: 공개 로그에 보인다). 필수 secrets 2개가 없으면 교환·호출 없이 NOT_RUN으로 끝난다.
 - 알려진 한계:
   - `id-token: write`는 job 단위 권한이라 이 job의 모든 step(중복 확인·checkout·fetch 포함)이 OIDC 요청 환경 변수를 볼 수 있다. 실제 토큰 교환은 스크립트 한 곳(`scripts/auto-review-ci.mjs`)만 하며, 테스트는 `scripts/*.mjs`와 `scripts/lib/*.mjs`(테스트 파일 제외)에서 이 변수 이름을 읽는 파일이 그 한 곳뿐인지 단언한다. 워크플로 파일 자체와 그 밖의 디렉터리는 이 정적 검사 범위 밖이다. diff 준비를 id-token 없는 별도 job으로 나누는 안은 구조가 커져 이번 PR에서 구현하지 않았다.
   - JWT 클레임 값(sub·ref·repository 등)과 federation rule 매칭은 2026-12-29 첫 실증에서 교환 1회 성공으로 확인했다. 허용 범위의 세부 조건은 운영 설정(RPL-400)에서 다시 확인한다.
@@ -52,7 +52,7 @@
 - 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 기본 브랜치(dev) 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
 - 자격 증명 비보존: checkout은 `persist-credentials: false`다. 이후 `git fetch`는 토큰 없이 한다(공개 저장소 전제).
 - 추론 강도: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_EFFORT`(low·medium·high, 앞뒤 공백 제거)로 받고, 미설정·공백이면 medium이다. 허용 밖 값(xhigh·max·대문자·오타)은 토큰 교환과 호출 0회로 NOT_RUN이며 입력 원문은 사유·코멘트에 싣지 않는다.
-- 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 라벨 `ai-review-deep`이면 `AI_REVIEW_DEEP_MODEL`을 같은 방식으로 받는다(위 라벨별 검수 깊이 참고). 모델 선택은 비공개 정책 몫이다.
+- 모델: 코드에 고정하지 않는다. Environment secret `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 라벨 `ai-review-deep`이면 `AI_REVIEW_DEEP_MODEL`을 같은 방식으로 받는다(위 라벨별 검수 깊이 참고). 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 표시(마커) 코멘트가 남아 있는 HEAD에서만 재호출을 막는다. RPL-541: 표시는 유료 호출 전에 먼저 남긴다. 같은 마커와 `- 상태: STARTED`(호출 결과가 아직 없다는 설명 포함) 코멘트를 만들고 그 id를 결과 기록 step에 넘긴다. 표시를 만들지 못하면(작성 실패·id 없음) step이 실패하고 호출 step은 실행되지 않는다(`continue-on-error` 없음). 결과 기록 step은 새 코멘트를 만들지 않고 같은 코멘트를 결과로 고친다(PATCH). 결과가 NOT_RUN이면 중복 확인 규칙대로 재실행이 가능하고, 그 밖의 결과(COMPLETED·ERROR·BLOCKED)와 STARTED는 같은 HEAD 재호출을 막는다. 결과 파일이 없거나 고치기에 실패하면 표시를 지우지 않고 STARTED를 남긴다(안전한 쪽). 중복 확인이 조회에 실패하면 진행하지 않고 실패로 끝난다. 남는 알려진 한계: (1) 호출 전에 job이 취소되거나 시간 초과되면 STARTED가 남아, 사람이 그 코멘트를 지워야 같은 HEAD를 다시 실행할 수 있다. (2) 봇 코멘트를 사람이 지우면 같은 HEAD에서 유료 호출이 다시 나갈 수 있다. 실제 실행은 여전히 0회(NOT_RUN)다. 워크플로 변경은 보호 파일이라 병합은 Owner 승인 후에만 한다.
 - 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
 - 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 단, WIF 교환 실패는 NOT_RUN이지만 종료 코드 1이다(`exchange_failed: true`, `exitCodeFor`와 일치). 설정 없음·모델 미설정·가드 차단은 종료 코드 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
@@ -128,7 +128,7 @@ PoC 단계 규칙:
 
 ## 6. 남은 Owner Gate
 
-- WIF 연결 규칙(federation rule)과 Environment secrets 4개·variables 설정(Console), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
+- WIF 연결 규칙(federation rule)과 Environment secrets 6개·variables 2개 설정(Console), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
 - Environment `ai-review` 적용(변수·보호 규칙·필수 reviewer)과 Actions 정책(`pull_request_target` 허용) 확인. 운영 세션(RPL-400) 몫이다. 워크플로 파일은 이미 있다.
 - Required Check 지정, 검수 적격성 정책 변경.
 - 위험 등급별 `approved_risk_grade` 승인.
@@ -159,7 +159,7 @@ PR 한 건의 입력(PR 번호, 고정 HEAD, 변경 파일, 위임 범위, Write
 - NOT_RUN: 실제 API 호출, WIF 연결 규칙·변수 설정, 실제 모델 추론 강도 관측, workflow 실행, PR 검수 기록 작성.
 
 남은 Owner Gate 4개(dry-run으로 대신하지 못하는 것):
-1. 연결 규칙(federation rule)·환경 변수 설정(WIF, API Key 아님).
+1. 연결 규칙(federation rule)·Environment secrets(식별자·모델 이름)와 variables(강도) 설정(WIF, API Key 아님).
 2. 실제 유료 API 호출 승인.
 3. 첫 실증은 2026-12-29 PR #803에서 완료했다. ai-review-deep 실행과 추론 강도·청구액 확인은 Owner Gate다.
 4. 위험 등급별 `approved_risk_grade` 인정 승인.
