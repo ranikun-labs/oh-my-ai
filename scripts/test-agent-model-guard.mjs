@@ -9,6 +9,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { denyMessage, evaluateAgentModelGuard, subagentRoleOf } from "./lib/agent-model-guard.mjs";
+import { askEnvelopeProblem } from "./lib/merge-boundary-guard.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -44,10 +45,12 @@ function policyOf(overrides = {}) {
         default: [{ runtime: "*", risk: "*", provider: "anthropic", model: "claude-fx-opus-new", effort: "high", mode: "standard" }],
       },
       reviewer: {
-        allowed: [TUP("claude-fx-opus-new", "medium")],
+        allowed: [TUP("claude-fx-opus-new", "medium"), TUP("claude-fx-haiku", "low"), TUP("claude-fx-opus-old", "medium")],
         default: [],
       },
     },
+    // claude-fx-haiku는 검수 등급에만 있고, claude-fx-opus-old는 허용 목록에만 있다(건별 승인 대상).
+    review_grades: { standard: [{ provider: "anthropic", model: "claude-fx-haiku", effort: "low" }] },
     cost_limits: {},
     substitutions: [],
     evaluation_ref: "fixture-eval",
@@ -321,6 +324,139 @@ check("effort 안내: EFFORT_MISSING 사유에 Agent effort 입력의 최소 Cla
   assert.match(denyMessage("writer", "EFFORT_MISSING"), /2\.1\.292/);
 });
 
+// ---------- 사유별 해결 안내 ----------
+check("사유별 안내: 정책 상태 문제는 model·effort 지정이 아니라 상태 확인을 안내한다", () => {
+  const codes = ["POLICY_MISSING", "POLICY_INVALID", "POLICY_NOT_APPROVED", "APPROVAL_DRIFT", "APPROVAL_UNKNOWN", "RUNTIME_CAPABILITIES_INVALID"];
+  for (const code of codes) {
+    const text = denyMessage("writer", code);
+    assert.match(text, /ohmyai models status/, code);
+    assert.match(text, /정책 저장소/, code);
+    assert.match(text, /새 세션/, code);
+    assert.match(text, /잠시 뒤/, code);
+    assert.match(text, /Owner만/, code);
+    assert.doesNotMatch(text, /models default/, code);
+  }
+});
+check("사유별 안내: 승인 SHA 설정 문제는 Owner에게 알리게 한다", () => {
+  for (const code of ["INSTALL_SHA_MISSING", "INSTALL_SHA_MISMATCH", "SOURCE_INVALID"]) {
+    const text = denyMessage("reviewer", code);
+    assert.match(text, /ohmyai models status/, code);
+    assert.match(text, /Owner만/, code);
+    assert.doesNotMatch(text, /models default/, code);
+  }
+});
+check("사유별 안내: 강제 모델 변수와 내부 오류는 각자의 해결을 안내한다", () => {
+  const forced = denyMessage("writer", "SUBAGENT_MODEL_FORCED").split("해결:")[1];
+  assert.match(forced, /CLAUDE_CODE_SUBAGENT_MODEL_FORCE/);
+  assert.doesNotMatch(forced, /models default/);
+  const internal = denyMessage("writer", "GUARD_ERROR");
+  assert.match(internal, /ohmyai models status/);
+  assert.doesNotMatch(internal, /models default/);
+});
+check("사유별 안내: 모델·강도 사유는 기존처럼 models default를 안내한다", () => {
+  for (const code of ["MODEL_MISSING", "MODEL_INHERIT", "MODEL_ALIAS_UNRESOLVED", "MODEL_ALIAS_AMBIGUOUS", "EFFORT_MISSING", "EFFORT_INHERIT", "UNKNOWN_MODEL", "MODEL_DISABLED", "EFFORT_DISABLED", "ROLE_NOT_ALLOWED", "RUNTIME_UNSUPPORTED"]) {
+    assert.match(denyMessage("writer", code), /ohmyai models default --role writer --runtime claude --risk/, code);
+    assert.match(denyMessage("reviewer", code), /ohmyai models default --role reviewer --runtime claude --grade/, code);
+  }
+});
+check("사유별 안내: 실행 환경 정보 파일이 없으면 코드는 그대로지만 상태 확인을 안내한다", () => {
+  const dir = home("no-caps-guide");
+  writeRecord(dir, SHA_A, writePolicy(dir, policyOf()));
+  const out = judge(dir, WRITER, OK_WRITER);
+  assert.equal(reasonCode(out), "RUNTIME_UNSUPPORTED");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /ohmyai models status/);
+  assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /models default/);
+});
+
+// ---------- 건별 Owner 승인 ----------
+const GATED = { model: "claude-fx-opus-old", effort: "medium" };
+const judgeEvent = (dir, subagent, input, extra = {}, options = {}) => evaluateAgentModelGuard({ ...call(subagent, input), permission_mode: "default", ...extra }, envOf(dir), options);
+const askText = out => {
+  assert.ok(out, "expected an ask output");
+  assert.equal(out.hookSpecificOutput.hookEventName, "PreToolUse");
+  assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
+  return out.hookSpecificOutput.permissionDecisionReason;
+};
+const overrideOf = (starts_at, ends_at) => policyOf({
+  temporary_overrides: [{
+    id: "fx-window", role: "writer", runtime: "claude", risk: "*", ...TUP(GATED.model, GATED.effort),
+    starts_at, ends_at, reason: "fixture", approval_ref: "FX-1",
+  }],
+});
+check("건별 승인: 어디에도 없는 허용 모델은 두 역할 모두 확인 창으로 넘긴다", () => {
+  const dir = activeHome("gated-ask");
+  for (const [agent, role] of [[WRITER, /writer/], [REVIEWER, /reviewer/]]) {
+    for (const mode of ["default", "acceptEdits", "auto"]) {
+      const text = askText(judgeEvent(dir, agent, GATED, { permission_mode: mode }));
+      assert.match(text, role);
+      assert.match(text, /claude-fx-opus-old/);
+      assert.match(text, /medium/);
+      assert.match(text, /이번 1회만/);
+      assert.match(text, /비용/);
+      assert.doesNotMatch(text, /claude-fx-(opus-new|haiku|fable)/, "정책의 다른 모델은 출력하지 않는다");
+    }
+  }
+});
+check("건별 승인: 별칭·환경 변수로 풀린 모델에도 적용한다", () => {
+  const dir = activeHome("gated-alias");
+  const event = { ...call(WRITER, { model: "opus", effort: "medium" }), permission_mode: "default" };
+  askText(evaluateAgentModelGuard(event, envOf(dir, { ANTHROPIC_DEFAULT_OPUS_MODEL: GATED.model })));
+});
+check("건별 승인: 기본값 모델은 묻지 않고, 그 모델의 다른 허용 강도도 묻지 않는다", () => {
+  const dir = activeHome("gated-default");
+  assert.equal(judgeEvent(dir, WRITER, OK_WRITER), null);
+  assert.equal(judgeEvent(dir, REVIEWER, { model: "claude-fx-opus-new", effort: "medium" }), null);
+});
+check("건별 승인: 검수 등급에만 있는 모델을 작성 역할이 지정해도 묻지 않는다", () => {
+  const dir = activeHome("gated-grade");
+  assert.equal(judgeEvent(dir, WRITER, { model: "claude-fx-haiku", effort: "low" }), null);
+  // 확인 창을 띄울 수 없는 요청도 정상 모델이면 그대로 통과한다.
+  assert.equal(judgeEvent(dir, WRITER, { model: "claude-fx-haiku", effort: "low" }, { agent_id: "a1", permission_mode: undefined }), null);
+});
+check("건별 승인: 하위 에이전트·부적합 모드·모드 없음은 거부한다", () => {
+  const dir = activeHome("gated-deny");
+  const cases = [{ agent_id: "agent-1" }, { permission_mode: undefined }, ...["plan", "dontAsk", "bypassPermissions", "other", "", null].map(m => ({ permission_mode: m }))];
+  for (const extra of cases) {
+    const out = judgeEvent(dir, WRITER, GATED, extra);
+    assert.equal(reasonCode(out), "OWNER_APPROVAL_REQUIRED", JSON.stringify(extra));
+  }
+});
+check("건별 승인: 확인 창 조건(모드·하위 에이전트)이 병합 가드와 같다", () => {
+  const dir = activeHome("gated-parity");
+  // 병합 가드는 모드 → 하위 에이전트 → 병합 대상 순으로 본다. 대상을 비우면, 대상 사유가 나올 때가 앞의 두 조건을 통과한 때다.
+  const TARGET_ONLY = askEnvelopeProblem({ permission_mode: "default" }, []);
+  assert.match(TARGET_ONLY, /병합 대상/);
+  for (const permission_mode of ["default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions", "Default", "", null, undefined, 1, ["default"]]) {
+    for (const agent_id of [undefined, null, "", "agent-1", 0, false]) {
+      const canAsk = askEnvelopeProblem({ permission_mode, agent_id }, []) === TARGET_ONLY;
+      const out = judgeEvent(dir, WRITER, GATED, { permission_mode, agent_id });
+      assert.ok(out, "expected a decision");
+      assert.equal(out.hookSpecificOutput.permissionDecision, canAsk ? "ask" : "deny", JSON.stringify({ permission_mode, agent_id }));
+    }
+  }
+});
+check("건별 승인: 발효 중인 override 모델은 묻지 않고, 만료·시작 전 override는 인정하지 않는다", () => {
+  const now = Date.parse("2026-06-15T00:00:00Z");
+  const active = activeHome("override-active", { policy: overrideOf("2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z") });
+  assert.equal(judgeEvent(active, WRITER, GATED, {}, { now }), null);
+  const expired = activeHome("override-expired", { policy: overrideOf("2026-05-01T00:00:00Z", "2026-06-15T00:00:00Z") });
+  askText(judgeEvent(expired, WRITER, GATED, {}, { now }));
+  const scheduled = activeHome("override-scheduled", { policy: overrideOf("2026-07-01T00:00:00Z", "2026-08-01T00:00:00Z") });
+  askText(judgeEvent(scheduled, WRITER, GATED, {}, { now }));
+});
+check("건별 승인: 정책 위반·불일치는 확인 창으로 바뀌지 않고 그대로 거부한다", () => {
+  const dir = activeHome("gated-still-deny");
+  assert.equal(reasonCode(judgeEvent(dir, WRITER, { model: GATED.model, effort: "high" })), "ROLE_NOT_ALLOWED");
+  assert.equal(reasonCode(judgeEvent(dir, WRITER, { model: "claude-fx-disabled", effort: "low" })), "MODEL_DISABLED");
+  const drift = activeHome("gated-drift", { commit: SHA_B });
+  assert.equal(reasonCode(judgeEvent(drift, WRITER, GATED)), "APPROVAL_DRIFT");
+});
+check("건별 승인: 역할 없는 Agent와 정책 미사용 환경은 그대로 통과한다", () => {
+  const dir = activeHome("gated-other");
+  assert.equal(judgeEvent(dir, "general-purpose", GATED), null);
+  assert.equal(evaluateAgentModelGuard({ ...call(WRITER, GATED), permission_mode: "default" }, { HOME: home("gated-unused"), PATH: PATH_ENV }), null);
+});
+
 // ---------- 훅 진입점(실제 CLI) ----------
 function runHook(dir, event, env = {}) {
   return spawnSync(process.execPath, [ENTRY, "hook", "claude", "PreToolUse"], {
@@ -342,6 +478,16 @@ check("실제 훅 진입점: 정책 안의 writer 호출은 거부 없이 끝난
   const r = runHook(dir, call(WRITER, { ...OK_WRITER, prompt: "x" }));
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), "");
+});
+check("실제 훅 진입점: 건별 승인 대상은 ask JSON, 하위 에이전트 요청은 거부 JSON을 낸다", () => {
+  const dir = activeHome("entry-ask");
+  const event = { ...call(WRITER, { ...GATED, prompt: "x" }), permission_mode: "default" };
+  const asked = runHook(dir, event);
+  assert.equal(asked.status, 0, asked.stderr);
+  askText(JSON.parse(asked.stdout.trim()));
+  const denied = runHook(dir, { ...event, agent_id: "agent-1" });
+  assert.equal(denied.status, 0, denied.stderr);
+  assert.equal(reasonCode(JSON.parse(denied.stdout.trim())), "OWNER_APPROVAL_REQUIRED");
 });
 check("실제 훅 진입점: 역할 없는 Agent는 거부 없이 끝난다", () => {
   const dir = activeHome("entry-other");

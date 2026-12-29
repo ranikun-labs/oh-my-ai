@@ -423,7 +423,7 @@ function temporaryOverrideErrors(overrides, policy, modelKeys) {
 }
 
 /** scheduled / active / expired at `now` (ms). The window is [starts_at, ends_at): the end instant is expired. */
-function overrideState(override, now) {
+export function overrideState(override, now) {
   if (Number.isNaN(now)) return "unknown";
   if (now < parseInstant(override.starts_at)) return "scheduled";
   return now < parseInstant(override.ends_at) ? "active" : "expired";
