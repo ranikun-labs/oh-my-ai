@@ -166,8 +166,15 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
       return { exitCode: 3, result: blockedBeforeSpawn(`FAILURE_LEDGER_${decision.status}`, decision) };
     }
   }
+  // RPL-168: once run() is called, the Writer child may already have started. An error from that point is never
+  // reported as NOT_RUN/BLOCKED (that would let the caller run the task again). It is INDETERMINATE with no retry.
+  let result;
   try {
-    const result = await run(request, { ...cliDeps, ...(ledger?.deps ?? {}) });
+    result = await run(request, { ...cliDeps, ...(ledger?.deps ?? {}) });
+  } catch {
+    return { exitCode: 4, result: indeterminateAfterCall({ code: "RUN_OUTCOME_UNKNOWN" }) };
+  }
+  try {
     // A gate block that the runner found under the Writer lock gets the same follow-up text as the pre-spawn block.
     if (result.status === "BLOCKED" && result.code === "FAILURE_LEDGER_STOP") {
       result.nextAction = nextActionOf("STOP", ledger?.lastBlockCode() ?? null);
@@ -190,9 +197,21 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
     }
     return { exitCode, result };
   } catch {
-    return { exitCode: 3, result: { status: "BLOCKED", code: "REQUEST_INVALID",
-      attemptBoundary: { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" } } };
+    // The run already returned, so keep what it reports (writer, threadId, ledger key) and mark it not retryable.
+    // Only plain fields are copied: reading other fields of a half-broken result could throw again.
+    return { exitCode: 4, result: indeterminateAfterCall({ code: "POST_RUN_ERROR", result }) };
   }
+}
+
+// RPL-168: the CLI's INDETERMINATE result after run() was called. Claim and dispatch are UNKNOWN because the CLI
+// cannot prove whether the child started, so the attempt boundary blocks any retry (fail closed).
+function indeterminateAfterCall({ code, result }) {
+  const keep = (name) => { try { return result?.[name] ?? null; } catch { return null; } };
+  return { status: "INDETERMINATE", code, retryAllowed: false,
+    priorStatus: keep("status"), priorCode: keep("code"),
+    threadId: keep("threadId"), writer: keep("writer"), ledgerKey: keep("ledgerKey"),
+    attemptBoundary: { claim_status: "UNKNOWN", dispatch_status: "UNKNOWN" },
+    nextAction: "시작 여부를 확인할 수 없다. 자동 재시도 금지. Owner 또는 독립 검토 후 Checkpoint로 정한다. AI는 재시도하지 않는다." };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const response = await main(process.argv.slice(2));

@@ -410,5 +410,70 @@ await test("RPL-534 CLI gate: one legacy worktree failure plus one new failure s
   assert.equal(fs.readFileSync(legacy, "utf8"), bytes, "the legacy file must stay byte-identical");
 });
 
+// RPL-168: the CLI must not turn an error that came after the Writer run was called into "not run".
+// Runs main() with a caller-supplied run function, so the test controls when the error is thrown.
+async function cliWithRun(f, runFn) {
+  const dir = fs.mkdtempSync(path.join(root, "req-"));
+  const requestPath = path.join(dir, "request.json");
+  const promptPath = path.join(dir, "prompt.txt");
+  fs.writeFileSync(requestPath, JSON.stringify(f.request));
+  fs.writeFileSync(promptPath, "gate prompt");
+  return main(["--request", requestPath, "--prompt", promptPath, "--role", "writer"], runFn, undefined,
+    { stateRootOverride: f.ledgerRoot, env: f.deps.env });
+}
+const realRun = f => async (req, cliDeps) => runCodexRequest(req, { ...f.deps, ...(cliDeps || {}) });
+
+await test("RPL-168 (a) an error after the Writer child started is INDETERMINATE, not NOT_RUN, and not retryable", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-168-A");
+  const r = await cliWithRun(f, async (req, cliDeps) => {
+    await realRun(f)(req, cliDeps);
+    throw new Error("lock record rewrite failed");
+  });
+  assert.equal(spawnCount(f), 1, "the Writer child was started");
+  assert.equal(r.exitCode, 4, JSON.stringify(r.result));
+  assert.equal(r.result.status, "INDETERMINATE", JSON.stringify(r.result));
+  assert.equal(r.result.retryAllowed, false, JSON.stringify(r.result));
+  assert.deepEqual(r.result.attemptBoundary, { claim_status: "UNKNOWN", dispatch_status: "UNKNOWN" }, JSON.stringify(r.result));
+});
+
+await test("RPL-168 (b) an error before the Writer run is called stays BLOCKED with NOT_RUN and spawns nothing", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-168-B");
+  const r = await main(["--request", path.join(root, "missing-request.json"), "--prompt", path.join(root, "missing.txt"),
+    "--role", "writer"], async () => { throw new Error("run must not be called"); }, undefined,
+    { stateRootOverride: f.ledgerRoot, env: f.deps.env });
+  assert.equal(r.exitCode, 3, JSON.stringify(r.result));
+  assert.equal(r.result.status, "BLOCKED", JSON.stringify(r.result));
+  assert.equal(r.result.code, "REQUEST_INVALID", JSON.stringify(r.result));
+  assert.deepEqual(r.result.attemptBoundary, { claim_status: "NOT_ACQUIRED", dispatch_status: "NOT_RUN" });
+  assert.equal(spawnCount(f), 0);
+});
+
+await test("RPL-168 (c) an error whose start cannot be told apart is UNKNOWN, not retryable", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-168-C");
+  const r = await cliWithRun(f, async () => { throw new Error("unexpected before any child"); });
+  assert.equal(r.exitCode, 4, JSON.stringify(r.result));
+  assert.equal(r.result.status, "INDETERMINATE", JSON.stringify(r.result));
+  assert.equal(r.result.retryAllowed, false);
+  assert.deepEqual(r.result.attemptBoundary, { claim_status: "UNKNOWN", dispatch_status: "UNKNOWN" }, JSON.stringify(r.result));
+  assert.equal(spawnCount(f), 0);
+});
+
+await test("RPL-168 (d) an error after the Writer run returned keeps that run's facts and is not reported as NOT_RUN", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-168-D");
+  const r = await cliWithRun(f, async (req, cliDeps) => {
+    const real = await realRun(f)(req, cliDeps);
+    let first = true;
+    // The first read of failureLedger fails, which is where the CLI post-processing reads it.
+    return { ...real, get failureLedger() { if (first) { first = false; throw new Error("post-run view failed"); } return real.failureLedger; } };
+  });
+  assert.equal(spawnCount(f), 1, "the Writer child was started");
+  assert.equal(r.exitCode, 4, JSON.stringify(r.result));
+  assert.equal(r.result.status, "INDETERMINATE", JSON.stringify(r.result));
+  assert.equal(r.result.priorStatus, "FAILED", JSON.stringify(r.result));
+  assert.equal(r.result.retryAllowed, false);
+  assert.ok(r.result.writer && r.result.writer.taskId === "RPL-168-D", JSON.stringify(r.result));
+  assert.notEqual(r.result.code, "REQUEST_INVALID", JSON.stringify(r.result));
+});
+
 console.log(`cli failure gate tests passed: ${count}`);
 fs.rmSync(root, { recursive: true, force: true });
