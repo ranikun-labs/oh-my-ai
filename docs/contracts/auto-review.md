@@ -28,16 +28,22 @@
   - 비용 상한: 월 한도는 운영 예산 상한이며 Console에서 설정한다. 코드와 워크플로는 금액을 실시간으로 차단하지 않는다(보증하지 않는다). 코드가 막는 상한은 회당 입력 200,000바이트, 출력 4,096토큰, 호출 1회(재시도 0회)다. 월 최악 비용은 호출 횟수와 회당 상한으로 따로 계산한다.
 - 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
-- 식별자와 설정의 구분(RPL-541 로그 가림 수정): WIF 식별자 4개(`ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`·`ANTHROPIC_SERVICE_ACCOUNT_ID`·`ANTHROPIC_WORKSPACE_ID`)는 Environment `ai-review`의 **secrets**에 둔다. GitHub은 variables 값을 공개 Actions 로그에 그대로 출력하지만 secrets는 가리기 때문이다. 이 값들은 장기 API Key가 아니며, 인증 값도 아니고 식별자다. 모델·강도(`AI_REVIEW_MODEL`·`AI_REVIEW_EFFORT`·`AI_REVIEW_DEEP_MODEL`·`AI_REVIEW_DEEP_EFFORT`)는 variables다. secret이 없으면 빈 값이 되고 호출 없이 NOT_RUN이다. vars로 되돌리는 fallback은 없다. 병합 전에 secrets 4개를 먼저 등록하고, 이전 실행을 확인한 뒤 옛 variables(같은 이름의 4개)를 지운다. 필수는 `ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`, 선택은 `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다)·`ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 필수 variables: `AI_REVIEW_MODEL`. 선택 variables: `AI_REVIEW_EFFORT`(추론 강도 low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다), `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다), `ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). WIF 식별자 4개는 검수 호출 step의 env에만 전달된다(출처: secrets). 모델·강도 값(`AI_REVIEW_MODEL`·`AI_REVIEW_EFFORT`와 deep 쪽 `AI_REVIEW_DEEP_MODEL`·`AI_REVIEW_DEEP_EFFORT`, 기본값 low)은 라벨 식으로 계산해 호출 step에 넘기고, 같은 모델 값을 이전 검수 찾기 step에도 넘긴다(기준점 비교용이며 그 step은 호출하지 않는다). 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- 식별자와 설정의 구분(RPL-541 로그 가림 수정):
+  - secrets(Environment `ai-review`, 로그 가림 목적, 장기 API Key가 아니다. 식별자이며 인증 값이 아니다): 필수 2개 `ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`, 선택 2개 `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다)·`ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 검수 호출 step의 env에만 전달된다. vars로 되돌리는 fallback은 없다.
+  - variables(Environment `ai-review`): 필수 1개 `AI_REVIEW_MODEL`, 선택 3개 `AI_REVIEW_EFFORT`(low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다)·`AI_REVIEW_DEEP_MODEL`·`AI_REVIEW_DEEP_EFFORT`(기본 low). 모델·강도 값은 라벨 식으로 계산해 호출 step에 넘기고, 같은 모델 값을 이전 검수 찾기 step에도 넘긴다(기준점 비교용이며 그 step은 호출하지 않는다).
+  - 필수 secrets가 비면 교환·호출 없이 NOT_RUN이다. 선택 secrets 2개만 비면 그 필드를 빼고 교환을 시도하고, 거절되면 모델 호출 0회로 실패한다.
+  - 병합 전에 secrets 4개(필수 2 + 선택 2)를 먼저 등록하고, 이전 실행을 확인한 뒤 옛 variables의 같은 이름 4개를 지운다. 식별자를 variables로 안내하지 않는다.
+  - 옛 실행 재실행 금지: 식별자가 vars로 공개 로그에 남은 옛 실행은 재실행하지 않는다. 옛 워크플로가 다시 돌아 값이 다시 노출될 수 있다.
+  - 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
 - 첫 실증 결과(2026-12-29, PR #803, 작은 PR 1건): 실행 https://github.com/ranikun-labs/oh-my-ai/actions/runs/52443099766 에서 Environment 승인, WIF 인증, 모델 응답, PR 댓글 작성이 각 1회 성공했다. `pull_request_target` 허용도 이 실행으로 확인했다(이전 무료 실행 52435287142는 labeled 이벤트로 시작하되 Job이 skipped였다). 이는 연결이 된다는 증거일 뿐 검수 품질 입증이 아니다(작은 PR 1건).
 - 여전히 UNKNOWN 또는 NOT_RUN: 실제 적용 추론 강도(응답에서 관측하지 못함), 실제 청구액, `ai-review-deep`의 실제 실행(아직 없음), 월 한도의 실시간 차단(보증하지 않는다). 월 한도는 운영 예산 기준으로만 본다.
 - 미검증 항목(완료로 보지 않는다): 실제 연결 규칙(federation rule)의 신뢰 조건, 서비스 계정의 권한 범위, 월간 크레딧 적용 여부는 아직 검증되지 않았다.
 - 실패 처리(유료 호출 0회 경로 포함):
   - 보호 경로·모델·입력 가드 실패: 교환도 호출도 하지 않는다(BLOCKED 또는 NOT_RUN).
-  - WIF 식별자(secrets) 또는 OIDC 요청 환경 없음: NOT_RUN, 정상 종료(설정 전 기본 상태).
+  - 필수 식별자(secrets, `ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`) 또는 OIDC 요청 환경 없음: 교환·호출 없이 NOT_RUN, 정상 종료(설정 전 기본 상태).
   - OIDC 요청 실패·토큰 교환 거절(401 등)·네트워크 오류·응답 형식 오류: Messages 호출 0회, 상태 NOT_RUN(사유에 `WIF 인증 실패`), 프로세스는 실패 종료(초록으로 숨기지 않음). NOT_RUN이라 같은 HEAD 재실행은 막지 않는다.
   - 교환 재시도는 0회다. 토큰 교환 응답·요청 토큰·JWT·access token은 디스크에 쓰지 않고 결과·코멘트·로그에 싣지 않는다(scrub).
-- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review`의 secrets 4개·variables 설정, federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. WIF 식별자는 secrets로 등록해야 한다(variables 금지: 공개 로그에 보인다). secrets가 없으면 NOT_RUN으로 끝난다.
+- 운영 세션(RPL-400) 몫(이 PR은 GitHub 설정·Console·Terraform을 바꾸지 않는다): Environment `ai-review`의 secrets 4개·variables 설정, federation rule 생성과 제한, 보호 브랜치 제한(배포 브랜치는 기본 브랜치만), 필수 reviewer. WIF 식별자는 secrets로 등록해야 한다(variables 금지: 공개 로그에 보인다). 필수 secrets 2개가 없으면 교환·호출 없이 NOT_RUN으로 끝난다.
 - 알려진 한계:
   - `id-token: write`는 job 단위 권한이라 이 job의 모든 step(중복 확인·checkout·fetch 포함)이 OIDC 요청 환경 변수를 볼 수 있다. 실제 토큰 교환은 스크립트 한 곳(`scripts/auto-review-ci.mjs`)만 하며, 테스트는 `scripts/*.mjs`와 `scripts/lib/*.mjs`(테스트 파일 제외)에서 이 변수 이름을 읽는 파일이 그 한 곳뿐인지 단언한다. 워크플로 파일 자체와 그 밖의 디렉터리는 이 정적 검사 범위 밖이다. diff 준비를 id-token 없는 별도 job으로 나누는 안은 구조가 커져 이번 PR에서 구현하지 않았다.
   - JWT 클레임 값(sub·ref·repository 등)과 federation rule 매칭은 2026-12-29 첫 실증에서 교환 1회 성공으로 확인했다. 허용 범위의 세부 조건은 운영 설정(RPL-400)에서 다시 확인한다.
@@ -65,7 +71,7 @@
 
 ## 3. 실행 Adapter 설계 비교 (완료 조건 1)
 
-후보 셋을 비교한다. 아래 표는 당시 검토 기록으로 남긴다. 현재는 라벨로 발동하는 `.github/workflows/auto-review-advisory.yml`과 `scripts/auto-review-ci.mjs`(Messages API 1회)가 dev에 병합돼 있고, 실제 호출은 0회(NOT_RUN)다.
+후보 셋을 비교한다. 아래 표는 당시 검토 기록으로 남긴다. 현재는 라벨로 발동하는 `.github/workflows/auto-review-advisory.yml`과 `scripts/auto-review-ci.mjs`(Messages API 1회)가 dev에 병합돼 있고, 라벨 경로(CI)는 2026-12-29 첫 실증(PR #803)에서 1회 호출했다(§1). 이 표의 AUTO·CLI 등 다른 경로는 실제 호출 0회(NOT_RUN)다.
 
 | 방식 | 장점 | 단점·위험 | 판정 |
 |---|---|---|---|
@@ -122,7 +128,7 @@ PoC 단계 규칙:
 
 ## 6. 남은 Owner Gate
 
-- WIF 연결 규칙(federation rule)과 Environment 변수 설정(Console·Environment 변수), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
+- WIF 연결 규칙(federation rule)과 Environment secrets 4개·variables 설정(Console), 실제 교환과 유료 호출 승인. 장기 API Key는 등록하지 않는다.
 - Environment `ai-review` 적용(변수·보호 규칙·필수 reviewer)과 Actions 정책(`pull_request_target` 허용) 확인. 운영 세션(RPL-400) 몫이다. 워크플로 파일은 이미 있다.
 - Required Check 지정, 검수 적격성 정책 변경.
 - 위험 등급별 `approved_risk_grade` 승인.

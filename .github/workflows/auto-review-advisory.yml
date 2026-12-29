@@ -19,7 +19,7 @@ jobs:
   advisory-review:
     # 기본 브랜치를 향한 PR 만 실행한다. 기본 브랜치의 워크플로 정의(github.sha)만 인증 권한과 함께 돈다.
     if: (github.event.label.name == 'ai-review' || github.event.label.name == 'ai-review-deep') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
-    # WIF 설정(Environment 변수 4개)과 모델(AI_REVIEW_MODEL)·추론 강도(AI_REVIEW_EFFORT, 선택)는 Environment `ai-review` 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
+    # WIF 식별자 4개는 Environment `ai-review` 의 secrets 에, 모델(AI_REVIEW_MODEL)·추론 강도(AI_REVIEW_EFFORT, 선택)는 variables 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
     environment: ai-review
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -136,7 +136,7 @@ jobs:
         if: steps.dedupe.outputs.skip != 'true'
         env:
           # WIF 식별자 4개는 secrets 에 둔다. GitHub 은 vars 를 공개 로그에 그대로 출력하지만 secrets 는 가린다. 장기 API Key 가 아니다.
-          # 값이 없으면 빈 값이 되고 스크립트가 호출 없이 NOT_RUN 으로 끝난다. vars 로 되돌리는 fallback 은 두지 않는다(다시 노출된다).
+          # 필수 2개(FEDERATION_RULE_ID·ORGANIZATION_ID)가 비면 교환·호출 없이 NOT_RUN 으로 끝난다. 선택 2개가 비면 그 필드를 빼고 교환을 시도하고, 거절되면 호출 0회로 실패한다. vars 로 되돌리는 fallback 은 두지 않는다(다시 노출된다).
           # 이 step 에만 전달한다. 스크립트가 가드를 모두 통과한 뒤에만 OIDC 토큰을 교환한다.
           ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
