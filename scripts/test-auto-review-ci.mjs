@@ -1995,4 +1995,24 @@ await t("표식 누출(CLI): 실제 진입점을 자식 프로세스로 돌려�
     for (const text of [res.stdout, res.stderr, json, md]) assert.ok(!String(text).includes(m), `표식 노출: ${m.slice(0, 6)}…`);
   }
 });
+// ---- RPL-541 품질 후속: 확정 결함과 맥락 부족이 함께 있으면 버리지 않고 INCONCLUSIVE(지적 유지) ----
+await t("INCONCLUSIVE 후속: CHANGES_REQUIRED+MAJOR 1+맥락 1 은 INCONCLUSIVE, 지적과 맥락이 댓글에 모두 나오고, 기준점 제외, 종료 0", async () => {
+  const msg = { ok: true, status: 200, json: async () => ({ model: "claude-observed-model", stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ verdict: "CHANGES_REQUIRED", blocker: 0, major: 1, minor: 0, reviewed_files: ["src/foo.mjs"], findings: [{ severity: "MAJOR", file: "src/foo.mjs", line: 3, problem: "조건 발생 시 결과 손실 FOLLOWFIND", fix: "고칠 방법" }], missing_context: ["다른 모듈의 호출부 FOLLOWCTX"] }) }], usage: { input_tokens: 5, output_tokens: 6 } }) };
+  const g = capFetch(msg);
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: g.fetchImpl, git: fakeGit(["src/foo.mjs"]) });
+  assert.equal(r.status, "INCONCLUSIVE");
+  assert.equal(r.verdict, "CHANGES_REQUIRED");
+  assert.equal(r.api_calls, 1);
+  assert.equal(r.findings.major, 1);
+  assert.deepEqual(r.missing_context, ["다른 모듈의 호출부 FOLLOWCTX"]);
+  assert.equal(exitCodeFor(r), 0);
+  const md = renderComment(r);
+  assert.ok(md.includes("- 상태: INCONCLUSIVE (`확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요`)"), md);
+  assert.ok(md.includes("FOLLOWFIND"), "확정 지적이 댓글에 없다");
+  assert.ok(md.includes("FOLLOWCTX"), "맥락 목록이 댓글에 없다");
+  assert.ok(md.includes("- verdict: CHANGES_REQUIRED"), "verdict 가 댓글에 없다");
+  assert.ok(md.startsWith(MARK) && !md.includes("- 상태: COMPLETED"), "정상 완료로 보인다");
+  const res = lookupPrev([{ id: 11, user: { login: BOT }, body: md }]);
+  assert.equal(res.outputs?.prev_head ?? "", "", "맥락이 빠진 HEAD 가 DELTA 기준점이 되었다");
+});
 console.log(`OK ${passed} tests`);
