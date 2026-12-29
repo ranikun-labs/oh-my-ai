@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { createLambdaHandler, OAUTH_FLAG_ENV, PRM_URL_ENV } from "../src/lambda.mjs";
 import {
-  accountReasonCode, logRefusal, mcpReasonCode, MCP_TOKEN_EVENT, OAUTH_TOKEN_EVENT, REFUSAL_CODES, resetRefusalWindowForTest,
+  accountReasonCode, httpRouteKind, HTTP_REFUSAL_EVENT, logHttpRefusal, logRefusal, mcpReasonCode, MCP_TOKEN_EVENT, OAUTH_TOKEN_EVENT,
+  oauthErrorCode, REFUSAL_CODES, resetRefusalWindowForTest,
 } from "../oauth/refusal-log.mjs";
 
 const SENTINEL_TOKEN = "sentinel-token-value-0123456789";
@@ -150,5 +151,44 @@ describe("MCP 401: 사유마다 코드 하나, 응답은 그대로", () => {
     assert.equal(text.includes(SENTINEL_TOKEN), false);
     assert.equal(text.includes(SENTINEL_ACCOUNT), false);
     assert.equal(text.includes("tools/list"), false);
+  });
+});
+
+describe("OAuth 4xx 한 줄", () => {
+  test("경로 종류는 고정 목록이고, 경로 원문은 내지 않는다", () => {
+    assert.equal(httpRouteKind("/token"), "token");
+    assert.equal(httpRouteKind("/authorize"), "authorize");
+    assert.equal(httpRouteKind("/.well-known/oauth-protected-resource"), "metadata");
+    assert.equal(httpRouteKind("/interaction/abc"), "interaction");
+    assert.equal(httpRouteKind("/disconnect/start"), "disconnect");
+    assert.equal(httpRouteKind("/no/such/path/secret-1"), "other");
+  });
+
+  test("오류 코드는 고정 목록만 남기고, 설명문과 모르는 값은 unknown이다", () => {
+    assert.equal(oauthErrorCode('{"error":"invalid_grant","error_description":"refresh token not found"}'), "invalid_grant");
+    assert.equal(oauthErrorCode('{"error":"made_up","error_description":"x"}'), "unknown");
+    assert.equal(oauthErrorCode("<html>not json</html>"), "unknown");
+    assert.equal(oauthErrorCode(undefined), "unknown");
+  });
+
+  test("4xx만 한 줄을 남기고, 2xx와 5xx는 남기지 않는다", async () => {
+    const out = [];
+    const log = (rec) => out.push(rec);
+    logHttpRefusal(200, "/token", "{}", { log, now: () => 0 });
+    logHttpRefusal(503, "/token", "{}", { log, now: () => 0 });
+    logHttpRefusal(400, "/token", '{"error":"invalid_grant"}', { log, now: () => 0 });
+    assert.deepEqual(out, [{ level: "info", event: HTTP_REFUSAL_EVENT, status: 400, route: "token", error: "invalid_grant" }]);
+  });
+
+  test("한 줄에 경로 원문, 설명문, 토큰이 없다", async () => {
+    const lines = await capture(() => logHttpRefusal(401, "/token/" + SENTINEL_TOKEN, '{"error":"invalid_token","error_description":"' + SENTINEL_ACCOUNT + '"}'));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].includes(SENTINEL_TOKEN), false);
+    assert.equal(lines[0].includes(SENTINEL_ACCOUNT), false);
+    assert.equal(JSON.parse(lines[0]).route, "other");
+  });
+
+  test("로그 실패는 던지지 않는다", () => {
+    assert.doesNotThrow(() => logHttpRefusal(400, "/token", "{}", { log: () => { throw new Error("sink"); } }));
   });
 });
