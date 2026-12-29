@@ -42,6 +42,9 @@ Knowledge: <후보 n건 | 없음>
 - `Writer`와 `Reviewer`가 서로 다르다(대소문자 무시).
 
 - 기록이 없거나, 다른 HEAD만 있거나, 최신 기록이 MERGE_READY가 아니거나, 기록을 읽지 못하면 거부한다(fail-closed).
+- 최신 정상 기록 뒤에 신뢰 작성자가 `Review`·`판정`·`verdict` 줄에 정해진 판정 어휘를 쓴 댓글이 형식과 다르게 달렸거나, 통과 기록 안에 다른 판정이 함께 있으면 거부한다. 이전 HEAD의 기록, 인용, 형식 안내 예시, 판정이 없는 댓글은 보지 않는다.
+- 짧은 SHA로 쓴 기록은 통과로 인정하지 않는다. 짧은 SHA의 `HEAD` 한 줄뿐인 댓글은 검수 기록으로 보지 않는다.
+- 푸는 법: 같은 HEAD의 판정을 위 형식 그대로 새 댓글로 남긴다. 판정을 바꿀 때도 기존 댓글을 고치지 않고 새 댓글을 단다(가드는 댓글 작성 순서로 최신을 정한다).
 - GitHub APPROVED·App check·허용 목록은 REQUIRED 조건이 아니다.
 - REQUIRED 검수에서 나온 재사용 가능한 교훈은 기존 AI Knowledge로 수동 기록한다(계약: `docs/contracts/review-knowledge-push.md`). 자동 전송은 없고, 기록 실패는 병합을 막지 않는다.
 
