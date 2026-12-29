@@ -921,6 +921,58 @@ preflight_url_mode() {
   fi
 }
 
+# 옵션을 빠뜨린 재배포 차단 (RPL-545). 읽기만 하고, 첫 AWS 쓰기 전에 부른다. 값은 출력하지 않는다.
+# 대상: 이미 있는 함수이고, 지금 OAuth가 켜져 있거나 이번에 켜지며, 지금 허용 호스트에 Function URL이 아닌 호스트가 있는 경우.
+# 이 경우 URL 모드 재배포는 허용 호스트를 Function URL 호스트로 덮고 공개 URL·권한을 만들 수 있다.
+# $1: 함수가 이미 있으면 1. resolve_oauth_env 뒤에 부른다(OAUTH_ON을 본다).
+preflight_redeploy_exposure() {
+  [ "$1" = "1" ] || return 0
+  local raw cur_flag cur_on=0 cur_hosts lower h has_custom=0
+  local url_there=0 pol rc=0 pub_url=0 pub_invoke=0
+  raw="$(existing_var OAUTH_MCP_AUTH)"
+  cur_flag="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$cur_flag" in on|true|1) cur_on=1 ;; esac
+  if [ "$cur_on" -eq 0 ] && [ "$OAUTH_ON" -ne 1 ]; then return 0; fi
+
+  cur_hosts="$(existing_var REMOTE_HARNESS_ALLOWED_HOSTS)"
+  lower="$(printf '%s' "$cur_hosts" | tr '[:upper:]' '[:lower:]')"
+  while IFS= read -r h; do
+    h="${h// /}"
+    [ -n "$h" ] || continue
+    [[ "$h" =~ ^[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws$ ]] || has_custom=1
+  done <<EOF_REDEPLOY
+$(printf '%s' "$lower" | tr ',' '\n')
+EOF_REDEPLOY
+  [ "$has_custom" -eq 1 ] || return 0
+
+  # URL 없이 배포하는 옵션 조합은 validate_url_mode와 preflight_url_mode가 본다.
+  if [ "$NO_FUNCTION_URL" -eq 1 ]; then return 0; fi
+
+  # 읽기 실패는 통과시키지 않는다 (aws_probe·exists_by가 중단한다).
+  if url_exists; then url_there=1; fi
+  pol="$(aws_probe aws_cli lambda get-policy --function-name "$NAME" --query Policy --output text)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) pol="" ;;
+    *) exit "$rc" ;;
+  esac
+  if grep -Eq "\"Sid\":\"$PERMISSION_SID\"" <<< "$pol"; then pub_url=1; fi
+  if grep -Eq "\"Sid\":\"$PERMISSION_SID_INVOKE\"" <<< "$pol"; then pub_invoke=1; fi
+
+  if [ -z "$ALLOWED_HOSTS_IN" ]; then
+    if [ "$url_there" -eq 1 ]; then
+      die "기존 함수는 커스텀 허용 호스트를 쓰고 있습니다. 옵션 없이 재배포하면 허용 호스트가 Function URL 호스트로 덮어써집니다. --allowed-hosts(또는 LAMBDA_PILOT_ALLOWED_HOSTS)로 입력 값을 함께 주세요. 아무것도 바꾸지 않았습니다."
+    fi
+    die "기존 함수는 커스텀 허용 호스트를 쓰고 있습니다. 옵션 없이 재배포하면 공개 Function URL과 공개 호출 권한이 새로 생기고 허용 호스트가 바뀝니다. --allowed-hosts(또는 LAMBDA_PILOT_ALLOWED_HOSTS)와 --no-function-url을 함께 주세요. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ "$url_there" -eq 0 ]; then
+    die "--allowed-hosts만 주면 공개 Function URL과 공개 호출 권한이 새로 생깁니다. URL을 만들지 않으려면 --no-function-url을 함께 주세요. 아무것도 바꾸지 않았습니다."
+  fi
+  if [ "$pub_url" -ne 1 ] || [ "$pub_invoke" -ne 1 ]; then
+    die "공개 Function URL은 있지만 공개 호출 권한이 전부 또는 일부 없습니다. --allowed-hosts만 주면 없던 공개 호출 권한이 새로 생깁니다. 공개 URL을 delete-url로 정리한 뒤 --no-function-url과 --allowed-hosts를 함께 주세요. 아무것도 바꾸지 않았습니다."
+  fi
+}
+
 ensure_url() {
   if ! url_exists; then
     aws_cli lambda create-function-url-config --function-name "$NAME" --auth-type NONE >/dev/null
@@ -1045,6 +1097,7 @@ cmd_deploy() {
   resolve_document_env "$oauth_exists"
   preflight_deploy_ownership
   preflight_url_mode
+  preflight_redeploy_exposure "$oauth_exists"
   if function_exists; then guard_not_stopped; fi
   # 공개 베타 설정은 쓰기 전에 정한다(빈 허용 목록 거부 포함). 함수 존재 여부는 읽기만 한다.
   local know_exists=0
@@ -1120,6 +1173,7 @@ cmd_check_config() {
   resolve_document_env "$exists"
   preflight_deploy_ownership
   preflight_url_mode
+  preflight_redeploy_exposure "$exists"
   if [ "$OAUTH_ON" -eq 1 ]; then
     log "설정 검사 통과 (AWS 쓰기 없음): OAuth MCP 켬, 실행 역할 지정, 함수 $NAME (리전 $REGION)"
   else
