@@ -234,4 +234,14 @@ t("R3 차단: 시험 디렉터리 밖의 .. 조각이나 빈 조각은 허용 �
   assert.equal(isCentralBlockedPath("gateway-app//src/test/a.kt"), true);
 });
 
+// RPL-541 MINOR-9: 단어 차단 보강(erasure·release·terraform 계열 문서와 시험)
+const MINOR9_BLOCKED = [
+  "docs/runbooks/dev-ai-account-erasure.md",
+  "docs/runbooks/dev-ecs-release.md",
+  "docs/dev-terraform-operator.md",
+  "docs/dev-lambda-release.md",
+  "docs/dev-release-pipeline.md",
+];
+for (const p of MINOR9_BLOCKED) t(`MINOR-9 차단(허용 목록 문서라도 단어 차단): ${p}`, () => assert.equal(isCentralBlockedPath(p), true, p));
+
 console.log(`OK ${passed} checks`);

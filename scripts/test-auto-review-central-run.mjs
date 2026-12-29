@@ -336,10 +336,39 @@ await t("B: 현재 실행이 목록에 없으면 호출 0회", async () => {
   assert.equal((await p).result.status, "BLOCKED");
   assert.equal(f.counts.messages, 0);
 });
-await t("B: 예상 형식이 아닌 central 실행 이름은 무시하지 않고 호출 0회", async () => {
-  const { f, p } = run({ priorRuns: [{ id: 501, display_title: "central:weird-name" }] });
-  assert.equal((await p).result.status, "BLOCKED");
-  assert.equal(f.counts.messages, 0);
+await t("B: central: 로 시작하지 않는 실행 이름은 막는다(대소문자·앞 공백 포함, 호출 0회)", async () => {
+  for (const title of ["Central:weird", " central:${REPO}#12@" + "a".repeat(40) + ":light", "other-workflow-run"]) {
+    const { f, p } = run({ priorRuns: [{ id: 501, display_title: title }] });
+    assert.equal((await p).result.status, "BLOCKED", title);
+    assert.equal(f.counts.messages, 0, title);
+  }
+});
+await t("B: 형식이 틀린 central: 이름(짧은 SHA·012)은 건너뛰고, 정상 실행은 호출한다", async () => {
+  const { f, p } = run({ priorRuns: [
+    { id: 300, display_title: `central:${REPO}#12@${"a".repeat(7)}:light` },
+    { id: 301, display_title: `central:${REPO}#012@${target.head}:light` },
+  ] });
+  assert.equal((await p).result.status, "COMPLETED");
+  assert.equal(f.counts.messages, 1);
+});
+await t("B: 입력 검사가 허용하는 값은 모두 실행 이름 정규식이 받는다(공백·대소문자 정규화 없음)", async () => {
+  const { RUN_TITLE_RE } = await import("./auto-review-central.mjs");
+  const { parseCentralInput, centralDedupeKey } = await import("./lib/auto-review-central.mjs");
+  const samples = [];
+  for (const repo of ["ranikun-labs/platform-services", "ranikun-labs/platform-infra", "ranikun-labs/harness-foundation-docs"]) {
+    for (const pr of [1, 12, 999999999]) for (const depth of ["light", "deep"]) samples.push({ repo, pr, depth, head: "b".repeat(40) });
+  }
+  for (const x of samples) {
+    const parsed = parseCentralInput(x);
+    assert.equal(parsed.ok, true);
+    const title = centralDedupeKey(parsed.input);
+    const m = RUN_TITLE_RE.exec(title);
+    assert.ok(m, title);
+    assert.equal(`central:${m[1]}#${m[2]}@${m[3]}:${m[4]}`, title);
+  }
+  // 허용되지 않는 입력(앞뒤 공백, 대문자 HEAD)은 입력 검사에서 먼저 거절된다.
+  assert.equal(parseCentralInput({ repo: " ranikun-labs/platform-services", pr: 12, depth: "light", head: "b".repeat(40) }).ok, false);
+  assert.equal(parseCentralInput({ repo: "ranikun-labs/platform-services", pr: 12, depth: "light", head: "B".repeat(40) }).ok, false);
 });
 await t("B: 목록 조회 오류(페이지 2 실패)면 호출 0회", async () => {
   const { f, p } = run({ runsBody: (page, all) => (page === 1 ? { total_count: 101, workflow_runs: all.slice(0, 100) } : null) });
