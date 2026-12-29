@@ -261,6 +261,47 @@ test("RPL-555 회귀: 대상 브랜치가 없는 PR 병합 질문은 애매하�
   silent(run(turn("PR #590을 병합할까요?")));
 });
 
+// RPL-555 안내 문구 회귀(문구 검사이며 모델이 실제로 줄여 쓰는지는 증명하지 않는다).
+// block 조건은 그대로이고, reason 에 "이미 물은 같은 결정은 한 줄로" 안내가 들어 있는지만 본다.
+const REPEAT_GUIDE_KEY = "결정 대기: [업무명]";
+const REGRESSION_ASKS = [
+  "공용 환경안의 코드와 계획을 준비하고, 개발용 서버에 연결을 적용하고, 시험이 마감 뒤에도 열려 있으면 기능을 닫아도 될까요?",
+  "클라우드 환경에 새 설치 스크립트를 넣고 다시 게시하셨나요?",
+  "개발용 서버에 전용 연결을 추가해 계정 확인 기능을 켜고, 시험이 마감 뒤에도 열려 있으면 동시 실행을 0으로 되돌려도 될까요?",
+  "개발용 서버에 연결을 적용하고, 시험이 마감 뒤에도 열려 있으면 동시 실행을 0으로 되돌려도 될까요?",
+];
+REGRESSION_ASKS.forEach((ask, i) => {
+  test(`RPL-555 안내 문구 회귀 ${i + 1}: 질문형 회귀 사례는 block 을 유지하고 반복 질문 안내를 담는다(문구 검사)`, () => {
+    const parsed = JSON.parse(run(turn(ask)));
+    assert.equal(parsed.decision, "block", JSON.stringify(parsed));
+    assert.ok(parsed.reason?.includes(REPEAT_GUIDE_KEY), `reason must carry the repeat-ask guide: ${parsed.reason}`);
+  });
+});
+test("RPL-555 안내 문구: 질문형 reason 은 처음 묻는 결정·같은 결정 한 줄·새 결정 다시 적기를 모두 말한다(문구 검사)", () => {
+  const reason = JSON.parse(run(turn("README 오타 두 곳을 고쳐서 커밋하고 테스트까지 돌릴까요?"))).reason;
+  assert.ok(reason.includes("처음 묻는 결정"), reason);
+  assert.ok(reason.includes(REPEAT_GUIDE_KEY), reason);
+  assert.ok(reason.includes("새 결정"), reason);
+});
+test("RPL-555 안내 문구: 보고형 reason 도 같은 세 경우를 말한다(문구 검사)", () => {
+  const reason = JSON.parse(run(reportTurn("Writer push 권한이 차단되어 종료합니다"))).reason;
+  assert.ok(reason.includes("처음 묻는 결정"), reason);
+  assert.ok(reason.includes(REPEAT_GUIDE_KEY), reason);
+  assert.ok(reason.includes("새 결정"), reason);
+});
+test("RPL-555 안내 문구: 안내대로 쓴 대기 한 줄 답변은 다시 막지 않는다(문구 검사)", () => {
+  silent(run(turn("결정 대기: 개발용 서버 연결 적용")));
+  silent(run(turn("남은 READY가 없습니다. 근거: 승인된 업무 3건 완료.\n\n결정 대기: 개발용 서버 연결 적용")));
+});
+test("RPL-555 안내 문구: 대기 한 줄 뒤에 새 질문이 붙으면 여전히 block(문구 검사)", () => {
+  warned(run(turn("결정 대기: 개발용 서버 연결 적용\n\nREADME 오타를 고쳐서 커밋할까요?")));
+});
+test("RPL-555 안내 문구: stop_hook_active=true 면 회귀 사례도 block 없이 systemMessage 만(문구 검사)", () => {
+  const parsed = JSON.parse(run({ last_assistant_message: REGRESSION_ASKS[0], stop_hook_active: true }));
+  assert.equal(parsed.decision, undefined, JSON.stringify(parsed));
+  assert.ok(parsed.systemMessage?.includes(WARN), JSON.stringify(parsed));
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 console.log(failed === 0 ? `\nALL PASS: ${passed} passed` : `\nFAILED: ${failed} failed, ${passed} passed`);
 process.exitCode = failed === 0 ? 0 : 1;
