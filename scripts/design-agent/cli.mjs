@@ -268,7 +268,7 @@ function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
     lines.push(...expressionLines(run.expression_rules), ...requiredLines(run.required_rules), ...expertLines(run.expert_rules));
     if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 ${run.review_lenses.given_as_questions ? "제작·수정에는 질문으로, 평가에는 검토 기준으로" : "평가에"} 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}${item.basis ? `(${CASE_BASIS[item.basis]})` : ""}`).join(", ") || `0건(${run.experience.reason})`}`);
-    if (run.screen_pattern?.reason?.startsWith("화면 기본 구성을 전달하지 못함")) lines.push(`화면 기본 구성: ${run.screen_pattern.reason}`);
+    if (run.screen_pattern?.notice) lines.push(`화면 기본 구성: ${run.screen_pattern.reason}`);
     lines.push(...choiceLines(run.request_type, run.omitted_sources, run.blind_test));
     lines.push(`확인하지 않은 것(NOT_RUN): ${(run.not_verifiable ?? []).filter(item => item.id !== PRODUCT_APPLICATION.id).map(item => item.reason).join(" / ")}`);
   }

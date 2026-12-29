@@ -129,7 +129,7 @@ export function producePrompt({ context, request, craft = "", external = "", ref
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...(craft ? [craft] : []), ...(external ? [external] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), ...(context.screenPatternNote ? [`<화면 기본 구성 우선순위>\n${context.screenPatternNote}`] : []), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
+    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), ...(context.screenPatternNote ? [`<화면 기본 구성 우선순위>\n${context.screenPatternNote}\n</화면 기본 구성 우선순위>`] : []), renderDocuments(context.bundle.documents()), 'index.html과 claims.json을 저장하면 끝난다. 마지막 설명은 세 줄이다. 첫 줄은 "화면 목적, 표현 강도, 부딪친 필수 규칙(없으면 없음)", 둘째 줄은 "선택 이유: 기본 권장과 다르게 고른 점과 이유(없으면 없음)", 셋째 줄은 "구성: 가장 먼저 볼 것, 구역의 순서, 한 곳으로 모은 말(없으면 없음), 375에서의 순서"다.',
   ].join("\n\n");
 }
 
@@ -165,7 +165,7 @@ export function revisePrompt({ context, request, defects, images, withoutImage =
     ...(expertProduceBlock(context) ? [expertProduceBlock(context)] : []),
     ...(craft ? [craft] : []), ...(external ? [external] : []), ...contract(context), ...badValues(context),
     `<요청>\n${request}\n</요청>`, `<제품 사실>\n${productFacts(context)}\n</제품 사실>`,
-    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), ...(context.screenPatternNote ? [`<화면 기본 구성 우선순위>\n${context.screenPatternNote}`] : []), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
+    ...(references ? [references] : []), DATA_NOTICE, ...caseRule(context), ...(context.screenPatternNote ? [`<화면 기본 구성 우선순위>\n${context.screenPatternNote}\n</화면 기본 구성 우선순위>`] : []), renderDocuments(context.bundle.documents()), "고친 index.html을 저장하고, 바뀐 내용이 있으면 claims.json도 맞춘 뒤 끝낸다.",
   ].filter(Boolean).join("\n\n");
 }
 
