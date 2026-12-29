@@ -33,7 +33,8 @@ const CENTRAL_BLOCK_RE = new RegExp(
 // 대상 저장소 차단 판정. true 면 차단이다. 정규화 실패(절대 경로·..·역슬래시·빈 세그먼트)도 차단한다.
 // 허용 목록(설계 전환, RPL-541 R2): 검수 가능한 파일은 docs/ 아래 .md 와 src/test/ 아래 파일뿐이다.
 // 그 밖의 위치(scripts/, .github/, Terraform, src/main 등)와 확장자 없는 파일은 전부 막는다. 대소문자 변형도 막는다(엄격 쪽).
-export const CENTRAL_ALLOWED_RE = /^(docs\/.+\.md|src\/test\/.+)$/;
+// 시험 소스는 저장소 어느 깊이의 src/test/ 든 허용한다(모듈 안의 gateway-app/src/test/ 등). 문서는 저장소 루트 docs/ 만 허용한다.
+export const CENTRAL_ALLOWED_RE = /^(docs\/.+\.md|(.+\/)?src\/test\/.+)$/;
 export function isCentralAllowedPath(p) {
   return typeof p === "string" && CENTRAL_ALLOWED_RE.test(p);
 }

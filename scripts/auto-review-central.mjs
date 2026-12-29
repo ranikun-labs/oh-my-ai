@@ -82,7 +82,7 @@ export async function readChangedFiles({ fetchImpl, token, repo, pr }) {
 // RPL-541 B: 이 워크플로의 실행 목록을 total_count 까지 전부 읽는다. 하나라도 확인하지 못하면 null(판정 불가, 호출 0회).
 // - total_count 가 없거나 1000 을 넘거나 조회 중 바뀌면 null. 모은 수가 total_count 와 다르면 null.
 // - 현재 실행 자신이 목록에 없으면 null. 실행 ID 가 중복이면 null.
-// - 같은 저장소·PR·HEAD 를 가진 다른 실행(깊이 무관)이 하나라도 있으면 그 ID 목록을 돌려준다(호출 금지 사유).
+// - 같은 저장소·PR·HEAD 를 가진 이전 실행(깊이 무관, 현재보다 작은 실행 번호)이 있으면 그 ID 목록을 돌려준다(호출 금지 사유).
 // - 실행 이름이 예상 형식(central:저장소#PR@HEAD:깊이)이 아니면 무시하지 않고 null 로 막는다.
 const RUN_TITLE_RE = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/;
 const RUN_PAGE_MAX = 10;
@@ -114,7 +114,9 @@ export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRun
     if (typeof title !== "string" || !title.startsWith("central:")) return null;
     const m = RUN_TITLE_RE.exec(title);
     if (!m) return null;
-    if (`central:${m[1]}#${m[2]}@${m[3]}` === headKey) blocking.push(String(r.id));
+    // 이전 실행은 현재보다 작은 실행 번호만 센다. 같은 키는 concurrency 로 직렬화되고, 재실행은 run_attempt 로 막히므로
+    // 먼저 돈 실행이 나중 실행을 막지 않게 한다(두 번 눌러도 호출은 한 번). 나중 번호 실행은 전수 확인 대상이지만 이전 실행이 아니다.
+    if (`central:${m[1]}#${m[2]}@${m[3]}` === headKey && r.id < cur) blocking.push(String(r.id));
   }
   return blocking;
 }

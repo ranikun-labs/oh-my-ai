@@ -62,7 +62,7 @@ function makeFetch(o) {
       if (o.runsFail) return json({}, 500);
       const page = Number(new URL(u).searchParams.get("page") ?? "1");
       // 현재 실행(id 999, light 이름)을 목록에 포함한다. 추가 실행은 o.priorRuns 로 넣는다.
-      const current = { id: 999, display_title: `central:${REPO}#${PR}@${target.head}:light` };
+      const current = { id: o.currentId ?? 999, display_title: `central:${REPO}#${PR}@${target.head}:light` };
       const all = [current, ...(o.priorRuns ?? [])];
       if (o.runsBody) return json(o.runsBody(page, all));
       const chunk = all.slice((page - 1) * 100, page * 100);
@@ -245,11 +245,25 @@ await t("MINOR-1: 중앙 전용 연결 식별자가 비면 NOT_RUN, 호출 0회,
   assert.equal(f.counts.messages, 0);
   assert.equal(f.counts.total, 0);
 });
-await t("RPL-541 B(갱신): 현재보다 큰 run id 라도 같은 HEAD 의 다른 실행이 있으면 호출 0회(엄격 쪽)", async () => {
-  const { f, p } = run({ priorRuns: [{ id: 1000, display_title: "central:ranikun-labs/platform-services#12@" + target.head + ":light" }] });
+await t("MINOR-2 복구: 현재보다 큰 실행 번호의 같은 HEAD 실행은 이전 실행으로 세지 않아 호출한다", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 1000, display_title: `central:${REPO}#${PR}@${target.head}:light` }] });
   const { result } = await p;
-  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.status, "COMPLETED");
+  assert.equal(f.counts.messages, 1);
+});
+await t("MINOR-2 복구: 현재보다 작은 실행 번호의 같은 HEAD 실행이 있으면 호출 0회", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 500, display_title: `central:${REPO}#${PR}@${target.head}:light` }] });
+  assert.equal((await p).result.status, "BLOCKED");
   assert.equal(f.counts.messages, 0);
+});
+await t("두 번 누르면 호출은 정확히 1회: 첫 실행(999, light)은 호출, 나중 실행(1000, deep)은 이전 실행(999)을 보고 호출 0회", async () => {
+  const first = run({}, { GITHUB_RUN_ID: "999", DEPTH: "light" });
+  const r1 = await first.p;
+  assert.equal(r1.result.status, "COMPLETED");
+  const second = run({ currentId: 1000, priorRuns: [{ id: 999, display_title: `central:${REPO}#${PR}@${target.head}:light` }] }, { GITHUB_RUN_ID: "1000", DEPTH: "deep" });
+  const r2 = await second.p;
+  assert.equal(r2.result.status, "BLOCKED");
+  assert.equal(first.f.counts.messages + second.f.counts.messages, 1);
 });
 await t("MINOR-2: 현재 run id 가 숫자가 아니면 BLOCKED", async () => {
   const { f, p } = run({}, { GITHUB_RUN_ID: "abc" });

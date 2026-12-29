@@ -214,4 +214,24 @@ t("R2: 허용 파일 판정은 목록 한 번으로 세 저장소 판정에 쓰�
   assert.equal(typeof isCentralAllowedPath, "function");
 });
 
+// RPL-541 R3: 시험 소스는 저장소 어느 깊이의 src/test/ 든 허용하되, 단어 차단·기존 보호 판정은 그대로 겹친다.
+const NESTED_ALLOWED = [
+  "gateway-app/src/test/java/com/ranikunlabs/platform/gateway/GatewayRuntimePropertiesTest.java",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/ratelimit/RedisRateLimiterValkeyIntegrationTest.kt",
+];
+for (const p of NESTED_ALLOWED) t(`R3 허용(모듈 안 시험 소스): ${p}`, () => assert.equal(isCentralBlockedPath(p), false, p));
+const NESTED_BLOCKED = [
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/filter/JwtVerifierCharacterizationTest.kt",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/filter/FinanceReferenceJwtVerifierTest.kt",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/blacklist/RedisBlacklistServiceCharacterizationTest.kt",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/filter/AuthPublicRequestMatcherTest.kt",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/filter/OAuthPublicRequestMatcherTest.kt",
+  "gateway-app/src/test/kotlin/com/ranikunlabs/platform/gateway/filter/OAuthRateLimitFailureClosedFilterTest.kt",
+];
+for (const p of NESTED_BLOCKED) t(`R3 차단(인증·토큰 시험 파일): ${p}`, () => assert.equal(isCentralBlockedPath(p), true, p));
+t("R3 차단: 시험 디렉터리 밖의 .. 조각이나 빈 조각은 허용 목록을 통과해도 막는다", () => {
+  assert.equal(isCentralBlockedPath("gateway-app/src/test/../main/A.kt"), true);
+  assert.equal(isCentralBlockedPath("gateway-app//src/test/a.kt"), true);
+});
+
 console.log(`OK ${passed} checks`);
