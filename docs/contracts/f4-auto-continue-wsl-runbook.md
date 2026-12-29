@@ -222,6 +222,7 @@ const engine = createF4AutoContinue({
     return {
       configuredExecutablePath: "<codex 네이티브 바이너리 절대 경로>", // Linux에서 필수. 없으면 ENVIRONMENT_UNIDENTIFIED (11.2)
       model: "<정책 허용값>", effort: "<정책 허용값>",   // model-policy 허용 조합만 (허용 값은 미확인)
+      modelMode: "<정책 허용값>",                       // standard | fast. 생략하면 standard (RPL-120)
       mode: "NEW", cwd: WT, worktreeRoots: [WT],
       timeoutMs: 900000, usageCeilingPercent: 80,
       promptText: fs.readFileSync(`${RUN_DIR}/prompt-${taskId}.txt`, "utf8"),

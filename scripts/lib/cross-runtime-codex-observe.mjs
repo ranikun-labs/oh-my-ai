@@ -100,6 +100,21 @@ export function usageDelta(previous, current) {
   return delta;
 }
 
+// RPL-120: the policy mode of the service tier that Codex saved for the thread (no tier = Standard). It is the tier the
+// thread selected, not proof of what the server applied. A tier outside the policy modes is OTHER.
+function modeOfSettings(settings) {
+  const tier = settings?.service_tier;
+  if (!isObject(settings) || (tier != null && typeof tier !== "string")) return "UNKNOWN";
+  if (tier == null || tier === "default") return "standard";
+  return tier === "fast" || tier === "priority" ? "fast" : "OTHER";
+}
+
+// The latest thread_settings_applied that belongs to this thread. A forked rollout can also hold the parent's.
+function selectedModeOf(settingsEvents, threadId) {
+  const own = settingsEvents.filter(payload => payload.thread_id == null || payload.thread_id === threadId).at(-1);
+  return own ? modeOfSettings(own.thread_settings) : "UNKNOWN";
+}
+
 export function extractEffectiveSettings(rolloutJsonlText) {
   let context = {};
   let meta = {};
@@ -109,6 +124,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
   const completedTurnIds = [];
   const completedContexts = new Map();
   let sessionIdentity = null;
+  const settingsEvents = [];
   let malformed = false;
   for (const line of rolloutJsonlText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -147,6 +163,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
           turnContextCount++;
         }
       }
+      if (event.type === "event_msg" && event.payload.type === "thread_settings_applied") settingsEvents.push(event.payload);
       if (event.type === "event_msg" && event.payload?.type === "task_complete") {
         completedTurnId = event.payload.turn_id ?? event.payload.turn_attribution?.turn_id;
         if (typeof completedTurnId !== "string" || !completedTurnId) malformed = true;
@@ -183,6 +200,7 @@ export function extractEffectiveSettings(rolloutJsonlText) {
     sandbox: context.sandbox_policy ?? context.sandbox ?? "UNKNOWN",
     cwd: context.cwd ?? "UNKNOWN",
     modelProvider: meta.model_provider ?? "UNKNOWN",
+    selectedMode: selectedModeOf(settingsEvents, meta.session_id ?? meta.id),
   };
 }
 
@@ -237,6 +255,10 @@ export function evaluateExecOutcome({ requested, exitCode, timedOut, events, eff
   }
   if (effective.model !== requested.model) return indeterminate("MODEL_MISMATCH");
   if (effective.effort !== requested.effort) return indeterminate("EFFORT_MISMATCH");
+  // A thread without a saved tier (older Codex) is not a mismatch: the runner reports it as UNKNOWN.
+  if (requested.modelMode !== undefined && ![undefined, "UNKNOWN", requested.modelMode].includes(effective.selectedMode)) {
+    return indeterminate("MODE_MISMATCH");
+  }
   if (sandbox !== requested.sandbox) return indeterminate("SANDBOX_MISMATCH");
   if (typeof requested.cwd !== "string" || normalizePath(effective.cwd,
     platform) !== normalizePath(requested.cwd, platform)) {

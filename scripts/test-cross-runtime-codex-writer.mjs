@@ -381,6 +381,22 @@ try {
     assert.equal(result.threadId, thread);
     assert.equal(result.writer.attemptId, "attempt-2");
   });
+  await test("RPL-120 a policy that allows the writer only fast mode lets an approved fast Writer reach Codex", async () => {
+    const policy = activePolicy();
+    policy.models[0].modes = { standard: false, fast: true };
+    for (const role of Object.values(policy.roles)) role.allowed[0].mode = "fast";
+    for (const [modelMode, expected] of [["fast", "SUCCEEDED"], [undefined, "MODE_DISABLED"]]) {
+      const f = fixture({ scenario: "edit_in_scope", extraEnv: { FAKE_CODEX_TIER: "echo" } });
+      f.deps.env.XDG_CONFIG_HOME = policyFixture(root, policy);
+      f.deps.runtimeCapabilities.openai.modes = ["standard", "fast"];
+      f.deps.runtimeCapabilities.openai.by_model["test-model"].modes = ["standard", "fast"];
+      if (modelMode) f.request.modelMode = modelMode;
+      const result = await run(f);
+      assert.equal(result.code ?? result.status, expected, JSON.stringify(result));
+      assert.equal(f.calls.some(call => call.args[0] === "exec"), expected === "SUCCEEDED");
+      if (expected === "SUCCEEDED") assert.equal(execArgs(f)[execArgs(f).indexOf("--service-tier") + 1], "fast");
+    }
+  });
 
   // F. Read-only contract and the shared CLI entry
   await test("read-only path is unchanged and never touches writer records or the push guard", async () => {

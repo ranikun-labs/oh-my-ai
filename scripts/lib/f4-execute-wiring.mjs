@@ -35,7 +35,7 @@ import { budgetProblem, createGoalApprovalGate, createGoalRecords, goalEnvironme
 import { loadDeltaPolicy } from "./merge-boundary.mjs";
 import { checkCodeRetry, checkReleaseBlocker, evaluateScopeFailures, recordFailure, renderCriticalReport,
   resolveLedgerAnchor } from "./failure-ledger.mjs";
-import { readInstalledCapabilities } from "./model-policy.mjs";
+import { MODES, readInstalledCapabilities } from "./model-policy.mjs";
 import { publishUserLocalStateAtomically, readUserLocalState, resolveUserLocalStateLocation,
   withPhysicalStateLock } from "./user-local-state.mjs";
 
@@ -233,6 +233,7 @@ export function loadConfig({ objective, execution, stateRoot, runDir, inputPath,
   }
   // model, effort and the numeric limits are judged by the runner (model policy, request checks). Only presence here.
   if (!isObject(codex) || [codex.configuredExecutablePath, codex.model, codex.effort].some(value => !nonEmpty(value))
+    || (codex.modelMode !== undefined && !MODES.includes(codex.modelMode))
     || !Number.isInteger(codex.timeoutMs) || !Number.isFinite(codex.usageCeilingPercent)
     || (codex.writerCommit !== undefined && typeof codex.writerCommit !== "boolean")) return bad("EXECUTION_CODEX_INVALID");
   if (!isObject(tasks)) return bad("EXECUTION_TASK_INVALID");
@@ -542,12 +543,13 @@ export async function runF4ExecuteOnce({ objective, execution, readInput, stateR
           : readInput().approvals.find(entry => entry?.taskId === taskId);
         if (goal) records.startRun({ taskId, attemptId });
         history.replace(taskId, ranBefore[taskId] ?? null, attemptId);
-        const { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent, writerCommit } = execution.codex;
+        const { configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent, writerCommit, modelMode } = execution.codex;
         return { taskId, attemptId, sourceRevision, checkpointRevision: checkpoint.checkpointRevision,
           mode: "NEW", configuredExecutablePath, model, effort, timeoutMs, usageCeilingPercent,
           promptText: prompts[taskId], worktreeRoots: [],
           ...(goal ? { confineWrites: true, preCommitCheck: changed => goalCommitAllowed(taskId, changed) } : {}),
           ...(writerCommit === undefined ? {} : { writerCommit }),
+          ...(modelMode === undefined ? {} : { modelMode }),
           writerLease: { taskId, attemptId, worktreePath: approval?.worktreePath, ownerApproval: approval,
             ownerApprovalRef: ownerApprovalDigest(approval) } };
       },
