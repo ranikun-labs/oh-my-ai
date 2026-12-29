@@ -471,12 +471,15 @@ echo "$v"
     return spawnSync("bash", ["-c", snippet], { env, encoding: "utf8" }).stdout;
   };
   const on = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE };
-  const lines = (a, b) => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\n`;
+  const lines = (a, b, c = "없음") => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\nOHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: ${c}\n`;
   assert.equal(compare(on, on), lines("같음", "같음"));
   assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" }), lines("같음", "다름"));
   assert.equal(compare(on, {}), lines("다름", "다름"));
   assert.equal(compare({}, {}), lines("없음", "없음"));
   assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "fail" }), lines("같음", "읽지 못함"));
+  const withList = (v) => ({ ...on, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: v });
+  assert.equal(compare(withList("a".repeat(64)), withList("a".repeat(64))), lines("같음", "같음", "같음"));
+  assert.equal(compare(withList("a".repeat(64)), withList("b".repeat(64))), lines("같음", "같음", "다름"));
 });
 
 test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 중단한다 (플래그 누락은 꺼짐이다)", () => {
