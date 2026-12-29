@@ -95,6 +95,8 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 - 해당 여부가 애매한 경우 (Owner 확인으로 본다)
 - 독립 검수는 권장(ADVISORY 기본)이다. 저장소가 `review.mode=required`를 켜면 AI 독립 검수가 필수다(Writer·Reviewer 분리, 같은 HEAD의 검수 기록을 PR에 최소 기록. 하네스 실행 정책 확인이며 위조 방지·서버 강제가 아니다. 다른 사람의 GitHub 승인은 요구하지 않는다). 검수를 하지 않으면 NOT_RUN/SKIPPED로 적고 PASS·MERGE_READY로 쓰지 않는다. 세션 간 전달(relay)은 병합 승인을 만들지 않는다(RPL-296). senior의 MAJOR 규칙도 그대로다.
 
+정책에 등록된 저장소의 로그인·인증 코드를 dev에 병합할 때만 `docs/contracts/review-merge-responsibility.md` 8.2절 조건(같은 HEAD의 보안 검수와 체크 통과)이 Owner 확인을 대신한다(RPL-674). 승인 레벨과 무관하다.
+
 ### 레벨 결정 순서
 
 1. 환경 변수 `HARNESS_APPROVAL_LEVEL`
