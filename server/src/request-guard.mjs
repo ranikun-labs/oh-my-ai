@@ -11,9 +11,11 @@
 // 상태: 한도 카운터와 실패 카운터는 createRequestGuard가 만든 클로저에 든다. 요청마다 새로 만들면 한도가 무의미하다.
 import crypto from "node:crypto";
 import { PRM_PATHS } from "../oauth/protected-resource.mjs";
-import { OPENAI_CHALLENGE_PATH } from "./openai-apps-challenge.mjs";
 
 export const MCP_PATH = "/mcp";
+// OpenAI 소유 확인 경로(RPL-605). 값 읽기는 openai-apps-challenge.mjs가 맡는다. 이 파일은 그 모듈을 import하지 않는다
+// (OAuth 묶음은 이 파일 하나만 담으므로, 여기서 다른 src 파일을 가져오면 배포 묶음이 깨진다).
+export const OPENAI_CHALLENGE_PATH = "/.well-known/openai-apps-challenge";
 export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
 export const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export const DEFAULT_SERVER_PER_MINUTE = 30; // 계약 §3.6 시범 전체 분당 30회
