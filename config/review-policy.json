@@ -281,6 +281,17 @@
           "src/pages/beta/**",
           "src/styles/auth-**"
         ],
+        "companion_globs": [
+          "src/app/**",
+          "src/components/common/**",
+          "src/components/layout/**",
+          "src/components/ui/**",
+          "src/constants/page-titles.ts",
+          "src/constants/routes.ts",
+          "src/i18n/**",
+          "src/styles/**",
+          "e2e/**"
+        ],
         "dev_auto_publish": false,
         "basis": "DEC-223(RPL-674). 공개 웹의 Production 브랜치가 main 이라 dev 병합은 공개되지 않는다(그 저장소 docs/deploy/cloudflare.md 6장). dev 자동 배포로 바꾸기 전에 이 항목을 지운다. platform-services 는 dev push 가 DEV 에 자동 배포하므로 등록하지 않았다."
       }

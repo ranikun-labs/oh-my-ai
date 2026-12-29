@@ -769,30 +769,38 @@ const isStringList = (v) => Array.isArray(v) && v.length > 0 && v.every(isNonEmp
 // 절대 경로·상위 이동·빈 세그먼트·역슬래시·제어 문자가 있으면 글롭 판정을 믿지 않는다.
 const isPlainPath = (f) => typeof f === "string" && !/[\\\p{C}]/u.test(f) && f.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 // 계약·정책·결정·보안·검증 장치로 보이는 이름은 안내서·시험 폴더에 있어도 예외를 주지 않는다.
-const GOVERNANCE_NAME_RE = /contract|polic|governance|(^|[^a-z])adr|decision|security|guard|approval|rule|계약|정책|결정|보안|규칙|승인/;
+// gate 는 제품 이름인 gateway 를 뺀다.
+const GOVERNANCE_NAME_RE = /contract|polic|governance|(^|[^a-z])adr|decision|security|guard|gate(?!way)|boundary|merge|approval|rule|계약|정책|결정|보안|규칙|승인/;
 const GUIDE_FILE_RE = /\.md$/;
 const TEST_FILE_RE = /(\.(test|spec)\.[cm]?[jt]sx?|Tests?\.(java|kt))$/;
-const SENSITIVE_DIR_RE = /(migration|secret)[^/]*\//;
+// 시험 예외에서 빼는 경로: migration 폴더, 이름에 secret 이 든 파일(비밀값 노출 방지 시험은 검증 장치다), 제품 코드(src/main), src/test 밖의 Java·Kotlin.
+const isPlainTestPath = (lower) => !/migration[^/]*\/|secret|(^|\/)src\/main\//.test(lower) && (!/\.(java|kt)$/.test(lower) || /(^|\/)src\/test\//.test(lower));
+const nameForMatch = (f) => String(f).normalize("NFC").toLowerCase();
 
 // 이름 단어 예외의 종류("guide" | "test") 또는 null. 이름 단어 검사에만 쓴다(보호 규칙 파일·신뢰 루트·owner_confirm_paths 는 먼저 판정한다).
 export function ownerNameException(file, delta) {
   const cfg = delta?.owner_confirm_name_exceptions;
   if (!hasExactKeys(cfg, ["guide_globs", "test_globs"]) || !isStringList(cfg.guide_globs) || !isStringList(cfg.test_globs)) return null;
   if (!isPlainPath(file)) return null;
-  const lower = file.toLowerCase();
+  const lower = nameForMatch(file);
   if (GOVERNANCE_NAME_RE.test(lower) || delta.boundary_paths.some((g) => globMatches(g, file))) return null;
   if (GUIDE_FILE_RE.test(file) && cfg.guide_globs.some((g) => globMatches(g, file))) return "guide";
-  if (TEST_FILE_RE.test(file) && !SENSITIVE_DIR_RE.test(lower) && cfg.test_globs.some((g) => globMatches(g, file))) return "test";
+  if (TEST_FILE_RE.test(file) && isPlainTestPath(lower) && cfg.test_globs.some((g) => globMatches(g, file))) return "test";
   return null;
 }
 const usesTestException = (file, delta) => ownerNameException(file, delta) === "test" && delta.boundary_path_keywords.some((k) => file.toLowerCase().includes(k));
 export const TEST_EXCEPTION_REVIEW_MESSAGE = "이름에 보호 단어가 든 시험 파일이 바뀐 PR은 저장소의 검수 모드와 무관하게 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리, 신뢰 작성자)이 있어야 병합합니다";
 
 const AUTH_DEV_BASE = "dev";
-// 함께 바뀌면 인증 PR 의 AI 병합을 열지 않는 이름. 권한·마이그레이션·비밀값·결제·관리자·역할·인가(애매하면 Owner 확인), 배포 설정, 규칙 파일.
-const AUTH_DEV_DENY_RE = /permission|migration|secret|payment|billing|checkout|purchase|subscription|pricing|invoice|refund|admin|role|authori[sz]|authz|rbac|entitlement|privilege|grant|결제|관리자|권한|비밀|(^|\/)\.env|\.(pem|key|p12|pfx|jks|keystore|sql|tfvars)$|(^|\/)(wrangler\.[^/]*|_headers|agents\.md|claude\.md)$/;
-const authDevEntryOk = (e) => hasExactKeys(e, ["repo", "path_globs", "dev_auto_publish", "basis"]) && isValidRepo(e.repo) && e.dev_auto_publish === false && isNonEmptyString(e.basis)
-  && isStringList(e.path_globs) && e.path_globs.every((g) => /^[A-Za-z0-9]/.test(g) && isPlainPath(g));
+// 허용 목록 안에서도 막는 이름(추가 방어). 권한·마이그레이션·비밀값·결제·관리자·역할·인가(애매하면 Owner 확인), 법률 문구, 배포 설정, 규칙 파일.
+const AUTH_DEV_DENY_RE = /permission|migration|secret|payment|billing|checkout|purchase|subscription|pricing|invoice|refund|charge|admin|role|credential|api[^a-z0-9]?key|private[^a-z0-9]?key|access[^a-z0-9]?control|(^|[^a-z])(acl|iam)s?([^a-z]|$)|legal|privacy|terms|notice|authori[sz]|authz|rbac|entitlement|privilege|grant|결제|관리자|권한|비밀|(^|\/)\.env|\.(pem|key|p12|pfx|jks|keystore|sql|tfvars)$|(^|\/)(wrangler\.[^/]*|_headers|agents\.md|claude\.md)$/;
+// 코드·스타일 파일만 받는다. JSON·이미지·생성물과 *.config.*·*.d.ts 는 Owner 확인이다.
+const AUTH_DEV_FILE_RE = /(?<!\.(config|d))\.([cm]?[jt]s|[jt]sx|css)$/;
+// userAcl·apiKey·ACLProvider 처럼 이어 쓴 이름도 낱말로 나눠 본다.
+const splitWords = (f) => nameForMatch(String(f).replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2"));
+const authDevGlobsOk = (list) => isStringList(list) && list.every((g) => /^[A-Za-z0-9]/.test(g) && isPlainPath(g));
+const authDevEntryOk = (e) => hasExactKeys(e, ["repo", "path_globs", "companion_globs", "dev_auto_publish", "basis"]) && isValidRepo(e.repo) && e.dev_auto_publish === false && isNonEmptyString(e.basis)
+  && authDevGlobsOk(e.path_globs) && authDevGlobsOk(e.companion_globs);
 function authDevEntry(repo, delta) {
   const list = delta?.auth_dev_merge;
   if (!Array.isArray(list) || !list.every(authDevEntryOk) || new Set(list.map((e) => e.repo)).size !== list.length) return null;
@@ -802,10 +810,20 @@ function authDevEntry(repo, delta) {
 export function authDevChecksProblem(raw) {
   return checksProblem(raw) ?? (raw.check_runs.some((c) => c.conclusion === "success") ? null : "같은 HEAD 에 성공한 체크가 없어 거부합니다(건너뜀·중립뿐)");
 }
+// 기록 묶음의 Scope 값: 첫 Review 줄 바로 아래로 "키: 값" 줄이 끊기지 않고 이어지는 동안의 첫 Scope 줄. 빈 줄·코드 블록·설명 문장 뒤의 예시는 읽지 않는다.
+function reviewScope(body) {
+  const lines = String(body ?? "").split("\n").map((l) => l.trim());
+  const start = lines.findIndex((l) => /^Review:/.test(l));
+  for (let i = start; start >= 0 && i < lines.length && /^[A-Za-z]+:/.test(lines[i]); i++) {
+    const m = /^Scope:\s*(.*)$/.exec(lines[i]);
+    if (m) return m[1];
+  }
+  return null;
+}
 // 같은 HEAD 의 최신 신뢰 기록(requiredReviewProblem 이 고르는 기록과 같다)에 보안 검수 표시가 있는지 본다.
 function hasSecurityScope(comments, sha) {
-  const same = comments.filter((c) => TRUSTED_ASSOCIATIONS.has(c?.author_association)).map((c) => parseReviewRecord(c?.body)).filter((r) => r.HEAD === sha);
-  return same.at(-1)?.Scope?.toLowerCase() === "security";
+  const same = comments.filter((c) => TRUSTED_ASSOCIATIONS.has(c?.author_association) && parseReviewRecord(c?.body).HEAD === sha);
+  return reviewScope(same.at(-1)?.body)?.toLowerCase() === "security";
 }
 // 등록 저장소의 로그인·인증 코드 PR 을 Owner 확인 없이 병합할 수 있는지. 반환: null(등록 안 됨) | { ok: true } | { ok: false, why }.
 // 하나라도 확인하지 못하면 ok 가 아니며, 호출자는 기존 Owner 확인으로 처리한다.
@@ -817,10 +835,14 @@ function authDevMergeVerdict({ repo, pr, sha, base, branchPolicy, facts, delta, 
   if (facts.state !== "open" || facts.baseRepo !== repo || facts.headRepo !== repo || !isNonEmptyString(facts.headRef) || isPromotionBranchName(facts.headRef)) return no("같은 저장소의 작업 브랜치에서 온 열린 PR 이 아닙니다");
   if (facts.files.length >= SYNC_FILES_LIMIT) return no("변경 파일 목록이 잘렸을 수 있습니다");
   const risky = facts.files.find((f) => {
-    const lower = String(f).toLowerCase();
-    return !isPlainPath(f) || AUTH_DEV_DENY_RE.test(lower) || (GUIDE_FILE_RE.test(lower) && GOVERNANCE_NAME_RE.test(lower)) || delta.boundary_paths.some((g) => globMatches(g, f));
+    const lower = nameForMatch(f);
+    return !isPlainPath(f) || AUTH_DEV_DENY_RE.test(lower) || AUTH_DEV_DENY_RE.test(splitWords(f)) || (GUIDE_FILE_RE.test(lower) && GOVERNANCE_NAME_RE.test(lower)) || delta.boundary_paths.some((g) => globMatches(g, f));
   });
-  if (risky !== undefined) return no(`권한·비밀값·결제·관리자·배포 설정·규칙 파일로 보이는 변경이 섞여 있습니다(${risky})`);
+  if (risky !== undefined) return no(`권한·비밀값·결제·관리자·법률 문구·배포 설정·규칙 파일로 보이는 변경이 섞여 있습니다(${risky})`);
+  // 허용 방식: 모든 파일이 등록한 로그인 경로·일반 화면·시험 경로의 코드·스타일이거나 일반 안내서여야 한다.
+  const allowed = [...entry.path_globs, ...entry.companion_globs];
+  const outside = facts.files.find((f) => ownerNameException(f, delta) !== "guide" && !(AUTH_DEV_FILE_RE.test(f) && allowed.some((g) => globMatches(g, f))));
+  if (outside !== undefined) return no(`등록된 경로 밖이거나 코드·스타일이 아닌 파일이 있습니다(${outside})`);
   // auth 단어를 뺀 판정에서도 걸리면 다른 보호 사유가 있는 파일이다.
   const withoutAuth = { delta: { ...delta, boundary_path_keywords: delta.boundary_path_keywords.filter((k) => k !== "auth") } };
   const other = ownerPaths.find((f) => isOwnerConfirmPath(f, withoutAuth) || !entry.path_globs.some((g) => globMatches(g, f)));
@@ -833,7 +855,7 @@ function authDevMergeVerdict({ repo, pr, sha, base, branchPolicy, facts, delta, 
   }
   const review = requiredReviewProblem({ repo, pr, sha, branchPolicy, listComments: () => comments, force: true });
   if (review) return no(review);
-  if (!hasSecurityScope(comments, sha)) return no("같은 HEAD 의 최신 검수 기록에 보안 검수 표시가 없습니다. 보안 관점으로 독립 검수한 Reviewer 가 기록에 `Scope: security` 한 줄을 넣어 새 댓글로 남기세요");
+  if (!hasSecurityScope(comments, sha)) return no("같은 HEAD 의 최신 검수 기록에 보안 검수 표시가 없습니다. 보안 관점으로 독립 검수한 Reviewer 가 기록에 `Scope: security` 한 줄을 Reviewer 줄 바로 아래에 넣어 새 댓글로 남기세요");
   const checks = readChecks ? authDevChecksProblem(readChecks()) : null;
   return checks ? no(checks) : { ok: true };
 }
@@ -900,7 +922,7 @@ export function listPrReviews(repo, pr, cwd, env = process.env) {
 export function parseReviewRecord(body) {
   const fields = {};
   for (const raw of String(body ?? "").split("\n")) {
-    const m = /^(Review|HEAD|Writer|Reviewer|Scope):\s*(.*)$/.exec(raw.trim());
+    const m = /^(Review|HEAD|Writer|Reviewer):\s*(.*)$/.exec(raw.trim());
     if (m && fields[m[1]] === undefined) fields[m[1]] = m[2].trim();
   }
   return fields;
