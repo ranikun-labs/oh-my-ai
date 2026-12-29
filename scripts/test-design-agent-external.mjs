@@ -420,3 +420,14 @@ test("외부 원문: 아이콘이 없는 화면은 아이콘 원문을 고르지
   assert.equal(screenSignals("가".repeat(200)).korean, true);
   assert.equal(screenSignals("가".repeat(199)).korean, false);
 });
+
+test("외부 원문: 화면 원본의 아이콘·한국어 신호가 실제 실행의 제작 선택까지 전달된다", async () => {
+  const korean = "export default () => <p>" + "가".repeat(220) + "</p>;\n";
+  const cfg = ext => world({ files: { "screen.tsx": ext }, mutate: config => { config.externalGuidance = { enabled: true }; config.limits.contextChars = 200000; Object.assign(config.products.sample.screens.list, { surface: "task" }); } });
+  const ko = await go(fakeAi(good, pass), { w: cfg(korean) });
+  const first = ko.run.external.prompts[0];
+  assert.equal(first.help_used[0], "CJ", "한국어 화면이면 조판 원문이 제작 선택의 첫 자리다");
+  assert.ok(first.irrelevant.some(item => item.id === "IC" && item.reason === "no_icon_signal"), "아이콘 없는 화면은 IC를 빼고 이유를 남긴다");
+  const icon = await go(fakeAi(good, pass), { w: cfg('import { CalendarCheck } from "lucide-react";\nexport default () => <CalendarCheck />;\n') });
+  assert.ok(icon.run.external.prompts[0].help_used.includes("IC"), "lucide 아이콘을 쓰는 화면은 IC를 고른다");
+});

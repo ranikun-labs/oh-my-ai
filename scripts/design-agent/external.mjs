@@ -116,15 +116,15 @@ export function loadExternal({ root = ROOT } = {}) {
   return { units, priority, tables: selection.tables, forms: selection.forms, motion: selection.motion, hashes: { selection: selectionEntry.sha256, priority: priorityEntry.sha256 } };
 }
 
-/** 작업별 발췌 선택. 수정은 개선 목표가 있을 때만, 부분 수정은 폼·움직임 신호가 있을 때만 준다. */
 // 화면 원본·요청에 아이콘이나 SVG가 있는지, 한국어 화면인지 본다. 아이콘 판정은 놓치거나 잘못 잡을 수 있다.
-const ICON = /<svg\b|<\w*Icon\b|\bicons?\b|아이콘/i;
+const ICON = /<svg\b|<\w*Icon\b|lucide-react|\bicons?\b|아이콘/i;
 export function screenSignals(text) {
   // 화면 원본은 코드가 많아 글자 비율은 낮다. 한글 글자가 200자 이상이면 한국어 화면으로 본다(주석의 한글도 셀 수 있다).
   const hangul = (text.match(/[가-힣]/g) ?? []).length;
   return { icons: ICON.test(text), korean: hangul >= 200 };
 }
 
+/** 작업별 발췌 선택. 수정은 개선 목표가 있을 때만, 부분 수정은 폼·움직임 신호가 있을 때만 준다. */
 export function selectExternal(loaded, { step, requestType, surface = null, goal = false, form = "unknown", motion = false, loading = false, icons = false, korean = false }) {
   const plan = { required: [], help: [], irrelevant: [], formUnknown: form === "unknown", table: null };
   const fb = form === true || (requestType === "redesign" && loading);

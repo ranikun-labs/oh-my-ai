@@ -174,7 +174,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       const signals = screenSignals([request, sourceText, html ?? ""].join("\n"));
       const plan = selectExternal(loaded, { step, requestType: context.requestType.value, surface: context.screen.surface, goal, form: resolved.form, motion, loading, ...signals });
       // 수정 단계에서 생길 수 있는 가장 큰 필수 목록(폼·움직임 모두)과 우리 움직임 절 몫을 미리 잡는다. 넘으면 AI를 부르기 전에 멈춘다.
-      const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading, ...signals }).required;
+      const worst = selectExternal(loaded, { step: "revise", requestType: context.requestType.value, surface: context.screen.surface, goal: true, form: true, motion: true, loading }).required;
       // 움직임 절 몫은 제작 전 첫 호출에서 한 번만 잰다. 이후 단계는 아직 안 넣은 몫만 남겨 두고, 넣은 절은 base에서 이미 센다.
       context.lateSizes ??= lateMotionSizes({ config, context });
       const reserve = lateMotionPending({ sizes: context.lateSizes, context });
