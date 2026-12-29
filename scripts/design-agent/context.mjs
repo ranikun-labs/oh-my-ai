@@ -431,17 +431,40 @@ export function principleRanges(markdown) {
 // ---- 요청 유형: 자료를 고르는 기준 ----
 
 const REQUEST_TYPE_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:요청|작업) 유형(?:\*\*)?[ \t]*[:：](?:\*\*)?[ \t]*(.+)$/gm;
-const REQUEST_TYPES = { redesign: ["redesign", "new", "새화면", "재설계", "새화면·재설계", "새화면/재설계"], partial: ["partial", "부분수정"] };
+const REQUEST_TYPES = { redesign: ["redesign", "new", "새화면", "재설계", "새화면·재설계", "새화면/재설계", "신규제작"], partial: ["partial", "부분수정"] };
+// 글을 고치는 요청. 자료 범위는 부분 수정과 같고 문구 규칙을 더한다.
+const COPY_TYPE = ["copy", "문구수정"];
+/** 요청문에 적힌 유형들. 알 수 없는 값은 undefined다. */
+const writtenTypes = request => [...request.matchAll(REQUEST_TYPE_LINE)].map(match => {
+  const key = nameKey(match[1]).replace(/[.*]+$/g, "");
+  return COPY_TYPE.includes(key) ? "copy" : Object.keys(REQUEST_TYPES).find(type => REQUEST_TYPES[type].includes(key));
+});
 /** 요청문에 적은 값, 화면 설정, 넓은 쪽(redesign) 순서로 정한다. 내용으로 짐작하지 않는다. 알 수 없거나 서로 다르게 적었으면 넓은 쪽이다. */
 export function requestTypeOf(request, screen = {}) {
-  const typeOf = value => Object.keys(REQUEST_TYPES).find(type => REQUEST_TYPES[type].includes(nameKey(value).replace(/[.*]+$/g, "")));
-  const written = [...request.matchAll(REQUEST_TYPE_LINE)].map(match => typeOf(match[1]));
-  if (written.length > 0) return new Set(written).size === 1 && written[0] ? { value: written[0], source: "request" } : { value: "redesign", source: "request_unclear" };
+  const written = writtenTypes(request), [type] = written;
+  if (written.length > 0 && (new Set(written).size > 1 || !type)) return { value: "redesign", source: "request_unclear" };
+  if (type) return type === "copy" ? { value: "partial", source: "request", copy: true } : { value: type, source: "request" };
   if (screen.requestType !== undefined) {
     if (!Object.hasOwn(REQUEST_TYPES, screen.requestType)) block("config_invalid", "requestType은 redesign 또는 partial입니다.");
     return { value: screen.requestType, source: "config" };
   }
   return { value: "redesign", source: "default" };
+}
+
+const HOW = '글을 고치는 요청이면 "요청 유형: 문구 수정", 새로 만들거나 다시 설계하는 요청이면 "요청 유형: 새 화면"이나 "요청 유형: 재설계"를 적는다';
+/**
+ * 문구 규칙과 콘텐츠 평가를 넣을지. 요청문에 적힌 유형만 본다. 요청 내용에서 짐작하지 않고, 적힌 유형을 다시 판단하지도 않는다.
+ * 화면 설정의 유형은 늘 붙는 자료 범위이지 이번 요청의 뜻이 아니라서 켜지 않는다. 소개 문구 절차는 화면 설정의 surface가 정한다.
+ */
+export function copyNeed({ value, source, copy }, surface, request = "") {
+  if (source === "request" && (copy || value === "redesign")) {
+    const intro = surface === "intro" ? { on: true } : { on: false, ...(surface === "task" ? {} : { notice: '화면 설정에 surface가 없어 소개 문구 절차를 넣지 않음. 소개 화면이면 surface: "intro"를 적는다' }) };
+    return { on: true, reason: copy ? "copy_edit" : "redesign", intro };
+  }
+  const [reason, notice] = source === "request" ? ["partial", '글을 고치는 요청이면 "요청 유형: 문구 수정"을 적는다']
+    : source === "request_unclear" ? writtenTypes(request).includes(undefined) ? ["type_unknown", `적힌 요청 유형을 알 수 없음. ${HOW}`] : ["type_conflict", `서로 다른 요청 유형이 적혀 있음. ${HOW}`]
+    : source === "config" ? ["type_from_config", `요청문에 유형이 없음. 화면 설정의 유형으로는 넣지 않음. ${HOW}`] : ["no_type", `요청문에 유형이 없음. ${HOW}`];
+  return { on: false, reason, notice };
 }
 
 /**
@@ -545,7 +568,7 @@ export function collectContext({ config, reader, productId, screenId, request = 
   for (const [index, { field }] of fields.entries()) if (!hasField(bundle.add("required", screen.dataFields[index].source, { inject: false }).text, field)) block("data_field_stale", `데이터 칸이 원본에 없습니다: ${field}. 제품에 있는 칸만 적을 수 있습니다.`);
   // 첫 번째 상태에 보이지 않는 칸은 넣어 볼 화면이 없다. 시안에 새로 만들게 하지 않는다.
   const shown = fields.filter(item => item.states === null || item.states.includes(screen.states[0]));
-  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, uxPlan: uxPlanNeed(request, requestType), copy: copyNeed(request, requestType, screen.intro), blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
+  return { productId, screenId, product, screen, colors, missing, gaps, bundle, reader, requestType, uxPlan: uxPlanNeed(request, requestType), copy: copyNeed(requestType, screen.surface, request), blind, omitted, required: items.filter(item => [null, "exact"].includes(item.class)), contractItems: items.filter(item => item.href !== undefined || item.role !== undefined), content: { items, states, common }, data: { fields: shown, noSlot: fields.filter(item => !shown.includes(item)).map(item => item.field), ...dataPlan(shown, states, screen.states) } };
 }
 
 // 강약과 브랜드 표현 강도를 정하는 절. 설정에 적지 않아도 design-system에서 읽는다. 문장은 정본에만 있고 여기에는 위치만 둔다.
@@ -861,10 +884,7 @@ const PATTERN_IDS = PATTERN_TYPES.map(row => row.id);
 // 명사 뒤에는 조사나 띄어쓰기만 온다. "페이지네이션", "양식장"을 화면으로 읽지 않는다.
 const JOSA = "(?=$|[^가-힣]|[은는이가을를에의도만과와로들인입]|으로|부터|까지|하고|처럼|랑)";
 const SCREEN = `(?:(?:화면|페이지|폼|양식|모달)${JOSA}|(?:page|screen|form|view|modal)s?\\b)`;
-// 소개 화면은 기본 구성 절이 없어 위 표에 넣지 않는다. 가리킨 자리를 찾는 방법만 같이 쓰며, 로그인·폼과 함께 켜질 수 있다.
-const INTRO_TYPE = { id: "intro", ko: "랜딩|(?<!자기 ?)소개", en: "landing|introduct(?:ion|ory)|intro", alone: ["랜딩", "landing"] };
-const HOME_SCREEN = new RegExp(`(?<![가-힣])홈 ?${SCREEN}|\\bhome ?(?:page|screen)\\b`, "i");
-for (const row of [...PATTERN_TYPES, INTRO_TYPE]) {
+for (const row of PATTERN_TYPES) {
   const alone = row.alone ? `|(?<![가-힣])(?:${row.alone[0]})${JOSA}|\\b(?:${row.alone[1]})\\b` : "";
   row.target = new RegExp(`(?:(?<![가-힣])(?:${row.ko})|\\b(?:${row.en}))[ -]*${SCREEN}${alone}`, "gi");
 }
@@ -880,12 +900,7 @@ const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?�
 // "만"과 동작 사이에는 어떻게 바꿀지를 꾸미는 말만 온다. 그 사이에서 말이 끝나면(줄바꿈·문장 부호, "많아서", "맞추고") 뒤의 동작은 색·문구에 대한 것이 아니다. "밝고 선명하게"는 꾸미는 말이다.
 // 그대로 두거나 빼라는 말은 바꾸는 범위가 아니라 지킬 것이다. 애매하면 좁힌 요청으로 보지 않는다.
 const KEEPS = "유지|그대로|남기|남겨|두고|제외|빼", CLAUSE_END = "\\S*(?:[.!?。,]|서|요|니다|는데|지만)[ \\t]|\\S*고[ \\t]+(?!\\S*게[ \\t])";
-const onlyKo = noun => `${noun}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?`;
-const STYLE_ONLY = new RegExp(`${onlyKo(STYLE_KO)}|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
-// 문구를 고치라는 말. "문구 색을", "문구를 크게"처럼 모양을 바꾸는 말과 "문구를 담은 상자를"처럼 다른 것을 고치는 말은 아니다.
-const NOT_DONE = "(?!\\S*(?:지[ ]?(?:말|마|않)|[ \\t]*(?:필요 ?없|없이|말고|제외|금지)))";
-const COPY_WORD = "(?:문구|카피|안내문|텍스트)", LOOKS = "\\S*(?:색|크기|크게|작게|굵|위치|위로|아래로|왼쪽|오른쪽|가운데|간격|정렬|배치)|키워|키우|키운";
-const COPY_EDIT = new RegExp(`${COPY_WORD}(?:을|를|은|는|도|만|까지)?[ \\t]+(?!${LOOKS})${ACTION}${NOT_DONE}|${COPY_WORD}(?:을|를|은|는|도|만|까지)[ \\t]+(?:(?!${KEEPS}|${LOOKS}|담)(?!${CLAUSE_END})(?!\\S*[을를][ \\t])(?!\\S*${SCREEN})\\S+[ \\t]+){1,3}?(?!${LOOKS})${ACTION}${NOT_DONE}|(?<!(?:don't|do not|never) (?:only )?)\\b(?:rewrite|(?:only )?${ACTION}(?: only)?) (?:the )?(?:\\w+ )?(?:copy|wording|text)\\b(?! ?(?:colou?r|size|style|align|position|field|box|input))`, "i");
+const STYLE_ONLY = new RegExp(`${STYLE_KO}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
 // 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
 const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
 const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");
@@ -900,10 +915,10 @@ const POINTS_HERE = new RegExp(`(?<!(?:모바일|데스크톱|좁은|넓은|작�
 const PATTERN_GUIDE = `필요하면 화면 설정에 pattern(${PATTERN_IDS.join(" 또는 ")})을 적는다`;
 
 /** 요청문에서 유형별로 가리킨 자리를 찾는다. 유형 표에 없는 이름의 화면은 other로 센다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
-function mentionsOf(sentence, types = PATTERN_TYPES) {
+function mentionsOf(sentence) {
   let rest = sentence;
   const found = [];
-  for (const { id, target } of [...types, { id: "other", target: NAMED_SCREEN }]) {
+  for (const { id, target } of [...PATTERN_TYPES, { id: "other", target: NAMED_SCREEN }]) {
     rest = rest.replace(target, (text, ...groups) => {
       if (id === "other" && NOT_A_NAME.test(groups[0])) return text;
       const at = groups.find(Number.isInteger), before = sentence.slice(0, at), after = sentence.slice(at + text.length);
@@ -925,52 +940,6 @@ export function uxPlanNeed(request, requestType) {
   if (styleOnly(request.replace(REQUEST_TYPE_LINE, ""))) return { required: false, reason: "style_only" };
   return { required: true, reason: "redesign" };
 }
-/** 요청문이 가리킨 화면. 만들기·수정을 말한 문장에서 찾고, 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다. */
-function pointedAt(request, types = PATTERN_TYPES) {
-  const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/), every = sentences.flatMap(text => mentionsOf(text, types));
-  const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
-  const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
-  return { every, targets: pool.flatMap(text => mentionsOf(text, types)).filter(item => item.use === "target").map(item => item.id) };
-}
-
-const INTRO_GUIDE = "소개 화면이면 화면 설정에 intro: true를 적는다";
-/** 소개 화면인지. 설정에 적었거나 요청문이 소개·랜딩 화면을 대상으로 가리킨 경우만이다. "홈 화면"은 소개인지 앱 홈인지 알 수 없어 안내만 남긴다. */
-function introFor(setting, request) {
-  if (setting !== undefined) return { on: setting, by: "setting" };
-  const { every, targets } = pointedAt(request, [INTRO_TYPE]);
-  if (targets.includes("intro")) return { on: true, by: "request" };
-  const off = reason => ({ on: false, by: "none", reason: `${reason}. ${INTRO_GUIDE}`, notice: true });
-  if (every.some(item => item.id === "intro")) return off("소개 화면을 제외하거나 본보기·링크로 말했거나 만들 대상인지 애매해 소개 문구 절차를 전달하지 않음");
-  if (HOME_SCREEN.test(request)) return off("홈 화면이 소개 화면인지 앱의 홈인지 알 수 없어 소개 문구 절차를 전달하지 않음");
-  return { on: false, by: "none", reason: "소개 화면 신호 없음" };
-}
-// 모양만 가리키는 이름. 고치는 대상이 이것뿐이면 문구를 다루지 않는다.
-const LOOK = /(?<![검탐모])색|컬러|크기|글꼴|폰트|배치|간격|여백|정렬|위치|레이아웃|\b(?:colou?rs?|sizes?|fonts?|layout|spacing|padding|margins?|alignment|position)\b/i;
-const NEW_SCREEN = new RegExp(`${SCREEN}[을를도]?[ \\t]+만들${NOT_DONE}`);
-const REMAKE = new RegExp(`(?:(?:새로|다시)[ \\t]+(?:\\S+게[ \\t]+)?(?:만들|만든|디자인|설계|그려|구성|짜)|재설계|재디자인|리디자인|리뉴얼|(?:디자인|설계)(?:해|하))${NOT_DONE}|(?<!(?:don't|do not|never) )\\b(?:redesign|rebuild|create|build|from scratch)\\b`, "i");
-/** 화면을 새로 만들거나 재설계하라고 분명히 말했는지. 화면을 고치라는 말에서 얼마나 크게 고칠지는 짐작하지 않는다. */
-const saysNew = body => body.split(/[.!?。\n]+/).some(sentence => {
-  if (NEW_SCREEN.test(sentence)) return true;
-  const made = sentence.match(REMAKE);
-  if (!made) return false;
-  const words = sentence.slice(0, made.index).split(/고(?=[\s,])|지만\s|,/).at(-1).trim().split(/\s+/), objects = words.filter(word => /[을를]$/.test(word));
-  const named = objects.length > 0 ? objects.some(word => !LOOK.test(word)) : !LOOK.test(words.at(-1));
-  return named && !(/^[a-z]/i.test(made[0]) && LOOK.test(sentence.slice(made.index).split(/\b(?:for|with|that|of|on|in)\b/i)[0]));
-});
-/**
- * 문구 규칙과 콘텐츠 평가를 넣을지. 기본은 넣지 않는 것이다. 문구를 고치라는 요청, 화면을 새로 만들거나 재설계하라고 분명히 말한 요청,
- * 요청문이나 설정에 재설계라고 적은 요청에만 넣는다. 구조안을 받는 넓은 요청에서 넣지 않았으면 요약에 켜는 방법을 알린다.
- */
-export function copyNeed(request, requestType, setting) {
-  if (setting !== undefined && typeof setting !== "boolean") block("config_invalid", "화면의 intro는 true 또는 false입니다.");
-  const body = request.replace(REQUEST_TYPE_LINE, ""), plan = uxPlanNeed(request, requestType);
-  const on = reason => ({ on: true, reason, intro: introFor(setting, request) });
-  if (COPY_EDIT.test(body)) return on(plan.required ? "redesign" : "copy_edit");
-  if (plan.required && (["request", "config"].includes(requestType.source) || saysNew(body))) return on("redesign");
-  const reason = !plan.required ? plan.reason : LOOK.test(body) ? "layout_only" : "unclear";
-  const said = body.match(new RegExp(`(?:${COPY_WORD}|글자만)(.*)`)), kept = said && (new RegExp(`^\\S*\\s*(?:${KEEPS})`).test(said[1]) || EXCLUDED_AFTER.test(said[1]) || /^\S*\s*\S*\s*(?:필요 ?없|없이|말고|제외)/.test(said[1]));
-  return { on: false, reason, ...((said && !kept) || plan.required ? { notice: '문구를 고치거나 화면을 새로 만들라는 말이 분명하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 넣으려면 "요청 유형: 재설계"를 적거나 "문구를 고쳐 줘"라고 적는다' } : {}) };
-}
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
  * 신규·재설계(requestTypeOf의 판정)는 원본 신호(비밀번호 입력칸, 폼+제출)도 본다. 부분 수정은 요청 의도만 본다.
@@ -982,13 +951,17 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
     return { id: setting, by: "setting" };
   }
   const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
-  const body = request.replace(REQUEST_TYPE_LINE, ""), { every, targets } = pointedAt(request);
-  const all = every.filter(item => item.id !== "other");
+  const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/);
+  const every = sentences.flatMap(mentionsOf), all = every.filter(item => item.id !== "other");
   const seen = password || form || all.length > 0 || /로그인|회원 ?가입|비밀번호|\b(?:log[ -]?in|sign[ -]?(?:in|up)|password)\b/i.test(body);
   const none = reason => ({ id: null, by: "none", reason: seen ? `${reason}. ${PATTERN_GUIDE}` : reason, ...(seen ? { notice: true } : {}) });
 
   if (styleOnly(body)) return none("색·문구만 바꾸는 요청이라 전달하지 않음");
 
+  // 만들기·수정을 말한 문장에서 찾는다. 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다.
+  const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
+  const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
+  const targets = pool.flatMap(mentionsOf).filter(item => item.use === "target").map(item => item.id);
   const excluded = id => !targets.includes(id) && all.some(item => item.id === id && item.use === "excluded");
   // 다른 화면을 이름으로 가리켰으면 원본의 비밀번호 칸(예: 설정 화면의 비밀번호 변경)만으로 인증 화면이라 보지 않는다.
   const elsewhere = !targets.includes("auth") && every.some(item => item.id === "other" && item.use === "target");
@@ -1082,7 +1055,7 @@ function ruleLines(lines, [start, end]) {
   return keep.reduce((ranges, index) => { const last = ranges.at(-1); if (last && lines.slice(last[1] + 1, index).every(line => line.trim() === "")) last[1] = index; else ranges.push([index, index]); return ranges; }, []);
 }
 
-/** 문구 자료를 넣고 무엇을 왜 넣거나 넣지 않았는지 돌려준다. 정본이 없거나 상한을 넘으면 이유를 남기고, 설정에 직접 적은 것이면 멈춘다. */
+/** 문구 자료를 넣고 무엇을 왜 넣거나 넣지 않았는지 돌려준다. 정본이 없거나 상한을 넘으면 이유를 남긴다. 제품 설정에 직접 적은 말투 자료를 넣지 못하면 멈춘다. */
 function addCopy({ config, context, request, add }) {
   const { copy, bundle, product, screen } = context;
   if (!copy.on) return;
@@ -1094,20 +1067,20 @@ function addCopy({ config, context, request, add }) {
   copy.voice = bundle.documents([VOICE_KIND]).length > 0 ? "given" : "none";
   if (bundle.documents().length > had && size() > limit) block("context_too_large", `제품 말투·용어 자료를 넣으면 입력 상한(${limit}자)을 넘습니다(${size()}자). 자르지 않고 멈춥니다.`);
   const plainStates = screen.states.length === 1 && screen.states[0] === "default" && context.content.states.length === 0;
-  const put = (kind, rule, { by, explicit = false, pick = (_, range) => [range] }) => {
-    const row = { id: rule.id, label: rule.label, path: rule.path, by }, absent = (reason, code) => { if (explicit) block(code, `설정에 적은 ${rule.label}을 넣지 못했습니다: ${reason}(${rule.path}).`); return { ...row, status: "NOT_RUN", reason }; };
+  const put = (kind, rule, { by, pick = (_, range) => [range] }) => {
+    const row = { id: rule.id, label: rule.label, path: rule.path, by }, absent = reason => ({ ...row, status: "NOT_RUN", reason });
     let file;
-    try { file = bundle.add(kind, { repo: "design-system", path: rule.path }, { inject: false }); } catch (error) { if (!(error instanceof BlockedError)) throw error; return absent("정본 문서 없음", "intro_doc_missing"); }
+    try { file = bundle.add(kind, { repo: "design-system", path: rule.path }, { inject: false }); } catch (error) { if (!(error instanceof BlockedError)) throw error; return absent("정본 문서 없음"); }
     const lines = linesOf(file.text), found = sectionFor(lines, rule), ranges = found && pick(lines, found[0]);
     const body = ranges?.map(([start, end]) => lines.slice(start, end + 1).join("\n")).join("\n") ?? "";
-    if (!hasBody(body, "policy") || (kind === INTRO_KIND && !body.split("\n").some(line => TABLE_SEP.test(line.trim())))) return absent("정본에 이 절이나 표가 없음", "intro_section_missing");
+    if (!hasBody(body, "policy") || (kind === INTRO_KIND && !body.split("\n").some(line => TABLE_SEP.test(line.trim())))) return absent("정본에 이 절이나 표가 없음");
     const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && !doc.partial);
-    if (!already && size() + body.length + 20 * ranges.length > limit) return absent("글자 수 상한을 넘어 넣지 못함", "context_too_large");
+    if (!already && size() + body.length + 20 * ranges.length > limit) return absent("글자 수 상한을 넘어 넣지 못함");
     bundle.add(kind, { repo: "design-system", path: rule.path }, { ranges });
     return { ...row, status: "PASS", reason: already ? "이미 자료에 있음" : null, sha: file.sha, ranges, sha256: sha256(body), chars: body.length };
   };
   copy.sections = COPY_RULES.map(rule => rule.id === "states" && plainStates ? { id: rule.id, label: rule.label, path: rule.path, status: "SKIPPED", reason: "화면에 기본 상태만 있음" } : put(COPY_KIND, rule, { by: copy.reason, pick: ruleLines }));
-  if (copy.intro.on) copy.sections.push(put(INTRO_KIND, INTRO_RULE, { by: copy.intro.by, explicit: copy.intro.by === "setting" }));
+  if (copy.intro.on) copy.sections.push(put(INTRO_KIND, INTRO_RULE, { by: "surface" }));
 }
 
 // ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
