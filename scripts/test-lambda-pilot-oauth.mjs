@@ -301,7 +301,9 @@ test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값�
 // 문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐)
 const HUB_FN = "example-document-hub";
 const SINCE = "1700000000";
-const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN };
+// 허용 계정 해시 목록(RPL-633). 형식만 맞는 가짜 값이다. 실제 계정 해시가 아니다.
+const HUB_ACCOUNTS = ["a".repeat(64), "b".repeat(64)].join(",");
+const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: HUB_ACCOUNTS };
 const onFunction = vars => Object.fromEntries(Object.entries(vars).map(([k, v]) => [`FAKE_VAR_${k}`, v]));
 const hubKeys = written => Object.fromEntries(Object.entries(written).filter(([k]) => /DOCUMENT/.test(k)));
 const EXISTING = { fnExists: 1, url: 1 };
@@ -704,8 +706,31 @@ const OFF_HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINC
 // 꺼진 함수를 켠다. 새 함수는 처음부터 켠다. 두 경우 모두 확인 기록이 필요하다.
 const TURN_ON = [
   ["새 함수", {}, { ...ONE, ...HUB }],
-  ["꺼진 함수", EXISTING, { ...onFunction({ ...ONE, ...OFF_HUB }), OHMYAI_DOCUMENT_HUB_TOOLS: "on" }],
+  ["꺼진 함수", EXISTING, { ...onFunction({ ...ONE, ...OFF_HUB }), OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: HUB_ACCOUNTS }],
 ];
+
+// 허용 계정 목록 검사(RPL-633). 도구를 켤 때 목록이 없거나 틀리면 AWS를 바꾸기 전에 멈춘다. 로그에는 개수만 적는다.
+test("문서 허브 목록: 도구를 켤 때 목록이 없거나 틀리면 AWS를 바꾸기 전에 멈춘다", () => {
+  const bad = [undefined, "", "all", "a".repeat(64) + ",zz", "A".repeat(64), "a".repeat(63)];
+  for (const value of bad) {
+    const env = { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: value };
+    if (value === undefined) delete env.OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES;
+    const r = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { extraEnv: env });
+    assert.notEqual(r.status, 0, JSON.stringify(value));
+    assert.match(r.out, /중단:.*ACCOUNT_HASHES/, JSON.stringify(value));
+    assert.doesNotMatch(r.calls, WRITE, JSON.stringify(value));
+    assert.equal(r.out.includes(String(value ?? "")) && String(value ?? "").length > 0, false, "값을 출력하지 않는다");
+  }
+});
+
+test("문서 허브 목록: 개수만 적고, 재배포는 함수의 목록을 그대로 둔다", () => {
+  const r = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { extraEnv: { ...ONE, ...HUB } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /문서 허브: 허용 계정 2개/);
+  assert.equal(r.out.includes(HUB_ACCOUNTS), false);
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.written.OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES, HUB_ACCOUNTS);
+});
 
 test("문서 도구 켜기: 확인 기록이 없거나 형식이 틀리면 AWS를 바꾸기 전에 멈춘다", () => {
   const bad = [[], ["--document-notice-date", ""], ["--document-notice-date", "2026-13-01"], ["--document-notice-date", "2026-02-30"],

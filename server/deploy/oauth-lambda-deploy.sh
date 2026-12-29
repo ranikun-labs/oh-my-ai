@@ -93,6 +93,7 @@ OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(h
 OAUTH_REVOKE_RETRY_ENABLED="${OAUTH_REVOKE_RETRY_ENABLED:-}"  # 예약 폐기 재처리 스위치(true|false, RPL-448 M-20). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 스위치(on|off, RPL-633, 발효 전). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES_SINCE="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"  # 문서 권한 기준 시각(epoch 초 10자리). 꺼짐→켜짐이면 필수다. 비면 함수에 있던 값을 유지한다
+OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES="${OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES:-}"  # 문서 허브 허용 계정 해시 목록(RPL-633). 권한을 켤 때 형식이 맞아야 한다. 비면 함수에 있던 값을 유지한다. 값은 출력하지 않는다
 OAUTH_DOCUMENT_NOTICE_DATE="${OAUTH_DOCUMENT_NOTICE_DATE:-}"    # 개인정보 안내 시행일(YYYY-MM-DD, UTC 기준). 꺼짐→켜짐과 새 함수 켜기에 필수다. 함수 환경에는 넣지 않는다
 # 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME·OAUTH_DISCONNECT_ALLOW_ENV_NAME, scheduled-event.mjs의 REVOKE_RETRY_ENV_NAME, document-scopes.mjs의 두 이름, 20개).
 # 배포는 함수 환경을 통째로 쓰므로 이 목록의 이름이 환경 파일에서 빠지면 조용히 지워진다. guard_known_names가 막는다.
@@ -366,7 +367,7 @@ DISC_ADDR_INHERITED=0  # 연결 해제 주소를 함수에서 이어받았다(�
 RECON_INHERITED=0      # 재동의 주소를 함수에서 이어받았다(입력 없음)
 RECON_DROPPED=0        # 재동의 주소를 넣지 않기로 했다
 
-snap_of() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' "$@"; }
+snap_of() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' "$@"; }
 
 # 이어받는 함수 값을 한 번만 읽는다. 판정과 쓰기 직전 재확인은 모두 이 첫 읽기를 기준으로 삼는다.
 read_inherited() {
@@ -377,6 +378,7 @@ read_inherited() {
   CUR_ALLOW=""
   CUR_CHATGPT=""
   CUR_RECON=""
+  CUR_ACCOUNTS=""
   CUR_RETRY=""
   CUR_DOC=""
   CUR_DOC_SINCE=""
@@ -389,16 +391,17 @@ read_inherited() {
     CUR_ALLOW="$(existing_var OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES)"
     CUR_CHATGPT="$(existing_var OAUTH_CHATGPT_CLIENT_ID)"
     CUR_RECON="$(existing_var OAUTH_RECONSENT_URL)"
+    CUR_ACCOUNTS="$(existing_var OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES)"
     CUR_RETRY="$(existing_var OAUTH_REVOKE_RETRY_ENABLED)"
     CUR_DOC="$(existing_var OAUTH_DOCUMENT_SCOPES)"
     CUR_DOC_SINCE="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
   fi
-  SNAP_FIRST="$(snap_of "$CUR_FN" "$CUR_ON" "$CUR_ORIGIN" "$CUR_RETURN" "$CUR_CHATGPT" "$CUR_RECON" "$CUR_ALLOW" "$CUR_RETRY" "$CUR_DOC" "$CUR_DOC_SINCE")"
+  SNAP_FIRST="$(snap_of "$CUR_FN" "$CUR_ON" "$CUR_ORIGIN" "$CUR_RETURN" "$CUR_CHATGPT" "$CUR_RECON" "$CUR_ALLOW" "$CUR_RETRY" "$CUR_DOC" "$CUR_DOC_SINCE" "$CUR_ACCOUNTS")"
 }
 
 # 쓰기 직전에 같은 값을 다시 읽는다. 값 자체는 비교에만 쓰고 출력하지 않는다.
 snapshot_fresh() {
-  local f=0 a="" b="" c="" d="" e="" g="" h="" i="" j=""
+  local f=0 a="" b="" c="" d="" e="" g="" h="" i="" j="" k=""
   if function_exists; then
     f=1
     function_env_readable
@@ -411,8 +414,9 @@ snapshot_fresh() {
     h="$(existing_var OAUTH_REVOKE_RETRY_ENABLED)"
     i="$(existing_var OAUTH_DOCUMENT_SCOPES)"
     j="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+    k="$(existing_var OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES)"
   fi
-  snap_of "$f" "$a" "$b" "$c" "$d" "$e" "$g" "$h" "$i" "$j"
+  snap_of "$f" "$a" "$b" "$c" "$d" "$e" "$g" "$h" "$i" "$j" "$k"
 }
 
 # 쓰기 직전 재확인. 첫 읽기와 다르면 아무것도 바꾸지 않고 중단한다.
@@ -590,6 +594,16 @@ resolve_document_scopes() {
     document_notice_ok "$OAUTH_DOCUMENT_NOTICE_DATE" \
       || die "OAUTH_DOCUMENT_NOTICE_DATE는 지난 날짜 또는 오늘(UTC)의 YYYY-MM-DD 날짜여야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
   fi
+  # 허용 계정 목록(RPL-633): 권한을 켜면 목록이 있어야 한다. 입력이 없으면 함수에 있던 값을 유지하되 쓰기 전에 형식을 확인한다.
+  OAUTH_DOC_ACCOUNTS="$OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES"
+  [ -n "$OAUTH_DOC_ACCOUNTS" ] || OAUTH_DOC_ACCOUNTS="$CUR_ACCOUNTS"
+  if [ "$OAUTH_DOCUMENT_SCOPES" = on ]; then
+    [[ "$OAUTH_DOC_ACCOUNTS" =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] \
+      || die "문서 권한을 켜려면 OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES(허용 계정 해시 목록)가 필요하고 형식이 맞아야 합니다. 값은 출력하지 않았습니다. 아무것도 바꾸지 않았습니다."
+    log "문서 허브: 허용 계정 $(printf '%s\n' "$OAUTH_DOC_ACCOUNTS" | tr ',' '\n' | sort -u | wc -l | tr -d ' ')개"
+  else
+    OAUTH_DOC_ACCOUNTS=""
+  fi
   log "문서 권한: 켜짐"
   log_change OAUTH_DOCUMENT_SCOPES_SINCE "$CUR_DOC_SINCE" "$OAUTH_DOCUMENT_SCOPES_SINCE"
 }
@@ -599,12 +613,13 @@ resolve_document_scopes() {
 guard_known_names() {
   local n cur
   function_exists || return 0
-  for n in "${SERVER_ENV_NAMES[@]}"; do
+  # 허용 계정 목록은 OAuth 서버 목록(OAUTH_ 접두사)이 아니라 문서 권한 옆에서 따로 지킨다(RPL-633).
+  for n in "${SERVER_ENV_NAMES[@]}" OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES; do
     cur="$(existing_var "$n")"
     [ -n "$cur" ] || continue
     if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
     if [ "$n" = OAUTH_REVOKE_RETRY_ENABLED ] && [ "$OAUTH_REVOKE_RETRY_ENABLED" != true ]; then continue; fi
-    if [ "$OAUTH_DOCUMENT_SCOPES" != on ] && { [ "$n" = OAUTH_DOCUMENT_SCOPES ] || [ "$n" = OAUTH_DOCUMENT_SCOPES_SINCE ]; }; then continue; fi
+    if [ "$OAUTH_DOCUMENT_SCOPES" != on ] && { [ "$n" = OAUTH_DOCUMENT_SCOPES ] || [ "$n" = OAUTH_DOCUMENT_SCOPES_SINCE ] || [ "$n" = OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES ]; }; then continue; fi
     if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
     if [ "$DISC_ALLOW_DROPPED" = 1 ] && [ "$n" = OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES ]; then continue; fi
     if [ "$RECON_DROPPED" = 1 ] && [ "$n" = OAUTH_RECONSENT_URL ]; then continue; fi
@@ -731,7 +746,7 @@ write_env_file() {
         printf ',"OAUTH_REVOKE_RETRY_ENABLED":"true"'
       fi
       if [ "$OAUTH_DOCUMENT_SCOPES" = on ]; then
-        printf ',"OAUTH_DOCUMENT_SCOPES":"on","OAUTH_DOCUMENT_SCOPES_SINCE":"%s"' "$OAUTH_DOCUMENT_SCOPES_SINCE"
+        printf ',"OAUTH_DOCUMENT_SCOPES":"on","OAUTH_DOCUMENT_SCOPES_SINCE":"%s","OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES":"%s"' "$OAUTH_DOCUMENT_SCOPES_SINCE" "$OAUTH_DOC_ACCOUNTS"
       fi
       printf '}}'
     } > "$ENV_FILE"
