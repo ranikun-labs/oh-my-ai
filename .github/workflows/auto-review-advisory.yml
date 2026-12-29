@@ -135,11 +135,13 @@ jobs:
       - name: AI 검수 1회 실행
         if: steps.dedupe.outputs.skip != 'true'
         env:
-          # WIF 설정은 이 step 에만 전달한다. 스크립트가 가드를 모두 통과한 뒤에만 OIDC 토큰을 교환한다.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          # WIF 식별자 4개는 secrets 에 둔다. GitHub 은 vars 를 공개 로그에 그대로 출력하지만 secrets 는 가린다. 장기 API Key 가 아니다.
+          # 값이 없으면 빈 값이 되고 스크립트가 호출 없이 NOT_RUN 으로 끝난다. vars 로 되돌리는 fallback 은 두지 않는다(다시 노출된다).
+          # 이 step 에만 전달한다. 스크립트가 가드를 모두 통과한 뒤에만 OIDC 토큰을 교환한다.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
           # RPL-541 라벨: 'ai-review-deep' 이면 어려운 검수 변수, 아니면 가벼운 검수 변수다. deep 모델이 비었으면 'UNSET' 으로 두어,
           # 가벼운 모델로 조용히 바뀌지 않고 스크립트가 "모델 미설정"으로 NOT_RUN(호출 0회)이 되게 한다. 강도 기본값은 deep 이면 low, 가벼운 쪽은 스크립트 기본(medium).
           AI_REVIEW_MODEL: ${{ github.event.label.name == 'ai-review-deep' && (vars.AI_REVIEW_DEEP_MODEL || 'UNSET') || vars.AI_REVIEW_MODEL }}
