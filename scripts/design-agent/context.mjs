@@ -876,11 +876,10 @@ const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?�
 const KEEPS = "유지|그대로|남기|남겨|두고|제외|빼", CLAUSE_END = "\\S*(?:[.!?。,]|서|요|니다|는데|지만)[ \\t]|\\S*고[ \\t]+(?!\\S*게[ \\t])";
 const onlyKo = noun => `${noun}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?`;
 const STYLE_ONLY = new RegExp(`${onlyKo(STYLE_KO)}|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
-// 배치·간격만 바꾸는 요청도 같은 방식으로 찾는다. 구조안을 받을지는 바꾸지 않고, 문구 규칙을 넣지 않는 데만 쓴다.
-const LAYOUT_ONLY = new RegExp(`${onlyKo("(?:배치|간격|여백|정렬|위치|레이아웃|크기)만")}|\\bonly ${ACTION} (?:the )?(?:\\w+ )?(?:layout|spacing|padding|alignment|position)\\b`, "gi");
 // 문구를 고치라는 말. "문구 색을", "문구를 크게"처럼 모양을 바꾸는 말과 "문구를 담은 상자를"처럼 다른 것을 고치는 말은 아니다.
+const NOT_DONE = "(?!\\S*(?:지[ ]?(?:말|마|않)|[ \\t]*(?:필요 ?없|없이|말고|제외|금지)))";
 const COPY_WORD = "(?:문구|카피|안내문|텍스트)", LOOKS = "\\S*(?:색|크기|크게|작게|굵|위치|위로|아래로|왼쪽|오른쪽|가운데|간격|정렬|배치)|키워|키우|키운";
-const COPY_EDIT = new RegExp(`${COPY_WORD}(?:을|를|은|는|도|만|까지)?[ \\t]+(?!${LOOKS})${ACTION}(?!\\S*지[ ]?(?:말|마|않))|${COPY_WORD}(?:을|를|은|는|도|만|까지)[ \\t]+(?:(?!${KEEPS}|${LOOKS}|담)(?!${CLAUSE_END})(?!\\S*[을를][ \\t])(?!\\S*${SCREEN})\\S+[ \\t]+){1,3}?(?!${LOOKS})${ACTION}(?!\\S*지[ ]?(?:말|마|않))|(?<!(?:don't|do not|never) (?:only )?)\\b(?:rewrite|(?:only )?${ACTION}(?: only)?) (?:the )?(?:\\w+ )?(?:copy|wording|text)\\b(?! ?(?:colou?r|size|style|align|position|field|box|input))`, "i");
+const COPY_EDIT = new RegExp(`${COPY_WORD}(?:을|를|은|는|도|만|까지)?[ \\t]+(?!${LOOKS})${ACTION}${NOT_DONE}|${COPY_WORD}(?:을|를|은|는|도|만|까지)[ \\t]+(?:(?!${KEEPS}|${LOOKS}|담)(?!${CLAUSE_END})(?!\\S*[을를][ \\t])(?!\\S*${SCREEN})\\S+[ \\t]+){1,3}?(?!${LOOKS})${ACTION}${NOT_DONE}|(?<!(?:don't|do not|never) (?:only )?)\\b(?:rewrite|(?:only )?${ACTION}(?: only)?) (?:the )?(?:\\w+ )?(?:copy|wording|text)\\b(?! ?(?:colou?r|size|style|align|position|field|box|input))`, "i");
 // 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
 const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
 const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");
@@ -939,17 +938,50 @@ function introFor(setting, request) {
   if (HOME_SCREEN.test(request)) return off("홈 화면이 소개 화면인지 앱의 홈인지 알 수 없어 소개 문구 절차를 전달하지 않음");
   return { on: false, by: "none", reason: "소개 화면 신호 없음" };
 }
-/** 문구 규칙과 콘텐츠 평가를 넣을지. 새 화면·재설계와 문구를 고치라는 요청에만 넣는다. 애매하면 넣지 않고 안내를 남긴다. */
+// 모양만 가리키는 이름. 고치는 대상이 이것뿐이면 문구를 다루지 않는다.
+const LOOK = /(?<![검탐모])색|컬러|크기|글꼴|폰트|배치|간격|여백|정렬|위치|레이아웃|\b(?:colou?rs?|sizes?|fonts?|layout|spacing|padding|margins?|alignment|position)\b/i;
+const REMAKE = new RegExp(`(?:(?:새로|다시)[ \\t]+(?:\\S+게[ \\t]+)?(?:만들|만든|디자인|설계|그려|구성|짜)|재설계|재디자인|리디자인|리뉴얼|(?:디자인|설계)(?:해|하))${NOT_DONE}|(?<!(?:don't|do not|never) )\\b(?:redesign|rebuild|create|build|from scratch)\\b`, "i");
+const SCREEN_ITSELF = /(?:화면|페이지|폼|양식|모달|랜딩)(?: ?(?:디자인|전체))?(을|를|이|가|은|는|도)?(?=\s|$)/g;
+const SCREEN_ITSELF_EN = new RegExp(`(?<!(?:don't|do not|never) )\\b${ACTION} (?:(?!(?:of|on|in|at|for|from|to|and)\\b)[\\w-]+ ){0,4}?(?:page|screen|form|view|modal)s?\\b(?=\\s*(?:$|[,;]|(?:and|so|to|with|for|that|which)\\b))(.*)`, "i");
+// 대상을 적지 않고 "고쳐 줘", "더 쉽게 개선해 줘"처럼 앞 문장의 화면을 받는 말
+const BARE_ACTION = new RegExp(`^\\s*(?:(?:좀|더|전체|\\S+[게로]|\\S+기(?=\\s+\\S+게))\\s+)*${ACTION}`, "i");
+/** 화면을 새로 만들거나 화면 자체를 고치라는 요청인지. 화면 안의 한 부분이나 모양을 고치는 요청은 아니다. */
+function wholeScreen(body) {
+  const sentences = body.split(/[.!?。\n]+/).filter(text => text.trim() !== ""), acting = sentences.filter(text => ACTS.test(text));
+  const clause = text => text.split(/고(?=[\s,])|지만\s|,/), ownObject = text => /[을를]\s/.test(text) || LOOK.test(text);
+  return sentences.some(sentence => {
+    const made = sentence.match(REMAKE);
+    if (made) {
+      const words = clause(sentence.slice(0, made.index)).at(-1).trim().split(/\s+/), objects = words.filter(word => /[을를]$/.test(word));
+      const named = objects.length > 0 ? objects.some(word => !LOOK.test(word)) : !LOOK.test(words.at(-1));
+      if (named && !(/^[a-z]/i.test(made[0]) && LOOK.test(sentence.slice(made.index).split(/\b(?:for|with|that|of|on|in)\b/i)[0]))) return true;
+    }
+    const english = sentence.match(SCREEN_ITSELF_EN);
+    if (english && !LOOK.test(english[0])) return true;
+    return [...sentence.matchAll(SCREEN_ITSELF)].some(match => {
+      const particle = match[1] ?? "", tail = `${particle}${sentence.slice(match.index + match[0].length)}`, rest = clause(tail.slice(particle.length))[0];
+      if (EXCLUDED_AFTER.test(tail) || REFERRED_AFTER.test(tail) || ownObject(rest)) return false;
+      if (particle === "") return BARE_ACTION.test(rest) && !/^\s*새\s/.test(rest);
+      if (ACTS.test(rest)) return true;
+      // 화면이 어떻다고만 적은 문장이면 나머지 문장이 다른 대상을 말하지 않을 때만 화면 자체를 고치라는 뜻으로 본다.
+      const others = sentences.filter(text => text !== sentence);
+      return !ACTS.test(sentence) && !LOOK.test(sentence) && (others.some(text => BARE_ACTION.test(text) && !ownObject(text)) || (acting.length === 0 && !others.some(ownObject)));
+    });
+  });
+}
+/**
+ * 문구 규칙과 콘텐츠 평가를 넣을지. 기본은 넣지 않는 것이다. 문구를 고치라는 요청, 화면을 새로 만들거나 화면 자체를 고치라는 요청,
+ * 재설계라고 직접 적은 요청에만 넣는다. 모양만 고치는 요청이면 조용히, 대상을 알 수 없으면 안내를 남기고 넣지 않는다.
+ */
 export function copyNeed(request, requestType, setting) {
   if (setting !== undefined && typeof setting !== "boolean") block("config_invalid", "화면의 intro는 true 또는 false입니다.");
   const body = request.replace(REQUEST_TYPE_LINE, ""), plan = uxPlanNeed(request, requestType);
   const on = reason => ({ on: true, reason, intro: introFor(setting, request) });
   if (COPY_EDIT.test(body)) return on(plan.required ? "redesign" : "copy_edit");
-  const rest = body.replace(STYLE_ONLY, "").replace(LAYOUT_ONLY, "");
-  const reason = !plan.required ? plan.reason : rest !== body && !ACTS.test(rest) ? "layout_only" : null;
-  if (reason === null) return on("redesign");
-  const said = body.match(new RegExp(`(?:${COPY_WORD}|글자만)(.*)`)), kept = said && (new RegExp(`^\\S*\\s*(?:${KEEPS})`).test(said[1]) || EXCLUDED_AFTER.test(said[1]));
-  return { on: false, reason, ...(said && !kept ? { notice: '문구를 고치라는 요청인지 확실하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 문구를 고치려면 "문구를 고쳐 줘"처럼 적는다' } : {}) };
+  if (plan.required && (["request", "config"].includes(requestType.source) || wholeScreen(body))) return on("redesign");
+  const reason = !plan.required ? plan.reason : LOOK.test(body) ? "layout_only" : "unclear";
+  const said = body.match(new RegExp(`(?:${COPY_WORD}|글자만)(.*)`)), kept = said && (new RegExp(`^\\S*\\s*(?:${KEEPS})`).test(said[1]) || EXCLUDED_AFTER.test(said[1]) || /^\S*\s*\S*\s*(?:필요 ?없|없이|말고|제외)/.test(said[1]));
+  return { on: false, reason, ...((said && !kept) || reason === "unclear" ? { notice: '문구를 고치거나 화면을 새로 만드는 요청인지 확실하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 넣으려면 "문구를 고쳐 줘" 또는 "요청 유형: 재설계"처럼 적는다' } : {}) };
 }
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
@@ -1047,7 +1079,7 @@ export const COPY_RULES = [
 // 정식 규칙이 아니라 제안 문서의 한 절이다. 제목 번호와 역할 표가 있는지만 보고 본문 내용에는 기대지 않는다.
 export const INTRO_RULE = { id: "intro", label: "소개 문구 절차(후보)", path: "docs/proposals/2026-12-ds-v2/content/design/content-design-system.md", heading: "#### A4-2.", contains: "" };
 
-/** 규칙 절에서 제품별 근거 표와 근거·해결·알려진 미충족 같은 적용 기록, 검사 명령 줄을 뺀 줄 범위. 남긴 줄은 원문 그대로다. */
+/** 규칙 절에서 제품별 근거 표와 근거·해결·알려진 미충족 같은 적용 기록, 검사 명령 줄을 뺀 줄 범위. 허용한 예외("Owner 결정 예외")는 규칙의 일부라 남긴다. 남긴 줄은 원문 그대로다. */
 function ruleLines(lines, [start, end]) {
   const keep = [];
   let table = null, dropped = false;
@@ -1055,7 +1087,7 @@ function ruleLines(lines, [start, end]) {
     const line = lines[index];
     if (line.startsWith("|")) { table ??= line.split("|")[1].trim() === "근거" ? "record" : "rule"; if (table === "rule") keep.push(index); continue; }
     table = null;
-    if (/^- (?:\*\*)?(?:근거|해결|알려진 미충족|Owner 결정 예외)|^- `\[grep\]`/.test(line)) dropped = true; else if (!/^\s+\S/.test(line)) dropped = false;
+    if (/^- (?:\*\*)?(?:근거|해결|알려진 미충족)|^- `\[grep\]`/.test(line)) dropped = true; else if (!/^\s+\S/.test(line)) dropped = false;
     if (!dropped && line.trim() !== "") keep.push(index);
   }
   // 빈 줄만 사이에 둔 줄은 한 덩어리로 묶는다.

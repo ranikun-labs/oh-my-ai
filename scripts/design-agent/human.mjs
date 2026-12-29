@@ -44,7 +44,7 @@ const WHY = {
 };
 export function choiceLine({ use, by, counts = {} }) {
   const pair = values => (Array.isArray(values) ? values.join("→") : "?");
-  const why = WHY[by] ?? (by === "required" ? `필수 결함이 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "copyUnsure" ? `필수 결함 수는 같고 근거를 확인하지 못한 콘텐츠가 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "design" ? `필수 결함 수는 같고 디자인 지적이 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "visual" ? `결함과 디자인 지적 수는 같고 시각·문구 판단에서 모자란 것이 ${use === "previous" ? "늘어남" : "줄어듦"}` : use === "previous" ? "결함 수는 같고 품질이 나빠진 화면이 있음" : "결함 수가 같고 나빠졌다고 확인된 화면이 없음");
+  const why = WHY[by] ?? (by === "required" ? `필수 결함이 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "copyUnsure" ? `필수 결함과 디자인 지적 수는 같고 근거를 확인하지 못한 콘텐츠가 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "design" ? `필수 결함 수는 같고 디자인 지적이 ${use === "previous" ? "늘어남" : "줄어듦"}` : by === "visual" ? `결함과 디자인 지적 수는 같고 시각·문구 판단에서 모자란 것이 ${use === "previous" ? "늘어남" : "줄어듦"}` : use === "previous" ? "결함 수는 같고 품질이 나빠진 화면이 있음" : "결함 수가 같고 나빠졌다고 확인된 화면이 없음");
   const head = use === "previous" ? "이전 판을 유지함" : "고친 판을 씀";
   const unverified = Array.isArray(counts.unverified) ? `, 확인 못 한 링크·제목 ${pair(counts.unverified)}건` : "", unsure = Array.isArray(counts.copyUnsure) ? `, 근거를 확인하지 못한 콘텐츠 ${pair(counts.copyUnsure)}건` : "", visual = Array.isArray(counts.visual) ? `, 시각·문구 판단 ${pair(counts.visual)}건` : "";
   return `${head}: ${why}(필수 결함 ${pair(counts.required)}건, 디자인 지적 ${pair(counts.design)}건, 품질이 나빠진 화면 ${Number.isInteger(counts.worse) ? counts.worse : "?"}개${unverified}${unsure}${visual})${use === "revised" && counts.worse > 0 ? ". 나빠진 품질은 한계로 남김" : ""}`;
