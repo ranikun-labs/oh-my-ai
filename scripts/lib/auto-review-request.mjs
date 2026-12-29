@@ -11,7 +11,7 @@ import { randomBytes } from "node:crypto";
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const VERDICTS = Object.freeze(["MERGE_READY", "CHANGES_REQUIRED", "BLOCKED"]);
 const VERDICT_KEYS = Object.freeze(["verdict", "blocker", "major", "minor", "reviewed_files", "findings", "missing_context"]);
-// RPL-541: 판정에 필요한 맥락이 부족할 때 적는 목록. 있으면 verdict 는 BLOCKED(판정 불가)다.
+// RPL-541: 판정에 필요한 맥락이 부족할 때 적는 목록. 비어 있지 않으면 판정 불가(INCONCLUSIVE)다. verdict 는 BLOCKED 이거나, 확정 지적이 있는 CHANGES_REQUIRED 다.
 export const MAX_MISSING_CONTEXT = 3;
 export const MISSING_CONTEXT_TEXT_MAX = 200;
 // PR 목적(제목+본문) 합계 상한(UTF-8 바이트). 글자 경계에서만 자른다.
@@ -43,9 +43,7 @@ const SYSTEM_PROMPT = [
 
 const blockedOut = (reason) => ({ blocked: true, reason });
 
-// 요청 생성. 입력이 불완전하거나 판정 불가면 blocked(BLOCKED→MANUAL)로 돌려준다. 예외를 던지지 않는다.
-// scope: null(전체) 또는 { kind: "DELTA", prevHead } (이전 검수 HEAD 이후 변경분만 담겼음을 프롬프트에 알린다). 그 밖의 값은 판정 불가로 막는다.
-// PR 목적 자르기: 제목+본문 합계 UTF-8 바이트를 상한 안에서 글자(코드 포인트) 경계로 자른다. 제목이 상한을 넘으면 본문은 빈다.
+// PR 목적 자르기: 제목+본문 합계 UTF-8 바이트를 상한 안에서 글자(코드 포인트) 경계로 자른다. 제목을 먼저 채우고, 제목이 상한을 다 쓰면 본문에는 남은 바이트가 없어 비어 있다.
 export function clipPurpose({ title = "", body = "" } = {}, maxBytes = PURPOSE_MAX_BYTES) {
   const cut = (text, budget) => {
     let used = 0;
@@ -63,6 +61,8 @@ export function clipPurpose({ title = "", body = "" } = {}, maxBytes = PURPOSE_M
   return { title: t.text, body: b.text, truncated: t.cut || b.cut, bytes: t.used + b.used };
 }
 
+// 요청 생성. 입력이 불완전하거나 판정 불가면 blocked(BLOCKED→MANUAL)로 돌려준다. 예외를 던지지 않는다.
+// scope: null(전체) 또는 { kind: "DELTA", prevHead } (이전 검수 HEAD 이후 변경분만 담겼음을 프롬프트에 알린다). 그 밖의 값은 판정 불가로 막는다.
 // purpose: null 이거나 { title, body, truncated } (CI 가 clipPurpose 로 이미 자른 값). 목적은 작성자의 주장으로만 전달한다.
 export function buildReviewRequest({ pr, headSha, files, model, effort = null, maxInputBytes, maxTokens, scope = null, purpose = null } = {}) {
   const prNumber = pr && typeof pr === "object" ? pr.number : pr;
@@ -301,7 +301,8 @@ export function parseReviewResponse(responseJson, changedPaths) {
   if (expected.size !== reviewed.length || reviewed.some((f) => !expected.has(f))) return parseError("reviewed_files 가 실제 변경 파일 집합과 다름");
   // RPL-541: 맥락 부족 목록. 배열이고 각 항목은 빈 문자열이 아닌 문자열이어야 한다. 개수 초과는 ERROR, 항목 길이는 표시 때 자른다.
   const mc = body.missing_context;
-  if (!Array.isArray(mc) || mc.some((x) => typeof x !== "string" || x.trim() === "")) return parseError("missing_context 형식 오류");
+  // 표시 정리(제어 문자·백틱 제거) 뒤에도 빈 항목이면 형식 오류다(예: 보이지 않는 문자만 있는 항목).
+  if (!Array.isArray(mc) || mc.some((x) => typeof x !== "string" || sanitizeField(x, MISSING_CONTEXT_TEXT_MAX).trim() === "")) return parseError("missing_context 형식 오류");
   if (mc.length > MAX_MISSING_CONTEXT) return parseError("missing_context 항목 수가 상한을 넘음");
   if (body.verdict === "MERGE_READY" && mc.length > 0) return parseError("MERGE_READY 인데 missing_context 가 비어 있지 않음(모순)");
   if (body.verdict === "BLOCKED" && mc.length === 0) return parseError("BLOCKED 인데 missing_context 가 비어 있음(모순)");
@@ -326,7 +327,7 @@ export function parseReviewResponse(responseJson, changedPaths) {
     // 전체 지적 수(개수 필드 합)에서 보여 주는 항목 수를 뺀 값. 상한 초과·형식 오류로 빠진 지적 수다.
     findings,
     findingsOmitted: total - findings.length,
-    // 맥락 부족 목록(표시용으로 정리). verdict 가 BLOCKED 면 판정 불가이고, 그 밖에는 빈 배열이다.
+    // 맥락 부족 목록(표시용으로 정리). 비어 있지 않으면 판정 불가(INCONCLUSIVE)다. 그 밖에는 빈 배열이다.
     missingContext: mc.map((x) => sanitizeField(x, MISSING_CONTEXT_TEXT_MAX)),
     // 응답 본문의 model 필드만 기록한다. 요청 모델을 복사하지 않는다.
     model,

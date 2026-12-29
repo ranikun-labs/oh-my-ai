@@ -2015,4 +2015,41 @@ await t("INCONCLUSIVE 후속: CHANGES_REQUIRED+MAJOR 1+맥락 1 은 INCONCLUSIVE
   const res = lookupPrev([{ id: 11, user: { login: BOT }, body: md }]);
   assert.equal(res.outputs?.prev_head ?? "", "", "맥락이 빠진 HEAD 가 DELTA 기준점이 되었다");
 });
+// ---- RPL-541 품질 후속 2(최종 정리): 3줄 복귀 실패 구분, INCONCLUSIVE 사유 기준, 맥락 항목 형식 ----
+await t("문맥 복귀 실패: 10줄은 상한 초과, 3줄 git 실패면 '3줄 복귀 실패'로 구분하고 호출·교환 0회", async () => {
+  const f = capFetch();
+  const big = `+${"y".repeat(210000)}\n`;
+  const git = (args) => {
+    if (args.includes("--name-only")) return "src/foo.mjs\0";
+    if (args.includes("-U3")) throw new Error("git boom");
+    return args.includes("-U10") ? big : "";
+  };
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: f.fetchImpl, git });
+  assert.equal(r.status, "BLOCKED");
+  assert.ok(r.reason.startsWith("3줄 복귀 실패"), r.reason);
+  assert.equal(r.api_calls, 0);
+  assert.equal(f.messagesCalls(), 0);
+  assert.equal(f.urls.length, 0, "복귀 실패인데 OIDC·교환 요청이 나갔다");
+  const md = renderComment(r);
+  assert.ok(md.includes("- diff 문맥: 3줄 복귀 실패"), md);
+  assert.ok(!md.includes("모두 입력 상한 초과"), "상한 초과로 잘못 적혔다");
+});
+
+await t("INCONCLUSIVE 사유: 확정 결함(blocker+major)이 없으면 맥락 부족 문구, 있으면 확정 지적 문구", async () => {
+  const mk = (over) => ({ ok: true, status: 200, json: async () => ({ model: "m", stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ blocker: 0, major: 0, minor: 1, reviewed_files: ["src/foo.mjs"], findings: [], missing_context: ["맥락 REASONCTX"], verdict: "CHANGES_REQUIRED", ...over }) }], usage: { input_tokens: 1, output_tokens: 1 } }) });
+  const low = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: capFetch(mk({})).fetchImpl, git: fakeGit(["src/foo.mjs"]) });
+  assert.equal(low.status, "INCONCLUSIVE");
+  assert.equal(low.reason, "맥락 부족으로 판정 불가, 로컬 독립 검수 필요");
+  const high = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: capFetch(mk({ major: 1, findings: [{ severity: "MAJOR", file: "src/foo.mjs", line: 1, problem: "조건 → 결과", fix: "고침" }] })).fetchImpl, git: fakeGit(["src/foo.mjs"]) });
+  assert.equal(high.status, "INCONCLUSIVE");
+  assert.equal(high.reason, "확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요");
+});
+
+await t("맥락 항목 형식: 보이지 않는 문자만 있는 항목이 든 응답은 INCONCLUSIVE가 아니라 ERROR(호출은 1회)", async () => {
+  const bad = { ok: true, status: 200, json: async () => ({ model: "m", stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ verdict: "BLOCKED", blocker: 0, major: 0, minor: 0, reviewed_files: ["src/foo.mjs"], findings: [], missing_context: ["\u200b", "`"] }) }], usage: { input_tokens: 1, output_tokens: 1 } }) };
+  const f = capFetch(bad);
+  const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: f.fetchImpl, git: fakeGit(["src/foo.mjs"]) });
+  assert.equal(r.status, "ERROR");
+  assert.equal(r.api_calls, 1);
+});
 console.log(`OK ${passed} tests`);
