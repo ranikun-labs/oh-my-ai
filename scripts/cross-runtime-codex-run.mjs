@@ -71,6 +71,11 @@ function nextActionOf(status, code) {
 // RPL-534 사례 6: a Writer run stopped by its time limit is recorded as "시간 초과" and needs a checkpoint, not a retry.
 const TIMEOUT_NEXT_ACTION = "시간 초과: 자동 재시도 금지. 독립 설계 재검토 후 Checkpoint로 재개 여부를 정한다. AI는 재시도하지 않는다.";
 
+// RPL-168: run() was called but the CLI cannot say whether the Writer child started (no result, or the error came first).
+const UNKNOWN_START_NEXT_ACTION = "시작 여부를 확인할 수 없다. 자동 재시도 금지. Owner 또는 독립 검토 후 Checkpoint로 정한다. AI는 재시도하지 않는다.";
+// RPL-168: run() returned a result, and only the CLI's post-processing failed. priorStatus shows what the run reported.
+const POST_RUN_NEXT_ACTION = "실행 결과는 받았으나 후처리에 실패했다. priorStatus와 failureLedger를 확인한다. 자동 재시도 금지. AI는 재시도하지 않는다.";
+
 function timeoutReport(scope, result) {
   return { kind: "CRITICAL_REPORT", scope, invariantKey: result.ledgerKey ?? null, decision: "CHECKPOINT_REQUIRED",
     occurrences: result.failureLedger?.occurrences ?? null,
@@ -199,19 +204,25 @@ export async function main(args, run = runCodexRequest, read = readFileSync, opt
   } catch {
     // The run already returned, so keep what it reports (writer, threadId, ledger key) and mark it not retryable.
     // Only plain fields are copied: reading other fields of a half-broken result could throw again.
-    return { exitCode: 4, result: indeterminateAfterCall({ code: "POST_RUN_ERROR", result }) };
+    return { exitCode: 4, result: indeterminateAfterCall({ code: "POST_RUN_ERROR", result,
+      nextAction: POST_RUN_NEXT_ACTION }) };
   }
 }
 
 // RPL-168: the CLI's INDETERMINATE result after run() was called. Claim and dispatch are UNKNOWN because the CLI
 // cannot prove whether the child started, so the attempt boundary blocks any retry (fail closed).
-function indeterminateAfterCall({ code, result }) {
+// Only plain fields are copied from a run result, one by one, so a half-broken value cannot throw here again.
+function indeterminateAfterCall({ code, result, nextAction = UNKNOWN_START_NEXT_ACTION }) {
   const keep = (name) => { try { return result?.[name] ?? null; } catch { return null; } };
+  const ledger = (() => { try { const f = result?.failureLedger; return f ? { status: f.status ?? null,
+    code: f.code ?? null, occurrences: f.occurrences ?? null } : null; } catch { return null; } })();
   return { status: "INDETERMINATE", code, retryAllowed: false,
     priorStatus: keep("status"), priorCode: keep("code"),
     threadId: keep("threadId"), writer: keep("writer"), ledgerKey: keep("ledgerKey"),
+    // The failure ledger decision (for example STOP) is kept, so the Owner still sees why the task must not run again.
+    failureLedger: ledger,
     attemptBoundary: { claim_status: "UNKNOWN", dispatch_status: "UNKNOWN" },
-    nextAction: "시작 여부를 확인할 수 없다. 자동 재시도 금지. Owner 또는 독립 검토 후 Checkpoint로 정한다. AI는 재시도하지 않는다." };
+    nextAction };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const response = await main(process.argv.slice(2));

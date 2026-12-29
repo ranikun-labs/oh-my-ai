@@ -436,6 +436,22 @@ await test("RPL-168 (a) an error after the Writer child started is INDETERMINATE
   assert.deepEqual(r.result.attemptBoundary, { claim_status: "UNKNOWN", dispatch_status: "UNKNOWN" }, JSON.stringify(r.result));
 });
 
+// The real runner throws here: the Writer lock record no longer matches what the runner wrote, so its final
+// rewrite fails. The lock must stay held (no automatic release), and the CLI must not report NOT_RUN.
+await test("RPL-168 (a2) real runner: a lock record changed at exec makes the runner throw; CLI reports UNKNOWN", async () => {
+  const f = fixture("edit_out_of_scope_worktree", "RPL-168-A2");
+  const lock = path.join(f.deps.stateRoot, "writer-locks", "task-RPL-168-A2.lock");
+  const inner = f.deps.spawn;
+  f.deps.spawn = (exe, args, options) => { const child = inner(exe, args, options); if (args.includes("exec")) fs.appendFileSync(lock, " "); return child; };
+  const r = await cliWithRun(f, realRun(f));
+  assert.equal(spawnCount(f), 1, "the Writer child was started");
+  assert.equal(r.exitCode, 4, JSON.stringify(r.result));
+  assert.equal(r.result.code, "RUN_OUTCOME_UNKNOWN", JSON.stringify(r.result));
+  assert.equal(r.result.status, "INDETERMINATE", JSON.stringify(r.result));
+  assert.equal(r.result.retryAllowed, false);
+  assert.ok(fs.existsSync(lock), "the lock must stay held");
+});
+
 await test("RPL-168 (b) an error before the Writer run is called stays BLOCKED with NOT_RUN and spawns nothing", async () => {
   const f = fixture("edit_out_of_scope_worktree", "RPL-168-B");
   const r = await main(["--request", path.join(root, "missing-request.json"), "--prompt", path.join(root, "missing.txt"),
@@ -473,6 +489,10 @@ await test("RPL-168 (d) an error after the Writer run returned keeps that run's 
   assert.equal(r.result.retryAllowed, false);
   assert.ok(r.result.writer && r.result.writer.taskId === "RPL-168-D", JSON.stringify(r.result));
   assert.notEqual(r.result.code, "REQUEST_INVALID", JSON.stringify(r.result));
+  assert.equal(r.result.code, "POST_RUN_ERROR", JSON.stringify(r.result));
+  assert.match(r.result.nextAction, /후처리에 실패/, JSON.stringify(r.result));
+  assert.match(r.result.nextAction, /자동 재시도 금지/, JSON.stringify(r.result));
+  assert.ok(r.result.failureLedger && r.result.failureLedger.status === "ALLOW", JSON.stringify(r.result));
 });
 
 console.log(`cli failure gate tests passed: ${count}`);
