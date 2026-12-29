@@ -72,6 +72,21 @@ const readRequestFile = file => {
 };
 
 /**
+ * 넣으려 했지만 빠진 디자인 규칙(NOT_RUN)을 앞쪽 한 줄로 모은다. 해당 없음(SKIPPED)과 의도한 제외는 세지 않는다.
+ * 같은 규칙이 앞뒤 기록에 둘 있으면 뒤 기록 하나만 센다. 배열이 아닌 기록은 아무것도 세지 않는다.
+ */
+function missedRulesLine(record, head = "전달 못한 디자인 규칙", tail = "이 규칙 없이 만든 결과임") {
+  const latest = new Map();
+  for (const rules of [record?.expression_rules, record?.required_rules, record?.expert_rules]) {
+    if (!Array.isArray(rules)) continue;
+    for (const rule of rules) if (rule !== null && typeof rule === "object" && !Array.isArray(rule)) latest.set(typeof rule.id === "string" ? rule.id : Symbol(), rule);
+  }
+  const missed = [...latest.values()].filter(rule => rule.status === "NOT_RUN");
+  const label = rule => (typeof rule.label === "string" ? rule.label : String(rule.id ?? "이름 없음")), why = rule => (typeof rule.reason === "string" && rule.reason !== "" ? rule.reason : "이유 없음");
+  return missed.length > 0 ? [`${head} ${missed.length}개: ${missed.map(rule => `${label(rule)}(${why(rule)})`).join(", ")}. ${tail}`] : [];
+}
+
+/**
  * 받은 사람이 규칙 준수, 디자인 품질, 제품 자료를 서로 대신해 읽지 않게 세 줄로 나눈다.
  * 상태와 완료 조건은 바꾸지 않는다. 평가가 끝나지 않았거나 기록이 무효인 실행은 "평가하지 못함"이다.
  */
@@ -86,6 +101,7 @@ function verdictLines({ status, run, runDir }) {
     `규칙 준수: ${evaluated ? `${ruleCounts(open, of, version => steps.find(step => step.id === "evaluate" && step.version === version))}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : of("checks")?.defect_count > 0 ? `. 자동 측정에서 찾은 결함 ${of("checks").defect_count}건` : ""}`}`,
     `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
     `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
+    ...missedRulesLine(run),
     ...contentLines(run, of, { unusable, evaluated, partial }),
   ];
 }
@@ -361,6 +377,7 @@ function printContext(info) {
     `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
     ...info.gaps.map(gap => gapNotice(gap)), ...info.request_outputs.map(outputNotice),
+    ...missedRulesLine(info, "전달 못할 디자인 규칙", "이 규칙 없이 만들게 됨"),
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     ...(info.content_contract.items.length + info.content_contract.states.length > 0 || info.content_contract.common.status !== "unknown" ? [contractLine(info.content_contract)] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
