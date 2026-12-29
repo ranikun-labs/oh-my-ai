@@ -1027,4 +1027,3 @@ test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바�
   assert.match(kept.out, /허용 계정 목록: 그대로/);
   assert.equal(kept.out.includes(HUB_ACCOUNTS), false, "값을 출력하지 않는다");
 });
-

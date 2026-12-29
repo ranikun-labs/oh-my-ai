@@ -1268,4 +1268,3 @@ test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바�
   assert.equal(kept.status, 0, outKept);
   assert.match(outKept, /허용 계정 목록: 그대로/);
 });
-
