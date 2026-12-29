@@ -2,6 +2,8 @@
 // RPL-541: GitHub Actions 에서 Owner 가 라벨로 고른 PR 1건에 대해 Anthropic Messages API 를 1회 호출하는 advisory transport.
 // 원칙:
 // - 결과는 병합 자격 없는 advisory 다(advisory:true, receipt_recorded:false). 검수 영수증(review-receipt)을 쓰지 않는다.
+// RPL-541 품질: PR 제목·본문은 이벤트 파일(GITHUB_EVENT_PATH)에서만 읽는 '목적'이며 작성자의 주장이다. API 로 다시 읽지 않고, 결과·코멘트·로그에 본문을 싣지 않는다.
+// RPL-541 품질: diff 문맥은 -U10 이 기본이고, 요청이 입력 상한을 넘을 때만 -U3 로 다시 만든다. 판정 BLOCKED(맥락 부족)는 INCONCLUSIVE(판정 불가)로 기록하며 정상 완료가 아니다.
 // - 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL).
 // - 인증은 Workload Identity Federation(WIF)만 쓴다. GitHub OIDC 요청 토큰 → JWT → Anthropic 단기 access token 교환 → Bearer 로 Messages 호출. 장기 API Key 는 읽지도 쓰지도 않는다.
 // - 토큰 교환은 모든 가드(보호 경로·모델·입력)를 통과한 뒤에만 한다. 교환 재시도 0회, 토큰은 디스크에 쓰지 않는다.
@@ -12,10 +14,10 @@
 // 보호 경로 검사는 항상 PR 전체 파일로 한다. 이전 지적이 닫혔는지는 확인하지 않는다(후속 과제).
 // 사용: node scripts/auto-review-ci.mjs --repo <owner/repo> --pr <N> --head <40자 SHA> --base <40자 SHA> [--prev <40자 SHA>] [--out-json <경로>] [--out-md <경로>]
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isProtectedAutoPath } from "./lib/auto-review.mjs";
-import { buildReviewRequest, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
+import { buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
@@ -24,7 +26,7 @@ export const OIDC_AUDIENCE = "https://api.anthropic.com";
 export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 // RPL-541: effort(output_config)는 문서 예제 버전 2026-10-21 에서 확인된 값이다. 이 버전은 temperature/top_p/top_k 를 제거했고 우리는 보내지 않는다.
 export const ANTHROPIC_VERSION = "2026-10-21";
-// 모델: 코드에 고정하지 않는다. 모델 선택은 비공개 정책과 Environment 변수 AI_REVIEW_MODEL 몫이다. 미설정·형식 오류면 호출하지 않는다(NOT_RUN).
+// 모델: 코드에 고정하지 않는다. 모델 선택은 비공개 정책과 Environment secrets 의 AI_REVIEW_MODEL 몫이다. 미설정·형식 오류면 호출하지 않는다(NOT_RUN).
 export const MODEL_FORMAT = /^claude-[a-z0-9.-]{1,64}$/;
 // thinking 이 켜진 모델은 thinking 과 본문을 합쳐 max_tokens 를 쓴다. 1024 면 잘리므로 4096 으로 올린다.
 export const MAX_TOKENS = 4096;
@@ -33,6 +35,16 @@ export const EFFORT_DEFAULT = "medium";
 // RPL-541 effort: Environment 변수 AI_REVIEW_EFFORT 로 고를 수 있는 값. 그 밖의 값(xhigh·max·대문자·오타)은 호출 없이 NOT_RUN 이다(비용 큰 강도는 CI 경로에서 막는다).
 export const EFFORT_ALLOWED = ["low", "medium", "high"];
 export const MAX_INPUT_BYTES = 200000;
+// RPL-541 품질: diff 문맥 줄 수. 기본 10줄, 입력 상한을 넘을 때만 3줄로 복귀한다.
+export const DIFF_CONTEXT_LINES = 10;
+export const DIFF_CONTEXT_FALLBACK_LINES = 3;
+// PR 목적을 읽지 못한 고정 사유(결과·코멘트에 그대로 쓴다. 이벤트 원문은 싣지 않는다).
+export const PURPOSE_REASON = Object.freeze({
+  NO_EVENT: "이벤트 파일 없음",
+  READ_FAILED: "이벤트 읽기 실패",
+  MISMATCH: "이벤트의 PR 번호 또는 head SHA 가 인자와 다름",
+  EMPTY: "제목·본문 없음",
+});
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const TIMEOUT_MS = 120000;
 const ADVISORY_HEADLINE = "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님";
@@ -58,6 +70,10 @@ function base(extra) {
     finding_details_omitted: null,
     // RPL-541 DELTA: 검수 범위. kind 는 FULL(PR 전체) 또는 DELTA(이전 검수 HEAD 이후 변경분)다.
     scope: null,
+    // RPL-541 품질: 맥락 부족 목록(INCONCLUSIVE 일 때만 채운다), PR 목적 상태(본문 원문은 없다), diff 문맥 줄 수.
+    missing_context: null,
+    purpose: null,
+    diff_context: null,
     model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
@@ -157,7 +173,27 @@ export function decideScope({ prevSha, prevMergeBase, headSha, baseSha, git }) {
 
 // 변경 파일 목록(경로만). --no-ext-diff·--no-textconv: 외부 diff 드라이버·textconv 가 실행되지 않게 한다(PR 쪽 속성이 코드를 실행하지 못하게).
 const gitNames = (git, range) => git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", range]).split("\0").filter((s) => s !== "");
-const gitPatches = (git, range, paths) => paths.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", range, "--", path]) }));
+// RPL-541 품질: 문맥 줄 수는 -U 로 명시한다(기본 10). 호출자가 3을 넘기면 복귀 경로다.
+const gitPatches = (git, range, paths, lines = DIFF_CONTEXT_LINES) => paths.map((path) => ({ path, patch: git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", `-U${lines}`, range, "--", path]) }));
+
+// RPL-541 품질: PR 목적. 이벤트 파일의 PR 번호·head SHA 가 인자와 같을 때만 쓴다. 본문 원문은 반환 값에 넣지 않고, 목적 텍스트(잘린 값)만 요청 조립에 넘긴다.
+export function readPrPurpose({ env = {}, pr, headSha, readFile = readFileSync }) {
+  const fail = (reason) => ({ status: "전달 안 함", reason, text: null, status_detail: null });
+  const path = env.GITHUB_EVENT_PATH;
+  if (typeof path !== "string" || path.trim() === "") return fail(PURPOSE_REASON.NO_EVENT);
+  let event;
+  try {
+    event = JSON.parse(readFile(path, "utf8"));
+  } catch {
+    return fail(PURPOSE_REASON.READ_FAILED);
+  }
+  const p = event && typeof event === "object" ? event.pull_request : null;
+  if (!p || typeof p !== "object" || p.number !== pr || !p.head || typeof p.head !== "object" || p.head.sha !== headSha) return fail(PURPOSE_REASON.MISMATCH);
+  if (typeof p.title !== "string" || (p.body !== null && p.body !== undefined && typeof p.body !== "string")) return fail(PURPOSE_REASON.READ_FAILED);
+  const clipped = clipPurpose({ title: p.title, body: p.body ?? "" });
+  if (clipped.title === "" && clipped.body === "") return fail(PURPOSE_REASON.EMPTY);
+  return { status: "전달", reason: null, text: clipped, status_detail: { truncated: clipped.truncated, bytes: clipped.bytes } };
+}
 
 // RPL-541 MINOR-1: 이번 실행의 합류점(base 와 새 HEAD 의 merge-base). 구하지 못하면 null(UNKNOWN)이고 다음 실행의 기준점이 되지 않는다.
 function headMergeBase(git, baseSha, headSha) {
@@ -169,7 +205,7 @@ function headMergeBase(git, baseSha, headSha) {
   }
 }
 
-export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy } = {}) {
+export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync } = {}) {
   let secrets = [];
   const ctx = {
     repo: isValidRepo(repo) ? repo : null,
@@ -205,25 +241,37 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
     return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
   }
 
+  // PR 목적(작성자 주장). 목적을 못 읽으면 목적 없이 진행하고 사유를 남긴다.
+  const purposeRead = readPrPurpose({ env, pr: ctx.pr, headSha, readFile });
+  ctx.purpose = purposeRead.status === "전달"
+    ? { status: "전달", reason: null, truncated: purposeRead.status_detail.truncated, bytes: purposeRead.status_detail.bytes }
+    : { status: "전달 안 함", reason: purposeRead.reason, truncated: false, bytes: 0 };
+
   // 검수 범위. DELTA 의 git 이 실패하면 BLOCKED 가 아니라 전체 검수로 돌아간다.
   const decided = decideScope({ prevSha, prevMergeBase, headSha, baseSha, git });
   ctx.scope = { kind: decided.kind, prev_head: decided.prev_head, reason: decided.reason, merge_base: mergeBase };
-  let files = null;
-  if (decided.kind === "DELTA") {
-    try {
-      files = gitPatches(git, `${prevSha}..${headSha}`, decided.paths);
-    } catch {
-      ctx.scope = { kind: "FULL", prev_head: decided.prev_head, reason: "git 오류로 이전 HEAD 이후 변경분을 얻지 못해 전체 검수로 전환", merge_base: mergeBase };
+  let useDelta = decided.kind === "DELTA";
+  // 고정 HEAD 의 patch 를 문맥 n줄로 모은다. 실패는 {ok:false}로 돌려 BLOCKED 로 끝낸다(예외를 밖으로 던지지 않는다).
+  const loadPatches = (n) => {
+    if (useDelta) {
+      try {
+        return { ok: true, files: gitPatches(git, `${prevSha}..${headSha}`, decided.paths, n) };
+      } catch {
+        useDelta = false;
+        ctx.scope = { kind: "FULL", prev_head: decided.prev_head, reason: "git 오류로 이전 HEAD 이후 변경분을 얻지 못해 전체 검수로 전환", merge_base: mergeBase };
+      }
     }
-  }
-  if (files === null) {
+    let all;
     try {
-      files = gitPatches(git, `${baseSha}...${headSha}`, fullNames);
+      all = gitPatches(git, `${baseSha}...${headSha}`, fullNames, n);
     } catch {
-      return out({ status: "BLOCKED", reason: "git 으로 변경 파일·patch 를 얻지 못함(판정 불가)" });
+      return { ok: false, reason: "git 으로 변경 파일·patch 를 얻지 못함(판정 불가)" };
     }
-  }
-  if (files.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
+    return all.length === 0 ? { ok: false, reason: "변경 파일 확인 불가" } : { ok: true, files: all };
+  };
+  const first = loadPatches(DIFF_CONTEXT_LINES);
+  if (!first.ok) return out({ status: "BLOCKED", reason: first.reason });
+  const files = first.files;
 
   const model = typeof env.AI_REVIEW_MODEL === "string" ? env.AI_REVIEW_MODEL.trim() : "";
   if (!MODEL_FORMAT.test(model)) return out({ status: "NOT_RUN", reason: "모델 미설정(AI_REVIEW_MODEL)" });
@@ -234,8 +282,18 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   const effort = effortRaw === "" ? EFFORT_DEFAULT : effortRaw;
   if (!EFFORT_ALLOWED.includes(effort)) return out({ status: "NOT_RUN", reason: "추론 강도 설정 오류(AI_REVIEW_EFFORT)" });
   ctx.effort = { requested: effort, observed: null };
-  const scopeForPrompt = ctx.scope.kind === "DELTA" ? { kind: "DELTA", prevHead: ctx.scope.prev_head } : null;
-  const built = buildReviewRequest({ pr: ctx.pr, headSha, files, model, effort, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeForPrompt });
+  const scopeOf = () => (ctx.scope.kind === "DELTA" ? { kind: "DELTA", prevHead: ctx.scope.prev_head } : null);
+  const purposeArg = purposeRead.status === "전달" ? purposeRead.text : null;
+  const requestFor = (patchFiles) => buildReviewRequest({ pr: ctx.pr, headSha, files: patchFiles, model, effort, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeOf(), purpose: purposeArg });
+  let built = requestFor(files);
+  if (!built.blocked) ctx.diff_context = { lines: DIFF_CONTEXT_LINES, fallback: false };
+  // 입력 상한(명시 필드 overLimit)을 넘었을 때만 문맥을 3줄로 줄여 한 번 더 만든다. 그래도 넘으면 BLOCKED, 호출 0회.
+  if (built.blocked && built.overLimit) {
+    const second = loadPatches(DIFF_CONTEXT_FALLBACK_LINES);
+    if (!second.ok) return out({ status: "BLOCKED", reason: second.reason, diff_context: { lines: null, fallback: true, exhausted: true } });
+    built = requestFor(second.files);
+    ctx.diff_context = built.blocked ? { lines: null, fallback: true, exhausted: true } : { lines: DIFF_CONTEXT_FALLBACK_LINES, fallback: true };
+  }
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
 
   const missing = WIF_VARS.filter((k) => typeof env[k] !== "string" || env[k].trim() === "");
@@ -289,15 +347,18 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
     }
     const c = parsed.counts;
+    // RPL-541 품질: BLOCKED 는 맥락 부족으로 판정 불가다. 정상 완료(COMPLETED)가 아니라 INCONCLUSIVE 로 기록하고, 같은 HEAD 재호출은 워크플로 중복 확인이 막는다.
+    const inconclusive = parsed.verdict === "BLOCKED";
     return out({
-      status: "COMPLETED",
-      reason: parsed.reason,
+      status: inconclusive ? "INCONCLUSIVE" : "COMPLETED",
+      reason: inconclusive ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요" : parsed.reason,
       api_calls: 1,
       verdict: parsed.verdict,
       findings: c,
       findings_count: c.blocker + c.major + c.minor,
       finding_details: parsed.findings,
       finding_details_omitted: parsed.findingsOmitted,
+      missing_context: parsed.missingContext,
       // scope 는 ctx 에서 이미 들어가 있다(out 이 ctx 를 합친다).
       // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
       model: { requested: model, observed: parsed.model },
@@ -384,6 +445,30 @@ function failureLineOf(r) {
   return parseFailureLine(line) ? [line] : [];
 }
 
+// RPL-541 품질: diff 문맥 줄 수 한 줄. 문맥 줄 수는 AI 가 쓴 값이 아니라 CI 가 정한 값이다.
+function diffContextLine(r) {
+  const d = r.diff_context;
+  if (!d) return "- diff 문맥: UNKNOWN(요청을 만들지 못함)";
+  if (d.exhausted === true) return "- diff 문맥: 10줄·3줄 모두 입력 상한 초과(요청을 만들지 않음, 호출 0회)";
+  if (!Number.isInteger(d.lines)) return "- diff 문맥: UNKNOWN";
+  return d.fallback ? `- diff 문맥: ${d.lines}줄 (입력 상한 초과로 10줄에서 복귀)` : `- diff 문맥: ${d.lines}줄`;
+}
+
+// RPL-541 품질: PR 목적 한 줄. 본문 원문은 싣지 않고 전달 여부와 잘림만 적는다.
+function purposeLine(r) {
+  const p = r.purpose;
+  if (!p) return "- PR 목적: 전달 안 함(검수 전 막힘)";
+  if (p.status === "전달") return `- PR 목적: 전달(작성자 주장, 검증되지 않음${p.truncated ? ", 4,096바이트 상한으로 잘림" : ""})`;
+  return `- PR 목적: 전달 안 함(${sanitizeField(p.reason ?? "UNKNOWN", 100)})`;
+}
+
+// RPL-541 품질: 맥락 부족 목록. INCONCLUSIVE 결과에서만 채워진다.
+function renderMissingContext(r) {
+  const list = Array.isArray(r.missing_context) ? r.missing_context : [];
+  if (list.length === 0) return [];
+  return ["", "### 필요한 맥락 (AI가 쓴 글이며 확인되지 않음)", ...list.map((x, i) => `${i + 1}. \`${sanitizeField(x, 200)}\``)];
+}
+
 export function renderComment(r) {
   return [
     // 숨은 마커: 워크플로가 같은 HEAD 의 재호출을 막는 데 쓴다.
@@ -394,7 +479,9 @@ export function renderComment(r) {
     ...failureLineOf(r),
     `- HEAD SHA: ${show(r.head_sha)}`,
     scopeLine(r),
+    diffContextLine(r),
     mergeBaseLine(r),
+    purposeLine(r),
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
     `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
@@ -402,6 +489,7 @@ export function renderComment(r) {
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
     `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
     "- 비용 금액: UNKNOWN",
+    ...renderMissingContext(r),
     ...renderFindings(r),
     "",
   ].join("\n");
