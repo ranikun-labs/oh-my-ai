@@ -44,6 +44,7 @@ const RULES = {
 - **해결(제품A):** 기록-1009
 - **알려진 미충족(제품A):** 기록-1010
   - 이어진 기록-1011
+- **Owner 결정 예외(제품A):** 허용한 문구-1014
 - 규칙 줄-1012
 
 ## 4. 다음 절
@@ -95,7 +96,7 @@ test("요청 고르기: 문구를 고치거나 새로 만드는 요청에만 켜
 
 test("소개 화면: 설정이나 요청문이 분명히 가리킬 때만 켜고, 제외·본보기·링크·홈 화면은 켜지 않고 알린다", () => {
   for (const request of [LANDING, "서비스 소개 화면을 다시 디자인해 줘", "랜딩 페이지 문구만 다듬어 줘", "Create a landing page"]) assert.deepEqual([need(request).intro.on, need(request).intro.by], [true, "request"], request);
-  for (const request of ["랜딩 페이지는 빼고 로그인 화면을 새로 만들어 줘", "랜딩 페이지처럼 설정 화면을 만들어 줘", "랜딩 페이지로 가는 링크를 추가해 줘", "홈 화면을 새로 만들어 줘"]) assert.deepEqual([need(request).intro.on, need(request).intro.notice], [false, true], request);
+  for (const request of ["랜딩 페이지는 빼고 로그인 화면을 새로 만들어 줘", "랜딩 페이지처럼 설정 화면을 만들어 줘", "홈 화면을 새로 만들어 줘"]) assert.deepEqual([need(request).intro.on, need(request).intro.notice], [false, true], request);
   for (const request of ["로그인 화면을 새로 만들어 줘", "자기소개 화면을 새로 만들어 줘"]) assert.deepEqual([need(request).intro.on, need(request).intro.notice], [false, undefined], request);
   assert.deepEqual([need("홈 화면을 새로 만들어 줘", true).intro.on, need(LANDING, false).intro.on, need("색상만 바꿔 줘", true).on], [true, false, false], "설정이 먼저이고, 색만 바꾸는 요청에는 설정이 있어도 넣지 않는다");
   assert.throws(() => need(LANDING, "yes"), /intro/);
@@ -105,7 +106,7 @@ test("전달: 문구만 고치는 요청은 구조안 없이 규칙 줄만 원�
   const r = await runWith(COPY_ONLY, rules());
   assert.equal(r.prompts.length, 2);
   for (const prompt of r.prompts) {
-    for (const mark of [1001, 1002, 1004, 1006, 1012]) assert.ok(prompt.includes(`-${mark}`), `${mark}`);
+    for (const mark of [1001, 1002, 1004, 1006, 1012, 1014]) assert.ok(prompt.includes(`-${mark}`), `${mark}`);
     for (const mark of [1000, 1003, 1005, 1007, 1008, 1009, 1010, 1011, 1013, 2002]) assert.ok(!prompt.includes(`-${mark}`), `${mark}`);
     assert.match(prompt, /승인된 제품 정본\(고지·정책·용어\), UX 문구 규칙, 소개 문구 후보 순서/);
     assert.match(prompt, /제품 말투 정본이 없다/);
@@ -134,6 +135,24 @@ test("전달: 색·배치·문구와 무관한 수정의 요청문과 답 형식
     assert.deepEqual([full.run.copy.on, full.run.copy.sections, fakeVerify(full.runDir).reasons], [false, undefined, []]);
     assert.ok(!status(full).includes("문구 규칙"));
   }
+});
+
+// 고치는 대상이 색·크기·글꼴·배치·간격·위치뿐이면 "만"이 있든 없든, 동사가 무엇이든 문구 규칙을 넣지 않는다.
+const LOOK_REQUESTS = ["색상만 바꿔 줘", "배치만 바꿔 줘", "버튼 간격만 줄여 줘", "글자 크기만 키워 줘", "요청 유형: 부분 수정\n아이콘을 바꿔 줘", "Only adjust the spacing", "카드 간격만 좁혀 줘", "버튼 위치만 오른쪽으로 옮겨 줘", "정렬만 맞춰 줘", "여백만 넓혀 줘", "폰트만 바꿔 줘",
+  "색상만 바꿔 줘. 문구는 바꾸지 마", "버튼 색상을 바꿔 줘", "카드 간격을 줄여 줘", "색과 여백만 조금 손봐 줘", "Just change the colors", "배치를 조정해 줘", "로그인 화면의 버튼 색상을 바꿔 줘", "로그인 화면은 간격을 줄여 줘", "로그인 화면이 답답하다. 여백을 넓혀 줘", "로그인 화면 버튼 색을 바꿔 줘", "배치를 새로 만들어 줘", "문구 수정 없이 색상을 바꿔 줘", "로그인 화면을 파란색으로 바꿔 줘", "로그인 화면은 그대로 두고 여백만 줄여 줘", "Change the colors of the login page", "Fix the login page spacing"];
+const WORD_REQUESTS = ["문구만 다듬어 줘", "빈 상태 문구를 고쳐 줘", "로그인 화면의 문구를 다듬어 줘", "로그인 화면을 새로 만들어 줘", "새 설정 화면을 만들어 줘", "주문 목록을 새로 만들어 줘", "로그인 화면이 답답하다. 고쳐 줘", "로그인 화면을 개선해 줘", "로그인 화면 좀 더 보기 쉽게 개선해 줘", "로그인 화면이 답답하다. 더 보기 쉽게 고쳐 줘", "로그인 화면을 고치고 색도 바꿔 줘", "로그인 화면 디자인을 바꿔 줘", "Redesign the login screen", "Improve the login page", "색상만 유지하고 새로 만들어 줘", "요청 유형: 재설계\n더 편하게 해 줘", LANDING];
+test("바이트 비교: 모양만 고치는 요청은 문구 자료가 없을 때와 요청문·답 형식이 같고, 문구·새 화면·화면 전체 요청만 달라진다", async () => {
+  const must = { output: verdict({ issues: [{ severity: "must", area: "여백", fix: "맞춘다", evidence: ["m375.png"] }] }) }, answers = [good, must, { html: html("<p>고침</p>") }, pass];
+  for (const request of LOOK_REQUESTS) {
+    const [plain, full] = [await runWith(request, rules(() => {}, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); product.screens.list.intro = true; }), ...answers)];
+    const same = r => r.ai.calls.map(call => [call.prompt.replace(/(design|product)-\d+/g, "$1-N"), JSON.stringify(call.schema)]);
+    assert.equal(full.ai.calls.length, 4, request);
+    assert.deepEqual(same(plain), same(full), request);
+    assert.ok(full.run.copy.on === false && !full.run.copy.notice && full.ai.calls.every(call => !/<콘텐츠>|UX 문구|message\(/.test(call.prompt)), request);
+  }
+  for (const request of WORD_REQUESTS) assert.equal(need(request).on, true, request);
+  for (const request of ["아이콘을 둥글게 바꿔 줘", "랜딩 페이지로 가는 링크를 추가해 줘", "로그인 화면 버튼 고쳐 줘", "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요"]) assert.deepEqual([need(request).on, Boolean(need(request).notice)], [false, true], `애매하면 끄고 알린다: ${request}`);
+  assert.equal(copyNeed("버튼 색상을 바꿔 줘", { value: "redesign", source: "config" }).on, true, "설정에 재설계로 적었으면 따른다");
 });
 
 test("전달: 소개 화면은 후보 절차와 문구 칸을 받고, 평가는 가치 전달을 더 답한다", async () => {
@@ -237,6 +256,12 @@ test("판 고르기: 문구가 나아져도 사실이 틀리게 된 판은 쓰�
   assert.match(status(doubled), /근거를 확인하지 못한 콘텐츠 2→0건/);
   assert.deepEqual(fakeVerify(doubled.runDir).reasons, []);
   assert.deepEqual(chooseVersion({ before: ["visual|finish"], after: ["copy-unsure|fact|0"] }).use, "previous");
+  // 모름의 수는 확정된 디자인 지적보다 앞서지 않는다.
+  const must = (...areas) => verdict({ issues: areas.map(area => ({ severity: "must", area, fix: "맞춘다", evidence: ["m375.png"] })) }), unsure = answer("fact", "unknown", { screen: "주문" });
+  const fixedMust = await runWith(COPY_ONLY, rules(), PAGE, { output: must("여백") }, { html: html("<p>고침</p>") }, said(unsure));
+  assert.deepEqual([fixedMust.run.final_version, fixedMust.run.selection.by], [2, "design"]);
+  const newMust = await runWith(COPY_ONLY, rules(), PAGE, said(unsure, answer("clarity", "below")), { html: html("<p>고침</p>") }, { output: must("여백", "정렬") });
+  assert.deepEqual([newMust.run.final_version, newMust.run.selection.by], [1, "design"]);
   assert.equal(chooseVersion({ before: ["copy|fact|0"], after: ["copy-quality|clarity", "visual|finish"] }).by, "required");
 });
 
