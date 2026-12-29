@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTRACT_FIELDS, runJiraTicketCreateWorkflow } from "./lib/jira-ticket-create-workflow.mjs";
@@ -422,6 +423,53 @@ try {
   assert.equal((await pass.ledger.readClassificationAuthority("RPL-201")).read_authority, "none");
   console.log("PASS: Reader quarantines Ledger Origin Type ID and OriginRef tampering");
 
+  // RPL-520: the final record name must never be visible before its content is complete.
+  // The probe runs synchronously at the moment the record is serialized, i.e. after the
+  // writer has started the write and before it finishes. That is when a second caller
+  // could read the final name. No sleeps, no retries.
+  const partialIntent = { ...intent, create_request_id: "g3-fixture-partial-0001" };
+  const partialDir = join(root, "partial-visible");
+  const partialPath = join(partialDir, "intents",
+    createHash("sha256").update(partialIntent.create_request_id, "utf8").digest("hex") + ".json");
+  const observedDuringWrite = [];
+  const realStringify = JSON.stringify;
+  JSON.stringify = function stringifyWithProbe(value, ...rest) {
+    if (value?.create_request_id === partialIntent.create_request_id && value.phase === "pending")
+      observedDuringWrite.push(existsSync(partialPath) ? readFileSync(partialPath, "utf8") : null);
+    return realStringify.call(this, value, ...rest);
+  };
+  let partialOutcome;
+  try {
+    partialOutcome = await createG3FileLedger({ root: partialDir, ledgerRef }).persistIntent(partialIntent);
+  } finally { JSON.stringify = realStringify; }
+  assert.equal(observedDuringWrite.length, 1, "probe must observe the write exactly once");
+  assert.deepEqual(observedDuringWrite, [null], "final name must not exist with partial content during the write");
+  assert.equal(partialOutcome.created_new, true);
+  const duplicateDir = join(root, "partial-duplicate");
+  const [first, second] = await Promise.all([
+    createG3FileLedger({ root: duplicateDir, ledgerRef }).persistIntent(partialIntent),
+    createG3FileLedger({ root: duplicateDir, ledgerRef }).persistIntent(partialIntent),
+  ]);
+  assert.equal([first, second].filter(r => r.created_new).length, 1, "exactly one caller creates the Intent");
+  assert.equal([first, second].filter(r => r.status === "duplicate").length, 1, "the other caller sees a duplicate");
+  console.log("PASS: a second caller never sees a partial pending Intent; exactly one created, one duplicate");
+
+  // A temporary file left by a crash is ignored; an empty final record is still refused.
+  const leftoverDir = join(root, "leftover-temp");
+  const leftoverIntent = { ...intent, create_request_id: "g3-fixture-leftover-0001" };
+  const leftoverLedger = createG3FileLedger({ root: leftoverDir, ledgerRef });
+  const leftoverTemp = join(leftoverDir, "intents", "." + "a".repeat(32) + ".tmp");
+  await mkdir(join(leftoverDir, "intents"), { recursive: true });
+  await writeFile(leftoverTemp, "", "utf8");
+  assert.equal((await leftoverLedger.persistIntent(leftoverIntent)).created_new, true);
+  assert.equal((await leftoverLedger.persistIntent(leftoverIntent)).status, "duplicate");
+  assert.equal(await readFile(leftoverTemp, "utf8"), "", "leftover temporary file is not touched");
+  const emptyId = "g3-fixture-empty-final-0001";
+  await writeFile(join(leftoverDir, "intents",
+    createHash("sha256").update(emptyId, "utf8").digest("hex") + ".json"), "", "utf8");
+  await assert.rejects(() => leftoverLedger.persistIntent({ ...intent, create_request_id: emptyId }),
+    /existing pending Intent JSON is corrupt/);
+  console.log("PASS: leftover temporary file is tolerated; an empty final Intent file is still refused");
 
   console.log("G3 offline supervised Adapter/Origin Ledger fixtures passed");
 } finally { await rm(root, { recursive: true, force: true }); }
