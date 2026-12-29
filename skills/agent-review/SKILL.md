@@ -37,6 +37,7 @@ CI: <run 링크> <결과>
 Knowledge: <후보 n건 | 없음>
 ```
 - 이 코멘트가 병합 가드가 읽는 검수 기록이다(required 저장소). 같은 HEAD의 최신 기록이 Review: MERGE_READY이고 Writer·Reviewer가 서로 달라야 한다. 위조 방지나 서버 강제가 아니다.
+- 형식과 다르게 쓴 판정은 병합 가드가 거부한다. 판정을 바로잡거나 바꿀 때는 기존 댓글을 고치지 말고 위 형식 그대로 새 댓글을 단다(`docs/contracts/review-merge-responsibility.md` 3절).
 
 ## 한계
 - 공유 GitHub 계정이면 작성자와 검수자를 기술적으로 구분할 수 없다.

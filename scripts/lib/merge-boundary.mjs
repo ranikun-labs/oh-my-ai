@@ -834,6 +834,46 @@ export function listPrComments(repo, pr, cwd, env = process.env) {
 }
 
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+// 신뢰 작성자의 판정 댓글이 형식이 어긋나 조용히 무시되는 것을 막는 추가 탐지. 원본 판정이 통과일 때만 거부를 더하고, 거부를 통과로 바꾸지 않는다.
+const REVIEW_VOCAB = ["MERGEREADY", "CHANGESREQUIRED", "CHANGESREQUESTED", "BLOCKED", "NOTRUN", "SKIPPED", "병합불가"];
+const squashReview = (v) => v.normalize("NFKC").toUpperCase().replace(/[\s\p{Cf}_\\*`-]/gu, "");
+const reviewVocab = (v) => REVIEW_VOCAB.filter((w) => squashReview(v).includes(w));
+// 장식(목록·제목·굵게·표·전각)을 벗기고 Review·판정·verdict 값과 HEAD 값을 모은다. 인용(>) 줄은 뺀다.
+function looseReviewLines(body) {
+  const judges = [];
+  const heads = [];
+  for (const raw of String(body ?? "").normalize("NFKC").replace(/\p{Cf}/gu, "").split(/[\r\n]+/)) {
+    const line = raw.replace(/[*`~\\]/g, "").replace(/^[^\p{L}>]+/u, "").replace(/[\s|]+$/, "");
+    const m = /^(?:(review|판정|verdict)|head(?:\s*sha)?)[\s_]*[:|][\s|_]*(.*)$/iu.exec(line);
+    if (m) (m[1] ? judges : heads).push(m[2]);
+  }
+  return { judges, heads };
+}
+// 유일한 완화: 비어 있지 않은 줄이 짧은 SHA 의 HEAD 줄 하나뿐인 댓글은 검수 기록이 아니다. 그 밖에는 기존대로 거부한다.
+const isBareShortHead = (body) => /^\s*HEAD:[ \t]*[0-9a-f]{7,39}\s*$/.test(String(body ?? ""));
+// 최신 엄격 기록(원본 판정이 통과로 본 것)부터 뒤의 신뢰 댓글을 본다. 새 엄격 기록이 오면 그 앞은 보지 않으므로 해제된다.
+function ambiguousReviewProblem(comments, sha) {
+  const trusted = comments.filter((c) => TRUSTED_ASSOCIATIONS.has(c?.author_association));
+  const start = trusted.findLastIndex((c) => parseReviewRecord(c?.body).HEAD === sha);
+  for (const [i, c] of trusted.slice(start).entries()) {
+    const { judges, heads } = looseReviewLines(c.body);
+    const vocab = new Set(judges.flatMap(reviewVocab));
+    let why = null;
+    if (i === 0) {
+      if ([...vocab].some((w) => w !== "MERGEREADY")) why = "통과 기록 안에 다른 판정이 함께 있음";
+    } else if (vocab.size > 0 && !String(c.body).startsWith("<!-- auto-review-advisory")) {
+      const tokens = heads.flatMap((h) => h.toLowerCase().match(/(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])/g) ?? []);
+      // 40자가 아닌 숫자만인 토큰(날짜 등)은 옛 SHA 의 근거로 세지 않는다.
+      const old = tokens.some((t) => t.length === 40 || /[a-f]/.test(t)) && !tokens.some((t) => sha.startsWith(t));
+      const example = tokens.length === 0 && heads.length > 0 && heads.every((h) => /^<[^>]*>$/.test(h.trim()))
+        && judges.every((j) => j.includes("|") && j.split("|").every((p) => REVIEW_VOCAB.includes(squashReview(p))));
+      if (!old && !example) why = "통과 기록 뒤에 형식이 어긋난 판정이 있음";
+    }
+    if (why) return `해석할 수 없는 검수 판정 댓글이 있어 거부합니다(${why})${c.html_url ? `: ${c.html_url}` : ""}. 푸는 법: 이 HEAD 의 판정을 새 댓글에 정해진 형식(Review·HEAD 전체 SHA·Writer·Reviewer, 한 줄에 하나)으로 다시 남깁니다`;
+  }
+  return null;
+}
+
 export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = process.cwd(), env = process.env, listComments, force = false, forceMessage = PROTECTED_REVIEW_MESSAGE }) {
   const msg = force && reviewModeFor(branchPolicy, repo) !== "required" ? forceMessage : REVIEW_REQUIRED_MESSAGE;
   if (!force && reviewModeFor(branchPolicy, repo) !== "required") return null;
@@ -844,6 +884,7 @@ export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = proce
     return `검수 기록(PR 코멘트)을 GitHub 에서 읽지 못해 거부합니다(fail-closed, 다시 실행): ${e.message}`;
   }
   if (!Array.isArray(comments)) return "검수 기록(PR 코멘트) 응답 형식이 맞지 않아 거부합니다(fail-closed)";
+  comments = comments.filter((c) => !isBareShortHead(c?.body));
   // 신뢰 작성자: GitHub 응답의 author_association 이 OWNER·MEMBER·COLLABORATOR 인 코멘트만 검수 기록으로 센다.
   // 외부인(NONE·CONTRIBUTOR 등)과 값 없음은 무시한다. 같은 계정이 검수 없이 쓴 기록은 막지 못한다(하네스 실행 정책 확인이지 위조 방지가 아니다).
   // 코멘트는 시간 순서대로 본다. 같은 HEAD 의 전체 SHA 기록과 짧은 SHA 부정 기록 중 나중에 온 것이 이긴다(RPL-533 Delta N-5).
@@ -863,7 +904,8 @@ export function requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd = proce
   if (latest.Review !== "MERGE_READY") return `${msg}. ${head}의 최신 검수 기록이 MERGE_READY 가 아닙니다(${latest.Review ?? "없음"})`;
   if (!latest.Writer || !latest.Reviewer) return `${msg}. ${head}의 검수 기록에 Writer 또는 Reviewer 가 없습니다`;
   if (latest.Writer.toLowerCase() === latest.Reviewer.toLowerCase()) return `${msg}. ${head}의 Writer 와 Reviewer 가 같습니다`;
-  return null;
+  const ambiguous = ambiguousReviewProblem(comments, sha);
+  return ambiguous ? `${msg}. ${head}: ${ambiguous}` : null;
 }
 
 // RPL-533 B: PR 의 파일 목록(patch 포함). 검사 workflow 내용 확인에만 쓴다. 실패는 호출자가 fail-closed 로 처리한다.
