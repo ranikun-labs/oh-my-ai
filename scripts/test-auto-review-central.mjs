@@ -145,4 +145,37 @@ t("가짜 transport 는 정상 1건에서만 1회 불린다", () => {
   assert.equal(calls, 1);
 });
 
+// RPL-541 MAJOR-2 회귀: 실제 파일 경로가 차단되어야 한다(수정 전에는 통과했다).
+const REAL_BLOCKED = [
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/filter/JwtVerifier.kt",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/filter/JwtGlobalFilter.kt",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/filter/FinanceReferenceJwtVerifier.kt",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/filter/FinanceTrustedContextGatewayFilter.kt",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/config/GatewayJwtKeyFactory.kt",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/blacklist/RedisBlacklistService.kt",
+  "platform-core/dev-ai-grant-cli/src/main/java/com/ranikunlabs/platform/devaigrant/RevokeExecutor.java",
+  "platform-core/dev-ai-grant-cli/src/main/java/com/ranikunlabs/platform/devaigrant/DevAiRevokeCommand.java",
+  ".github/scripts/check_g5_admin_trust.py",
+  ".github/scripts/plan_destroy_gate.sh",
+  ".github/scripts/render_bootstrap_policies.py",
+  ".github/scripts/oidc_claim_diagnostics.py",
+  ".github/actions/dev-terraform-plan/action.yml",
+  "environments/dev/carelog/tests/contract.tftest.hcl",
+  "environments/dev/carelog/.terraform.lock.hcl",
+  "environments/dev/devai-alarms/main.tfvars",
+  "db/init.sql",
+  "certs/service.pem",
+  "keys/signing.key",
+  "infra/network.hcl",
+  "docs/notes/readme.md.hcl",
+];
+for (const p of REAL_BLOCKED) {
+  t(`회귀 차단: ${p}`, () => assert.equal(isCentralBlockedPath(p), true, p));
+}
+t("회귀: 세부 경로 없이 낱말만 있어도 차단(oidc·trust·session·grant·revoke·purge·policy·bootstrap)", () => {
+  for (const p of ["a/oidc_x.txt", "a/trust.md", "a/session_store.ts", "a/grant.ts", "a/revoke.ts", "a/purge.ts", "a/policy.md", "a/bootstrap.sh", "a/jwk.json", "a/login.ts", "a/admin.ts", "a/blacklist.ts", "a/destroy.sh"]) {
+    assert.equal(isCentralBlockedPath(p), true, p);
+  }
+});
+
 console.log(`OK ${passed} checks`);

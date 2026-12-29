@@ -78,7 +78,8 @@ jobs:
           # 라벨 워크플로와 같은 규칙: deep 모델이 비면 UNSET 이 되어 스크립트가 호출 0회로 NOT_RUN 한다(가벼운 모델로 조용히 바뀌지 않는다).
           AI_REVIEW_MODEL: ${{ inputs.depth == 'deep' && (secrets.AI_REVIEW_DEEP_MODEL || 'UNSET') || secrets.AI_REVIEW_MODEL }}
           AI_REVIEW_EFFORT: ${{ inputs.depth == 'deep' && (vars.AI_REVIEW_DEEP_EFFORT || 'low') || vars.AI_REVIEW_EFFORT }}
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          # 중앙 전용 연결 식별자. 라벨 워크플로의 식별자와 섞지 않는다(규칙이 달라서). 비어 있으면 호출 0회로 NOT_RUN.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_CENTRAL_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}

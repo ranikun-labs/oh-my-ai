@@ -77,14 +77,14 @@ PR을 올릴 때 위에서부터 보고 처음 맞는 줄을 고른다. 애매�
 - CI 검수가 INCONCLUSIVE·ERROR·BLOCKED로 끝나거나 STARTED에서 멈추거나, 같은 HEAD에서 더 깊은 검수가 필요해지거나, 위험 등급이 올라가면 다시 호출하지 않고 로컬 독립 검수로 넘긴다. NOT_RUN은 호출이 없었으므로 원인을 고친 뒤 같은 HEAD에서 다시 실행할 수 있다.
 - 새 커밋이 올라가면 표를 다시 본다. CI 검수를 다시 받으려면 라벨을 뗐다가 다시 붙인다.
 - 이 워크플로는 oh-my-ai 안에서 만든, 기본 브랜치 대상 PR에서만 실행된다. 포크 PR, 다른 저장소, 다른 대상 브랜치에서는 라벨을 쓸 수 없다. 검수가 필요하면 로컬 독립 검수를 쓴다.
-- 다른 저장소 PR(중앙 실행, RPL-541): 워크플로 `auto-review-central.yml`(수동 실행 `workflow_dispatch`)을 Owner가 실행한다. 대상은 `platform-services`·`platform-infra`·`harness-foundation-docs` 3곳뿐이고, 입력은 저장소·PR 번호·고정 HEAD 전체 SHA·깊이(`light`|`deep`, 기본 `deep`)다. 실행은 dev에서 시작한 경우만 된다.
-  - 쓰는 법: GitHub Actions 화면에서 `auto-review-central`을 골라 위 입력을 넣고 실행한다. 같은 저장소·PR·HEAD·깊이의 이전 실행이 하나라도 있으면 호출하지 않는다(실패한 실행 포함).
-  - 판정: 대상 PR이 열려 있고 dev 대상이며 포크가 아니고 공개 저장소이며 HEAD가 입력과 같아야 한다. 차단 경로(인증·IAM·토큰·비밀·마이그레이션·스키마·삭제·철회·배포·보안 설정·Terraform·`.github/workflows/`)가 하나라도 있으면 호출 0회다. 이때 로컬 독립 검수를 쓴다.
-  - 인증 조건(운영 세션 몫, Owner가 추가): 기존 규칙은 `pull_request_target`과 라벨 워크플로에만 고정되어 있다. 중앙 실행이 동작하려면 연결 규칙(federation rule)을 하나 더 추가해야 한다. 조건은 이벤트 이름 `workflow_dispatch`, 워크플로 참조가 이 저장소 dev 브랜치의 `auto-review-central.yml`, Environment `ai-review`다. 식별자 값은 이 문서에 적지 않는다.
+- 다른 저장소 PR(중앙 실행, RPL-541): 워크플로 `auto-review-central.yml`(수동 실행 `workflow_dispatch`)을 실행한다. 실행 권한과 승인은 Environment `ai-review`의 승인 설정이 관문이며, 코드가 실행자를 강제하지는 않는다. 대상은 `platform-services`·`platform-infra`·`harness-foundation-docs` 3곳뿐이고, 입력은 저장소·PR 번호·고정 HEAD 전체 SHA·깊이(`light`|`deep`, 기본 `deep`)다. 실행은 dev에서 시작한 경우만 된다.
+  - 쓰는 법: GitHub Actions 화면에서 `auto-review-central`을 골라 위 입력을 넣고 실행한다. 재실행(실행 시도 번호가 1이 아님)은 조회 전에 막는다. 같은 저장소·PR·HEAD·깊이의 이전 실행(현재 실행보다 작은 실행 번호)이 하나라도 있으면 호출하지 않는다(실패한 실행 포함).
+  - 판정: 대상 PR이 열려 있고 dev 대상이며 포크가 아니고 공개 저장소이며 HEAD가 입력과 같아야 한다. 차단 경로는 인증·권한·세션·신원·OIDC·JWT·토큰·비밀·삭제·파기·정책·부트스트랩·마이그레이션·스키마·배포·보안·CORS·CSP 계열 낱말, `.github/` 아래 전부, Terraform·HCL·SQL·인증서·키 파일이다. 정본은 코드 상수 `CENTRAL_BLOCK_RE`다. 하나라도 있으면 호출 0회이며 로컬 독립 검수를 쓴다.
+  - 인증 조건(운영 세션 몫, Owner가 추가): 기존 규칙은 `pull_request_target`과 라벨 워크플로에만 고정되어 있다. 중앙 실행용 연결 규칙을 하나 더 추가하고, 조건은 이벤트 이름 `workflow_dispatch`, 워크플로 참조가 이 저장소 dev 브랜치의 `auto-review-central.yml`, Environment `ai-review`다. 이 규칙의 식별자는 중앙 전용 secret `ANTHROPIC_CENTRAL_FEDERATION_RULE_ID`로 Environment `ai-review`에 등록한다. 비어 있으면 기존 식별자로 대체하지 않고 호출 0회 NOT_RUN이다. 식별자 값은 이 문서에 적지 않는다.
   - 대상 코드는 실행하지 않는다. git 객체만 임시 디렉터리에 가져와 diff 입력으로만 쓴다. PR 제목·본문은 작성자의 주장으로만 전달된다.
   - 결과 위치: 이 실행의 요약(GITHUB_STEP_SUMMARY)뿐이다. 대상 저장소 PR에는 아무것도 쓰지 않는다. 결과 문구는 라벨 경로와 같은 "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님"이다.
-  - 한계: 실패한 실행도 중복으로 막으므로 NOT_RUN 결과를 같은 HEAD로 다시 돌릴 수 없다(새 커밋이 필요). 중복 조회는 최근 100개 실행 안에서만 본다. 차단 기준이 엄격해 검수 가능한 PR 비율이 낮다(2026-12-22 이후 병합 PR 기준, 저장소별로 12%~59%). 연결 규칙(federation rule)이 이 파일 경로와 workflow_dispatch를 허용하는지는 운영 세션에서 확인해야 하며 이 문서는 그 상태를 단정하지 않는다.
-  - 선택표(§2 `HARNESS_AUTO_REVIEW` 등)는 이 경로에도 그대로 적용된다. 이 경로는 참고 의견이며 독립 검수 기록(`Review:`)을 대체하지 않는다.
+  - 한계: 실패한 실행도 중복으로 막으므로 NOT_RUN 결과를 같은 HEAD로 다시 돌릴 수 없다(새 커밋이 필요). 중복 조회는 최근 100개 실행 안에서만 본다. 검수 가능 비율은 2026-12-22 이후 dev 병합 PR을 새 기준으로 다시 셌다: platform-services 34/83(41%), platform-infra 13/107(12%), harness-foundation-docs 60/107(56%, 파일 목록이 빈 2건 제외). 차단 기준은 완화하지 않았다. 연결 규칙이 이 파일 경로와 workflow_dispatch를 허용하는지는 운영 세션에서 확인해야 하며 이 문서는 그 상태를 단정하지 않는다.
+  - §1의 라벨별 검수 깊이 표는 이 경로에 적용되지 않는다. 중앙 실행은 입력 `depth`(`light`|`deep`)로 모델·강도 변수를 고른다. 이 경로는 참고 의견이며 독립 검수 기록(`Review:`)을 대체하지 않는다.
 
 ## 2. 검수 모드
 

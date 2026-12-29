@@ -85,6 +85,7 @@ const baseEnv = (over = {}) => ({
   HEAD: target.head,
   DEPTH: "light",
   GITHUB_RUN_ID: "999",
+  GITHUB_RUN_ATTEMPT: "1",
   GITHUB_REPOSITORY: OMA,
   AI_REVIEW_MODEL: "claude-test-model",
   AI_REVIEW_EFFORT: "low",
@@ -210,6 +211,56 @@ await t("차단 0회: 입력 형식 오류(깊이 xhigh)면 네트워크 조회�
 await t("차단 결과에는 로컬 독립 검수 안내가 들어간다", async () => {
   const { result } = await run({ paths: ["envs/dev/main.tf"] }).p;
   assert.ok(result.reason.includes("로컬 독립 검수 사용"));
+});
+
+// ---- RPL-541 MAJOR-1·MINOR-1·MINOR-2·MINOR-5 회귀 ----
+await t("MAJOR-1: 재실행(run_attempt 2)이면 조회 전에 BLOCKED, 네트워크 0회", async () => {
+  const { f, p } = run({}, { GITHUB_RUN_ATTEMPT: "2" });
+  const { result } = await p;
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(f.counts.total, 0);
+});
+await t("MAJOR-1: run_attempt 가 없으면 BLOCKED", async () => {
+  const { f, p } = run({}, { GITHUB_RUN_ATTEMPT: undefined });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.total, 0);
+});
+await t("MAJOR-1: PR 번호 01·0·부호 있는 값은 BLOCKED, 네트워크 0회", async () => {
+  for (const pr of ["01", "0", "-3", "1e3", " 12"]) {
+    const { f, p } = run({}, { PR: pr });
+    assert.equal((await p).result.status, "BLOCKED", pr);
+    assert.equal(f.counts.total, 0, pr);
+  }
+});
+await t("MINOR-1: 중앙 전용 연결 식별자가 비면 NOT_RUN, 호출 0회, 기존 식별자로 대체하지 않음", async () => {
+  const { f, p } = run({}, { ANTHROPIC_FEDERATION_RULE_ID: "" });
+  const { result } = await p;
+  assert.equal(result.status, "NOT_RUN");
+  assert.equal(f.counts.messages, 0);
+  assert.equal(f.counts.total, 0);
+});
+await t("MINOR-2: 현재보다 큰 run id 의 실행은 이전 실행으로 세지 않는다", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 1000, display_title: "central:ranikun-labs/platform-services#12@" + target.head + ":light" }] });
+  const { result } = await p;
+  assert.equal(result.status, "COMPLETED");
+  assert.equal(f.counts.messages, 1);
+});
+await t("MINOR-2: 현재 run id 가 숫자가 아니면 BLOCKED", async () => {
+  const { f, p } = run({}, { GITHUB_RUN_ID: "abc" });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("MINOR-5: 형식이 틀린 head 는 결과에 null 로 표시된다", async () => {
+  const { result } = await run({}, { HEAD: "NOTASHA" }).p;
+  assert.equal(result.head_sha, null);
+});
+await t("NOTE: 실행 요약 md 에 대상 저장소와 PR 번호가 들어간다(main 이 붙인다, 여기서는 형식 함수만 확인)", async () => {
+  const src = readFileSync(fileURLToPath(new URL("./auto-review-central.mjs", import.meta.url)), "utf8");
+  assert.ok(src.includes("대상 저장소·PR"));
+});
+await t("워크플로: 중앙 전용 식별자 secret 을 쓰고 기존 식별자 secret 을 읽지 않는다", () => {
+  assert.ok(wfCode.includes("secrets.ANTHROPIC_CENTRAL_FEDERATION_RULE_ID"));
+  assert.doesNotMatch(wfCode, /secrets\.ANTHROPIC_FEDERATION_RULE_ID/);
 });
 
 console.log(`OK ${passed} checks`);
