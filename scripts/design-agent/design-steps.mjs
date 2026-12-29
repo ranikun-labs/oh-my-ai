@@ -100,6 +100,9 @@ const readRequest = request => {
   return request;
 };
 
+/** 사람이 읽는 context 출력에만 쓰는 전문 기준 목록. JSON 출력에는 들어가지 않는다(키·값 고정). */
+export const HUMAN_EXPERT = Symbol("human expert rules");
+
 /** AI를 부르지 않고 정본·색·지식을 읽을 수 있는지만 확인한다. 아무 파일도 남기지 않는다. */
 export function previewContext({ configPath, productId, screenId, request = "" }) {
   const config = loadConfig(configPath);
@@ -111,6 +114,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
     request_type: context.requestType, ux_plan: context.uxPlan, copy: context.copy, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, required_rules: context.requiredRules ?? [], input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
+    [HUMAN_EXPERT]: knowledge.expert,
   };
 }
 

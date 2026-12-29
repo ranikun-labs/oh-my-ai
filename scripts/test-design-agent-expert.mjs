@@ -261,3 +261,37 @@ test("전달 못한 규칙 줄: run 출력에도 나오고 AI를 부르지 않�
   assert.doesNotMatch(json.stdout, /전달 못한 디자인 규칙/);
   assert.deepEqual(Object.keys(JSON.parse(json.stdout)), ["status", "product_application", "reasons", "run_dir", "kind", "run"]);
 });
+
+const CONTEXT_KEYS = ["status", "product", "screen", "name", "modes", "states", "missing", "gaps", "request_outputs", "required", "content_contract", "colors", "request_type", "ux_plan", "copy", "blind_test", "omitted_sources", "experience", "expression_rules", "required_rules", "input", "sources", "views", "ai_calls"];
+
+test("전달 못한 규칙 줄: context는 빠진 전문 기준을 알리고 --json 키는 그대로다", () => {
+  const files = RULE_FILES();
+  delete files["docs/06-qa-checklist.md"];
+  const req = path.join(fresh("request"), "r.txt");
+  fs.writeFileSync(req, REQUEST);
+  const base = ["context", "--product", "sample", "--screen", "list", "--request-file", req, "--config", withRules(files).configPath];
+  const human = spawnSync(process.execPath, [cli, ...base], { encoding: "utf8" });
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /^전달 못할 디자인 규칙 1개: 접근성 기준\(docs\/06-qa-checklist\.md 표 X행\)\(.+\)\. 이 규칙 없이 만들게 됨$/m);
+  const json = spawnSync(process.execPath, [cli, ...base, "--json"], { encoding: "utf8" });
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(Object.keys(JSON.parse(json.stdout)), CONTEXT_KEYS);
+  assert.doesNotMatch(json.stdout, /전달 못할 디자인 규칙/);
+});
+
+test("전달 못한 규칙 줄: 시안이 없거나 기록이 무효인 실행에는 '이 규칙 없이 만든 결과임'을 붙이지 않는다", async () => {
+  const LINE = /^전달 못한 디자인 규칙 1개: 화면 목적별 브랜드 표현 강도\(docs\/rules\/decoration\.md §1\.3\)\(글자 수 상한을 넘어 넣지 못함\)\.$/m;
+  const plain = withRules(RULE_FILES());
+  const limit = limitFor(plain);
+  const tampered = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
+  fs.appendFileSync(path.join(tampered.runDir, "versions", `v${tampered.run.final_version}`, "index.html"), " ");
+  assert.equal(verifyRun(tampered.runDir).status, "INVALIDATED");
+  assert.match(shownBy("status", tampered.runDir).stdout, LINE);
+  assert.doesNotMatch(shownBy("status", tampered.runDir).stdout, /이 규칙 없이 만든 결과임/);
+  const noVersion = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
+  forge(noVersion.runDir, run => { run.final_version = null; });
+  assert.match(shownBy("verify", noVersion.runDir).stdout, LINE);
+  assert.doesNotMatch(shownBy("verify", noVersion.runDir).stdout, /이 규칙 없이 만든 결과임/);
+  const made = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
+  assert.match(shownBy("status", made.runDir).stdout, /\(글자 수 상한을 넘어 넣지 못함\)\. 이 규칙 없이 만든 결과임$/m);
+});

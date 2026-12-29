@@ -7,7 +7,7 @@ import { parseClaims } from "./claims.mjs";
 import { CLASS_LABEL } from "./content.mjs";
 import { BlockedError, contextCleared } from "./context.mjs";
 import { noOtherOutputs } from "./deliverables.mjs";
-import { previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
+import { HUMAN_EXPERT, previewContext, removeActiveScratch, runDesign } from "./design-steps.mjs";
 import { runKind, verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
 import { COPY } from "./copy.mjs";
@@ -83,7 +83,8 @@ function missedRulesLine(record, head = "전달 못한 디자인 규칙", tail =
   }
   const missed = [...latest.values()].filter(rule => rule.status === "NOT_RUN");
   const label = rule => (typeof rule.label === "string" ? rule.label : String(rule.id ?? "이름 없음")), why = rule => (typeof rule.reason === "string" && rule.reason !== "" ? rule.reason : "이유 없음");
-  return missed.length > 0 ? [`${head} ${missed.length}개: ${missed.map(rule => `${label(rule)}(${why(rule)})`).join(", ")}. ${tail}`] : [];
+  // tail이 빈 문자열이면 "이 규칙 없이 만든 결과임"을 붙이지 않는다(시안이 없거나 기록이 무효인 실행).
+  return missed.length > 0 ? [`${head} ${missed.length}개: ${missed.map(rule => `${label(rule)}(${why(rule)})`).join(", ")}.${tail ? ` ${tail}` : ""}`] : [];
 }
 
 /**
@@ -101,7 +102,7 @@ function verdictLines({ status, run, runDir }) {
     `규칙 준수: ${evaluated ? `${ruleCounts(open, of, version => steps.find(step => step.id === "evaluate" && step.version === version))}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : of("checks")?.defect_count > 0 ? `. 자동 측정에서 찾은 결함 ${of("checks").defect_count}건` : ""}`}`,
     `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
     `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
-    ...missedRulesLine(run),
+    ...missedRulesLine(run, undefined, run.final_version && !["INVALIDATED", "FAILED"].includes(status) ? undefined : ""),
     ...contentLines(run, of, { unusable, evaluated, partial }),
   ];
 }
@@ -377,12 +378,12 @@ function printContext(info) {
     `색: 밝은 화면 ${info.colors.light}개, 어두운 화면 ${info.colors.dark}개, 못 푼 값 ${info.colors.unresolved.length}개`,
     `받지 못한 자료: ${info.missing.join(", ") || "없음"}`,
     ...info.gaps.map(gap => gapNotice(gap)), ...info.request_outputs.map(outputNotice),
-    ...missedRulesLine(info, "전달 못할 디자인 규칙", "이 규칙 없이 만들게 됨"),
+    ...missedRulesLine({ expression_rules: info.expression_rules, required_rules: info.required_rules, expert_rules: info[HUMAN_EXPERT] }, "전달 못할 디자인 규칙", "이 규칙 없이 만들게 됨"),
     ...(info.required > 0 ? [`필수 문구·조작: ${info.required}개, 모두 원본에 있음`] : []),
     ...(info.content_contract.items.length + info.content_contract.states.length > 0 || info.content_contract.common.status !== "unknown" ? [contractLine(info.content_contract)] : []),
     `넣을 글자 수: ${info.input.chars} / 상한 ${info.input.limit}`,
     ...info.input.files.map(file => `  ${String(file.chars).padStart(7)}자  ${file.label}${file.partial ? " (일부)" : ""}${file.kinds ? ` [${file.kinds.join(", ")}]` : ""}`),
-    ...expressionLines(info.expression_rules), ...requiredLines(info.required_rules), ...expertLines(info.expert_rules), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test), `제작 전 구조안: ${{ redesign: "받음", partial: "받지 않음(부분 수정)", style_only: "받지 않음(색·문구만 바꾸는 요청)" }[info.ux_plan.reason]}`, ...copyLines(info),
+    ...expressionLines(info.expression_rules), ...requiredLines(info.required_rules), ...expertLines(info[HUMAN_EXPERT]), ...choiceLines(info.request_type, info.omitted_sources, info.blind_test), `제작 전 구조안: ${{ redesign: "받음", partial: "받지 않음(부분 수정)", style_only: "받지 않음(색·문구만 바꾸는 요청)" }[info.ux_plan.reason]}`, ...copyLines(info),
     `과거 사례: ${info.experience.status} ${info.experience.reason ?? ""} ${info.experience.selected.map(item => `${item.file} (${CASE_BASIS[item.basis]}${item.matched.length > 0 ? `: ${item.matched.join("; ")}` : ""})`).join(", ")}`.trimEnd(),
     "출처:", ...[...new Set(info.sources.map(item => `  ${path.basename(item.repo)} ${item.ref} ${item.sha}`))],
   ].join("\n");
