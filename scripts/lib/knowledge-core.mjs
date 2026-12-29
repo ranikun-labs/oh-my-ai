@@ -703,16 +703,25 @@ export function judgeRepo(repoId, docs, opts, keys) {
 // 결정이 effective 여도 그것이 가리키는 계약 문서의 발효를 뜻하지 않는다. 읽지 못하거나 애매하면 유효로 추정하지 않는다(uncertain).
 const DECISION_HEADING = /^(DEC-\d+) — \S/;
 const DECISION_ID = /DEC-\d+/g;
-const FIELD_PREFIX = "^[\\s>*+-]*";
-const STATUS_FIELD = new RegExp(`${FIELD_PREFIX}(?:status|상태)\\**\\s*[:：]`, "i");
-const STATE_FIELD = new RegExp(`${FIELD_PREFIX}[^:：]{0,80}?(?:lifecycle|status|상태)[^:：]{0,80}[:：]\\**\\s*(.*)$`, "i");
+const HIDDEN_DECISION = /^ {0,3}#{1,2}[ \t]+[*_]*DEC-\d/;
 const NOT_IN_FORCE = /^[`"']?(?:(?:draft|proposed|candidate|in[_ -]review|not[_ -](?:accepted|approved|effective)|superseded|deprecated|retired|rejected|deferred|experiment|open|pending|unconfirmed|withdrawn)(?![a-z])|초안|제안|후보|검토|보류|거절|기각|폐기|대체|미승인|미발효|발효 전|승인 전)/i;
-const RELATION_FIELD = new RegExp(`${FIELD_PREFIX}(?:partial[_ ])?(supersedes|superseded[_ ]by)\\**\\s*[:：]\\**\\s*(.*)$`, "i");
+const STATE_NAME = /lifecycle|status|상태|document_review/;
+const RELATION_NAME = /^(?:partial(?:ly)?_)?(supersedes|superseded_by)$/;
 // 승인 전이거나 채택하지 않은 결정 상태(STATUS_MAP 에 없는 것). rejected 는 따로 본다.
 const NOT_ACCEPTED = new Set(["deferred", "experiment", "open"]);
 
+// "칸 이름: 값" 줄 하나를 읽는다. 앞의 인용·목록·강조 기호는 떼고, 이름은 소문자에 공백·하이픈을 _ 로 맞춘다. 칸이 아니면 빈 이름이다.
+function fieldOf(text) {
+  const at = text.search(/[:：]/);
+  if (at < 0 || at > 160) return { name: "", value: "" };
+  const name = text.slice(0, at).replace(/^[\s>*+-]+/, "").replace(/[\s*]+$/, "").toLowerCase().replace(/[\s-]+/g, "_");
+  return { name, value: text.slice(at + 1).replace(/^[\s*]+/, "").trimEnd() };
+}
+const isStatusField = text => /^(?:status|상태)$/.test(fieldOf(text).name);
+
 // 결정 기록 원문을 H1·H2 절로 나눈다. 코드 펜스와 HTML 주석 안의 제목은 절로 보지 않는다.
-// 반환: [{ heading, start, end, lines: [{ text, hidden }], broken }]. broken 은 닫히지 않은 펜스·주석이 든 절이다.
+// 반환: [{ heading, start, end, lines: [{ text, hidden }], broken }]. broken 은 펜스·주석이 닫히지 않았거나 그 안에 결정 제목이 묻힌 절이다.
+// 뒤 결정의 펜스가 앞의 열린 펜스를 닫으면 닫힌 것처럼 보이므로, 묻힌 결정 제목도 애매한 것으로 본다. 그 줄 번호는 cut 이다.
 function splitSections(text) {
   const lines = text.split("\n");
   const skip = lines.length - bodyAfterFrontmatter(text).length;
@@ -721,16 +730,16 @@ function splitSections(text) {
   let fence = null;
   let comment = false;
   for (let i = skip; i < lines.length; i++) {
-    const line = lines[i].replace(/\r$/, "");
+    const line = lines[i].trimEnd();
     let hidden = fence !== null || comment;
     if (fence !== null) {
-      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      const close = /^ {0,3}(`{3,}|~{3,})$/.exec(line);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
     } else if (comment) {
       if (line.includes("-->")) comment = false;
     } else {
-      const open = /^ {0,3}(`{3,}(?!.*`)|~{3,})/.exec(line);
-      if (open) {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && (open[1][0] === "~" || !open[2].includes("`"))) {
         fence = open[1];
         hidden = true;
       } else if (/^ {0,3}<!--/.test(line)) {
@@ -738,12 +747,15 @@ function splitSections(text) {
         hidden = true;
       }
     }
-    const h = hidden ? null : /^ {0,3}#{1,2}[ \t]+(.+?)[ \t]*$/.exec(line);
+    const h = hidden ? null : /^ {0,3}#{1,2}[ \t]+(\S.*)$/.exec(line);
     if (h) {
       if (cur) cur.end = i;
-      cur = { heading: h[1], start: i, end: lines.length, lines: [], broken: false };
+      cur = { heading: h[1], start: i, end: lines.length, lines: [], broken: false, cut: null };
       sections.push(cur);
-    } else cur?.lines.push({ text: line, hidden });
+    } else if (cur) {
+      cur.lines.push({ text: line, hidden });
+      if (hidden && cur.cut === null && HIDDEN_DECISION.test(line)) Object.assign(cur, { cut: i, broken: true });
+    }
   }
   if (cur && (fence !== null || comment)) cur.broken = true;
   return sections;
@@ -756,22 +768,22 @@ function relationsOf(lines) {
   const targets = [];
   const isItem = t => /^\s*[-*+]\s/.test(t);
   for (let i = 0; i < lines.length; i++) {
-    const m = RELATION_FIELD.exec(lines[i].text);
-    if (!m) continue;
-    const inline = m[2].trim();
+    const { name, value: inline } = fieldOf(lines[i].text);
+    const kind = RELATION_NAME.exec(name)?.[1];
+    if (!kind) continue;
     const values = [inline];
     let next = i + 1;
     if (!inline) while (next < lines.length && !lines[next].text.trim()) next += 1;
     // 목록 항목과 이어진 줄까지 값으로 본다. 빈 줄·제목·펜스·다음 "키:" 줄에서 끝난다.
-    if (inline || isItem(lines[next]?.text ?? "")) {
+    if (inline || next === i + 1 || /^\s*(?:[-*+]\s|[^\s\w]*[A-Z]+-\d)/.test(lines[next]?.text ?? "")) {
       for (; next < lines.length; next++) {
         const t = lines[next].text;
-        if (!t.trim() || /^\s*(?:#|```|~~~|---)/.test(t) || RELATION_FIELD.test(t) || (!isItem(t) && /^\S[^:：]{0,40}[:：]/.test(t))) break;
+        if (!t.trim() || /^\s*(?:#|```|~~~|---)/.test(t) || RELATION_NAME.test(fieldOf(t).name) || (!isItem(t) && /^(?!DEC-\d)\S[^:：]{0,40}[:：]/.test(t))) break;
         values.push(t.replace(/^\s*[-*+]\s+/, "").trim());
       }
     }
     const found = values.filter(v => v && !/^\[\s*\]/.test(v) && !isNoneItem(v));
-    if (/^supersedes$/i.test(m[1])) targets.push(...found.flatMap(v => v.match(DECISION_ID) ?? []));
+    if (kind === "supersedes") targets.push(...found.flatMap(v => v.match(DECISION_ID) ?? []));
     else by.push(...found);
   }
   return { by, targets };
@@ -798,12 +810,12 @@ function judgeDecisions(logs, docIds) {
   const parsed = [];
   for (const log of logs) {
     for (const s of splitSections(log.text)) {
-      const own = /^DEC-\d+/.exec(s.heading)?.[0] ?? null;
+      const own = /^[*_]*(DEC-\d+)/.exec(s.heading)?.[1] ?? null;
       if (own) count.set(own, (count.get(own) ?? 0) + 1);
       const relations = relationsOf(s.lines);
       for (const t of relations.targets) if (t !== own) supersededBy.set(t, [...(supersededBy.get(t) ?? []), ...(own ? [own] : [])]);
       for (const { text } of s.lines) {
-        if (!STATUS_FIELD.test(text) || !text.replaceAll("대체하지", "").includes("대체")) continue;
+        if (!isStatusField(text) || !text.replaceAll("대체하지", "").includes("대체")) continue;
         for (const t of text.match(DECISION_ID) ?? []) if (t !== own) statusReplaced.add(t);
       }
       if (DECISION_HEADING.test(s.heading)) parsed.push({ ...log, ...s, id: own, by: relations.by });
@@ -819,11 +831,14 @@ function judgeDecisions(logs, docIds) {
     }
     const headEnd = s.lines.findIndex(l => !l.hidden && /^ {0,3}#{3,6}[ \t]/.test(l.text));
     const head = (headEnd < 0 ? s.lines : s.lines.slice(0, headEnd)).filter(l => !l.hidden);
-    const statusLines = head.filter(l => STATUS_FIELD.test(l.text));
+    const statusLines = head.filter(l => isStatusField(l.text));
     const raw = statusLines.length === 1 ? /^ {0,3}\*\*Status:\*\*\s*(.*)$/.exec(statusLines[0].text)?.[1].trim() : null;
     const by = [...new Set([...s.by.flatMap(v => v.match(DECISION_ID) ?? []), ...(supersededBy.get(s.id) ?? [])])].sort();
     // 펜스 안의 목록 항목("- Status: candidate")은 저장 항목 예시라 상태 칸으로 보지 않는다.
-    const conflict = s.lines.some(l => l !== statusLines[0] && !(l.hidden && /^\s*[-*+]\s/.test(l.text)) && NOT_IN_FORCE.test(STATE_FIELD.exec(l.text)?.[1] ?? ""));
+    const conflict = s.lines.some(l => {
+      const { name, value } = fieldOf(l.text);
+      return l !== statusLines[0] && STATE_NAME.test(name) && NOT_IN_FORCE.test(value) && !(l.hidden && /^\s*[-*+]\s/.test(l.text));
+    });
     const uncertain = (reason, status = null) => ({ eligibility: "uncertain", reason, status });
     let j;
     if (count.get(s.id) > 1 || docIds.has(s.id)) j = uncertain("duplicate_decision_id");
@@ -863,10 +878,11 @@ function selectDecisions(repoId, decisions, opts, keys) {
 }
 
 // 결정 기록 원문에서 결정 하나의 본문만 잘라 낸다. 같은 id 의 절이 여럿이면 모두 이어 붙인다. 없으면 null.
+// 닫히지 않은 펜스·주석에 다른 결정이 묻혀 있으면 그 앞에서 자른다.
 export function decisionBody(text, id) {
   const lines = text.split("\n");
   const own = splitSections(text).filter(s => DECISION_HEADING.exec(s.heading)?.[1] === id);
-  return own.length ? own.map(s => lines.slice(s.start, s.end).join("\n")).join("\n") : null;
+  return own.length ? own.map(s => lines.slice(s.start, s.cut ?? s.end).join("\n")).join("\n") : null;
 }
 
 // effective_from(발효일, frontmatter 키 하나만 읽는다. RPL-573 §12.3).

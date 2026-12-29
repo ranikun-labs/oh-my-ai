@@ -59,7 +59,7 @@ coverage 상태(레포별, `ok`가 정상):
 - `uncertain`: 불확실(`사유`: cycle·unparsed_relation·unmapped_status·multiple_superseders·scope_field_conflict). 단정하지 않고 Owner나 docs 레포에 확인한다. `unparsed_relation`은 `superseded_by` 표기를 읽지 못했다는 뜻이다. 원문은 manifest 경고(`manifest_warning`)에 있다. 관계 값은 한 줄이면 따옴표로 감싼다(`superseded_by: "[[ADR-0013]]"`). 따옴표 없는 `[[ID]]`는 해석에 실패한다.
 - `draft`: 초안. `--include-draft`일 때만 나온다. 확정 결정으로 인용하지 않는다.
 - `excluded`: 제외(deprecated·superseded 등). 현재 근거가 아니다. 대체자가 있으면 그 문서를 본다.
-- 결정 기록 파일(`decision-log.md`)의 결정은 `DEC-016`처럼 하나씩 판정되어 문서 뒤에 나온다(주제 검색 때만). 본문은 `ohmyai knowledge show DEC-016`으로 그 결정만 읽는다. 결정이 `effective`여도 그 결정이 가리키는 계약 문서가 발효됐다는 뜻은 아니다. 계약 문서의 판정을 따로 본다.
+- 결정 기록 파일(`decision-log.md`)의 결정은 `DEC-016`처럼 하나씩 판정되어 문서 뒤에 나온다(주제 검색 때만). 본문은 `ohmyai knowledge show DEC-016`으로 그 결정만 읽는다. 결정이 `effective`여도 그 결정이 가리키는 계약 문서가 발효됐거나 내용이 구현됐다는 뜻은 아니다. 계약 문서의 판정을 따로 본다.
 - 결정의 `uncertain` 사유는 `duplicate_decision_id`·`decision_status_unreadable`·`decision_status_note`(상태에 덧붙은 설명)·`decision_relation`(다른 결정과 대체 관계)·`decision_status_conflict`다. 본문을 읽고 Owner나 docs 레포에 확인한다. `decision_not_accepted`는 제안·보류·실험·거절 상태라 제외됐다는 뜻이다.
 
 검토 중(DEV 채널 설치본에서만 나온다. json은 `in_review`):

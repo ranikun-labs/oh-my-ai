@@ -421,6 +421,7 @@ test("RPL-683: 같은 id 가 둘 이상이거나 문서 id 와 겹치면 uncerta
   const two = snapOf({ [LOG]: logFile(dec("DEC-1", st("accepted")) + dec("DEC-1", st("accepted"))) }).judged.decisions;
   assert.deepEqual(two.results.map(r => [r.id, r.eligibility, r.reason]), [["DEC-1", "uncertain", "duplicate_decision_id"]]);
   assert.equal(verdicts(dec("DEC-1", st("accepted")) + "## DEC-1: 다른 표기\n\n본문\n")["DEC-1"], "uncertain/duplicate_decision_id");
+  assert.equal(verdicts(dec("DEC-1", st("accepted")) + "## **DEC-1** — 굵은 제목\n\n본문\n")["DEC-1"], "uncertain/duplicate_decision_id");
   assert.equal(verdicts(dec("DEC-0009", st("accepted")), { files: { "docs/decisions/DEC-0009.md": DRAFT } })["DEC-0009"], "uncertain/duplicate_decision_id");
 });
 
@@ -430,8 +431,8 @@ test("RPL-683: 구조화된 대체 필드는 어느 쪽에 적어도, 펜스 안
   const none = "supersedes: []\nsuperseded_by: none\n";
   assert.deepEqual(pair(none, none), ["effective/", "effective/"]);
   assert.deepEqual(pair("superseded_by:\n\n---\n", "supersedes: 없음 (DEC-1을 대체하지 않는다)\n"), ["effective/", "effective/"]);
-  for (const one of ["superseded_by: DEC-9", "superseded_by: [DEC-2 (일부)]", "```text\npartial_superseded_by:\n  - DEC-2\n```", "superseded_by:\n\n- 새 정책 문서", "**Superseded by:** ADR-0001"]) assert.equal(pair(`${one}\n`, "")[0], relation, one);
-  for (const two of ["supersedes: [DEC-1]", "```yaml\npartial_supersedes:\n  - DEC-7\n  - DEC-1 (일부)\n```", "partial_supersedes: DEC-7의 범위와\n이어진 줄의 DEC-1 범위", "- supersedes: DEC-1"]) assert.deepEqual(pair("", `${two}\n`), [relation, "effective/"], two);
+  for (const one of ["superseded_by: DEC-9", "superseded_by: [DEC-2 (일부)]", "```text\npartial_superseded_by:\n  - DEC-2\n```", "superseded_by:\n\n- 새 정책 문서", "**Superseded by:** ADR-0001", "superseded-by: DEC-9", "partially_superseded_by: DEC-9", "superseded_by:\nDEC-9", "superseded_by:\n  DEC-9: 일부 범위", "superseded_by:\n\nDEC-9"]) assert.equal(pair(`${one}\n`, "")[0], relation, one);
+  for (const two of ["supersedes: [DEC-1]", "```yaml\npartial_supersedes:\n  - DEC-7\n  - DEC-1 (일부)\n```", "partial_supersedes: DEC-7의 범위와\n이어진 줄의 DEC-1 범위", "- supersedes: DEC-1", "partially-supersedes:\n  DEC-1"]) assert.deepEqual(pair("", `${two}\n`), [relation, "effective/"], two);
   // id 앞부분만 같은 결정은 걸리지 않는다.
   assert.deepEqual(pair("", "supersedes: [DEC-10]\n"), ["effective/", "effective/"]);
   const listed = snapOf({ [LOG]: logFile(dec("DEC-1", st("accepted")) + dec("DEC-2", st("accepted"), "supersedes: [DEC-1]\n")) }).judged.decisions;
@@ -446,8 +447,8 @@ test("RPL-683: 다른 결정의 상태 줄이 대체한다고 적으면 uncertai
 
 test("RPL-683: 다른 상태 칸이 승인과 어긋나면 uncertain 이다", () => {
   const v = line => verdicts(dec("DEC-1", `${st("accepted")}\n${line}`))["DEC-1"];
-  for (const line of ["**Document lifecycle:** candidate", "**Document lifecycle:** draft (검토 중)", "ADR document status: in_review; 미확정", "문서 상태: 발효 전"]) assert.equal(v(line), "uncertain/decision_status_conflict", line);
-  for (const line of ["**Document lifecycle:** accepted (v1.3)", "**Implementation status:** not_started", "구현 상태: 계약 문구만 개정했다.", "```text\n- Status: candidate\n```"]) assert.equal(v(line), "effective/", line);
+  for (const line of ["**Document lifecycle:** candidate", "**Document lifecycle:** draft (검토 중)", "**Document review:** in_review (PR); 발효 선언이 아니다", "Document lifecycle: **candidate**", "ADR document status: in_review; 미확정", "문서 상태: 발효 전"]) assert.equal(v(line), "uncertain/decision_status_conflict", line);
+  for (const line of ["**Document lifecycle:** accepted (v1.3)", "**Implementation status:** not_started", "구현 상태: 계약 문구만 개정했다.", "**Document review:** 독립 검수 NOT_RUN(계약 PR 검수 전).", "```text\n- Status: candidate\n```"]) assert.equal(v(line), "effective/", line);
 });
 
 test("RPL-683: 펜스·주석 안의 절, OPEN-, 자리표시, 다른 파일은 결정으로 보지 않는다", () => {
@@ -470,11 +471,30 @@ test("RPL-683: 파일 자체가 폐기·대체·불확실이면 결정을 effect
 });
 
 test("RPL-683: decisionBody 는 그 결정의 절만 원문 그대로 잘라 낸다", () => {
-  const text = logFile(dec("DEC-1", st("accepted"), "```text\n## DEC-9 — 예시\n```\n") + dec("DEC-2", st("accepted")));
+  const text = logFile(dec("DEC-1", st("accepted"), "```text\n## 예시 DEC-9\n```\n") + dec("DEC-2", st("accepted")));
   const body = core.decisionBody(text, "DEC-1");
   assert.ok(body.startsWith("## DEC-1 — ") && body.includes("DEC-9") && !body.includes("DEC-2"));
   assert.ok(text.includes(body));
   assert.equal(core.decisionBody(text, "DEC-9"), null);
+});
+
+test("RPL-683: 닫히지 않은 펜스·주석에 묻힌 다른 결정은 본문에 나오지 않고 앞 결정은 uncertain 이다", () => {
+  // 뒤 결정의 펜스·주석이 앞 결정의 열린 것을 우연히 닫는 경우도 같다.
+  for (const open of ["```text\n열린 펜스\n", "<!-- 열린 주석\n"]) for (const later of ["", "```text\n뒤 예시\n```\n-->\n"]) {
+    const sections = dec("DEC-1", st("accepted"), open) + dec("DEC-2", st("accepted"), later) + dec("DEC-3", st("accepted"));
+    const body = core.decisionBody(logFile(sections), "DEC-1");
+    assert.ok(body.includes("본문 DEC-1") && !/DEC-[23]/.test(body), body);
+    assert.equal(verdicts(sections)["DEC-1"], "uncertain/decision_status_unreadable");
+  }
+});
+
+test("RPL-683: 아주 긴 한 줄도 선형 시간에 읽는다", () => {
+  const gap = " ".repeat(50000);
+  for (const line of [`## a${gap}b`, `${"`".repeat(50000)}x\``, "상태".repeat(25000), `상태${gap}b`, `superseded_by: ${gap}b`]) {
+    const t0 = performance.now();
+    core.decisionBody(`# 기록\n\n## DEC-1 — 제목\n${line}\n`, "DEC-1");
+    assert.ok(performance.now() - t0 < 100, line.slice(0, 10));
+  }
 });
 
 if (failed) {
