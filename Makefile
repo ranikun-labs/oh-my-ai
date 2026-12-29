@@ -162,6 +162,7 @@ test-jira-ticket-fixtures:
 	node ./scripts/test-jira-ticket-task83-path.mjs
 	node ./scripts/test-jira-ticket-epic-target-create.mjs
 	node ./scripts/test-jira-ticket-web-variant.mjs
+	node ./scripts/test-jira-ticket-body-split-contract.mjs
 	node ./scripts/test-jira-ticket-create-jira-default.mjs
 	node ./scripts/test-jira-ticket-unknown-default.mjs
 
