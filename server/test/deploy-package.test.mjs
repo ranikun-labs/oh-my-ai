@@ -298,6 +298,8 @@ describe("임시 스테이지에서 실제 등록 확인 (AWS 없음)", () => {
     const handler = createLambdaHandler({
       OAUTH_MCP_AUTH: "on", OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.test/prm", REMOTE_HARNESS_ALLOWED_HOSTS: "mcp.example.test",
       OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: "example-document-hub",
+      // 허용 계정 목록(RPL-633)에 시험 계정 "acct"의 해시를 넣는다. 목록 밖이면 도구가 보이지 않는다.
+      OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: "c1f0f746076cf9373897b593e9e4e5609778cb37b8e467c589b3b77f129c21b2",
     }, { verifyAccess: async () => ({ ok: true, accountId: "acct", clientId: "c", grantId: "g", scope: "mcp:read" }) });
     const listed = await handler({
       rawPath: "/mcp", requestContext: { http: { method: "POST", sourceIp: "203.0.113.10" } },
