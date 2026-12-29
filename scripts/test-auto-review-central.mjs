@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+// RPL-541 중앙 실행 판정 시험. 가짜 facts·가짜 transport 만 쓴다. 네트워크·실제 모델 호출 없음.
+import assert from "node:assert/strict";
+import { CENTRAL_REPOS, decideCentralRun, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+
+const HEAD = "a".repeat(40);
+const OTHER = "c".repeat(40);
+const REPO = "ranikun-labs/platform-services";
+const okFacts = { state: "open", merged: false, baseRef: "dev", fork: false, visibility: "public", headSha: HEAD };
+const okPaths = ["src/feature/report.ts", "docs/notes.md"];
+
+let passed = 0;
+function t(name, fn) {
+  fn();
+  passed += 1;
+  console.log(`PASS ${name}`);
+}
+const run = (over = {}) => decideCentralRun({ repo: REPO, pr: 12, depth: "light", head: HEAD, facts: okFacts, paths: okPaths, priorRuns: [], ...over });
+
+t("허용 목록은 저장소 3개뿐이다", () => {
+  assert.deepEqual([...CENTRAL_REPOS].sort(), ["ranikun-labs/harness-foundation-docs", "ranikun-labs/platform-infra", "ranikun-labs/platform-services"]);
+});
+
+t("허용 목록 밖 저장소는 호출 0회", () => {
+  const r = run({ repo: "ranikun-labs/oh-my-ai" });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("허용 목록")));
+});
+
+t("포크 PR 은 호출 0회", () => {
+  const r = run({ facts: { ...okFacts, fork: true } });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("포크")));
+});
+
+t("확인 불가 포크 값(undefined)도 호출 0회", () => {
+  assert.equal(run({ facts: { ...okFacts, fork: undefined } }).call, false);
+});
+
+t("비공개 저장소는 호출 0회", () => {
+  const r = run({ facts: { ...okFacts, visibility: "private" } });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("공개")));
+});
+
+t("dev 가 아닌 대상 브랜치는 호출 0회", () => {
+  const r = run({ facts: { ...okFacts, baseRef: "main" } });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("dev")));
+});
+
+t("닫힌 PR 은 호출 0회", () => {
+  assert.equal(run({ facts: { ...okFacts, state: "closed" } }).call, false);
+});
+
+t("GitHub 현재 HEAD 가 입력 HEAD 와 다르면 호출 0회", () => {
+  const r = run({ facts: { ...okFacts, headSha: OTHER } });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("HEAD")));
+});
+
+t("사실 조회 실패(facts null)면 호출 0회", () => {
+  assert.equal(run({ facts: null }).call, false);
+});
+
+t("차단 경로(인증·IAM·토큰·비밀·마이그레이션·삭제·배포·Terraform)는 호출 0회", () => {
+  for (const p of [
+    "services/auth/login.ts",
+    "infra/iam/role.json",
+    "src/Token/refresh.ts",
+    "config/SECRET_values.yaml",
+    "db/migration/V12__add.sql",
+    "api/schema.sql",
+    "users/withdrawal.ts",
+    "src/erase/job.ts",
+    "ops/deploy.sh",
+    "envs/dev/main.tf",
+    "envs/dev/prod.tfvars",
+    ".github/workflows/release.yml",
+    "src/permission/guard.ts",
+  ]) {
+    const r = run({ paths: [...okPaths, p] });
+    assert.equal(r.call, false, p);
+  }
+});
+
+t("대소문자 변형(AUTH·Terraform)도 차단한다", () => {
+  assert.equal(isCentralBlockedPath("Services/AUTH/x.ts"), true);
+  assert.equal(isCentralBlockedPath("ENVS/DEV/MAIN.TF"), true);
+});
+
+t("비정규 경로(절대·..·역슬래시·빈 세그먼트)는 차단한다", () => {
+  for (const p of ["/etc/passwd", "a/../b.ts", "a\\b.ts", "a//b.ts", ""]) assert.equal(isCentralBlockedPath(p), true, p);
+});
+
+t("변경 파일 목록이 비었거나 확인 불가면 호출 0회", () => {
+  assert.equal(judgeCentralPaths([]).ok, false);
+  assert.equal(judgeCentralPaths(null).ok, false);
+  assert.equal(run({ paths: [] }).call, false);
+});
+
+t("같은 저장소·PR·HEAD·깊이의 성공 실행이 있으면 호출 0회(중복)", () => {
+  const r = run({ priorRuns: ["success"] });
+  assert.equal(r.call, false);
+  assert.ok(r.reasons.some((x) => x.includes("중복")));
+});
+
+t("진행 중 실행이 있어도 호출 0회", () => {
+  assert.equal(run({ priorRuns: ["in_progress"] }).call, false);
+});
+
+t("이전 실행 조회 실패(null)면 중복 여부를 모르므로 호출 0회", () => {
+  assert.equal(run({ priorRuns: null }).call, false);
+});
+
+t("입력 형식 오류: 깊이·PR 번호·HEAD 형식", () => {
+  assert.equal(parseCentralInput({ repo: REPO, pr: "12abc", depth: "light", head: HEAD }).ok, false);
+  assert.equal(parseCentralInput({ repo: REPO, pr: 12, depth: "xhigh", head: HEAD }).ok, false);
+  assert.equal(parseCentralInput({ repo: REPO, pr: 12, depth: "light", head: "A".repeat(40) }).ok, false);
+  assert.equal(parseCentralInput({ repo: REPO, pr: "12", depth: "deep", head: HEAD }).ok, true);
+});
+
+t("모든 조건이 맞고 이전 실행이 없으면 호출 가능(정상 1회)", () => {
+  const r = run();
+  assert.equal(r.call, true);
+  assert.deepEqual(r.reasons, []);
+  assert.equal(r.dedupeKey, `central:${REPO}#12@${HEAD}:light`);
+});
+
+// 정상 경로 1회 호출: 판정이 통과할 때만 transport 를 한 번 부른다(가짜 transport).
+let calls = 0;
+const fakeTransport = async () => {
+  calls += 1;
+  return { ok: true };
+};
+const guarded = async (over) => {
+  const d = run(over);
+  if (d.call) await fakeTransport();
+  return d;
+};
+await guarded({});
+await guarded({ facts: { ...okFacts, fork: true } });
+await guarded({ priorRuns: ["success"] });
+t("가짜 transport 는 정상 1건에서만 1회 불린다", () => {
+  assert.equal(calls, 1);
+});
+
+console.log(`OK ${passed} checks`);

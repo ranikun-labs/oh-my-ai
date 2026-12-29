@@ -1,0 +1,93 @@
+// RPL-541 중앙 실행: 다른 저장소(Platform)의 PR 1건을 oh-my-ai 워크플로에서 AI 검수하기 전의 순수 판정 함수.
+// 원칙:
+// - 이 모듈은 네트워크·git·파일을 읽지 않는다. 호출자가 GitHub 공개 API 사실(facts)과 변경 파일 목록을 넘긴다.
+// - 하나라도 어긋나거나 확인 불가면 호출 0회(fail-closed). 판정 사유를 모두 모은 뒤 결정한다.
+// - 대상 저장소 코드는 실행하지 않는다. 이 모듈은 입력 검사만 한다.
+// - 보호 경로는 기존 isProtectedAutoPath(정본)에 더해 대상 저장소용 차단 패턴을 건다. oh-my-ai 허용 목록(ADVISORY_ALLOWED_PATHS)은 적용하지 않는다.
+import { isProtectedAutoPath } from "./auto-review.mjs";
+
+export const CENTRAL_REPOS = Object.freeze([
+  "ranikun-labs/platform-services",
+  "ranikun-labs/platform-infra",
+  "ranikun-labs/harness-foundation-docs",
+]);
+export const CENTRAL_DEPTHS = Object.freeze(["light", "deep"]);
+export const CENTRAL_BASE_BRANCH = "dev";
+
+const FULL_SHA = /^[0-9a-f]{40}$/;
+// 대상 저장소용 차단(대소문자 무시). 인증·권한·IAM·OAuth·토큰·비밀·identity·migration·DB schema·삭제/erase/withdrawal·배포 워크플로·Terraform·보안 설정.
+const CENTRAL_BLOCK_RE = new RegExp(
+  [
+    "auth", "permission", "rbac", "iam", "oauth", "token", "secret", "password", "credential", "identity",
+    "migration", "schema", "erase", "withdraw", "delete", "deploy", "security", "cors", "csp",
+    "\\.tf$", "\\.tfvars$", "\\.github/workflows/", "(^|/)terraform/",
+  ].join("|"),
+  "i",
+);
+
+// 대상 저장소 차단 판정. true 면 차단이다. 정규화 실패(절대 경로·..·역슬래시·빈 세그먼트)도 차단한다.
+export function isCentralBlockedPath(p) {
+  if (typeof p !== "string" || p === "") return true;
+  if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
+  if (CENTRAL_BLOCK_RE.test(p)) return true;
+  // 기존 보호 판정(정본)도 그대로 적용한다. 판정이 예외를 내면 차단한다.
+  try {
+    return isProtectedAutoPath(p) === true;
+  } catch {
+    return true;
+  }
+}
+
+// 입력 검사. repo 는 허용 목록 문자열과 정확히 같아야 하고, pr 은 양의 정수(숫자 문자열 허용), depth 는 light|deep 이다.
+export function parseCentralInput({ repo, pr, depth, head } = {}) {
+  const reasons = [];
+  if (!CENTRAL_REPOS.includes(repo)) reasons.push("저장소가 허용 목록(platform-services·platform-infra·harness-foundation-docs) 밖");
+  const prNum = typeof pr === "number" ? pr : typeof pr === "string" && /^[0-9]{1,9}$/.test(pr) ? Number(pr) : NaN;
+  if (!Number.isInteger(prNum) || prNum <= 0) reasons.push("PR 번호가 양의 정수가 아님");
+  if (!CENTRAL_DEPTHS.includes(depth)) reasons.push("깊이가 light·deep 이 아님");
+  if (typeof head !== "string" || !FULL_SHA.test(head)) reasons.push("고정 HEAD 가 소문자 40자 전체 SHA 가 아님");
+  return reasons.length === 0
+    ? { ok: true, reasons, input: { repo, pr: prNum, depth, head } }
+    : { ok: false, reasons, input: null };
+}
+
+// 대상 PR 사실 검사. facts 가 null 이면(조회 실패) 판정 불가로 막는다.
+// facts: { state, merged, baseRef, fork, visibility, headSha }. merged 는 참고용(검수 대상 열림 요건과 별개로 기록만 한다).
+export function judgeCentralFacts(facts, input) {
+  const reasons = [];
+  if (!facts || typeof facts !== "object") return { ok: false, reasons: ["대상 PR 사실 조회 실패(판정 불가)"] };
+  if (facts.state !== "open") reasons.push("대상 PR 이 열려 있지 않음");
+  if (facts.baseRef !== CENTRAL_BASE_BRANCH) reasons.push(`대상 브랜치가 ${CENTRAL_BASE_BRANCH} 가 아님`);
+  if (facts.fork !== false) reasons.push("포크 PR(또는 확인 불가)");
+  if (facts.visibility !== "public") reasons.push("저장소가 공개가 아니거나 확인 불가");
+  if (!input || facts.headSha !== input.head) reasons.push("GitHub 의 현재 HEAD 가 입력 HEAD 와 다름(또는 확인 불가)");
+  return { ok: reasons.length === 0, reasons };
+}
+
+// 변경 파일 목록 판정. 목록이 비었거나 확인 불가면 막는다.
+export function judgeCentralPaths(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) return { ok: false, blocked: [], reasons: ["변경 파일 확인 불가"] };
+  const blocked = paths.filter((p) => isCentralBlockedPath(p));
+  return blocked.length === 0
+    ? { ok: true, blocked, reasons: [] }
+    : { ok: false, blocked, reasons: [`차단 경로 포함(BLOCKED, 로컬 독립 검수 사용): ${blocked.slice(0, 3).join(", ")}`] };
+}
+
+// 중복 호출 방지 키. 외부 저장소에는 표시 댓글을 남기지 않으므로 실행 이름(run-name)에 이 값을 넣고 이전 실행을 조회한다.
+export function centralDedupeKey(input) {
+  return `central:${input.repo}#${input.pr}@${input.head}:${input.depth}`;
+}
+
+// 전체 판정. priorRuns 는 같은 run-name 키를 가진 이전 실행의 상태 목록(["success","failure",...] 형태, 또는 조회 실패면 null).
+// 이전 실행 조회가 실패하면 중복 여부를 알 수 없으므로 호출하지 않는다(fail-closed).
+export function decideCentralRun({ repo, pr, depth, head, facts, paths, priorRuns }) {
+  const parsed = parseCentralInput({ repo, pr, depth, head });
+  if (!parsed.ok) return { call: false, reasons: parsed.reasons, dedupeKey: null };
+  const reasons = [...judgeCentralFacts(facts, parsed.input).reasons];
+  const p = judgeCentralPaths(paths);
+  reasons.push(...p.reasons);
+  const key = centralDedupeKey(parsed.input);
+  if (priorRuns === null || !Array.isArray(priorRuns)) reasons.push("이전 실행 조회 실패(중복 여부 확인 불가)");
+  else if (priorRuns.some((s) => s === "success" || s === "in_progress" || s === "queued" || s === "completed")) reasons.push("같은 저장소·PR·HEAD·깊이의 실행이 이미 있음(중복 호출 방지)");
+  return { call: reasons.length === 0, reasons, dedupeKey: key };
+}
