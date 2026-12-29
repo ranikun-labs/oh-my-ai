@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+// RPL-541 중앙 실행: oh-my-ai 의 workflow_dispatch 가 다른 저장소(Platform) PR 1건을 참고 AI 검수한다.
+// 원칙:
+// - 판정은 scripts/lib/auto-review-central.mjs(순수 함수)가 한다. 이 파일은 GitHub 공개 조회와 git 객체 가져오기만 맡는다.
+// - 대상 저장소는 체크아웃하지 않는다. 임시 디렉터리에 git 객체만 가져와 diff 입력으로만 쓴다(훅·서브모듈·외부 diff 없음).
+// - 검수 스크립트와 키를 쓰는 코드는 모두 oh-my-ai 의 신뢰된 기본 브랜치에서 온다(워크플로가 dev 에서만 돈다).
+// - 호출 1회·재시도 0회·입력·출력 상한은 auto-review-ci.mjs 의 runAutoReviewCi 가 그대로 지킨다.
+// - 결과는 대상 저장소에 쓰지 않는다. 실행 요약(GITHUB_STEP_SUMMARY)과 out 파일에만 쓴다.
+// 사용(워크플로): env REPO·PR·HEAD·DEPTH 와 GITHUB_TOKEN(읽기 전용 조회용). 토큰·요청 본문은 결과에 싣지 않는다.
+import { execFileSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+import { centralDedupeKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
+
+const API = "https://api.github.com";
+const CENTRAL_WORKFLOW_FILE = "auto-review-central.yml";
+const FILE_LIST_CAP = 3000; // GitHub 파일 목록 API 상한. 이 값에 닿으면 전체를 봤다고 볼 수 없어 판정 불가다.
+const ENV_PREFIXES = /^(ANTHROPIC_|AI_REVIEW_|ACTIONS_ID_)/;
+
+const blockedResult = (input, reasons) => ({
+  status: "BLOCKED",
+  reason: `${reasons.join("; ")} → 로컬 독립 검수 사용(호출 0회)`,
+  repo: input?.repo ?? null,
+  pr: input?.pr ?? null,
+  head_sha: input?.head ?? null,
+  api_calls: 0,
+  scope: { kind: "NONE", prev_head: null, reason: "유료 호출 전에 막힘", merge_base: null },
+});
+
+// GitHub 읽기 전용 조회. 실패는 예외로 돌려 호출자가 판정 불가로 막게 한다. 응답 본문·토큰은 오류에 싣지 않는다.
+async function ghGet(fetchImpl, path, token) {
+  const headers = { accept: "application/vnd.github+json", "user-agent": "auto-review-central" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetchImpl(`${API}/${path}`, { method: "GET", headers });
+  if (!res || !res.ok) throw new Error(`GitHub 조회 실패(상태 ${res?.status ?? "없음"})`);
+  return res.json();
+}
+
+export async function readFacts({ fetchImpl, token, repo, pr }) {
+  const pull = await ghGet(fetchImpl, `repos/${repo}/pulls/${pr}`, token);
+  const info = await ghGet(fetchImpl, `repos/${repo}`, token);
+  return {
+    state: pull.state,
+    merged: pull.merged === true,
+    baseRef: pull.base?.ref,
+    baseSha: pull.base?.sha,
+    headSha: pull.head?.sha,
+    fork: pull.head?.repo?.full_name !== repo,
+    visibility: info.visibility === "public" ? "public" : (info.visibility ?? "unknown"),
+    title: typeof pull.title === "string" ? pull.title : "",
+    body: typeof pull.body === "string" ? pull.body : "",
+  };
+}
+
+// 변경 파일 목록(새 이름·이전 이름 모두). 상한에 닿거나 실패하면 null(판정 불가).
+export async function readChangedFiles({ fetchImpl, token, repo, pr }) {
+  const names = [];
+  for (let page = 1; page <= 30; page += 1) {
+    const rows = await ghGet(fetchImpl, `repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`, token);
+    if (!Array.isArray(rows)) return null;
+    for (const f of rows) {
+      if (typeof f?.filename === "string") names.push(f.filename);
+      if (typeof f?.previous_filename === "string") names.push(f.previous_filename);
+    }
+    if (names.length >= FILE_LIST_CAP) return null;
+    if (rows.length < 100) return names;
+  }
+  return null;
+}
+
+// 같은 run-name 키의 이전 실행 목록(현재 실행 제외). 조회 실패는 null이다.
+export async function readPriorRuns({ fetchImpl, token, oma, key, currentRunId }) {
+  const data = await ghGet(fetchImpl, `repos/${oma}/actions/workflows/${CENTRAL_WORKFLOW_FILE}/runs?per_page=100&event=workflow_dispatch`, token);
+  if (!data || !Array.isArray(data.workflow_runs)) return null;
+  return data.workflow_runs
+    .filter((r) => r?.display_title === key && String(r.id) !== String(currentRunId))
+    .map((r) => String(r.id));
+}
+
+// 대상 저장소 git 객체만 가져온다. 체크아웃하지 않고, 훅·서브모듈·외부 diff 를 끈다. 예외는 호출자가 판정 불가로 막는다.
+function fetchTargetObjects({ dir, url, pr, baseSha, headSha }) {
+  const git = (args) =>
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+      env: { PATH: process.env.PATH, GIT_TERMINAL_PROMPT: "0", HOME: dir },
+    });
+  git(["init", "-q"]);
+  git(["fetch", "--no-tags", "--no-recurse-submodules", "--quiet", url, `+refs/pull/${pr}/head:refs/central/head`]);
+  git(["fetch", "--no-tags", "--no-recurse-submodules", "--quiet", url, `${baseSha}:refs/central/base`]);
+  if (git(["rev-parse", "refs/central/head"]).trim() !== headSha) throw new Error("가져온 PR HEAD 가 입력 HEAD 와 다름");
+  if (git(["rev-parse", "refs/central/base"]).trim() !== baseSha) throw new Error("가져온 base 가 PR 기록과 다름");
+  return (args) => git(args);
+}
+
+// 전체 실행. 판정이 막히면 호출 0회로 BLOCKED 결과를 돌려준다. 예외를 밖으로 던지지 않는다.
+export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) => `https://github.com/${repo}.git`, workRoot = tmpdir() }) {
+  const repo = env.REPO;
+  const pr = env.PR;
+  const head = env.HEAD;
+  const depth = env.DEPTH;
+  const parsed = parseCentralInput({ repo, pr, depth, head });
+  if (!parsed.ok) return { result: blockedResult({ repo, pr, head }, parsed.reasons), exitCode: 0, dedupeKey: null };
+  const input = parsed.input;
+  const key = centralDedupeKey(input);
+  const oma = env.GITHUB_REPOSITORY ?? "ranikun-labs/oh-my-ai";
+
+  const safe = async (fn) => {
+    try {
+      return await fn();
+    } catch {
+      return null;
+    }
+  };
+  const facts = await safe(() => readFacts({ fetchImpl, token, repo, pr: input.pr }));
+  const paths = await safe(() => readChangedFiles({ fetchImpl, token, repo, pr: input.pr }));
+  const priorRuns = await safe(() => readPriorRuns({ fetchImpl, token, oma, key, currentRunId: env.GITHUB_RUN_ID }));
+  const decision = decideCentralRun({ repo, pr: input.pr, depth, head, facts, paths, priorRuns });
+  if (!decision.call) return { result: blockedResult(input, decision.reasons), exitCode: 0, dedupeKey: key };
+
+  const work = mkdtempSync(join(workRoot, "auto-review-central-"));
+  try {
+    let git;
+    try {
+      git = fetchTargetObjects({ dir: work, url: targetUrlFor(repo), pr: input.pr, baseSha: facts.baseSha, headSha: head });
+    } catch {
+      return { result: blockedResult(input, ["대상 저장소 git 객체 가져오기 실패(판정 불가)"]), exitCode: 0, dedupeKey: key };
+    }
+    // 목적(PR 제목·본문)은 기존 경로(GITHUB_EVENT_PATH 의 pull_request)로 전달한다. 본문은 작성자의 주장으로만 쓰인다.
+    const eventPath = join(work, "event.json");
+    writeFileSync(eventPath, JSON.stringify({ pull_request: { number: input.pr, title: facts.title, body: facts.body, head: { sha: head } } }));
+    const runEnv = Object.fromEntries(Object.entries(env).filter(([k]) => ENV_PREFIXES.test(k)));
+    runEnv.GITHUB_EVENT_PATH = eventPath;
+    // 유료 호출 직전 PR 사실을 다시 확인한다(HEAD·상태·대상 브랜치·포크·공개 여부).
+    const beforeCall = async () => {
+      const again = await safe(() => readFacts({ fetchImpl, token, repo, pr: input.pr }));
+      const j = judgeCentralFacts(again, input);
+      return j.ok ? { ok: true } : { ok: false, reason: `호출 직전 PR 사실이 바뀌었거나 확인 불가: ${j.reasons.join(", ")}` };
+    };
+    const result = await runAutoReviewCi({
+      repo,
+      pr: input.pr,
+      headSha: head,
+      baseSha: facts.baseSha,
+      env: runEnv,
+      fetchImpl,
+      git,
+      pathBlocked: isCentralBlockedPath,
+      beforeCall,
+    });
+    return { result, exitCode: exitCodeFor(result), dedupeKey: key };
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const { result, exitCode } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+  const md = renderComment(result);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
+  if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
+  process.stdout.write(`auto-review-central: ${result.status}\n`);
+  process.exitCode = exitCode;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    process.stderr.write("auto-review-central: 예기치 않은 오류(원문 미기록)\n");
+    process.exitCode = 1;
+  });
+}

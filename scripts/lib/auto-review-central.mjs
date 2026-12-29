@@ -88,6 +88,7 @@ export function decideCentralRun({ repo, pr, depth, head, facts, paths, priorRun
   reasons.push(...p.reasons);
   const key = centralDedupeKey(parsed.input);
   if (priorRuns === null || !Array.isArray(priorRuns)) reasons.push("이전 실행 조회 실패(중복 여부 확인 불가)");
-  else if (priorRuns.some((s) => s === "success" || s === "in_progress" || s === "queued" || s === "completed")) reasons.push("같은 저장소·PR·HEAD·깊이의 실행이 이미 있음(중복 호출 방지)");
+  // 이전 실행이 실패로 끝났어도 유료 호출이 있었는지 단순하게 구분할 수 없으므로 의심스러우면 막는다(한계: NOT_RUN 재실행도 막힌다).
+  else if (priorRuns.length > 0) reasons.push("같은 저장소·PR·HEAD·깊이의 이전 실행이 있음(중복 호출 방지, 실패 실행 포함)");
   return { call: reasons.length === 0, reasons, dedupeKey: key };
 }

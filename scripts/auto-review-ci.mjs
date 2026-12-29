@@ -205,7 +205,9 @@ function headMergeBase(git, baseSha, headSha) {
   }
 }
 
-export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync } = {}) {
+// RPL-541 중앙 실행(auto-review-central.mjs): pathBlocked 를 주면 oh-my-ai 참고 검수 허용 목록 대신 그 판정을 쓴다.
+// beforeCall 을 주면 WIF 토큰 교환 직전에 한 번 await 한다. ok !== true 면 호출 0회로 BLOCKED 가 된다.
+export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync, pathBlocked, beforeCall } = {}) {
   let secrets = [];
   const ctx = {
     repo: isValidRepo(repo) ? repo : null,
@@ -236,7 +238,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   if (fullNames.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
 
   // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다. RPL-541 DESIGN: 판정은 참고 검수 허용 목록을 반영한 isAdvisoryBlockedPath 다.
-  const prot = fullNames.filter((p) => (policy === undefined ? isAdvisoryBlockedPath(p) : isAdvisoryBlockedPath(p, policy)));
+  const blockedBy = pathBlocked ?? ((p) => (policy === undefined ? isAdvisoryBlockedPath(p) : isAdvisoryBlockedPath(p, policy)));
+  const prot = fullNames.filter((p) => blockedBy(p));
   if (prot.length > 0) {
     return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
   }
@@ -300,6 +303,11 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   if (missing.length > 0) return out({ status: "NOT_RUN", reason: `WIF 설정 없음(${missing.join(", ")})` });
   secrets = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
 
+  // 호출 직전 확인(중앙 실행: PR HEAD 재확인). 실패하면 교환·호출 0회다.
+  if (beforeCall) {
+    const pre = await beforeCall();
+    if (!pre || pre.ok !== true) return out({ status: "BLOCKED", reason: pre?.reason ?? "호출 직전 확인 실패" });
+  }
   // 토큰 교환은 가드를 모두 통과한 뒤에만 한다. 실패하면 Messages 호출 0회, NOT_RUN, 프로세스는 실패 종료.
   const ex = await exchangeWifToken({ env, fetchImpl });
   secrets = ex.secrets;
