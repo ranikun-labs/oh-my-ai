@@ -189,7 +189,8 @@ test("단순 수정: 부분 수정과 색·문구만 바꾸는 요청에는 구�
     assert.ok(ai.calls.every(call => !/plan\.json|구조안|<품질 답>/.test(call.prompt)));
     assert.ok(ai.calls.filter(call => call.schema).every(call => !("plan" in call.schema.properties) && !("quality" in call.schema.properties)));
     assert.deepEqual([r.run.ux_plan.required, r.run.files.some(file => file.path.endsWith("plan.json")), r.step("evaluate").plan_answers, fakeVerify(r.runDir).reasons], [false, false, undefined, []]);
-    assert.ok(!status(r).includes("구조안"));
+    if (r.run.ux_plan.reason === "partial") assert.ok(!status(r).includes("구조안"));
+    else assert.equal(status(r).match(/구조안/g).length, 1, "받지 않았다는 한 줄만 있다");
     // 이 기록이 없던 이전 실행도 그대로 읽힌다.
     assert.deepEqual(forge(r.runDir, run => { delete run.ux_plan; }).reasons, []);
   }
@@ -213,5 +214,66 @@ test("기록 확인: 구조안, 대조 답, 품질 답, 남은 결함을 바꾸�
     const r = await run(), result = forge(r.runDir, (record, step) => edit(record, step, r.runDir));
     assert.equal(result.status, "INVALIDATED", `${index}`);
     assert.ok(result.reasons.includes("plan_record_changed"), `${index}: ${result.reasons}`);
+  }
+});
+
+test("중단: 시각 판단만 고치려다 수정이나 재평가가 멈추면 평가를 마친 1판을 한계와 함께 전달한다", async () => {
+  const below = rated(row("finish", "below")), stop = (state, costUsd = 0.1) => ({ result: { status: state, reason: "중단-9301", costUsd } });
+  const cases = [
+    [[stop("UNKNOWN", null)], "revise"], [[stop("FAILED")], "revise"], [[stop("BUDGET")], "revise"],
+    [[revised, stop("UNKNOWN", null)], "evaluate"], [[revised, stop("FAILED")], "evaluate"], [[revised, stop("BUDGET")], "evaluate"], [[revised, { output: {} }, { output: {} }], "evaluate"],
+  ];
+  for (const [rest, step] of cases) {
+    const ai = fakeAi(good, below, ...rest), r = await go(ai), label = `${step} ${rest.length}`;
+    assert.deepEqual([r.run.result, r.run.final_version, r.run.halt, r.run.revision_note, r.run.revision_stop.step, keys(r)], ["DELIVERED_WITH_LIMITS", 1, null, "revision_incomplete_previous_kept", step, [["visual|finish", "BELOW"]]], label);
+    assert.equal(ai.calls.length, 2 + rest.length, "멈춘 뒤 AI를 더 부르지 않는다");
+    assert.deepEqual(fakeVerify(r.runDir).reasons, [], label);
+    const shown = status(r);
+    assert.match(shown, /사람이 볼 미해결 품질 판단: 시각 완성도: finish-본 것 \(미해결: 수정이나 재평가가 끝나지 않아 앞선 판을 씀\)/);
+    assert.match(shown, new RegExp(`수정이 멈춘 단계: ${step}, 이유: ai_`));
+    assert.ok(!/더 나빠|결함이 늘어/.test(shown), "비교하지 못한 것을 나빠졌다고 적지 않는다");
+    assert.equal(forge(r.runDir, run => { run.open_defects.push({ id: "G1", status: "FAIL", key: "G1", area: "", reason: "x" }); }).status, "INVALIDATED", "필수 결함이 있으면 이 경로로 끝날 수 없다");
+  }
+});
+
+test("중단: 필수 결함을 고치다 멈추면 완료가 아니지만, 1판 위치와 남은 결함과 멈춘 이유를 찾을 수 있다", async () => {
+  const both = { output: { ...verdict({ G1: "FAIL" }), quality: [row("primary_action", "below", { reason: "버튼이 없음-9311" }), row("finish", "below")] } };
+  for (const rest of [[{ result: { status: "UNKNOWN", reason: "timeout", costUsd: null } }], [revised, { result: { status: "FAILED", reason: "중단" } }]]) {
+    const r = await go(fakeAi(good, both, ...rest)), step = rest.length === 1 ? "revise" : "evaluate";
+    assert.deepEqual([r.run.result, r.run.final_version, r.run.halt.step, r.run.steps.some(item => item.id === "deliver")], ["INCOMPLETE", 1, step, false]);
+    assert.ok(["G1", "quality|primary_action", "visual|finish"].every(key => r.run.open_defects.some(item => item.key === key)));
+    for (const file of ["versions/v1/index.html", "versions/v1/plan.json", "evaluation/v1.json"]) assert.ok(fs.existsSync(path.join(r.runDir, file)), file);
+    const seen = shownBy("status", r.runDir), shown = seen.stdout;
+    assert.equal(seen.status, 4);
+    assert.ok(shown.includes(path.join(r.runDir, "versions/v1/index.html")) && shown.includes(path.join(r.runDir, "evaluation/v1.json")));
+    assert.match(shown, new RegExp(`남은 결함: UX 품질\\(객관 결함\\) 주요 행동을 찾기 쉬움 버튼이 없음-9311 \\(미해결: ${step} 단계에서 멈춤\\)`));
+    assert.match(shown, new RegExp(`멈춘 단계: ${step}, 이유: ai_`));
+    assert.match(shown, /1판은 평가까지 마쳤지만 필수 결함이 남아 있어 완료로 전달하지 않음/);
+    assert.ok(!/DELIVERED|제작·검사 완료|한계 있음,|전달 때 파일/.test(shown), "합격이나 전달 완료로 읽히지 않는다");
+    assert.deepEqual(fakeVerify(r.runDir).reasons, []);
+  }
+  // 권한 거부와 내부 오류는 시각 판단만 남았어도 그대로 멈춘다.
+  const denied = await go(fakeAi(good, rated(row("finish", "below")), { result: { status: "DENIED", reason: "permission" } }));
+  assert.deepEqual([denied.run.result, denied.run.halt.step], ["BLOCKED", "revise"]);
+  const broken = await go(fakeAi(good, rated(row("finish", "below")), call => { fs.rmSync(call.workDir, { recursive: true }); fs.writeFileSync(call.workDir, "x"); }));
+  assert.notEqual(broken.run.result, "DELIVERED");
+});
+
+test("단순 수정: 색·문구를 지키거나 문제로만 말하고 새로 만들라는 요청은 재설계다", async () => {
+  const need = request => uxPlanNeed(request, requestTypeOf(request)).reason;
+  for (const request of [
+    "색상만 유지하고 새로 만들어 줘", "색상만 빼고 전부 새로 만들어 줘", "문구만 남기고 배치를 모두 바꿔 줘", "문구만 그대로 두고 새로 디자인해 줘", "색만 그대로 두고 처음부터 다시 디자인해 줘",
+    "텍스트만 가득해요. 새로 디자인해 줘", "글자만 많아서 답답해요. 다시 만들어 줘", "글자만 많아서 다시 만들어 줘", "색상만 맞추고 새로 만들어 줘", "텍스트만 가득\n새로 디자인해 줘", "글자만 크게\n새로 만들어 줘",
+  ]) assert.equal(need(request), "redesign", request);
+  for (const request of ["색상만 바꿔 주세요", "문구만 더 쉽게 다듬어 주세요", "색상만 더 밝고 선명하게 바꿔 주세요", "글자 크기만 조금 키워 주세요", "버튼 색만 파란색으로 변경해 주세요"]) assert.equal(need(request), "style_only", request);
+  const line = "구조안: 받지 않음(색·문구만 바꾸는 요청)";
+  assert.ok(status(await go(fakeAi(good, pass), { request: "색상만 바꿔 주세요" })).includes(line));
+  assert.ok(!status(await go(fakeAi(good, pass), { request: "요청 유형: 부분 수정\n빈 상태" })).includes("구조안"));
+});
+
+test("대조: 모바일 배치는 좁은 화면, PC 배치는 넓은 화면을 봤을 때만 인정한다", async () => {
+  for (const [id, wrong, right] of [["mobile", "d1440.png", "m375.png"], ["desktop", "m375.png", "d1440.png"]]) {
+    assert.deepEqual(keys(await go(fakeAi(good, matched(compared(id, "same", "ok", { evidence: [wrong] }))))), [[`plan|${id}`, "UNKNOWN"]]);
+    assert.equal((await go(fakeAi(good, matched(compared(id, "same", "ok", { evidence: [right] }))))).run.result, "DELIVERED");
   }
 });

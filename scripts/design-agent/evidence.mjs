@@ -11,7 +11,7 @@ import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
 import { PLAN_FILE, answerRecord, judgePlan, judgeQuality, planDefects, qualityDefects, readPlan } from "./plan.mjs";
-import { WORKFLOW, chooseVersion, comparable, decideResult, keptNote } from "./workflow.mjs";
+import { STOPPED_NOTE, WORKFLOW, chooseVersion, comparable, decideResult, keptNote, onlyVisualLeft } from "./workflow.mjs";
 import { realRuntime } from "./adapters/runtimes.mjs";
 
 export const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -236,6 +236,14 @@ function planKept(dir, run) {
   } catch { return false; }
 }
 
+/** 멈춘 수정을 두고 앞선 판을 전달한 기록이면, 그럴 수 있는 경우였는지와 실제로 멈춘 단계가 맞는지 본다. */
+function stoppedRevisionValid(run) {
+  const stop = run.revision_stop;
+  if (run.revision_note !== STOPPED_NOTE) return stop === undefined;
+  const step = run.steps.find(item => item.id === stop?.step && item.version === stop.version);
+  return step?.status === "NOT_RUN" && step.reason === stop.reason && stop.version > run.final_version && onlyVisualLeft(run.open_defects);
+}
+
 export function readRun(dir) {
   const bytes = readRegular(path.join(dir, "run.json"));
   const run = JSON.parse(bytes);
@@ -336,6 +344,7 @@ export function verifyRun(runDir) {
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && !(run.content_contract?.open ?? []).every(key => run.open_defects.some(defect => defect.key === key))) reasons.push("content_decision_changed");
     if (!planKept(dir, run)) reasons.push("plan_record_changed");
+    if (!stoppedRevisionValid(run)) reasons.push("revision_stop_changed");
     if (!selectionKept(dir, run)) reasons.push("selection_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
     if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {

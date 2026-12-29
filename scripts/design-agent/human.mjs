@@ -55,6 +55,7 @@ const KEPT = {
   revision_unverified_previous_kept: "수정했더니 확인하던 링크·제목을 확인하지 못하게 되어 이전 판을 유지했습니다.",
   revision_regressed_previous_kept: "수정했더니 지켜지던 뜻이나 필수 안내가 나빠져 이전 판을 유지했습니다.",
   revision_worse_previous_kept: "수정했더니 결함이 늘어 이전 판을 유지했습니다.",
+  revision_incomplete_previous_kept: "시각 판단만 고치려던 수정이나 재평가가 끝나지 않아 평가를 마친 이전 판을 남겼습니다. 시각 판단은 해결되지 않았습니다.",
   revision_visual_worse_previous_kept: "수정했더니 시각 판단에서 모자란 것이 늘어 이전 판을 유지했습니다.",
 };
 export const keptLine = note => KEPT[note] ?? "";
