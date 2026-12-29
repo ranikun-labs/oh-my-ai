@@ -536,3 +536,15 @@ test("공개 파일에 계정 번호·역할 ARN·비밀 이름·함수 이름�
     assert.doesNotMatch(t, /dev-platform-(oauth|mcp)|ranikun-(platform|finance|carelog)-dev/, `${rel}: 함수 이름 금지`);
   }
 });
+
+test("운영 문서: DEV_AWS_ACCOUNT_ID는 저장소 변수, 옛 역할 변수·dev-lambda-devai-* 환경 안내 없음, 옛 실행 재실행 금지", () => {
+  const RB_TEXT = fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8");
+  assert.match(DOC, /저장소 변수\(repository\):[^\n]*DEV_AWS_ACCOUNT_ID/);
+  assert.match(DOC, /DEV_LAMBDA_ARTIFACT_BUCKET/);
+  assert.match(DOC, /AWS_REGION/);
+  const oldRole = DOC.split("\n").filter((l) => l.includes("DEV_LAMBDA_RELEASER_ROLE_ARN") && !l.includes("넣지 않는다"));
+  assert.equal(oldRole.length, 0, "문서에 옛 역할 변수 안내가 남아 있다");
+  assert.ok(!DOC.includes("dev-lambda-devai-*"), "문서에 옛 dev-lambda-devai-* 환경 안내가 남아 있다");
+  assert.ok(!RB_TEXT.includes("환경 승인"), "되돌리기 header에 옛 환경 승인 문구가 남아 있다");
+  assert.match(DOC, /옛 실행[^\n]*다시 실행하지 않는다/);
+});
