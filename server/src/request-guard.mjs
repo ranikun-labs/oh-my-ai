@@ -11,6 +11,7 @@
 // 상태: 한도 카운터와 실패 카운터는 createRequestGuard가 만든 클로저에 든다. 요청마다 새로 만들면 한도가 무의미하다.
 import crypto from "node:crypto";
 import { PRM_PATHS } from "../oauth/protected-resource.mjs";
+import { OPENAI_CHALLENGE_PATH } from "./openai-apps-challenge.mjs";
 
 export const MCP_PATH = "/mcp";
 export const MAX_BODY_BYTES = 256 * 1024; // 계약 §2.5 요청 본문 최대 256 KB
@@ -133,6 +134,8 @@ export function createRequestGuard(config = {}) {
   // servesProtectedResource: MCP 호스트가 PRM 문서를 실제로 낼 때만 true다(RPL-446). 꺼져 있으면 well-known 경로는 기존처럼 404다.
   const servesProtectedResource = config.servesProtectedResource === true;
   const exemptTokenPaths = new Set(config.exemptTokenPaths ?? DEFAULT_EXEMPT_TOKEN_PATHS);
+  // openaiChallenge: OpenAI 소유 확인 값(RPL-605). 문자열이면 well-known 경로를 연다. null이면 그 경로는 404다.
+  const openaiChallenge = typeof config.openaiChallenge === "string" ? config.openaiChallenge : null;
   const limit = resolveRequestLimit(config.requestLimit, pilotToken !== undefined || externalAuth, externalAuth);
 
   // 실패 횟수만 센다. 요청마다 로그를 남기지 않는다.
@@ -221,6 +224,13 @@ export function createRequestGuard(config = {}) {
     }
     if (!originAllowed(input.origin)) {
       return deny(403, -32000, "허용되지 않은 Origin이어서 거부합니다.");
+    }
+    if (openaiChallenge !== null && input.path === OPENAI_CHALLENGE_PATH) {
+      // 로그인 확인 없이 값을 돌려준다. 이 경로만 예외다. 한도 카운터는 건드리지 않는다.
+      if (input.method !== "GET" && input.method !== "HEAD") {
+        return deny(405, -32000, "이 경로는 GET과 HEAD만 받습니다.", { Allow: "GET, HEAD" });
+      }
+      return { ok: true, openaiChallenge };
     }
     if (servesProtectedResource && PRM_PATHS.includes(input.path)) {
       // PRM 문서는 인증 없이 읽는다(RFC 9728). GET만 받고, 한도 카운터는 건드리지 않는다.
