@@ -117,8 +117,16 @@ export function loadExternal({ root = ROOT } = {}) {
 }
 
 /** 작업별 발췌 선택. 수정은 개선 목표가 있을 때만, 부분 수정은 폼·움직임 신호가 있을 때만 준다. */
-export function selectExternal(loaded, { step, requestType, surface = null, goal = false, form = "unknown", motion = false, loading = false }) {
-  const plan = { required: [], help: [], formUnknown: form === "unknown", table: null };
+// 화면 원본·요청에 아이콘이나 SVG가 있는지, 한국어 화면인지 본다. 아이콘 판정은 놓치거나 잘못 잡을 수 있다.
+const ICON = /<svg\b|<\w*Icon\b|\bicons?\b|아이콘/i;
+export function screenSignals(text) {
+  // 화면 원본은 코드가 많아 글자 비율은 낮다. 한글 글자가 200자 이상이면 한국어 화면으로 본다(주석의 한글도 셀 수 있다).
+  const hangul = (text.match(/[가-힣]/g) ?? []).length;
+  return { icons: ICON.test(text), korean: hangul >= 200 };
+}
+
+export function selectExternal(loaded, { step, requestType, surface = null, goal = false, form = "unknown", motion = false, loading = false, icons = false, korean = false }) {
+  const plan = { required: [], help: [], irrelevant: [], formUnknown: form === "unknown", table: null };
   const fb = form === true || (requestType === "redesign" && loading);
   const signal = form === true || motion;
   if (requestType === "partial" && !signal) return plan;
@@ -128,7 +136,14 @@ export function selectExternal(loaded, { step, requestType, surface = null, goal
   if (!table) fail("external_selection_invalid", `선택표에 해당 표가 없습니다: ${key}`);
   plan.table = key;
   plan.required.push(...table.required);
-  plan.help.push(...table.help.filter(id => (id !== "FB" || fb) && (id !== "IU" || motion)));
+  // 아이콘 원문은 아이콘이 있는 화면에만, 한국어 조판 원문은 한국어 화면에서 다른 도움 자료보다 앞에 둔다. 뺀 것은 이유와 함께 남긴다.
+  const offered = table.help.filter(id => (id !== "FB" || fb) && (id !== "IU" || motion)), kept = [];
+  for (const id of offered) {
+    if (id === "IC" && !icons) { plan.irrelevant.push({ id, reason: "no_icon_signal" }); continue; }
+    kept.push(id);
+  }
+  if (korean && kept.includes("CJ")) kept.unshift(...kept.splice(kept.indexOf("CJ"), 1));
+  plan.help.push(...kept);
   if (form === true) plan.required.push(...loaded.forms.true);
   else if (form === "unknown" && requestType !== "partial") plan.required.push(...loaded.forms.unknown);
   if (motion) plan.required.push(...loaded.motion);
@@ -169,5 +184,5 @@ export function externalBlock(loaded, plan, { base, contextChars, targetChars, r
     text = next;
   }
   text = wrap([...required, ...used].map(item => unitText(loaded, item)));
-  return { text, required, used, dropped, chars: text.length, reserve, worst_chars: worstChars, delivered: [...required, ...used].map(id => ({ id, path: loaded.units[id].path, ranges: loaded.units[id].ranges, source_sha256: loaded.units[id].source_sha256, sha256: loaded.units[id].sha256, chars: loaded.units[id].text.length })) };
+  return { text, required, used, dropped, irrelevant: plan.irrelevant ?? [], chars: text.length, reserve, worst_chars: worstChars, delivered: [...required, ...used].map(id => ({ id, path: loaded.units[id].path, ranges: loaded.units[id].ranges, source_sha256: loaded.units[id].source_sha256, sha256: loaded.units[id].sha256, chars: loaded.units[id].text.length })) };
 }

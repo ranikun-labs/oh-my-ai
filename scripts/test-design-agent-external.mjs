@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { externalBlock, loadExternal, selectExternal } from "./design-agent/external.mjs";
+import { externalBlock, loadExternal, screenSignals, selectExternal } from "./design-agent/external.mjs";
 import { fakeAi, go, good, pass, world } from "./fixtures/design-agent/kit.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -27,7 +27,7 @@ test("선택표: 제작·수정·부분 수정의 필수와 도움 자료가 설
   assert.deepEqual(selectExternal(L, { ...make, form: "unknown" }).required, ["CF", "LY", "WS", "VF"], "폼 unknown의 새 화면은 VF만");
   assert.deepEqual(selectExternal(L, { ...make, surface: "intro", form: false, motion: true }).required, ["CF", "LY", "CO", "EM"]);
   assert.deepEqual(selectExternal(L, { step: "revise", requestType: "redesign", goal: true }).required, ["PO", "VF"]);
-  assert.deepEqual(selectExternal(L, { step: "revise", requestType: "redesign", goal: false }), { required: [], help: [], formUnknown: true, table: null });
+  assert.deepEqual(selectExternal(L, { step: "revise", requestType: "redesign", goal: false }), { required: [], help: [], irrelevant: [], formUnknown: true, table: null });
 });
 
 test("선택표: 부분 수정은 폼·움직임 신호가 없으면 비고, 폼 unknown은 아무것도 넣지 않는다", () => {
@@ -402,4 +402,21 @@ test("부분 수정 중단 메시지에 필요한 단위 이름과 파일 경로
   const err = (() => { try { externalBlock(L, plan, { base: 1e6, contextChars: 1000, targetChars: 100, runId: "r", reserve: 0, worst: [] }); } catch (error) { return error; } return null; })();
   assert.ok(err instanceof ExternalError, "상한을 넘으면 멈춘다");
   assert.match(err.message, /필수: CF\(external-sources\/design\/impeccable\/skill\/reference\/craft-floor\.md\)/);
+});
+
+test("외부 원문: 아이콘이 없는 화면은 아이콘 원문을 고르지 않고 이유를 남기며, 한국어 화면은 조판 원문을 앞에 둔다", () => {
+  const loaded = loadExternal({ root: ROOT });
+  const base = { step: "produce", requestType: "redesign", surface: "task" };
+  const plain = selectExternal(loaded, { ...base, icons: false, korean: false });
+  assert.ok(!plain.help.includes("IC"), "아이콘 신호가 없으면 IC를 고르지 않는다");
+  assert.deepEqual(plain.irrelevant, [{ id: "IC", reason: "no_icon_signal" }]);
+  const icon = selectExternal(loaded, { ...base, icons: true, korean: false });
+  assert.ok(icon.help.includes("IC") && icon.irrelevant.length === 0, "아이콘이 있으면 IC를 고른다");
+  const ko = selectExternal(loaded, { ...base, icons: false, korean: true });
+  assert.equal(ko.help[0], "CJ", "한국어 화면이면 조판 원문을 다른 도움 자료보다 앞에 둔다");
+  assert.deepEqual(ko.required, plain.required, "필수 원문은 신호와 무관하게 같다");
+  assert.deepEqual(screenSignals('<svg viewBox="0 0 1 1" />'), { icons: true, korean: false });
+  assert.deepEqual(screenSignals("const a = 1;"), { icons: false, korean: false });
+  assert.equal(screenSignals("가".repeat(200)).korean, true);
+  assert.equal(screenSignals("가".repeat(199)).korean, false);
 });
