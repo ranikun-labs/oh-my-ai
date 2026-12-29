@@ -191,6 +191,14 @@ describe("꺼짐: 지금 공개된 연결과 같다", () => {
     assert.equal(paramOf(end.location, "code"), null);
     assert.equal(paramOf(end.location, "error"), "access_denied");
   });
+
+  test("목록 없음·스위치 꺼짐: 문서 권한을 함께 요청해도 지금처럼 access_denied이고 mcp:read 연결도 만들지 않는다", async () => {
+    const w = await world();
+    const off = await w.assemble(undefined, undefined, null);
+    const end = await w.allow(await w.begin(off, WIDE));
+    assert.equal(paramOf(end.location, "code"), null);
+    assert.equal(paramOf(end.location, "error"), "access_denied");
+  });
 });
 
 describe("켜짐: 새 권한은 다시 동의해야 생긴다", () => {

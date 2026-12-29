@@ -176,7 +176,7 @@ export async function assembleOAuthLambda(env, deps) {
     // RPL-633: 스위치가 켜지면 문서 권한은 Claude 앱에만 더한다(인증 계약 부록 T.2, 발효 전). ChatGPT 앱은 mcp:read 그대로다.
     // 목록 밖 계정의 문서 권한은 동의·발급·갱신 판정에서 뺀다(RPL-633). 판정기가 throw하면 닫는다.
     const docAllowed = (accountId) => { try { return cfg.documentAccountAllowed(accountId) === true; } catch { return false; } };
-    const narrowScope = (accountId, s) => (typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
+    const narrowScope = (accountId, s) => (cfg.documentScopesSince !== null && typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
     const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient, scope: supportedScopes(cfg.documentScopes).join(" ") }];
     if (cfg.chatgptClientId !== null) clients.push({ client_id: cfg.chatgptClientId, redirect_uris: [CHATGPT_CALLBACK_URI], ...publicClient });
     // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.

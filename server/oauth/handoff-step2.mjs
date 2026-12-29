@@ -106,7 +106,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
       const requestScope = scope;
       let allowedDocs = false;
       try { allowedDocs = documentAccountAllowed(accountId) === true; } catch { allowedDocs = false; }
-      const consentScope = allowedDocs ? requestScope : withoutDocumentScopes(requestScope);
+      const consentScope = allowedDocs || documentScopesSince === null ? requestScope : withoutDocumentScopes(requestScope);
       let tx;
       let epoch;
       let consent;

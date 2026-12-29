@@ -41,10 +41,11 @@ const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-aft
  */
 export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopesSince = null, documentAccountAllowed = () => false }) {
   const docAllowed = (accountId) => { try { return documentAccountAllowed(accountId) === true; } catch { return false; } };
-  const narrowScope = (accountId, s) => (typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
+  // 스위치가 꺼져 있으면 범위를 건드리지 않는다(꺼짐 동작은 지금과 같다). 켜졌을 때만 목록 밖 계정의 문서 권한을 뺀다.
+  const narrowScope = (accountId, s) => (documentScopesSince !== null && typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
   // 목록 밖 계정의 interaction 판정 때 무시할 문서 권한 항목을 뺀 누락 목록(prompt.details).
   const narrowMissing = (accountId, missing) => {
-    if (docAllowed(accountId) || !missing) return missing;
+    if (documentScopesSince === null || docAllowed(accountId) || !missing) return missing;
     const out = { ...missing };
     if (Array.isArray(out.missingOIDCScope)) {
       const kept = out.missingOIDCScope.filter((s) => !DOCUMENT_SCOPES.includes(s));
@@ -213,7 +214,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
       }
       // 목록 밖 계정이 요청한 문서 권한은 "거절"로 표시한다. 그러지 않으면 oidc-provider가 같은 요청을 다시 동의 단계로 돌린다(RPL-633).
-      const deniedDocs = docAllowed(accountId) ? [] : DOCUMENT_SCOPES.filter((d) => String(details.params?.scope ?? "").split(/\s+/).includes(d));
+      const deniedDocs = documentScopesSince === null || docAllowed(accountId) ? [] : DOCUMENT_SCOPES.filter((d) => String(details.params?.scope ?? "").split(/\s+/).includes(d));
       if (deniedDocs.length > 0) {
         grant.rejectOIDCScope(deniedDocs.join(" "));
         grant.rejectResourceScope(resource, deniedDocs.join(" "));
