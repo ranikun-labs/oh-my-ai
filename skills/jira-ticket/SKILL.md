@@ -188,13 +188,15 @@ expected Product/Repository/Area, Assignee/Priority/Label, and `Mutation: 0`.
 Preview Evidence must state that no Create call has run. Keep Preview Evidence
 separate from Write Evidence.
 
+Before the Preview, confirm the work has its own completion criteria, separate from its parent and existing issues; if not, record it in the existing ticket instead of creating one.
 The Preview also states a parent decision and related links (Governance v1.4 §3.8):
 the parent key, or `none` with a one-line reason; and the related issues to link
 (key and link type), or `none`. Parent is the goal this ticket serves. Issue Link is
-related or ordering work across products, never a substitute for a parent. When no
+related or ordering work, within or across products, never a substitute for a parent. When no
 fitting goal exists, `none` is allowed; do not force a parent or create an Epic only
 to fill it. Do not guess a key. A child or sub-issue without a parent key still stops
 (E). This decision is Preview content for the procedure; the CLI does not enforce it.
+Links and the `none` reason are not covered by `preview_id`; report them with the result.
 
 ## D. Current-preview human approval
 
