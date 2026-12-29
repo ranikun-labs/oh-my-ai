@@ -31,9 +31,19 @@ const CENTRAL_BLOCK_RE = new RegExp(
 );
 
 // 대상 저장소 차단 판정. true 면 차단이다. 정규화 실패(절대 경로·..·역슬래시·빈 세그먼트)도 차단한다.
+// 허용 목록(설계 전환, RPL-541 R2): 검수 가능한 파일은 docs/ 아래 .md 와 src/test/ 아래 파일뿐이다.
+// 그 밖의 위치(scripts/, .github/, Terraform, src/main 등)와 확장자 없는 파일은 전부 막는다. 대소문자 변형도 막는다(엄격 쪽).
+export const CENTRAL_ALLOWED_RE = /^(docs\/.+\.md|src\/test\/.+)$/;
+export function isCentralAllowedPath(p) {
+  return typeof p === "string" && CENTRAL_ALLOWED_RE.test(p);
+}
+
 export function isCentralBlockedPath(p) {
   if (typeof p !== "string" || p === "") return true;
   if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
+  // 허용 목록 밖이면 차단한다(설계 전환: 단어 목록이 아니라 허용 목록이 판정의 기준이다).
+  if (!isCentralAllowedPath(p)) return true;
+  // 허용된 파일에도 단어 차단과 기존 보호 판정을 그대로 건다(더 엄격한 쪽).
   if (CENTRAL_BLOCK_RE.test(p)) return true;
   // 기존 보호 판정(정본)도 그대로 적용한다. 판정이 예외를 내면 차단한다.
   try {
@@ -82,6 +92,11 @@ export function judgeCentralPaths(paths) {
 }
 
 // 중복 호출 방지 키. 외부 저장소에는 표시 댓글을 남기지 않으므로 실행 이름(run-name)에 이 값을 넣고 이전 실행을 조회한다.
+// 깊이와 무관한 같은 저장소·PR·HEAD 키(RPL-541 A). light 와 deep 이 같은 HEAD 에 유료 호출을 두 번 하지 않게 중복 판정은 이 키로 한다.
+export function centralHeadKey(input) {
+  return `central:${input.repo}#${input.pr}@${input.head}`;
+}
+// 실행 이름(표시용)은 깊이까지 포함한다.
 export function centralDedupeKey(input) {
   return `central:${input.repo}#${input.pr}@${input.head}:${input.depth}`;
 }

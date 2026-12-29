@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-541 중앙 실행 시험: 워크플로 정적 검사 + 가짜 fetch + 로컬 임시 git 저장소(대상 저장소 역할). 네트워크·실제 모델 호출 없음.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { runCentral } from "./auto-review-central.mjs";
 const REPO = "ranikun-labs/platform-services";
 const OMA = "ranikun-labs/oh-my-ai";
 const PR = 12;
-const CHANGED = "src/feature/report.ts";
+const CHANGED = "src/test/feature/report.test.ts";
 
 let passed = 0;
 async function t(name, fn) {
@@ -32,7 +32,7 @@ function makeTargetRepo() {
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "base"]);
   const base = git(dir, ["rev-parse", "HEAD"]);
-  mkdirSync(join(dir, "src", "feature"), { recursive: true });
+  mkdirSync(join(dir, "src", "test", "feature"), { recursive: true });
   writeFileSync(join(dir, CHANGED), "export const x = 1;\n");
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "head"]);
@@ -60,7 +60,13 @@ function makeFetch(o) {
     if (u.includes(`/repos/${OMA}/actions/workflows/`)) {
       counts.runsQueried += 1;
       if (o.runsFail) return json({}, 500);
-      return json({ workflow_runs: o.priorRuns ?? [] });
+      const page = Number(new URL(u).searchParams.get("page") ?? "1");
+      // 현재 실행(id 999, light 이름)을 목록에 포함한다. 추가 실행은 o.priorRuns 로 넣는다.
+      const current = { id: 999, display_title: `central:${REPO}#${PR}@${target.head}:light` };
+      const all = [current, ...(o.priorRuns ?? [])];
+      if (o.runsBody) return json(o.runsBody(page, all));
+      const chunk = all.slice((page - 1) * 100, page * 100);
+      return json({ total_count: all.length, workflow_runs: chunk });
     }
     if (u.includes(`/repos/${REPO}/pulls/${PR}/files`)) {
       if (o.filesFail) return json({}, 500);
@@ -239,11 +245,11 @@ await t("MINOR-1: 중앙 전용 연결 식별자가 비면 NOT_RUN, 호출 0회,
   assert.equal(f.counts.messages, 0);
   assert.equal(f.counts.total, 0);
 });
-await t("MINOR-2: 현재보다 큰 run id 의 실행은 이전 실행으로 세지 않는다", async () => {
+await t("RPL-541 B(갱신): 현재보다 큰 run id 라도 같은 HEAD 의 다른 실행이 있으면 호출 0회(엄격 쪽)", async () => {
   const { f, p } = run({ priorRuns: [{ id: 1000, display_title: "central:ranikun-labs/platform-services#12@" + target.head + ":light" }] });
   const { result } = await p;
-  assert.equal(result.status, "COMPLETED");
-  assert.equal(f.counts.messages, 1);
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
 });
 await t("MINOR-2: 현재 run id 가 숫자가 아니면 BLOCKED", async () => {
   const { f, p } = run({}, { GITHUB_RUN_ID: "abc" });
@@ -254,13 +260,82 @@ await t("MINOR-5: 형식이 틀린 head 는 결과에 null 로 표시된다", as
   const { result } = await run({}, { HEAD: "NOTASHA" }).p;
   assert.equal(result.head_sha, null);
 });
-await t("NOTE: 실행 요약 md 에 대상 저장소와 PR 번호가 들어간다(main 이 붙인다, 여기서는 형식 함수만 확인)", async () => {
-  const src = readFileSync(fileURLToPath(new URL("./auto-review-central.mjs", import.meta.url)), "utf8");
-  assert.ok(src.includes("대상 저장소·PR"));
+await t("NOTE: 실행 CLI 의 실제 출력 요약에 대상 저장소와 PR 번호가 표시된다(재실행으로 네트워크 없이 막히는 경로)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "central-summary-"));
+  const summary = join(dir, "summary.md");
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./auto-review-central.mjs", import.meta.url))], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, REPO, PR: String(PR), HEAD: target.head, DEPTH: "light", GITHUB_RUN_ATTEMPT: "2", GITHUB_RUN_ID: "5", GITHUB_STEP_SUMMARY: summary },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const text = readFileSync(summary, "utf8");
+  assert.ok(text.includes(`- 대상 저장소·PR: ${REPO}#${PR}`), text.slice(0, 200));
+  assert.ok(text.includes("- 상태: BLOCKED"));
 });
 await t("워크플로: 중앙 전용 식별자 secret 을 쓰고 기존 식별자 secret 을 읽지 않는다", () => {
   assert.ok(wfCode.includes("secrets.ANTHROPIC_CENTRAL_FEDERATION_RULE_ID"));
   assert.doesNotMatch(wfCode, /secrets\.ANTHROPIC_FEDERATION_RULE_ID/);
+});
+
+// ---- RPL-541 A·B·C (정본 지시 2026-12-30) ----
+await t("A: 같은 저장소·PR·HEAD 의 light 실행이 있으면 deep 호출도 0회(깊이 무관 중복 판정)", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 500, display_title: `central:${REPO}#${PR}@${target.head}:light` }] }, { DEPTH: "deep" });
+  const { result } = await p;
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("A: 같은 HEAD 의 deep 실행이 있으면 light 호출도 0회", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 500, display_title: `central:${REPO}#${PR}@${target.head}:deep` }] }, { DEPTH: "light" });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("A: 다른 HEAD 의 실행은 막지 않는다", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 500, display_title: `central:${REPO}#${PR}@${"f".repeat(40)}:deep` }] });
+  assert.equal((await p).result.status, "COMPLETED");
+  assert.equal(f.counts.messages, 1);
+});
+await t("B: 목록을 페이지로 전부 읽는다(101건째 실행이 같은 HEAD 면 막는다)", async () => {
+  const many = Array.from({ length: 100 }, (_, i) => ({ id: 10 + i, display_title: `central:other/repo#${PR}@${"f".repeat(40)}:deep` }));
+  const { f, p } = run({ priorRuns: [...many, { id: 700, display_title: `central:${REPO}#${PR}@${target.head}:deep` }] });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+  assert.ok(f.counts.runsQueried >= 2);
+});
+await t("B: total_count 보다 적게 모이면 호출 0회(확인 못 함)", async () => {
+  const { f, p } = run({ runsBody: (page, all) => ({ total_count: all.length + 5, workflow_runs: all.slice((page - 1) * 100, page * 100) }) });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("B: 조회 중 total_count 가 바뀌면 호출 0회(두 번째 페이지가 필요한 목록)", async () => {
+  const filler = Array.from({ length: 100 }, (_, i) => ({ id: 10 + i, display_title: `central:other/repo#${PR}@${"f".repeat(40)}:deep` }));
+  const { f, p } = run({ priorRuns: filler, runsBody: (page, all) => ({ total_count: page === 1 ? all.length : all.length + 1, workflow_runs: all.slice((page - 1) * 100, page * 100) }) });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("B: total_count 가 1000 을 넘으면 호출 0회", async () => {
+  const { f, p } = run({ runsBody: (page, all) => ({ total_count: 1001, workflow_runs: all.slice((page - 1) * 100, page * 100) }) });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("B: 현재 실행이 목록에 없으면 호출 0회", async () => {
+  const { f, p } = run({ runsBody: () => ({ total_count: 0, workflow_runs: [] }) });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("B: 예상 형식이 아닌 central 실행 이름은 무시하지 않고 호출 0회", async () => {
+  const { f, p } = run({ priorRuns: [{ id: 501, display_title: "central:weird-name" }] });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("B: 목록 조회 오류(페이지 2 실패)면 호출 0회", async () => {
+  const { f, p } = run({ runsBody: (page, all) => (page === 1 ? { total_count: 101, workflow_runs: all.slice(0, 100) } : null) });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+await t("C: 재실행(run_attempt 2)은 조회 없이 BLOCKED(회귀 유지)", async () => {
+  const { f, p } = run({}, { GITHUB_RUN_ATTEMPT: "2" });
+  assert.equal((await p).result.status, "BLOCKED");
+  assert.equal(f.counts.runsQueried, 0);
 });
 
 console.log(`OK ${passed} checks`);

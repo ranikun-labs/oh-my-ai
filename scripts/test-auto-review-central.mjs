@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // RPL-541 중앙 실행 판정 시험. 가짜 facts·가짜 transport 만 쓴다. 네트워크·실제 모델 호출 없음.
 import assert from "node:assert/strict";
-import { CENTRAL_REPOS, decideCentralRun, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const HEAD = "a".repeat(40);
 const OTHER = "c".repeat(40);
 const REPO = "ranikun-labs/platform-services";
 const okFacts = { state: "open", merged: false, baseRef: "dev", fork: false, visibility: "public", headSha: HEAD };
-const okPaths = ["src/feature/report.ts", "docs/notes.md"];
+const okPaths = ["src/test/feature/report.test.ts", "docs/notes.md"];
 
 let passed = 0;
 function t(name, fn) {
@@ -176,6 +176,42 @@ t("회귀: 세부 경로 없이 낱말만 있어도 차단(oidc·trust·session�
   for (const p of ["a/oidc_x.txt", "a/trust.md", "a/session_store.ts", "a/grant.ts", "a/revoke.ts", "a/purge.ts", "a/policy.md", "a/bootstrap.sh", "a/jwk.json", "a/login.ts", "a/admin.ts", "a/blacklist.ts", "a/destroy.sh"]) {
     assert.equal(isCentralBlockedPath(p), true, p);
   }
+});
+
+// RPL-541 R2 설계 전환: 허용 목록(docs/ 의 .md, src/test/ 아래 파일)만 검수 가능. 지적된 실제 파일 전부 차단.
+const R2_BLOCKED = [
+  "scripts/dev_ai_account_erasure.py",
+  "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub/adapter/http/CurrentAccount.java",
+  "scripts/dev-terraform",
+  "scripts/dev-lambda-release/release.sh",
+  "scripts/dev-lambda-release/rollback.sh",
+  "scripts/dev-lambda-release/gate.sh",
+  "scripts/dev-lambda-release/lib.sh",
+  "scripts/dev_ai_restore_markers.py",
+  "platform-core/app/src/lambda/java/com/ranikunlabs/platform/core/lambda/DocumentHubAccountCheckRoute.java",
+  "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub/adapter/http/AccountRejectedException.java",
+  "platform-core/app/src/main/java/com/ranikunlabs/platform/executionunit/reclaim/ReclaimExecutionUnitConfiguration.java",
+  "gateway-app/src/main/kotlin/com/ranikunlabs/platform/gateway/filter/JwtVerifier.kt",
+  ".github/workflows/dev-lambda-release.yml",
+  "modules/dev-lambda-release-policy/tests/invoke_guard.tftest.hcl",
+  "docs/README",
+  "docs/notes.md.txt",
+  "src/main/kotlin/Feature.kt",
+  "src/test/kotlin/x.kt/",
+  "src/Test/x.kt",
+  "Docs/x.md",
+];
+for (const p of R2_BLOCKED) t(`R2 차단(허용 목록 밖): ${p}`, () => assert.equal(isCentralBlockedPath(p), true, p));
+const R2_ALLOWED = ["docs/guide/setup.md", "src/test/kotlin/FeatureTest.kt", "src/test/resources/fixture.json"];
+for (const p of R2_ALLOWED) t(`R2 허용(정상 예): ${p}`, () => assert.equal(isCentralBlockedPath(p), false, p));
+t("R2: 허용된 경로라도 단어 차단은 그대로 적용된다(src/test/ 의 인증 시험)", () => {
+  assert.equal(isCentralBlockedPath("src/test/auth/LoginTest.kt"), true);
+});
+t("R2: 허용된 경로라도 기존 보호 판정은 그대로 적용된다", () => {
+  assert.equal(isCentralBlockedPath("docs/contracts/x.md"), true);
+});
+t("R2: 허용 파일 판정은 목록 한 번으로 세 저장소 판정에 쓰인다(목록 검사 함수 존재)", () => {
+  assert.equal(typeof isCentralAllowedPath, "function");
 });
 
 console.log(`OK ${passed} checks`);
