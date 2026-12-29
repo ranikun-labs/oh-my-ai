@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+// /report Skill 계약 시험 (RPL-355). 실행: node scripts/test-report-skill-contract.mjs
+// 확인하는 것: 파일·노출 링크·정본 경로와 절 번호가 실제로 맞는지, 필수 문구가 있는지, 정본 칸 이름을 복사하지 않았는지,
+// Codex 암묵 호출이 명시적 false인지, 평가 사례의 필수 범위가 있는지.
+// 주의: 문구 존재 검사는 AI가 그 규칙을 지킨다는 증명이 아니다. 준수는 승인 흐름과 사람의 확인으로 본다.
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { discoverSkills, TRANSITIONAL_CORE_IDS } from "./lib/skill-discovery.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const skillDir = path.join(root, "skills", "report");
+const contractRel = path.join("docs", "contracts", "review-knowledge-push.md");
+const problems = [];
+const require = createRequire(import.meta.url);
+
+function read(file) {
+  if (!fs.existsSync(file)) {
+    problems.push(`missing file: ${path.relative(root, file)}`);
+    return "";
+  }
+  return fs.readFileSync(file, "utf8");
+}
+
+function requireLine(text, label, pattern) {
+  if (!text.split(/\r?\n/).some(line => pattern.test(line))) problems.push(`${label}: no line matches ${pattern}`);
+}
+
+// 1. SKILL.md 형태와 frontmatter
+const skillFile = path.join(skillDir, "SKILL.md");
+const skill = read(skillFile);
+const lines = skill.split(/\r?\n/);
+if (lines.length > 60) problems.push(`SKILL.md must be 60 lines or fewer (now ${lines.length})`);
+if (lines[0] !== "---") problems.push("frontmatter must start with ---");
+requireLine(skill, "frontmatter name", /^name: report$/);
+requireLine(skill, "metadata.source born-here", /^ {2}source: born-here$/);
+requireLine(skill, "metadata.summary", /^ {2}summary: .+/);
+if (/^\s*(route|routing):/m.test(skill)) problems.push("metadata.route/routing must not be added (상시 토큰 증가 금지)");
+const description = (skill.match(/^description: (.+)$/m) || [])[1] || "";
+if (description.length < 120 || description.length > 260) problems.push(`description length should be about 200 chars (now ${description.length})`);
+for (const word of ["/report", "진척", "일일", "주간", "Agent 결과 종합", "승인"]) {
+  if (!description.includes(word)) problems.push(`description must mention "${word}"`);
+}
+
+// 2. 정본 참조와 필수 문구 (존재 검사)
+requireLine(skill, "contract relative path", /`\.\.\/\.\.\/docs\/contracts\/review-knowledge-push\.md`/);
+requireLine(skill, "realpath rule", /realpath/);
+requireLine(skill, "unreadable contract rule", /계약을 읽지 못함/);
+requireLine(skill, "draft-only rule", /승인 전에는 아무것도 쓰지 않는다/);
+requireLine(skill, "explicit approval rule", /명시 승인/);
+requireLine(skill, "no new Jira ticket", /새 Jira 티켓을 만들지 않는다/);
+requireLine(skill, "no Memory write", /Memory에 쓰지 않는다/);
+requireLine(skill, "no verified promotion", /`?verified`?로 올리지 않는다/);
+requireLine(skill, "candidate only", /`candidate`/);
+requireLine(skill, "daily-report redirect", /daily-report/);
+requireLine(skill, "batch-report redirect", /batch-report/);
+requireLine(skill, "f1 redirect", /`f1`/);
+requireLine(skill, "no-secret rule", /비밀값/);
+
+// 3. 정본 절 번호가 실제로 계약에 있는지
+const contract = read(path.join(root, contractRel));
+const contractSections = new Set([...contract.matchAll(/^## (\d+)\. /gm)].map(m => m[1]));
+const cited = new Set([...skill.matchAll(/§(\d+)/g)].map(m => m[1]));
+if (cited.size === 0) problems.push("SKILL.md must cite contract sections (§n)");
+for (const n of cited) {
+  if (!contractSections.has(n)) problems.push(`cited contract section §${n} does not exist in the contract`);
+}
+
+// 4. 정본 칸 이름과 위치 표를 복사하지 않았는지 (계약에는 그 이름이 그대로 있어야 한다)
+for (const label of ["출처 · 근거", "적용 범위 · 재사용 가치", "재확인 조건"]) {
+  if (!contract.includes(label)) problems.push(`contract no longer has label "${label}" (test anchor)`);
+  if (skill.includes(label)) problems.push(`SKILL.md copies contract label "${label}" (정본 참조로만 쓴다)`);
+}
+
+// 5. 노출 링크: 두 곳 모두 상대 심링크이고, 실제 경로가 skills/report 이며, 정본을 거쳐 읽을 수 있어야 한다
+const realSkill = fs.existsSync(skillDir) ? fs.realpathSync(skillDir) : "";
+for (const rel of [".claude/skills/report", ".agents/skills/report"]) {
+  const link = path.join(root, rel);
+  const stat = fs.lstatSync(link, { throwIfNoEntry: false });
+  if (!stat) { problems.push(`missing exposure link: ${rel}`); continue; }
+  if (!stat.isSymbolicLink()) { problems.push(`${rel} must be a symbolic link, not a copy`); continue; }
+  if (fs.readlinkSync(link) !== "../../skills/report") problems.push(`${rel} must link to ../../skills/report`);
+  if (realSkill && fs.realpathSync(link) !== realSkill) problems.push(`${rel} does not resolve to skills/report`);
+  const viaLink = path.resolve(fs.realpathSync(link), "..", "..", contractRel);
+  if (!fs.existsSync(viaLink)) problems.push(`contract not readable through ${rel} (realpath + ../../ rule)`);
+}
+
+// 6. 발견 목록: 이름은 한 번만 쓰이고, 기본 Core 설치 목록에는 없다
+const discovery = discoverSkills(root);
+const reportSkills = discovery.skills.filter(s => s.name === "report");
+if (reportSkills.length !== 1) problems.push(`skill name "report" must resolve to exactly one source (found ${reportSkills.length})`);
+if (TRANSITIONAL_CORE_IDS.includes("report")) problems.push("report must not be in the default shared Core install list");
+
+// 7. Codex 암묵 호출: 명시적 false 만 통과 (기존 헬퍼 재사용)
+const { explicitInvocationOnly } = require(path.join(root, "scripts", "lib", "skill-invocation-policy.cjs"));
+const openai = read(path.join(skillDir, "agents", "openai.yaml"));
+if (openai) {
+  try {
+    if (!explicitInvocationOnly(openai)) problems.push("agents/openai.yaml must set policy.allow_implicit_invocation: false");
+  } catch (error) {
+    problems.push(`agents/openai.yaml policy check failed: ${error.message}`);
+  }
+}
+
+// 8. 평가 사례: 필수 범위가 모두 있고 id가 겹치지 않는다
+const required = [
+  "reproduced-only-in-test", "cause-unknown", "existing-lesson-duplicate", "duplicate-check-unavailable",
+  "secret-and-open-security-defect", "private-decision", "save-without-approval", "daily-weekly-report-request",
+];
+let evals = [];
+try {
+  evals = JSON.parse(read(path.join(skillDir, "evals", "evals.json")) || "[]");
+} catch (error) {
+  problems.push(`evals.json is not valid JSON: ${error.message}`);
+}
+if (!Array.isArray(evals)) problems.push("evals.json must be an array");
+else {
+  const names = new Set(evals.map(e => e.name));
+  for (const name of required) if (!names.has(name)) problems.push(`evals.json missing case "${name}"`);
+  if (new Set(evals.map(e => e.id)).size !== evals.length) problems.push("evals.json ids must be unique");
+  for (const e of evals) {
+    if (!e.prompt || !Array.isArray(e.assertions) || e.assertions.length === 0) problems.push(`evals.json case ${e.id} needs prompt and assertions`);
+  }
+}
+
+if (problems.length > 0) {
+  console.error(`report-skill-contract: FAIL (${problems.length})`);
+  for (const p of problems) console.error(`- ${p}`);
+  process.exit(1);
+}
+console.log(`report-skill-contract: PASS (sections ${[...cited].join(",")}, ${evals.length} eval cases)`);

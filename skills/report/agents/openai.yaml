@@ -1,0 +1,7 @@
+interface:
+  display_name: "Report"
+  short_description: "Explicit Korean draft of a lesson from a problem you hit, with duplicate check"
+  default_prompt: "Use $report explicitly to draft a record of a problem and its fix for this task. It only drafts and proposes a storage place; nothing is written without explicit approval of the exact target and text. It adds no ticket, Memory, or status authority."
+
+policy:
+  allow_implicit_invocation: false
