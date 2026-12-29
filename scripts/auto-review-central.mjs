@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
-import { CENTRAL_REPOS, centralDedupeKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, centralDedupeKey, centralHeadKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const API = "https://api.github.com";
 const CENTRAL_WORKFLOW_FILE = "auto-review-central.yml";
@@ -79,14 +79,44 @@ export async function readChangedFiles({ fetchImpl, token, repo, pr }) {
   return null;
 }
 
-// 같은 run-name 키의 이전 실행 목록(현재 실행 제외). 조회 실패는 null이다.
-export async function readPriorRuns({ fetchImpl, token, oma, key, currentRunId }) {
-  const data = await ghGet(fetchImpl, `repos/${oma}/actions/workflows/${CENTRAL_WORKFLOW_FILE}/runs?per_page=100&event=workflow_dispatch`, token);
-  if (!data || !Array.isArray(data.workflow_runs)) return null;
-  return data.workflow_runs
-    // 현재 실행보다 작은 run id 만 이전 실행으로 본다(현재 실행 ID 는 숫자여야 한다, 호출자가 확인).
-    .filter((r) => r?.display_title === key && Number.isSafeInteger(Number(r.id)) && Number(r.id) < Number(currentRunId))
-    .map((r) => String(r.id));
+// RPL-541 B: 이 워크플로의 실행 목록을 total_count 까지 전부 읽는다. 하나라도 확인하지 못하면 null(판정 불가, 호출 0회).
+// - total_count 가 없거나 1000 을 넘거나 조회 중 바뀌면 null. 모은 수가 total_count 와 다르면 null.
+// - 현재 실행 자신이 목록에 없으면 null. 실행 ID 가 중복이면 null.
+// - 같은 저장소·PR·HEAD 를 가진 다른 실행(깊이 무관)이 하나라도 있으면 그 ID 목록을 돌려준다(호출 금지 사유).
+// - 실행 이름이 예상 형식(central:저장소#PR@HEAD:깊이)이 아니면 무시하지 않고 null 로 막는다.
+const RUN_TITLE_RE = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/;
+const RUN_PAGE_MAX = 10;
+export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRunId }) {
+  const cur = Number(currentRunId);
+  if (!Number.isSafeInteger(cur) || cur <= 0) return null;
+  const all = [];
+  let total = null;
+  for (let page = 1; page <= RUN_PAGE_MAX; page += 1) {
+    const data = await ghGet(fetchImpl, `repos/${oma}/actions/workflows/${CENTRAL_WORKFLOW_FILE}/runs?per_page=100&page=${page}&event=workflow_dispatch`, token);
+    if (!data || !Number.isSafeInteger(data.total_count) || !Array.isArray(data.workflow_runs)) return null;
+    if (total === null) total = data.total_count;
+    else if (data.total_count !== total) return null;
+    if (total > 1000) return null;
+    all.push(...data.workflow_runs);
+    if (all.length >= total || data.workflow_runs.length === 0) break;
+  }
+  if (all.length !== total) return null;
+  const ids = new Set();
+  for (const r of all) {
+    if (!r || !Number.isSafeInteger(r.id) || ids.has(r.id)) return null;
+    ids.add(r.id);
+  }
+  if (!ids.has(cur)) return null;
+  const blocking = [];
+  for (const r of all) {
+    if (r.id === cur) continue;
+    const title = r.display_title;
+    if (typeof title !== "string" || !title.startsWith("central:")) return null;
+    const m = RUN_TITLE_RE.exec(title);
+    if (!m) return null;
+    if (`central:${m[1]}#${m[2]}@${m[3]}` === headKey) blocking.push(String(r.id));
+  }
+  return blocking;
 }
 
 // 대상 저장소 git 객체만 가져온다. 체크아웃하지 않고, 훅·서브모듈·외부 diff 를 끈다. 예외는 호출자가 판정 불가로 막는다.
@@ -133,7 +163,7 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
   };
   const facts = await safe(() => readFacts({ fetchImpl, token, repo, pr: input.pr }));
   const paths = await safe(() => readChangedFiles({ fetchImpl, token, repo, pr: input.pr }));
-  const priorRuns = await safe(() => readPriorRuns({ fetchImpl, token, oma, key, currentRunId: env.GITHUB_RUN_ID }));
+  const priorRuns = await safe(() => readPriorRuns({ fetchImpl, token, oma, headKey: centralHeadKey(input), currentRunId: env.GITHUB_RUN_ID }));
   const decision = decideCentralRun({ repo, pr: input.pr, depth, head, facts, paths, priorRuns });
   if (!decision.call) return { result: blockedResult(input, decision.reasons), exitCode: 0, dedupeKey: key };
 
