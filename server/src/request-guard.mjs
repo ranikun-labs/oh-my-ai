@@ -226,7 +226,7 @@ export function createRequestGuard(config = {}) {
       return deny(403, -32000, "허용되지 않은 Origin이어서 거부합니다.");
     }
     if (openaiChallenge !== null && input.path === OPENAI_CHALLENGE_PATH) {
-      // 로그인 확인 없이 값을 돌려준다. 이 경로만 예외다. 한도 카운터는 건드리지 않는다.
+      // 로그인 확인 없이 값을 돌려준다. 이번에 새로 여는 경로는 이 하나다(기존 PRM 경로도 로그인 없이 응답). 한도 카운터는 건드리지 않는다.
       if (input.method !== "GET" && input.method !== "HEAD") {
         return deny(405, -32000, "이 경로는 GET과 HEAD만 받습니다.", { Allow: "GET, HEAD" });
       }

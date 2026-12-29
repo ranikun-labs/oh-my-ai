@@ -187,3 +187,59 @@ describe("OPENAI_APPS_CHALLENGE 응답", () => {
     assert.equal(text.includes(TOKEN), false);
   });
 });
+
+// 운영과 같은 OAuth 모드(OAUTH_MCP_AUTH=on)에서도 확인 경로는 200이고, /mcp 무인증은 401이다.
+describe("OAuth 모드(운영 구성)에서의 확인 경로", () => {
+  const OAUTH_ENV = {
+    OAUTH_MCP_AUTH: "on",
+    OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.test/.well-known/oauth-protected-resource",
+    XDG_CONFIG_HOME: "/nonexistent-rpl605-config",
+    REMOTE_HARNESS_ALLOWED_HOSTS: HOST,
+    OPENAI_APPS_CHALLENGE: CHALLENGE,
+  };
+  const verifyAccess = async () => ({ ok: false, reason: "invalid_token" });
+
+  test("확인 경로 GET은 로그인 없이 200이고 값을 그대로 준다", async () => {
+    const run = createLambdaHandler(OAUTH_ENV, { verifyAccess });
+    const res = await run(event({ method: "GET", authorization: null }));
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body, CHALLENGE);
+    assert.equal(header(res, "Content-Type"), "text/plain; charset=utf-8");
+  });
+
+  test("/mcp 무인증은 401이고 확인 값을 주지 않는다", async () => {
+    const run = createLambdaHandler(OAUTH_ENV, { verifyAccess });
+    const res = await run(event({ method: "POST", rawPath: "/mcp", body: LIST_BODY, authorization: null }));
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.body.includes(CHALLENGE), false);
+  });
+});
+
+// 허용되지 않은 Host나 외부 Origin은 확인 경로에서도 403이고 값이 나오지 않는다.
+describe("확인 경로의 Host·Origin 검사", () => {
+  const OAUTH_ENV = {
+    OAUTH_MCP_AUTH: "on",
+    OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.test/.well-known/oauth-protected-resource",
+    XDG_CONFIG_HOME: "/nonexistent-rpl605-config",
+    REMOTE_HARNESS_ALLOWED_HOSTS: HOST,
+    OPENAI_APPS_CHALLENGE: CHALLENGE,
+  };
+  const verifyAccess = async () => ({ ok: false, reason: "invalid_token" });
+  const configs = [["고정 토큰 구성", withChallenge(CHALLENGE)], ["OAuth 구성", OAUTH_ENV]];
+
+  for (const [label, env] of configs) {
+    test(label + ": 다른 Host는 403이고 값이 없다", async () => {
+      const run = createLambdaHandler(env, { verifyAccess });
+      const res = await run(event({ method: "GET", headers: { host: "evil.example.test" } }));
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.body.includes(CHALLENGE), false);
+    });
+
+    test(label + ": 외부 Origin은 403이고 값이 없다", async () => {
+      const run = createLambdaHandler(env, { verifyAccess });
+      const res = await run(event({ method: "GET", headers: { origin: "https://evil.example.test" } }));
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.body.includes(CHALLENGE), false);
+    });
+  }
+});
