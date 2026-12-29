@@ -824,6 +824,11 @@ test("화면 기본 구성: 흔한 요청 문장은 그 화면을 가리킬 때�
     ["로그인 화면에서 광고를 빼고 다시 만들어 줘", "", "auth"], ["로그인 화면처럼 설정 화면을 만들어 줘", "", null],
     ["로그인 화면은 이미 있어. 설정 화면을 만들어 줘", "", null], ["로그인 화면이 답답하다. 고쳐 줘", "", "auth"],
     ["로그인 화면을 새로 만들고 문구만 다듬어 줘", "", "auth"], ["로그인 화면의 검색만 개선해 줘", "", "auth"],
+    // 다른 화면을 이름으로 가리키면 비밀번호 칸만으로 켜지 않고, 이름이 없으면 원본 신호를 쓴다
+    ["설정 화면을 개선해 줘", PASSWORD_FORM, null], ["설정 화면을 처음부터 다시 만들어 줘", PASSWORD_FORM, null], ["Redesign the settings page", PASSWORD_FORM, null],
+    ["계정 화면을 새로 만들어 줘", PASSWORD_FORM, null], ["홈 화면을 고쳐 줘", PASSWORD_FORM, null], ["결과 화면을 다시 만들어 줘", PASSWORD_FORM, null],
+    ["이 화면을 처음부터 다시 만들어 줘", PASSWORD_FORM, "auth"], ["Redesign this page", PASSWORD_FORM, "auth"], ["기존 화면을 개선해 줘", PASSWORD_FORM, "auth"],
+    ["더 깔끔한 화면으로 다시 만들어 줘", PASSWORD_FORM, "auth"], ["설정 화면처럼 이 화면을 다시 만들어 줘", PASSWORD_FORM, "auth"], ["설정 화면과 로그인 화면을 다시 만들어 줘", PASSWORD_FORM, "auth"],
     ["플랫폼 소개를 만들어 줘", "", null], ["배송지 목록을 페이지네이션으로 바꿔 줘", "", null],
   ];
   const wrong = TABLE.map(([request, source, want]) => [request, source, want, patternFor({ source, request }).id]).filter(([, , want, got]) => got !== want);
@@ -850,7 +855,7 @@ test("화면 기본 구성: 요청 유형 판정을 거친 실행에서도 대�
   for (const text of given) assert.ok(block.test(text) && count(text, OPEN) === 1 && count(text, "</화면 기본 구성 우선순위>") === 1, "태그가 닫힌다");
   const fixed = await run("요청 유형: 부분 수정\n기존 로그인 화면을 수정해 줘", PASSWORD_FORM, good, pass);
   assert.deepEqual([fixed.r.run.request_type.value, fixed.r.run.screen_pattern.id, fixed.r.run.screen_pattern.status], ["partial", "auth", "PASS"]);
-  for (const [request, reason] of [["로그인 화면은 제외하고 만들어 줘", /제외/], ["기존 화면의 색상만 수정해 줘", /색·문구만/]]) {
+  for (const [request, reason] of [["로그인 화면은 제외하고 만들어 줘", /제외/], ["기존 화면의 색상만 수정해 줘", /색·문구만/], ["요청 유형: 새화면·재설계\n설정 화면을 개선해 줘", /다른 화면을 이름으로/]]) {
     const off = await run(request, PASSWORD_FORM, good, pass);
     assert.deepEqual([off.r.run.screen_pattern.id, off.r.run.screen_pattern.status], [null, "NOT_RUN"], request);
     assert.match(off.r.run.screen_pattern.reason, reason);
