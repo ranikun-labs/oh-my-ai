@@ -4,7 +4,7 @@
 // 병합 직전에 병합 경계(통합 브랜치·Owner 확인 경로·검수 모드 required 의 같은 HEAD 결과)만 판정한다(RPL-401). 검수 등급은 판단하지 않는다.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { BOUNDARY_REASON, DEFAULT_POLICY_PATH, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, loadDeltaPolicy, ownerConfirmEpics, prMergeFacts, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
+import { BOUNDARY_REASON, DEFAULT_POLICY_PATH, authDevChecksProblem, harnessSnapshot, loadActiveBranchPolicy, loadBranchPolicy, loadDeltaPolicy, ownerConfirmEpics, prMergeFacts, verifyMergeBoundary } from "./lib/merge-boundary.mjs";
 
 export const EXIT = {
   merged: 0,
@@ -171,6 +171,7 @@ export async function finishPr(opts, deps = {}) {
     if (!early.ok) throw new Stop(early.stopped_reason, early.message);
 
     let elapsed = 0;
+    let doneRuns = [];
     for (;;) {
       const runs = [];
       let totalCount = null;
@@ -209,6 +210,7 @@ export async function finishPr(opts, deps = {}) {
       const pending =
         runs.some((c) => c.status !== "completed") || statuses.some((s) => s.state === "pending") ||
         (statuses.length > 0 && st.state !== "success");
+      doneRuns = runs;
       if (total > 0 && !pending) break;
       if (total === 0 && elapsed >= NO_CHECK_GRACE_SEC) {
         throw new Stop("no_checks", "체크가 하나도 나타나지 않아 중단합니다");
@@ -239,6 +241,11 @@ export async function finishPr(opts, deps = {}) {
     // RPL-401: 병합 직전에 경계를 다시 판정한다(PR 사실은 이 호출에서 새로 읽는다). 병합 방식도 이 판정의 정책 값을 쓴다.
     const finalCheck = verifyBoundary(p);
     if (!finalCheck.ok) throw new Stop(finalCheck.stopped_reason, finalCheck.message);
+    // RPL-674: Owner 확인 없이 병합하는 로그인·인증 PR 은 훅과 같은 체크 조건(성공한 체크 런 1개 이상)을 본다. commit status 만으로는 통과하지 않는다.
+    if (finalCheck.authDevMerge) {
+      const problem = authDevChecksProblem({ total_count: doneRuns.length, check_runs: doneRuns });
+      if (problem) throw new Stop("check_failed", problem);
+    }
     // RPL-629: 판정이 고른 방식(에픽 동기화 PR 은 merge, 그 밖은 정책 값)을 쓴다.
     const finalBranchPolicy = finalCheck.branchPolicy ?? deps.branchPolicy ?? loadActiveBranchPolicy();
 

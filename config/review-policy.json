@@ -259,6 +259,32 @@
         "basis": "Stop 단계에서 영어 보고만 막아 한국어 형식을 맞출 뿐, 병합·파일 접근 권한을 바꾸지 않는다. 일반 검수 대상이다."
       }
     ],
+    "owner_confirm_name_exceptions": {
+      "guide_globs": [
+        "docs/runbooks/**",
+        "docs/guides/**"
+      ],
+      "test_globs": [
+        "e2e/**",
+        "src/**",
+        "**/src/test/**"
+      ]
+    },
+    "auth_dev_merge": [
+      {
+        "repo": "ranikun-labs/oh-my-ai-fe",
+        "path_globs": [
+          "src/components/beta/**",
+          "src/constants/devai-auth**",
+          "src/lib/beta-api/**",
+          "src/lib/devai-auth/**",
+          "src/pages/beta/**",
+          "src/styles/auth-**"
+        ],
+        "dev_auto_publish": false,
+        "basis": "DEC-223(RPL-674). 공개 웹의 Production 브랜치가 main 이라 dev 병합은 공개되지 않는다(그 저장소 docs/deploy/cloudflare.md 6장). dev 자동 배포로 바꾸기 전에 이 항목을 지운다. platform-services 는 dev push 가 DEV 에 자동 배포하므로 등록하지 않았다."
+      }
+    ],
     "low_risk_paths": [
       "docs/context/**",
       "docs/examples/**"

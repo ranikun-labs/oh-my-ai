@@ -757,9 +757,85 @@ export function isOwnerConfirmPath(file, policy) {
   if (!isOwnerExcepted(file, delta)) {
     if (!testGlobExcluded && delta.owner_confirm_paths.some((g) => globToRe(g).test(file))) return true;
     const lower = file.toLowerCase();
-    if (delta.boundary_path_keywords.some((k) => lower.includes(k))) return true;
+    if (delta.boundary_path_keywords.some((k) => lower.includes(k))) return ownerNameException(file, delta) === null;
   }
   return false;
+}
+
+// RPL-674(DEC-223): 이름 단어 예외와 로그인·인증 코드의 dev AI 병합. 둘 다 정책에 등록한 것만 열고, 형식이 하나라도 틀리면 모두 닫는다.
+const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const hasExactKeys = (v, keys) => isPlainObject(v) && Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
+const isStringList = (v) => Array.isArray(v) && v.length > 0 && v.every(isNonEmptyString);
+// 절대 경로·상위 이동·빈 세그먼트·역슬래시·제어 문자가 있으면 글롭 판정을 믿지 않는다.
+const isPlainPath = (f) => typeof f === "string" && !/[\\\p{C}]/u.test(f) && f.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+// 계약·정책·결정·보안·검증 장치로 보이는 이름은 안내서·시험 폴더에 있어도 예외를 주지 않는다.
+const GOVERNANCE_NAME_RE = /contract|polic|governance|(^|[^a-z])adr|decision|security|guard|approval|rule|계약|정책|결정|보안|규칙|승인/;
+const GUIDE_FILE_RE = /\.md$/;
+const TEST_FILE_RE = /(\.(test|spec)\.[cm]?[jt]sx?|Tests?\.(java|kt))$/;
+const SENSITIVE_DIR_RE = /(migration|secret)[^/]*\//;
+
+// 이름 단어 예외의 종류("guide" | "test") 또는 null. 이름 단어 검사에만 쓴다(보호 규칙 파일·신뢰 루트·owner_confirm_paths 는 먼저 판정한다).
+export function ownerNameException(file, delta) {
+  const cfg = delta?.owner_confirm_name_exceptions;
+  if (!hasExactKeys(cfg, ["guide_globs", "test_globs"]) || !isStringList(cfg.guide_globs) || !isStringList(cfg.test_globs)) return null;
+  if (!isPlainPath(file)) return null;
+  const lower = file.toLowerCase();
+  if (GOVERNANCE_NAME_RE.test(lower) || delta.boundary_paths.some((g) => globMatches(g, file))) return null;
+  if (GUIDE_FILE_RE.test(file) && cfg.guide_globs.some((g) => globMatches(g, file))) return "guide";
+  if (TEST_FILE_RE.test(file) && !SENSITIVE_DIR_RE.test(lower) && cfg.test_globs.some((g) => globMatches(g, file))) return "test";
+  return null;
+}
+const usesTestException = (file, delta) => ownerNameException(file, delta) === "test" && delta.boundary_path_keywords.some((k) => file.toLowerCase().includes(k));
+export const TEST_EXCEPTION_REVIEW_MESSAGE = "이름에 보호 단어가 든 시험 파일이 바뀐 PR은 저장소의 검수 모드와 무관하게 같은 HEAD 의 AI 독립 검수 기록(Review: MERGE_READY, Writer·Reviewer 분리, 신뢰 작성자)이 있어야 병합합니다";
+
+const AUTH_DEV_BASE = "dev";
+// 함께 바뀌면 인증 PR 의 AI 병합을 열지 않는 이름. 권한·마이그레이션·비밀값·결제·관리자·역할·인가(애매하면 Owner 확인), 배포 설정, 규칙 파일.
+const AUTH_DEV_DENY_RE = /permission|migration|secret|payment|billing|checkout|purchase|subscription|pricing|invoice|refund|admin|role|authori[sz]|authz|rbac|entitlement|privilege|grant|결제|관리자|권한|비밀|(^|\/)\.env|\.(pem|key|p12|pfx|jks|keystore|sql|tfvars)$|(^|\/)(wrangler\.[^/]*|_headers|agents\.md|claude\.md)$/;
+const authDevEntryOk = (e) => hasExactKeys(e, ["repo", "path_globs", "dev_auto_publish", "basis"]) && isValidRepo(e.repo) && e.dev_auto_publish === false && isNonEmptyString(e.basis)
+  && isStringList(e.path_globs) && e.path_globs.every((g) => /^[A-Za-z0-9]/.test(g) && isPlainPath(g));
+function authDevEntry(repo, delta) {
+  const list = delta?.auth_dev_merge;
+  if (!Array.isArray(list) || !list.every(authDevEntryOk) || new Set(list.map((e) => e.repo)).size !== list.length) return null;
+  return list.find((e) => e.repo === repo) ?? null;
+}
+// 인증 PR 의 체크 조건: 기존 기준(1개 이상, 모두 성공·건너뜀·중립)에 더해 실제 성공이 1개 이상이어야 한다. 훅과 pr-finish 가 같이 쓴다.
+export function authDevChecksProblem(raw) {
+  return checksProblem(raw) ?? (raw.check_runs.some((c) => c.conclusion === "success") ? null : "같은 HEAD 에 성공한 체크가 없어 거부합니다(건너뜀·중립뿐)");
+}
+// 같은 HEAD 의 최신 신뢰 기록(requiredReviewProblem 이 고르는 기록과 같다)에 보안 검수 표시가 있는지 본다.
+function hasSecurityScope(comments, sha) {
+  const same = comments.filter((c) => TRUSTED_ASSOCIATIONS.has(c?.author_association)).map((c) => parseReviewRecord(c?.body)).filter((r) => r.HEAD === sha);
+  return same.at(-1)?.Scope?.toLowerCase() === "security";
+}
+// 등록 저장소의 로그인·인증 코드 PR 을 Owner 확인 없이 병합할 수 있는지. 반환: null(등록 안 됨) | { ok: true } | { ok: false, why }.
+// 하나라도 확인하지 못하면 ok 가 아니며, 호출자는 기존 Owner 확인으로 처리한다.
+function authDevMergeVerdict({ repo, pr, sha, base, branchPolicy, facts, delta, ownerPaths, cwd, env, listComments, readChecks }) {
+  const entry = authDevEntry(repo, delta);
+  if (!entry) return null;
+  const no = (why) => ({ ok: false, why });
+  if (base !== AUTH_DEV_BASE || (branchPolicy?.mergeMethod ?? FALLBACK_MERGE_METHOD) !== FALLBACK_MERGE_METHOD) return no("dev 대상 rebase 병합이 아닙니다");
+  if (facts.state !== "open" || facts.baseRepo !== repo || facts.headRepo !== repo || !isNonEmptyString(facts.headRef) || isPromotionBranchName(facts.headRef)) return no("같은 저장소의 작업 브랜치에서 온 열린 PR 이 아닙니다");
+  if (facts.files.length >= SYNC_FILES_LIMIT) return no("변경 파일 목록이 잘렸을 수 있습니다");
+  const risky = facts.files.find((f) => {
+    const lower = String(f).toLowerCase();
+    return !isPlainPath(f) || AUTH_DEV_DENY_RE.test(lower) || (GUIDE_FILE_RE.test(lower) && GOVERNANCE_NAME_RE.test(lower)) || delta.boundary_paths.some((g) => globMatches(g, f));
+  });
+  if (risky !== undefined) return no(`권한·비밀값·결제·관리자·배포 설정·규칙 파일로 보이는 변경이 섞여 있습니다(${risky})`);
+  // auth 단어를 뺀 판정에서도 걸리면 다른 보호 사유가 있는 파일이다.
+  const withoutAuth = { delta: { ...delta, boundary_path_keywords: delta.boundary_path_keywords.filter((k) => k !== "auth") } };
+  const other = ownerPaths.find((f) => isOwnerConfirmPath(f, withoutAuth) || !entry.path_globs.some((g) => globMatches(g, f)));
+  if (other !== undefined) return no(`등록된 로그인·인증 경로 밖의 보호 파일이 있습니다(${other})`);
+  let comments;
+  try {
+    comments = listComments ? listComments() : listPrComments(repo, pr, cwd, env);
+  } catch {
+    return no("검수 기록을 읽지 못했습니다");
+  }
+  const review = requiredReviewProblem({ repo, pr, sha, branchPolicy, listComments: () => comments, force: true });
+  if (review) return no(review);
+  if (!hasSecurityScope(comments, sha)) return no("같은 HEAD 의 최신 검수 기록에 보안 검수 표시가 없습니다. 보안 관점으로 독립 검수한 Reviewer 가 기록에 `Scope: security` 한 줄을 넣어 새 댓글로 남기세요");
+  const checks = readChecks ? authDevChecksProblem(readChecks()) : null;
+  return checks ? no(checks) : { ok: true };
 }
 
 // Owner 승인 병합이 저장소에서 켜져 있는지(정책의 owner_approval 로그인이 1명 이상). 기본은 꺼짐(fail-closed).
@@ -816,6 +892,7 @@ export function listPrReviews(repo, pr, cwd, env = process.env) {
 //   HEAD: <전체 SHA>
 //   Writer: <Writer 식별자>
 //   Reviewer: <Reviewer 식별자>
+//   Scope: security (보안 검수일 때만. 등록 저장소의 로그인·인증 PR 에 필요하다, RPL-674)
 //   Findings: ... / CI: ... / Knowledge: ...
 // 통과 조건: 같은 HEAD 의 최신 기록이 Review=MERGE_READY, HEAD 가 병합 HEAD 와 같음, Writer·Reviewer 가 둘 다 비어 있지 않고 서로 다름.
 // 이 판정은 하네스 실행 정책 확인일 뿐 위조 방지·서버 강제가 아니다. 다른 사람의 GitHub APPROVED·App check 는 조건이 아니며 여기서 보지 않는다.
@@ -823,7 +900,7 @@ export function listPrReviews(repo, pr, cwd, env = process.env) {
 export function parseReviewRecord(body) {
   const fields = {};
   for (const raw of String(body ?? "").split("\n")) {
-    const m = /^(Review|HEAD|Writer|Reviewer):\s*(.*)$/.exec(raw.trim());
+    const m = /^(Review|HEAD|Writer|Reviewer|Scope):\s*(.*)$/.exec(raw.trim());
     if (m && fields[m[1]] === undefined) fields[m[1]] = m[2].trim();
   }
   return fields;
@@ -960,7 +1037,7 @@ export function optionalCheckVerdict({ raw, optional, entries, base, createdAt, 
   };
 }
 
-// 병합 경계 판정 한 번. 통과면 { ok: true, mergeMethod }, 거부면 { ok: false, stopped_reason, message }.
+// 병합 경계 판정 한 번. 통과면 { ok: true, mergeMethod }(로그인·인증 PR 예외로 통과했으면 authDevMerge: true), 거부면 { ok: false, stopped_reason, message }.
 // checksByCaller: 호출자가 체크 완료를 직접 기다리고 확인할 때만 켠다(pr-finish). 기본은 여기서 체크를 본다.
 // 호출자(훅·pr-finish)는 facts 를 병합 직전에 한 번 읽어 넘긴다. facts 가 null 이면 거부한다(fail-closed).
 export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy, facts, policy, cwd = process.cwd(), env = process.env, listReviews, listComments, listChecks, checksByCaller = false }) {
@@ -1016,11 +1093,22 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
     if (headRule?.override?.toIntegration === "owner_confirm") {
       return ownerConfirm(`이 에픽(${facts.headRef})은 통합 브랜치 병합에 Owner 확인이 필요합니다(근거: ${headRule.override.basis})`, ownerPaths);
     }
+    const readChecks = () => {
+      try {
+        return listChecks ? listChecks() : listCheckRuns(repo, sha, cwd, env);
+      } catch {
+        return null;
+      }
+    };
+    // RPL-674: 등록 저장소의 로그인·인증 코드 PR 은 보안 검수·체크 조건을 모두 채우면 Owner 확인 없이 병합한다. 아니면 아래 기존 처리로 간다.
+    const auth = ownerPaths.length > 0 ? authDevMergeVerdict({ repo, pr, sha, base, branchPolicy, facts, delta: pol.delta, ownerPaths, cwd, env, listComments, readChecks: checksByCaller ? null : readChecks }) : null;
+    if (auth?.ok) return { ok: true, stopped_reason: null, message: null, mergeMethod: FALLBACK_MERGE_METHOD, authDevMerge: true };
     if (ownerPaths.length > 0) {
-      const ownerMessage = `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌었지만 이 저장소의 Owner 승인 병합이 꺼져 있거나 정책 형식이 맞지 않아 AI 병합을 거부합니다. Owner 가 직접 처리하세요(fail-closed)`;
+      const authNote = auth ? `. 로그인·인증 PR 의 AI 병합 조건도 맞지 않습니다: ${auth.why}` : "";
+      const ownerMessage = `Owner 확인 경로(${ownerPaths.slice(0, 3).join(", ")})가 바뀌었지만 이 저장소의 Owner 승인 병합이 꺼져 있거나 정책 형식이 맞지 않아 AI 병합을 거부합니다. Owner 가 직접 처리하세요(fail-closed)${authNote}`;
       if (!ownerApprovalEnabled(branchPolicy, repo)) {
         // 거부 문구는 그대로 두고, 훅이 확인 카드로 바꿀 수 있도록 사유 코드와 사실만 덧붙인다.
-        return ownerConfirm(ownerMessage, ownerPaths, "보호 대상 파일이 바뀌었습니다");
+        return ownerConfirm(ownerMessage, ownerPaths, `보호 대상 파일이 바뀌었습니다${authNote}`);
       }
       let reviews = null;
       try {
@@ -1031,16 +1119,11 @@ export function verifyMergeBoundary({ repo, pr, sha, base, baseSha, branchPolicy
       const problem = ownerApprovalDecision({ ownerPaths, reviews, headSha: sha, prAuthor: facts.prAuthor ?? null, logins: branchPolicy.ownerApproval.repos[repo].logins });
       if (problem) return refused(problem);
     }
-    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments, force: epicReview, forceMessage: EPIC_REVIEW_MESSAGE });
+    const testException = facts.files.some((f) => usesTestException(f, pol.delta));
+    const reviewProblem = requiredReviewProblem({ repo, pr, sha, branchPolicy, cwd, env, listComments, force: epicReview || testException, forceMessage: epicReview ? EPIC_REVIEW_MESSAGE : TEST_EXCEPTION_REVIEW_MESSAGE });
     if (reviewProblem) return refused(reviewProblem);
     if (!checksByCaller) {
-      let raw = null;
-      try {
-        raw = listChecks ? listChecks() : listCheckRuns(repo, sha, cwd, env);
-      } catch {
-        raw = null;
-      }
-      const checks = checksProblem(raw, { allowEmpty: !epicReview });
+      const checks = checksProblem(readChecks(), { allowEmpty: !epicReview });
       if (checks) return refused(checks);
     }
     // 에픽 동기화 PR 은 rebase 하면 dev 커밋이 에픽에 새 SHA 로 복제되므로 merge commit 을 쓴다.
