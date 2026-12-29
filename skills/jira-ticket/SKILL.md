@@ -238,6 +238,8 @@ Inputs go on `start` only: `approval_level` and `authority`.
 
 ## E. Create
 
+해당 경로(E.1 G3 Target Create, E.3 §8.3-X 버그 경로, 묶음 생성)면 Preview를 만들기 전에 그 참고 파일을 읽는다. Create 직전에 내용이 온전히 남아 있는지 확인하고, 압축됐거나 확실하지 않으면 다시 읽는다. 파일을 읽지 못하면 Create 0회로 중단한다. 이때 다른 생성 경로로 대신하지 않는다. 다시 읽었는데 조건이 Preview 때와 다르면 그 승인은 무효이고 새 Preview와 승인이 필요하다. 파일을 읽는 것은 승인이 아니다. Create 뒤에는 다시 읽더라도 Create를 다시 부르지 않는다.
+
 The minimum Create input is Project, Issue Type, Summary, Assignee, Priority,
 Product, and Primary Repository. On the Legacy and §8.3 paths, Priority is not
 required when the live Create Metadata `fields` has no `priority` (RPL-569): the
@@ -330,32 +332,12 @@ This section holds only Jira-specific rules. Before/After examples:
 
 **Legacy Create remains the default until §8.3 is effective.** After §8.3 is effective, the default for RPL Task is the **§8.3 발효 후 Task 한정 Target** path (section E.2 below); other Issue Types stay Legacy, except Epic, which is created only through the Target path (see the Epic subsection below). The runtime selects §8.3 by supplying `metadata.task_83`. A request without `metadata.target_create` or `metadata.task_83` MUST produce the existing Legacy `jira.create_required` payload, plus the approved `issue_type_id` and minus fields not on the live screen (section E). Target mode is **preparation only** until Jira Admin/Owner separately approves G3 activation. This Skill/PR does not authorize a test Issue, Admin change, or Cutover.
 
-**Epic (RPL-532).** An Epic is created only through this Target path. Legacy Create never substitutes for it.
-- Target fields: Product `customfield_10108` and Component `customfield_10109` (required options), Concern `customfield_10110` (optional, 0–3).
-- Start date `customfield_10015` is required with no default. It is supplied in `supplemental_fields` as a valid date and is never defaulted. Missing or invalid means BLOCKED before Search (Create 0).
-- An Epic without `metadata.target_create` stops before Search and Create (Legacy bypass and §8.3 fallback are not allowed).
-- Legacy `customfield_10042`–`10044` are never sent. Supplying one as a supplemental value is BLOCKED.
-- Read-back also compares the start date with the approved value; a mismatch is quarantined (no automatic retry).
-- Prerequisite before any Epic activation (not relaxed here): the trusted gate's Read and Origin allowlists do not yet include the Epic start date `customfield_10015`. Add it under an Owner-approved Epic contract.
-- The Description header records `Request ID: <id>` (same form as the Canary, RPL-129). The ID is evidence only, not an atomic duplicate guard. Atomic reservation comes from the durable Intent ledger. This Skill adds a serial Writer, a duplicate Search before Create, and Read-back after Create to compensate.
-- Gate state: the live Epic Create metadata does not contain the Legacy fields. The trusted gate and this Target path only allow that omission for Task, so the Epic Create lane stays BLOCKED until an Owner-approved type-specific Legacy-omission contract exists. Existing Epics are not retro-fixed.
+**Epic (RPL-532).** Epic은 이 Target 경로로만 만든다. `metadata.target_create`가 없으면 Search 전에 중단하며, Legacy나 §8.3으로 대신하지 않는다.
+- Epic Create lane은 현재 Gate 상태상 BLOCKED다. Owner 승인된 type-specific Legacy-omission 계약이 생기기 전까지 열지 않는다.
+- `metadata.target_create.mode="single_supervised"`는 외부에서 확인된 증거와 별도 G3 Owner 승인 없이는 켜지 않는다.
+- 불일치·불확실하면 격리하고, 자동 재시도나 Legacy 대체를 하지 않는다.
 
-Only Owner-supervised, **one Writer, serial Create** may enable `metadata.target_create.mode="single_supervised"` when all of the following are externally verified and supplied to Core:
-
-- Live Jira Create metadata for the exact `RPL` Issue Type, with the **Legacy Product/Component/custom Labels no longer required and default-free**, new Product/Component required, and Concern optional; supported types are Epic/Task/Feature/Bug/Research. Story/Subtask/Tech Debt are not eligible.
-- Exact verified option pairs (`id`, `value`) for `customfield_10108` Product, `customfield_10109` Component, and 0–3 distinct `customfield_10110` Concern options. An unknown value, unsupported type, or stale metadata blocks **before Jira Search/Create**. The runtime adapter (not user prose alone) must supply `source=live_jira_create_metadata`, `observed_at`, exact field requirements, explicit default-free Target fields, option/array-of-option schema, and `allowedValues`. Supported type names must map to their exact known Type ID; missing IDs are not evidence. The allowlisted date/people supplemental fields also require actual schema/required/default metadata and valid approved values when required without defaults. A default flag alone is insufficient: any relied-on supplemental default must have an actual schema-valid value, and contradictory Legacy defaults block. The adapter must resolve other required inputs (including reporter/actor/system assignee) from actual Create metadata; unsupported required fields must block, not be invented.
-- Separate G3 Owner `cutover.approval_ref`, `activation_ref`, effective-from/to and runtime request time, verified Reader/Board/Automation/Rollback/Ledger readiness, and stable `request_id` + `ledger_ref`. These must be actual evidence; an invented reference or `true` flag is NOT approval.
-- Verified connected capabilities `jira.search`, `jira.create`, `jira.read`, `jira.intent.persist`, and `jira.origin.persist`. Capability advertisement alone is insufficient. Activation and metadata freshness are checked against the actual runtime clock; caller `request_time` is only bounded skew evidence, never the activation clock.
-
-**Target workflow (semantic actions, runtime adapter executes external persistence and Jira):**
-
-1. Existing duplicate Search → current Preview → one explicit `preview_id` approval. The Preview SHA binds Target field IDs/options, live metadata, G3 activation, and Create request ID. Altered selection/metadata invalidates approval. Immediately before emitting Create after Intent persistence, recheck the same approved Snapshot, current metadata/capability evidence, and actual activation window. A fresh but different metadata snapshot requires a new Preview and approval.
-2. `jira.intent_persist_required`: store a **durable pending Intent before Create** with unique `create_request_id`, activation and approved Preview reference. Accept `intent_result` only when persisted with matching IDs, activation, approved Preview, `created_new=true` (unique new Intent, **not an existing/replayed request ID**) and durability evidence. Duplicate Intent/replay must stop instead of calling Create again. No Create if it fails.
-3. `jira.create_required`: use approved Snapshot only. Send Target Product/Component/Concern field IDs plus approved nonclassification fields, never legacy Product/Component/custom Labels. Generic technical `labels` remain distinct.
-4. `jira.read_required`: GET the returned Issue and confirm IssueKey/Type and **actual saved Target option IDs**. The approved Snapshot hash and the exact Create-returned IssueKey/URL stay fixed through Create, Read, and Origin. An explicitly returned null/empty Concern means no selections; an omitted or malformed Concern field is not verification. Origin `verified_fields` contains only Target fields actually read and compared, not unread supplemental inputs. On mismatch, absence, timeout, or uncertain Create, quarantine and never automatically retry or silently fall back to Legacy.
-5. `jira.origin_persist_required`: persist IssueKey + request ID + `Origin=target_create`, `Phase=create_ready`, `ReadAuthority=target`, `WriteAuthority=target` in the approved ledger. Report success only on matching `origin_result` with `origin=target_create`, activation/Cutover references and durability evidence. Immediately after Jira Create, mark mutation as **possibly_applied**, never `0`, until Read and Origin finish. Failure means `UNKNOWN_ORIGIN`, `none/frozen`.
-
-Runtime must preserve the Intent/Origin ledger as a versioned, durable source that the actual Reader/Board/Automation consume. This code **emits semantic actions; it does not provide a production ledger adapter**, change Jira Admin fields, or itself perform remote actions. `approval_ref`, `activation_ref`, and `readiness` are preconditions supplied after independent verification, not generated by the workflow. JSON state/receipts and Preview hashes are integrity checks, not signatures or proof of external approval. A trusted adapter must authenticate these references, own durable Intent CAS/replay protection and Origin receipts, and revalidate live Jira evidence before executing emitted actions. None of that production adapter/ledger/Reader/Board/Automation implementation is supplied here.
+상세 필드·Target 워크플로·Read-back 규칙: `references/target-create.md`
 
 ## E.2 §8.3 일반 Task 경로 (Governance v1.4 §8.3)
 
@@ -410,43 +392,22 @@ Applies to RPL Task (`issuetype` 10010) after §8.3 is effective. Bug uses the s
 
 ## E.3 §8.3-X 버그 경로 (RPL-225)
 
-Applies to RPL Bug (`issuetype` 10012) only. Everything in E.2 applies unless this section says otherwise. Missing or unverifiable input blocks before Search (Create 0). Sub-task stays blocked.
-
-- **Effective evidence (`task_83.effective`):** read it now from the `main` branch of the docs repo and from the GitHub record PR. Never copy the example values, and never reuse Task evidence. Both times must have passed: `effective_from` and the record PR `merged_at`. Evidence older than 60 minutes blocks, so a later `suspended` is noticed.
-
-  | Key | Source |
-  |---|---|
-  | `issue_type` | Always `"Bug"` |
-  | `status`, `effective_from`, `extension_types`, `activation_record_pr` | Frontmatter `extension_status`, `extension_effective_from`, `extension_types`, `extension_activation_record_pr`, copied as is |
-  | `record_pr` | `{number, base, merged, merged_at, merge_commit_sha}` of that PR from the GitHub API (`base` is the base branch name) |
-  | `source_ref` | `{docs_main_sha, path}`: full 40-character `main` SHA that was read, and `docs/governance/jira-field-taxonomy.md` |
-  | `observed_at` | Time of this lookup |
-
-- **Body (`metadata.bug_report`):** `current_behavior`, `expected_behavior`, `reproduction`. Placeholders such as `TBD` or `확인 필요` count as empty. If the bug is not always reproducible, write the observed conditions and say so. Ask the user for what is missing.
-- **Start date `customfield_10015` (`task_83.start_date`):** when the user gave a date, pass `{value: "YYYY-MM-DD", basis: "user_specified"}`. Otherwise omit it: the tool uses the Korean date on which this `request_id` was first submitted and records it, so a retry after midnight keeps the first date. It is the intake date, not the date the bug appeared.
-- **Assignee:** `assignee_account_id`, `assignee_basis: "user_specified"`, and `assignee_lookup: {source: "live_jira_user_lookup", account_ids: [...]}` with every account the lookup returned. Zero or several matches block. No current policy names an assignee, so only a user-specified person is accepted. Do not fill in the login account, Reporter, a recent Assignee, or the parent's Assignee.
-- **Reporter:** always look up the login account and pass `reporter_account_id`. It is not sent; read-back must return the same account.
+- 10012(Bug)에만 적용한다. 공통 규칙은 E.2 §8.3 일반 Task 경로가 기본이고, 이 절이 다르게 정한 부분만 따른다.
+- 발효 근거(`task_83.effective`), 본문 3항목(`current_behavior`, `expected_behavior`, `reproduction`), 담당자 중 하나라도 없거나 확인되지 않으면 Search 전에 중단한다(Create 0).
 - **Security bugs:** do not put attack steps, affected paths, or secrets in the ticket, PR, commit, or report. When the ticket's visibility is unknown, treat it as public. If the three body items cannot be written without those details, do not create; ask the Owner for a private place. The code cannot detect this.
-- **Read back:** compare Issue Type 10012, start date, Assignee, Reporter, Product, Component, and Concern. Request `customfield_10015` as well and copy its `value` to `fields.customfield_10015`. A mismatch or a missing field stays `possibly_applied`; never create again.
-- **Limits:** the code checks the form and consistency of the evidence, not whether the runtime really looked it up or the user really said it. The first-request date lives in the same host-local ledger as the request ID (E.2 Ledger limit).
+- Create 후 다시 읽어 온 값이 승인된 값과 다르면 possibly_applied이며 다시 만들지 않는다.
+- Sub-task는 계속 막힌다.
+
+상세 근거 표·본문 규칙·시작일·담당자·Read back: `references/bug-path.md`
 
 ## 묶음 생성 (Bundle Create, RPL-286)
 
-여러 티켓을 만들 때는 Jira를 직접 호출하지 말고 단건 프로토콜을 확장한 묶음 경로를 쓴다.
-단건 경로와 G3 Target 경로는 그대로이며(기본값 레거시), 묶음은 Target Create를 지원하지 않는다.
+- Jira를 직접 호출하지 않고 묶음 경로(`bundle_start` → `bundle_create_result`)를 쓴다.
+- 첫 실패에서 멈춘다. 모호하면 possibly_applied이며 자동 재시도하지 않는다.
+- 승인은 묶음 전체 `preview_id` 하나이고, 자식 하나라도 바뀌면 무효다.
+- §8.3·Target 요청은 묶음에서 거부한다.
 
-```text
-bundle_start -> jira.bundle_search_required (묶음 전체 검색 1회)
-bundle_search_result -> bundle_preview_required (자식별 유형·Summary·Parent·필수 필드·중복 verdict)
-bundle_approval -> jira.create_required (자식 1건씩 순차, bundle_index 포함)
-bundle_create_result -> 다음 create_required 또는 종료 보고
-```
-
-- 필수 필드(Product·Repository·Area·Assignee·Priority 등)와 Contract 14필드, 하위 작업의 Parent는 Preview 전에 확인한다. 하나라도 비면 검색·Create 전에 중단(Create 0)한다.
-- 자식별 중복 verdict가 exact(Parent 일치)면 재사용, similar·unclear·failed면 사람 판단 필요로 그 자식만 Create 0이다. 나머지만 Create한다.
-- 묶음 `preview_id`는 정규화한 묶음 전체(자식별 Preview + verdict)의 SHA-256이다. 자식 하나라도 바뀌면 승인이 무효이고, 한 번 쓴 Preview는 재적재해도 다시 승인할 수 없다.
-- 첫 실패에서 멈춘다. 결과는 `created`(Key 목록), `failed`(호출 전 거부, 변경 0), `possibly_applied`(모호, 자동 재시도 금지), `not_attempted`, `skipped`로 나눠 보고한다. 다음 실행은 중복 검색부터 시작한다.
-- 남은 일: 자식별 병렬 생성, 실패 뒤 계속 진행 정책, Target Create 묶음은 후속이다.
+상세 단계·자식별 검사·결과 분류: `references/bundle-create.md`
 
 ## E.3 Web 커넥터 전용 대체 경로 (RPL-118)
 
