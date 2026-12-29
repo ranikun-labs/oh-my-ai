@@ -631,6 +631,7 @@ class DynamoAdapter {
       if (consumeCode && consumeCode !== "None" && !isThrottle(consumeCode)) {
         // O472-R11-M01: 소비할 RT가 없어졌다면(/revoke로 삭제된 RT의 회전 요청) 재사용 증거가 아니다.
         // 이 경우 추가 발급만 거부하고 Grant·AT는 건드리지 않는다(계약 맞춤). 소비 기록이 있거나 미소비 경합이면 기존대로 폐기한다.
+        let reuseConfirmed = false; // 로그 사유에만 쓴다. 아래 폐기·거부 동작은 이 값과 무관하다.
         if (consumePk !== undefined) {
           // O472-R20-M01: 폐기 진행 중인(의도 또는 사슬 표식이 있는) 미소비 RT의 회전 경합은 재사용 탐지가 아니다.
           // grant를 폐기하지 않고 회전만 거부한다. 소비된 RT의 재사용은 아래 기존 경로(grant 폐기)를 그대로 탄다.
@@ -646,9 +647,10 @@ class DynamoAdapter {
           // O472-M01: TransactionConflict인데 재조회 뒤에도 소비·의도 중 어느 쪽인지 판별되지 않으면 grant를 폐기하지 않는다.
           // 재사용인지 확정할 수 없으므로 재시도 가능한 503으로 닫는다(계약 §4.3 6단계: 판별 전 폐기 금지).
           if (verdict === "undecided" && consumeCode === "TransactionConflict") throw new StorageUnavailableError(err);
+          reuseConfirmed = verdict === "consumed";
         }
         await this.revokeGrantRecord(grantId);
-        logRefusal(OAUTH_TOKEN_EVENT, "refresh_already_used");
+        logRefusal(OAUTH_TOKEN_EVENT, reuseConfirmed ? "refresh_already_used" : "refresh_not_usable");
         throw new ConsumeConflictError();
       }
       // 2) 소비 사유가 None이거나 스로틀이고, 트랜잭션의 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).

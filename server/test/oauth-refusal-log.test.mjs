@@ -105,6 +105,20 @@ describe("한 줄 형식", () => {
   });
 });
 
+describe("한도 구분", () => {
+  for (const [event, reason] of [[OAUTH_TOKEN_EVENT, "refresh_not_found"], [OAUTH_TOKEN_EVENT, "code_not_found"], [MCP_TOKEN_EVENT, "token_unknown"]]) {
+    test(`${reason}는 익명 한도로 세고 토큰 거절 한도를 쓰지 않는다`, () => {
+      const out = [];
+      const opts = { log: (rec) => out.push(rec), now: () => 1_000 };
+      for (let i = 0; i < 70; i += 1) logRefusal(event, reason, opts);
+      for (let i = 0; i < 60; i += 1) logRefusal(OAUTH_TOKEN_EVENT, "refresh_already_used", opts);
+      assert.equal(out.filter((r) => r.reason === reason).length, 30);
+      assert.equal(out.filter((r) => r.reason === "refresh_already_used").length, 60);
+      assert.deepEqual(out.filter((r) => r.event === SUPPRESSED_EVENT).map((r) => r.kind), ["anon"]);
+    });
+  }
+});
+
 describe("MCP 401: 사유마다 코드 하나, 응답은 그대로", () => {
   const cases = [
     ["unknown_token", "token_unknown"],

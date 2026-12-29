@@ -18,9 +18,10 @@ export const REFUSAL_CODES = Object.freeze([
   "authorization_code_not_usable", "grant_revoked",
   // /token: 라이브러리 이벤트(grant.error)에서 온 고정 사유
   "refresh_not_found", "refresh_expired", "client_mismatch", "scope_mismatch", "resource_mismatch", "invalid_request_form",
+  "code_not_found", "code_expired", "code_already_used", "pkce_mismatch",
   // 계정 판정 (OAuth·MCP 공통)
   "account_cutoff", "account_not_active", "account_access_not_granted", "account_status_invalid",
-  // MCP 401
+  // MCP 401 (grant_missing·grant_expired는 /token에서도 쓴다)
   "token_missing", "token_unknown", "token_revoked", "token_expired", "token_scope", "token_mismatch",
   "token_invalid", "grant_missing", "grant_expired", "grant_mismatch",
   "unknown",
@@ -33,10 +34,15 @@ export const OAUTH_ERROR_CODES = Object.freeze([
   "invalid_redirect_uri", "origin_not_allowed", "method_not_allowed", "payload_too_large", "server_error", "unknown",
 ]);
 
-// 한도: 토큰 거절과 익명 요청을 따로 센다. 익명 요청(토큰 없음·4xx 한 줄)이 토큰 거절 한도를 먹지 않게 한다.
+// 한도는 두 가지로 나눠 센다.
+//   - anon: 저장된 토큰·코드를 찾지 못했거나 찾기 전에 끝난 거절(아래 목록), 그리고 모든 4xx 한 줄.
+//   - token: 그 밖의 사유. 저장된 기록을 읽은 뒤의 판정이 대부분이다. scope_mismatch는 형식 오류일 때도 나오지만 여기서 센다.
 export const TOKEN_LINES_PER_WINDOW = 60;
 export const ANON_LINES_PER_WINDOW = 30;
 export const WINDOW_MS = 60_000;
+export const ANON_REASONS = Object.freeze([
+  "token_missing", "token_unknown", "refresh_not_found", "code_not_found", "invalid_request_form", "unknown",
+]);
 
 const scope = new AsyncLocalStorage();
 const buckets = {
@@ -95,14 +101,33 @@ export const GRANT_ERROR_MESSAGES = Object.freeze({
   "no requested scope is granted": "scope_mismatch",
   "resource indicator is missing, or unknown": "resource_mismatch",
   "no requested scope is granted for the selected resource": "resource_mismatch",
+  "grant not found": "grant_missing",
+  "grant is expired": "grant_expired",
+  "authorization code is expired": "code_expired",
+  "code_verifier must be provided": "pkce_mismatch",
+  "code_verifier does not match code_challenge": "pkce_mismatch",
 });
 
-/** grant.error의 오류 객체에서 고정 사유를 고른다. 표에 없으면 unknown이다. */
+// 라이브러리가 `${label} not found`처럼 이름을 끼워 만드는 문구. 소스에 완성된 문장이 없어 표를 따로 둔다.
+export const LABELLED_GRANT_ERROR_MESSAGES = Object.freeze({
+  "authorization code not found": "code_not_found",
+  "authorization code already consumed": "code_already_used",
+});
+
+// 문구가 없거나 표에 없을 때 쓰는 고정 오류 코드 → 사유. 대상·범위 불일치는 라이브러리가 문구를 error_detail에 두지 않는다.
+const GRANT_ERROR_CODES = Object.freeze({
+  invalid_target: "resource_mismatch",
+  invalid_scope: "scope_mismatch",
+  invalid_request: "invalid_request_form",
+});
+
+/** grant.error의 오류 객체에서 고정 사유를 고른다. 문구 표, 오류 코드 표 순서로 보고 둘 다 없으면 unknown이다. */
 export function grantErrorReasonCode(err) {
   // oidc-provider는 거절 문구를 error_detail에 두고, message에는 오류 코드(invalid_grant 등)만 둔다.
   const msg = err && typeof err.error_detail === "string" ? err.error_detail : "";
-  if (Object.prototype.hasOwnProperty.call(GRANT_ERROR_MESSAGES, msg)) return GRANT_ERROR_MESSAGES[msg];
-  if (err && err.error === "invalid_request") return "invalid_request_form";
+  for (const [table, key] of [[GRANT_ERROR_MESSAGES, msg], [LABELLED_GRANT_ERROR_MESSAGES, msg], [GRANT_ERROR_CODES, err?.error]]) {
+    if (typeof key === "string" && Object.hasOwn(table, key)) return table[key];
+  }
   return "unknown";
 }
 
@@ -116,7 +141,7 @@ export function logRefusal(event, code, opts = {}) {
     const reason = REFUSAL_CODES.includes(code) ? code : "unknown";
     const st = scope.getStore();
     if (st) st.emitted = true;
-    const bucket = reason === "token_missing" ? "anon" : "token";
+    const bucket = ANON_REASONS.includes(reason) ? "anon" : "token";
     emitRefusal({ level: "info", event, reason }, bucket, opts);
   } catch {
     // 로그 실패가 응답을 바꾸지 않는다.
