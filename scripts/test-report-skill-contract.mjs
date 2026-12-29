@@ -73,6 +73,24 @@ for (const label of ["출처 · 근거", "적용 범위 · 재사용 가치", "�
   if (skill.includes(label)) problems.push(`SKILL.md copies contract label "${label}" (정본 참조로만 쓴다)`);
 }
 
+// 4b. 자체 기록 형식을 다시 만들지 않는다. 형식은 정본 §3 하나만 쓴다.
+const selfFormat = [/^#+ .*화면 초안/m, /^- 문제: /m, /^- 원인: `확인함`/m, /^- 저장 제안: /m];
+for (const pattern of selfFormat) {
+  if (pattern.test(skill)) problems.push(`SKILL.md must not define its own record format (matches ${pattern}); use 정본 §3 only`);
+}
+
+// 4c. Owner가 지시한 저장 위치 네 갈래를 이름과 정본 절 번호로 적는다. 원인 미확인은 업무 기록 쪽이다(§2).
+requireLine(skill, "location: 업무 기록 §2", /업무 기록.*§2|§2.*업무 기록/);
+requireLine(skill, "location: 실행 장애 §10", /실행 장애.*§10|§10.*실행 장애/);
+requireLine(skill, "location: 교훈 후보 §3~5", /교훈 후보.*§(3|5)|§(3|5).*교훈 후보/);
+requireLine(skill, "location: Research 결정 §11", /Research 결정.*§11|§11.*Research 결정/);
+requireLine(skill, "unknown cause goes to work record", /원인 미확인.*업무 기록|업무 기록.*원인 미확인/);
+
+// 4d. 경계: 내부 개발용 Skill. 제품 이용자 의견 접수는 별개이고 원문·개인정보를 옮기지 않는다.
+requireLine(skill, "internal-only boundary", /내부 개발용/);
+requireLine(skill, "no user-feedback copy into Knowledge/Jira/Git", /이용자 원문과 개인정보.*옮기지 않는다/);
+requireLine(skill, "private decision only in approved private place", /승인된 비공개 위치/);
+
 // 5. 노출 링크: 두 곳 모두 상대 심링크이고, 실제 경로가 skills/report 이며, 정본을 거쳐 읽을 수 있어야 한다
 const realSkill = fs.existsSync(skillDir) ? fs.realpathSync(skillDir) : "";
 for (const rel of [".claude/skills/report", ".agents/skills/report"]) {
