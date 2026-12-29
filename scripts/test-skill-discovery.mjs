@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TRANSITIONAL_CORE_IDS, coreIdsOf, discoverSkills } from "./lib/skill-discovery.mjs";
 import { captureExposureBaseline, checkExposureLinks, loadBaseline } from "./check-skill-exposure-links.mjs";
 import { DEPENDENCY_MISSING_EXIT_CODE, missingYamlDependency } from "./lib/yaml-dependency.mjs";
@@ -42,6 +42,7 @@ try {
   testExposureBaselineNonAscii();
   testExposureBaselineRealTree();
   testPilotGates();
+  await testPilotCopyScope();
   testTierPrecedence();
   testMetadataCoreIdsAreListed();
   console.log("skill-discovery fixtures: PASS");
@@ -508,6 +509,39 @@ function testPilotGates() {
   assert.match(corruptRun.stdout, /^skill-index\s+FAIL\s+render-skill-index failed: .*exit 1/m, corruptRun.stdout);
   assert.match(corruptRun.stdout, /^instructions\s+FAIL/m, corruptRun.stdout);
   console.log("ok: pilot-check PASSes 7/7 normally, FAILs with exit 9 when a renderer is injected to fail, and does not pass on stale outputs when a renderer rejects the tree");
+}
+
+// 파일럿 복사 범위 회귀: 최상위 .oh-my-ai 는 복사하지 않고, 하위의 같은 이름 폴더는 복사해야 한다.
+// 스크립트는 import 시 점검을 실행하므로 copyTree 본문만 원본 소스에서 떼어 실행한다(스크립트 변경·새 옵션 없음).
+// 일반 파일만 쓰므로 결과는 결정적이다. 실제 ENOENT 경쟁은 재현하지 않는다.
+async function testPilotCopyScope() {
+  const source = fs.readFileSync(path.join(repoRoot, "scripts", "skill-pilot-check.mjs"), "utf8");
+  const match = source.match(/^function copyTree\(src, dst\) \{[\s\S]*?^\}$/m);
+  assert.notEqual(match, null, "copyTree must be a top-level function in skill-pilot-check.mjs");
+  const dir = path.join(work, `copy-scope-${counter += 1}`);
+  fs.mkdirSync(dir);
+  const moduleFile = path.join(dir, "copy-tree.mjs");
+  fs.writeFileSync(moduleFile, `import fs from "node:fs";\nimport path from "node:path";\n${match[0]}\nexport { copyTree };\n`);
+  const { copyTree } = await import(pathToFileURL(moduleFile).href);
+
+  const src = path.join(dir, "src");
+  const dst = path.join(dir, "dst");
+  const put = (rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(src, rel)), { recursive: true });
+    fs.writeFileSync(path.join(src, rel), text);
+  };
+  put(".oh-my-ai/state.txt", "running");
+  put("docs/.oh-my-ai/state.txt", "nested");
+  put(".git/HEAD", "ref");
+  put("keep.txt", "keep");
+  copyTree(src, dst);
+
+  assert.equal(fs.existsSync(path.join(dst, ".oh-my-ai")), false, "top-level .oh-my-ai must not be copied");
+  assert.equal(fs.existsSync(path.join(dst, ".git")), false, ".git must not be copied");
+  assert.equal(fs.existsSync(path.join(dst, "docs", ".oh-my-ai", "state.txt")), true, "nested .oh-my-ai must still be copied");
+  assert.equal(fs.readFileSync(path.join(dst, "docs", ".oh-my-ai", "state.txt"), "utf8"), "nested");
+  assert.equal(fs.readFileSync(path.join(dst, "keep.txt"), "utf8"), "keep");
+  console.log("ok: pilot-check copyTree skips only the top-level .oh-my-ai and .git, and still copies a nested .oh-my-ai");
 }
 
 // 비ASCII 노출 ID(예: 한글화): git ls-tree 기본 출력은 "\355\225\234..." 로 따옴표 이스케이프된다. -z 파싱 회귀 방지.
