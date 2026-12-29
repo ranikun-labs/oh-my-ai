@@ -669,8 +669,8 @@ const MOTION = { path: "docs/rules/motion.md" };
 export const EXPERT_RULES = [
   { id: "accessibility", label: "접근성 기준", path: "docs/06-qa-checklist.md", rows: true, when: () => true, whenLabel: null },
   { id: "loading-layout", label: "불러오는 화면의 배치", ...MOTION, heading: "### 1.11 ", contains: "불러오는 화면", when: facts => facts.loading, whenLabel: "화면 상태에 loading이 없고 뜻이 진행 중인 상태도 없음" },
-  { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked || facts.intro, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
-  { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked || facts.intro, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
   { id: "motion-timing", label: "시간과 이징", ...MOTION, heading: "### 1.1 ", contains: "시간과 이징", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에도 움직임 언급이 없음" },
   { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "설정에 숫자 칸이 적혀 있지 않고 요청문에도 숫자·금액·날짜 표기 언급이 없음" },
 ];
@@ -788,12 +788,53 @@ function addRequiredRules({ config, context, request, type }) {
   return listed();
 }
 
+/**
+ * 소개 화면 전용 기준. 기존 자료(문구 규칙·말투·사례 등)가 모두 들어간 뒤, 남은 자리에만 넣는다.
+ * 움직임 권장 절(§1.12·§1.13)은 감소·금지 절과 한 묶음이다. 묶음이 한꺼번에 안 들어가면 셋 다 넣지 않고 NOT_RUN으로 남긴다.
+ * 소개 화면이 아니면 아무것도 바꾸지 않는다.
+ */
+export function addIntroRules({ config, context, request }) {
+  const facts = expertFacts({ bundle: context.bundle, context, request });
+  const rows = [...(context.expert ?? [])];
+  if (!facts.intro) return rows;
+  const byId = id => EXPERT_RULES.find(rule => rule.id === id) ?? INTRO_RULES.find(rule => rule.id === id);
+  const put = (id, row) => { const at = rows.findIndex(item => item.id === id); if (at === -1) rows.push(row); else rows[at] = row; };
+  const fromRow = row => ({ id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) });
+  const isPass = id => rows.some(item => item.id === id && item.status === "PASS");
+  // 묶음 검사: 자리 안에 다 들어가는지 먼저 본다. 한 절이라도 못 읽으면 묶음 전체를 뺀다.
+  const group = ["motion-reduced", "motion-forbidden", "intro-motion", "intro-motion-pattern"].filter(id => !isPass(id));
+  const sizes = group.map(id => {
+    const rule = byId(id);
+    try {
+      const file = context.bundle.add(EXPERT_KIND, { repo: "design-system", path: rule.path }, { inject: false });
+      const located = locateRule(file.text, rule);
+      return located.reason ? { id, reason: located.reason } : { id, chars: located.body.length };
+    } catch (error) {
+      // addSection과 같다: 정본을 못 읽으면 멈추지 않고 그 절만 NOT_RUN으로 남긴다.
+      if (!(error instanceof BlockedError)) throw error;
+      return { id, reason: "정본에서 읽지 못함" };
+    }
+  });
+  const broken = sizes.find(item => item.reason);
+  const room = config.limits.contextChars - measureInput({ context, request, limit: Infinity }).chars;
+  const need = sizes.reduce((sum, item) => sum + (item.chars ?? 0) + 20, 0);
+  if (group.length > 0) {
+    if (broken || need > room) {
+      const reason = broken ? broken.reason : "글자 수 상한을 넘어 넣지 못함(움직임 권장 절은 감소·금지 절과 함께만 넣음)";
+      for (const id of group) put(id, { id, label: byId(id).label, status: "NOT_RUN", reason, sha: null });
+    } else {
+      for (const id of group) put(id, fromRow(addSection({ config, context, request, kind: EXPERT_KIND, rule: byId(id), extra: true })));
+    }
+  }
+  // 나머지 소개 절은 자리가 남을 때만 하나씩 넣는다(넘으면 그 절만 NOT_RUN).
+  for (const id of ["intro-layout", "intro-decoration-count", "intro-decoration-face"]) put(id, fromRow(addSection({ config, context, request, kind: EXPERT_KIND, rule: byId(id), extra: true })));
+  return rows;
+}
+
 /** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
 export function addExpertRules({ config, context, request }) {
   const facts = expertFacts({ bundle: context.bundle, context, request });
-  // 소개 화면이 아니면 목록을 그대로 쓴다. 그래서 업무 화면의 기록 행은 예전과 같다.
-  const rules = facts.intro ? [...EXPERT_RULES, ...INTRO_RULES] : EXPERT_RULES;
-  return rules.map(rule => {
+  return EXPERT_RULES.map(rule => {
     if (!rule.when(facts)) return { id: rule.id, label: rule.label, status: "SKIPPED", reason: rule.whenLabel, sha: null };
     const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
     return { id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) };
@@ -1221,6 +1262,8 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
     }
   }
   // 뺀 답이 다른 항목이나 자동으로 넣는 기준으로 한 줄이라도 들어왔으면 미노출 시험이 아니다. 다른 파일에 복사된 글은 전체가 같을 때만 찾는다.
+  // 소개 절은 기존 자료가 모두 들어간 뒤에 넣는다(자리를 먼저 빼앗지 않게).
+  context.expert = addIntroRules({ config, context, request });
   const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
   const leaked = omitted.find(item => item.reason === "blind_test" && (bundle.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
   if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);

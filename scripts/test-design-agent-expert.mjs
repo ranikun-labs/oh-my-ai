@@ -5,8 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, collectContext, collectKnowledge, createSourceReader, loadConfig, locateRule, measureInput, motionFacts } from "./design-agent/context.mjs";
+import { BlockedError, EXPERT_RULES, MOTION_ASK, MOTION_CODE, collectContext, collectKnowledge, createSourceReader, loadConfig, locateRule, measureInput, motionFacts } from "./design-agent/context.mjs";
 import { QUALITY_RULES, qualityRulesFor } from "./design-agent/plan.mjs";
+import { sha256 } from "./design-agent/context.mjs";
+const EXPERT_KIND = "expert-rule", INTRO_KIND = "copy-intro";
 import { verifyRun, expertRulesValid } from "./design-agent/evidence.mjs";
 import { previewContext } from "./design-agent/design-steps.mjs";
 import { askedSchema, evaluatePrompt, expertProduceBlock, producePrompt } from "./design-agent/prompts.mjs";
@@ -396,4 +398,67 @@ test("소개 화면 부분 수정 평가: finish 한 줄이 붙지 않아 변경
   // 두 시험 저장소는 경로만 다르므로 경로 조각을 지우고 본다. 글은 한 글자도 다르지 않아야 한다.
   const clean = text => text.replace(/(design|product)-\d+/g, "$1-N").replace(/\/[^\s'"`)\]]+/g, "<PATH>").replace(/[0-9a-f]{8,}/g, "<HEX>");
   assert.equal(clean(evaluated), clean(evaluatePrompt({ context: plain, request: PART_REQUEST, images: [], defects: [], notices: [], exceptions: [], plan })));
+});
+
+// ---- 소개 절은 기존 자료 뒤에 남은 자리에만 넣는다(회귀 시험). 기존 자료 목록과 상태는 소개 화면이어도 업무 화면과 같다. ----
+const NEW_SCREEN = "요청 유형: 새 화면\n소개 화면을 새로 만들어 주세요";
+const GROUP = ["motion-reduced", "motion-forbidden", "intro-motion", "intro-motion-pattern"];
+const VOICE_TEXT = `${"말투 본문 담백하게 쓴다-4401. ".repeat(90)}`;
+const voiceWorld = (surface, limit) => withRules(INTRO_FILES, config => {
+  if (surface !== "none") Object.assign(config.products.sample.screens.list, { surface });
+  config.limits.contextChars = limit;
+});
+const voiceWorldFiles = (surface, limit) => withRules({ ...INTRO_FILES, "voice.md": VOICE_TEXT }, config => {
+  config.products.sample.voice = [{ repo: config.designSystem.repo, path: "voice.md" }];
+  if (surface !== "none") Object.assign(config.products.sample.screens.list, { surface });
+  config.limits.contextChars = limit;
+});
+/** 기존 자료의 목록. 소개 절 종류는 뺀다. 같은 파일에 소개 절이 함께 실린 것은 글 해시 없이 이름과 종류만 본다. */
+const existingOf = context => context.bundle.documents()
+  .map(doc => ({ doc, kinds: doc.kinds.filter(kind => kind !== EXPERT_KIND && kind !== INTRO_KIND) }))
+  .filter(({ kinds }) => kinds.length > 0)
+  .map(({ doc, kinds }) => `${doc.label.replace(/(design|product)-\d+/g, "$1-N")}|${kinds.join(",")}|${doc.kinds.includes(EXPERT_KIND) || doc.kinds.includes("expression-rule") ? "-" : sha256(doc.text)}`);
+const runAt = (w, request) => { try { return knowledgeFor(w, request); } catch (error) { if (error instanceof BlockedError || error.name === "BlockedError") return null; throw error; } };
+
+test("회귀: 소개 화면이어도 기존 자료(문구·말투·사례 등)의 목록과 글은 업무 화면과 같다(여유·좁은 상한)", () => {
+  const roomy = runAt(voiceWorldFiles("task", 120000), NEW_SCREEN);
+  const need = measureInput({ context: roomy.context, request: NEW_SCREEN, limit: Infinity }).chars;
+  for (const limit of [120000, need + 100, need + 400, need - 200]) {
+    const task = runAt(voiceWorldFiles("task", limit), NEW_SCREEN), intro = runAt(voiceWorldFiles("intro", limit), NEW_SCREEN);
+    if (!task) continue;
+    assert.ok(intro, `${limit}: 업무 화면이 되면 소개 화면도 막히지 않는다`);
+    assert.deepEqual(existingOf(intro.context), existingOf(task.context), `${limit}: 기존 자료가 밀리지 않는다`);
+    assert.deepEqual(intro.knowledge.experience?.status, task.knowledge.experience?.status, `${limit}: 사례 상태`);
+  }
+});
+
+test("회귀: 말투(voice)를 등록한 새 화면 소개 요청이 상한 때문에 막히지 않는다", () => {
+  const roomy = runAt(voiceWorldFiles("task", 120000), NEW_SCREEN);
+  const need = measureInput({ context: roomy.context, request: NEW_SCREEN, limit: Infinity }).chars;
+  for (const limit of [need + 100, need + 400]) {
+    const task = runAt(voiceWorldFiles("task", limit), NEW_SCREEN), intro = runAt(voiceWorldFiles("intro", limit), NEW_SCREEN);
+    if (!task) continue;
+    assert.ok(intro, `${limit}: 막히지 않는다`);
+    assert.equal(intro.context.bundle.documents().some(doc => doc.kinds.includes("voice")), task.context.bundle.documents().some(doc => doc.kinds.includes("voice")), `${limit}: 말투가 업무 화면과 같이 들어간다`);
+  }
+});
+
+test("짝: 감소·금지 절과 권하는 움직임 절은 함께 넣거나 함께 뺀다(상한을 좁혀 가며)", () => {
+  const full = runAt(voiceWorldFiles("intro", 120000), NEW_SCREEN).context;
+  const total = measureInput({ context: full, request: NEW_SCREEN, limit: Infinity }).chars;
+  let seen = 0;
+  for (let cut = 0; cut <= 60; cut += 1) {
+    const out = runAt(voiceWorldFiles("intro", total - cut * 120), NEW_SCREEN);
+    if (!out) continue;
+    const status = Object.fromEntries(out.knowledge.expert.map(row => [row.id, row.status]));
+    const states = GROUP.map(id => status[id]);
+    assert.ok(states.every(value => value === states[0]), `cut ${cut}: 짝이 갈리면 안 된다 ${JSON.stringify(states)}`);
+    if (states[0] === "NOT_RUN") {
+      seen += 1;
+      const block = expertProduceBlock(out.context);
+      assert.match(block, /받지 못한 전문 기준: 소개 화면 쓰임새\(움직임\)/, "누락 안내에 나온다");
+      assert.ok(!allText(out.context).includes("소개 본문-7112"), "빠진 권장 절은 본문도 없다");
+    }
+  }
+  assert.ok(seen > 0, "짝이 빠지는 상한을 한 번은 만나야 한다");
 });
