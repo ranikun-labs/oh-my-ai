@@ -493,7 +493,8 @@ function testPilotGates() {
     // server/node_modules 는 CI 러너가 설치한 의존성이라 복사하지 않는다(RPL-604, 복사 시간 초과 방지).
     filter: src => {
       const rel = path.relative(repoRoot, src);
-      return rel.split(path.sep)[0] !== ".git" && !/^server[\\/]node_modules([\\/]|$)/.test(rel);
+      // 최상위 .oh-my-ai 는 다른 시험이 만들고 지우는 실행 상태라 복사하면 ENOENT 가 난다. 하위의 같은 이름 폴더는 그대로 복사한다.
+      return rel.split(path.sep)[0] !== ".git" && rel.split(path.sep)[0] !== ".oh-my-ai" && !/^server[\\/]node_modules([\\/]|$)/.test(rel);
     },
   });
   const postgres = path.join(corrupt, "skills", "postgres", "SKILL.md");

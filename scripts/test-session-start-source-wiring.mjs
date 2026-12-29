@@ -33,7 +33,11 @@ const seed = path.join(tempRoot, "seed");
 fs.cpSync(repoRoot, seed, {
   recursive: true,
   verbatimSymlinks: true,
-  filter: (src) => !path.relative(repoRoot, src).split(path.sep).some((part) => part === ".git" || part === "node_modules"),
+  // 최상위 .oh-my-ai 는 다른 시험이 만들고 지우는 실행 상태라 복사하면 ENOENT 가 난다. 하위의 같은 이름 폴더는 그대로 복사한다.
+  filter: (src) => {
+    const parts = path.relative(repoRoot, src).split(path.sep);
+    return !parts.some((part) => part === ".git" || part === "node_modules") && parts[0] !== ".oh-my-ai";
+  },
 });
 git(tempRoot, "init", "-q", "-b", "master", seed);
 git(seed, "add", "-f", "-A");
