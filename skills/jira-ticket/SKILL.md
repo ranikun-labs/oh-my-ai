@@ -169,7 +169,9 @@ Before every Create attempt, call `jira.search` exactly once using the Summary
 keywords, Product, Repository, Area, related PR/Branch/Decision, a supplied
 existing Issue Key, creation-time range, and a stable Contract fingerprint
 candidate. The fingerprint is search evidence only; do not add a Jira Product
-field for it.
+field for it. The search covers the whole RPL project (JQL), is never limited to
+one Epic, parent, or session, and includes tickets without a parent. The same
+scope applies when investigating related work without creating a ticket.
 
 | Search conclusion | Required action |
 |---|---|
@@ -185,6 +187,14 @@ Contract fields, capability state, duplicate result and reuse candidate,
 expected Product/Repository/Area, Assignee/Priority/Label, and `Mutation: 0`.
 Preview Evidence must state that no Create call has run. Keep Preview Evidence
 separate from Write Evidence.
+
+The Preview also states a parent decision and related links (Governance v1.4 §3.8):
+the parent key, or `none` with a one-line reason; and the related issues to link
+(key and link type), or `none`. Parent is the goal this ticket serves. Issue Link is
+related or ordering work across products, never a substitute for a parent. When no
+fitting goal exists, `none` is allowed; do not force a parent or create an Epic only
+to fill it. Do not guess a key. A child or sub-issue without a parent key still stops
+(E). This decision is Preview content for the procedure; the CLI does not enforce it.
 
 ## D. Current-preview human approval
 
@@ -456,6 +466,10 @@ preserved as Evidence but remains `possibly_applied / not_verifiable`.
 A matching URL is not enough: when `jira_site_origin_source` is not `mcp_resource`
 (RPL-568), the result stays `possibly_applied / not_verifiable` while the Key and URL
 are kept as Evidence. A hand-entered Site Origin is never verification evidence.
+
+After Create, re-read the issue and confirm that its parent and links equal the
+approved Preview. Add links after Create, once each. A mismatch or failed link is
+reported, never auto-corrected or retried blindly, and never triggers a second Create.
 
 ## F.1 Execution handoff after verified Create (RPL-225)
 

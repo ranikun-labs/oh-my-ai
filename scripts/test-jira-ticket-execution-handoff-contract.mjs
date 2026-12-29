@@ -182,6 +182,19 @@ check("PR/Jira write row mentions Preview approval for new Jira creation", () =>
   assert.match(row, /Jira 신규 생성은 Preview 승인/);
 });
 
+// RPL-680: whole-project search, parent/link decision in the Preview, and read-back of parent and links.
+const ticketPreview = read("skills/jira-ticket/templates/mcp-create-preview.md");
+check("new ticket rules (whole-project search, parent/link decision, read-back) are stated", () => {
+  assert.ok(ticketSkill.includes("whole RPL project (JQL)"), "jira-ticket B must state whole-project search");
+  assert.ok(ticketSkill.includes("The Preview also states a parent decision"), "jira-ticket C must state the parent decision");
+  assert.ok(ticketSkill.includes("confirm that its parent and links equal the"), "jira-ticket F must read back parent and links");
+  assert.ok(ticketPreview.includes("- Parent (key, or `none` + one-line reason):"), "Preview template must have a Parent line");
+  assert.ok(ticketPreview.includes("- Related issues to link (key + link type, or `none`):"), "Preview template must have a Related issues line");
+  assert.ok(policy.includes("검색은 RPL 프로젝트 전체(JQL)"), "execution-policy item 1 must state whole-project search");
+  assert.ok(policy.includes("Foundation Portfolio Governance v1.4 §3.8"), "execution-policy item 3 must point to Foundation §3.8");
+  assert.ok(harness.includes("프로젝트 전체에서 찾고"), "harness 티켓 먼저 제안 must state whole-project search");
+});
+
 if (failures) {
   console.log(`execution handoff contract: ${failures} FAIL`);
   process.exit(1);
