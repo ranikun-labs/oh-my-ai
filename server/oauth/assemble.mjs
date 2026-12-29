@@ -19,7 +19,8 @@ import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsent
 import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanceSnapshotScope, pkFor, StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
-import { afterSince, documentScopesSince, supportedScopes } from "./document-scopes.mjs";
+import { afterSince, documentScopesSince, supportedScopes, withoutDocumentScopes } from "./document-scopes.mjs";
+import { documentHubAccountGate } from "./document-hub-accounts.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
@@ -72,7 +73,9 @@ export function readOAuthEnv(env, now) {
   }
   const handoffTable = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.handoffTable);
   const disconnectAccountAllowed = parseDisconnectAllowlist(env[OAUTH_DISCONNECT_ALLOW_ENV_NAME]); // 무효면 null(조립은 계속한다)
-  return { ...core, consentPath, disconnectReturnUrl, disconnectAccountAllowed, identityLoginUrl, handoffTable };
+  // 문서 허브 허용 계정(RPL-633). 목록이 없거나 틀리면 아무도 허용하지 않는다.
+  const documentAccountAllowed = documentHubAccountGate(env);
+  return { ...core, consentPath, disconnectReturnUrl, disconnectAccountAllowed, identityLoginUrl, handoffTable, documentAccountAllowed };
 }
 
 /**
@@ -106,7 +109,7 @@ export function loginDepsFromEnv(env, { client, commands, now = () => Math.floor
         throw new StorageUnavailableError(err);
       }
     },
-    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState, documentScopesSince: documentScopesSince(env, now()) }),
+    loginStep2: createHandoffStep2({ client, commands, stateTable: tokenTable, consentTable, nowMs, interactionKey: (uid) => `${LOGIN_INTERACTION_PREFIX}${uid}`, familyComplete, clock: now, syncState, documentScopesSince: documentScopesSince(env, now()), documentAccountAllowed: documentHubAccountGate(env) }),
   };
 }
 
@@ -171,6 +174,9 @@ export async function assembleOAuthLambda(env, deps) {
     // 동의·Grant·해제·계정 판정은 모두 clientId 단위라서 두 클라이언트가 서로의 동의를 재사용하지 않는다.
     const publicClient = { grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: MCP_SCOPE };
     // RPL-633: 스위치가 켜지면 문서 권한은 Claude 앱에만 더한다(인증 계약 부록 T.2, 발효 전). ChatGPT 앱은 mcp:read 그대로다.
+    // 목록 밖 계정의 문서 권한은 동의·발급·갱신 판정에서 뺀다(RPL-633). 판정기가 throw하면 닫는다.
+    const docAllowed = (accountId) => { try { return cfg.documentAccountAllowed(accountId) === true; } catch { return false; } };
+    const narrowScope = (accountId, s) => (typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
     const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient, scope: supportedScopes(cfg.documentScopes).join(" ") }];
     if (cfg.chatgptClientId !== null) clients.push({ client_id: cfg.chatgptClientId, redirect_uris: [CHATGPT_CALLBACK_URI], ...publicClient });
     // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.
@@ -182,6 +188,8 @@ export async function assembleOAuthLambda(env, deps) {
       },
       // 지금 유효한 동의에 적힌 권한(RPL-633). 해제·차단됐거나, 기록이 없거나, 이 연결의 동의가 기준 시각 뒤가 아니면 빈 목록이다. 토큰의 문서 권한은 이 목록을 넘지 못한다.
       consentedScopes: async ({ accountId, clientId, grantConsentedAt }) => {
+        // 목록 밖 계정은 동의에 문서 권한이 있어도 없는 것으로 본다(발급·갱신 상한에서 뺀다, RPL-633).
+        if (!docAllowed(accountId)) return [];
         if (!afterSince(grantConsentedAt, cfg.documentScopesSince)) return [];
         const record = await consentStore.get({ accountId, clientId });
         const status = await readStore.getAccountStatus(accountId);
@@ -199,7 +207,7 @@ export async function assembleOAuthLambda(env, deps) {
           if (grantGeneration === null || record?.consentedAt === undefined || grantGeneration.consentedAt !== record.consentedAt
             || grantGeneration.consentVersion === undefined || grantGeneration.consentVersion !== record.consentVersion) return false;
         }
-        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopesSince: cfg.documentScopesSince });
+        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope: narrowScope(accountId, scope), forReuse: true, documentScopesSince: cfg.documentScopesSince });
         // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
         if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
           issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: record.consentVersion, epoch: await consentStore.readClientEpoch(clientId) });
@@ -210,6 +218,7 @@ export async function assembleOAuthLambda(env, deps) {
     const service = await createOAuthService({
       issuer: cfg.issuer,
       documentScopesSince: cfg.documentScopesSince,
+      documentAccountAllowed: docAllowed,
       clients,
       resourceId: cfg.resourceId,
       getParameter: deps.getParameter,
@@ -312,6 +321,7 @@ export async function assembleOAuthLambda(env, deps) {
     const consentHandler = cfg.consentPath
       ? createConsentHandler({
         provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopesSince: cfg.documentScopesSince,
+        documentAccountAllowed: docAllowed,
       })
       : undefined;
     const interactionHandler = deps.interactionHandler ?? (async (ctx) => {

@@ -21,10 +21,11 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {string} options.resourceId 이 리소스 서버의 식별자(aud)
  * @param {string} options.requiredScope 요구 scope (예: mcp:read)
  * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐). 꺼져 있거나, 토큰 발급이나 이 연결의 동의(grant)가 그 뒤가 아니면 결과에서 뺀다.
+ * @param {(accountId: string) => boolean} [options.documentAccountAllowed] 문서 허브 허용 계정 판정(RPL-633). 기본은 아무도 허용하지 않는다(fail-closed). 목록 밖 계정의 문서 권한은 토큰이 가져도 뺀다.
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, documentScopesSince = null, now = () => Math.floor(Date.now() / 1000) }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, documentScopesSince = null, documentAccountAllowed = () => false, now = () => Math.floor(Date.now() / 1000) }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -82,7 +83,10 @@ export function createAccessVerifier({ store, resourceId, requiredScope, documen
     if (typeof rec.accountId !== "string" || rec.accountId.trim() === "") return deny("no_account_id");
 
     // 토큰은 갱신으로 새로 나올 수 있으므로 발급 시각만으로는 옛 동의를 가려내지 못한다. grant의 동의 시각이 없거나 틀려도 문서 권한만 닫는다.
-    const documentsOk = afterSince(rec.issuedAt, documentScopesSince) && afterSince(grant.consentedAt, documentScopesSince);
+    // 문서 허브 허용 목록 밖 계정은 기준 시각과 상관없이 문서 권한을 뺀다(RPL-633). 판정기가 throw하면 닫는다.
+    let allowed = false;
+    try { allowed = documentAccountAllowed(rec.accountId) === true; } catch { allowed = false; }
+    const documentsOk = allowed && afterSince(rec.issuedAt, documentScopesSince) && afterSince(grant.consentedAt, documentScopesSince);
     return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: documentsOk ? rec.scope : withoutDocumentScopes(rec.scope) };
   };
 }

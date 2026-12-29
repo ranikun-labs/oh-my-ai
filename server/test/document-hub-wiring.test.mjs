@@ -20,7 +20,11 @@ const OFF = {
   OAUTH_MCP_AUTH: "on", OAUTH_RESOURCE_METADATA_URL: "https://mcp.example.test/.well-known/oauth-protected-resource",
   REMOTE_HARNESS_ALLOWED_HOSTS: HOST, XDG_CONFIG_HOME: "/nonexistent-rpl633",
 };
-const ON = { ...OFF, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: FN };
+// 허용 계정 목록(RPL-633). 시험 계정 alice·bob·reader·writer·old를 넣는다. 목록 밖 계정은 아래 별도 시험(outsider 없음)에서 본다. 해시 접두사는 문서 허브 목록 규칙을 따른다.
+const hubHash = id => crypto.createHash("sha256").update(`devai-document-hub-allow-v1:${id}`, "utf8").digest("hex");
+const ALLOWED_IDS = ["5a1e0c7e-0000-4000-8000-00000000a11c", "5a1e0c7e-0000-4000-8000-0000000000b0", "5a1e0c7e-0000-4000-8000-0000000000e2", "5a1e0c7e-0000-4000-8000-0000000000f1", "5a1e0c7e-0000-4000-8000-00000000001d"];
+const ACCOUNT_HASHES = ALLOWED_IDS.map(hubHash).join(",");
+const ON = { ...OFF, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: FN, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: ACCOUNT_HASHES };
 const BOTH = "mcp:read documents:read documents:create";
 const USERS = {
   alice: { accountId: "5a1e0c7e-0000-4000-8000-00000000a11c", clientId: "client-a", grantId: "grant-a", scope: BOTH },
@@ -28,6 +32,8 @@ const USERS = {
   old: { accountId: "5a1e0c7e-0000-4000-8000-00000000001d", clientId: "client-o", grantId: "grant-o", scope: "mcp:read" },
   reader: { accountId: "5a1e0c7e-0000-4000-8000-0000000000e2", clientId: "client-r", grantId: "grant-r", scope: "mcp:read documents:read" },
   writer: { accountId: "5a1e0c7e-0000-4000-8000-0000000000f1", clientId: "client-w", grantId: "grant-w", scope: "mcp:read documents:create" },
+  // 목록 밖 계정(RPL-633). 문서 권한이 토큰에 있어도 스위치가 꺼진 것과 같아야 한다.
+  outsider: { accountId: "5a1e0c7e-0000-4000-8000-0000000000c0", clientId: "client-x", grantId: "grant-x", scope: BOTH },
 };
 const CAT = "3f9a1c2b-4d5e-4f70-8192-a3b4c5d6e7f8";
 const NOW = "2026-12-23T00:00:00Z";
@@ -468,5 +474,32 @@ describe("글과 안내", () => {
     const source = fs.readFileSync(new URL("../document-hub/tools.mjs", import.meta.url), "utf8");
     assert.deepEqual([...source.matchAll(/operation: "([^"]+)"/g)].map(m => m[1]).sort(),
       ["category.create", "category.list", "document.create", "document.get", "document.search", "usage.get"]);
+  });
+});
+
+// 허용 계정 목록 판정(RPL-633). 목록이 없거나, 비었거나, 깨졌거나, all이면 아무도 열리지 않는다. 목록 밖 계정은 꺼짐과 같다.
+describe("허용 계정 목록", () => {
+  const listNames = async (env, user) => JSON.parse((await send(makeHandler(env), user, "tools/list")).body).result.tools.map(t => t.name);
+  const callText = async (env, user) => (await call(makeHandler(env), user, "document_hub_usage", {})).content[0].text;
+  const brokenList = `${ACCOUNT_HASHES},zz`;
+  const variants = {
+    "목록 없음": { ...ON, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: undefined },
+    "빈 값": { ...ON, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: "" },
+    "깨진 값": { ...ON, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: brokenList },
+    "all": { ...ON, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: "all" },
+  };
+  for (const [label, env] of Object.entries(variants)) {
+    test(`${label}: 스위치가 켜져도 목록 안 계정도 도구 목록과 호출이 꺼짐과 같다`, async () => {
+      assert.deepEqual(await listNames(env, "alice"), BASE_TOOLS);
+      assert.deepEqual(await listNames(env, "outsider"), BASE_TOOLS);
+      assert.equal(await callText(env, "alice"), await callText(OFF, "alice"));
+      assert.equal(await callText(env, "outsider"), await callText(OFF, "outsider"));
+      assert.equal(hub.calls.length, 0);
+    });
+  }
+  test("정상 목록: 목록 안 계정만 문서 도구를 보고, 목록 밖 계정은 꺼짐과 같다", async () => {
+    assert.deepEqual(await listNames(ON, "alice"), [...BASE_TOOLS, ...HUB_TOOLS]);
+    assert.deepEqual(await listNames(ON, "outsider"), BASE_TOOLS);
+    assert.equal(await callText(ON, "outsider"), await callText(OFF, "outsider"));
   });
 });
