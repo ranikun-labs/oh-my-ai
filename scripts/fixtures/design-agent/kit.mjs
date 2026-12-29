@@ -67,9 +67,34 @@ fs.writeFileSync(path.join(out, "result.json"), JSON.stringify({ schema: 1, tool
 process.exitCode = views.some(v => v.checks.some(c => c.status === "NOT_RUN")) ? 2 : fail ? 1 : 0;`;
 
 export const REQUEST = "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요 비밀문장-7731";
+/** 합성 화면 기본 구성 정본(시험용). 실제 정본 문장을 옮기지 않는다. */
+export const SYN_PATTERNS = `# 합성 화면 기본 구성
+
+## 인증 화면 {#auth}
+#### 기본안
+- 주 행동은 로그인 하나다. 회원가입은 로그인 아래 같은 너비의 보조 행동이다.
+#### 허용 변형
+- 제품별 인증 방식.
+#### 제품이 정할 것
+- 인증 제공자.
+#### 쓸 부품
+- 버튼.
+#### 함께 적용
+- 폼 제출과 오류 복구 {#form} 절을 함께 적용한다.
+#### 확인할 것
+- [화면] 헤더와 본문에 같은 인증 행동이 중복되는가?
+- [화면] 가입 경로가 작은 글씨 링크로만 있는가?
+- [조작] 로그인 실패 뒤 입력이 남는가?
+
+## 폼 제출과 오류 복구 {#form}
+#### 기본안
+- 오류 뒤에도 입력이 남는다.
+#### 확인할 것
+- 오류 뒤 입력이 남는가?
+`;
 export function world({ mutate = () => {}, files = {} } = {}) {
   const design = repo("design", {
-    "scripts/measure-screen.mjs": FAKE_TOOL, "docs/rules/writing.md": "# 문구 규칙\n짧게 쓴다.\n", ...REQUIRED_FILES,
+    "scripts/measure-screen.mjs": FAKE_TOOL, "docs/rules/writing.md": "# 문구 규칙\n짧게 쓴다.\n", "docs/rules/screen-patterns.md": SYN_PATTERNS, ...REQUIRED_FILES,
     "docs/cases/README.md": "| 사례 | 분류 | 문제 유형 태그 | 제품 | 검증 상태 |\n|---|---|---|---|---|\n| [a.md](a.md) | Use Case | 빈 상태 | 샘플 | 확인 |\n| [b.md](b.md) | Use Case | 빈 상태 | 다른앱 | 확인 |\n| [c.md](c.md) | Use Case | 결제 | 공통 | 확인 |\n",
     "docs/cases/a.md": "사례 본문 A\n", "docs/cases/b.md": "사례 본문 B\n", "docs/cases/c.md": "사례 본문 C\n",
   });

@@ -248,6 +248,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.expression_rules = expression;
           run.expert_rules = expert;
           if (context.requiredRules) run.required_rules = context.requiredRules;
+          if (context.screenPattern) run.screen_pattern = context.screenPattern;
           const { max, delivered, unavailable, held, skipped } = context.references;
           run.references = { max, delivered: delivered.map(({ name, sha256: digest, case: item, path: at, width, height, bytes }) => ({ name, sha256: digest, case: item, path: at, width, height, bytes: bytes.length })), unavailable, held, skipped };
           const { rows, ...lenses } = context.lenses;
