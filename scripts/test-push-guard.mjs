@@ -249,8 +249,8 @@ if (verdict("git push origin master2>/dev/null") !== "allow") { failures += 1; c
   git("init", "-q", "-b", "feat/x");
   const aliases = { pf: "push --force", pq: 'push "--force"', pd: "push origin dev", ps: "push", shf: "!git push --force", shfn: "!f() { git push \"$@\"; }; f", shd: "!git push origin dev", opt: "-c a.b=c push --force", ch: "ps --force", shp: "!git push -u origin HEAD", st: "status", lg: "!git log --oneline", bad: "!echo 'x", co: "checkout", sw: "switch -q", s2: "sw", status: "push --force" };
   for (const [name, value] of Object.entries(aliases)) git("config", `alias.${name}`, value);
-  const at = (command, cwd = repo) => (evaluatePushGuard(ev(command, cwd), onFeature)?.hookSpecificOutput?.permissionDecision ?? "allow");
-  const expectAt = (want, command, cwd) => { const got = at(command, cwd); if (got !== want) { failures += 1; console.error(`별칭: ${want}여야 함(실제 ${got}): ${command}`); } };
+  const at = (command, cwd = repo) => evaluatePushGuard(ev(command, cwd), onFeature)?.hookSpecificOutput;
+  const expectAt = (want, command, cwd) => { const t = performance.now(); const out = at(command, cwd); const got = out?.permissionDecision ?? "allow"; if (got !== want) { failures += 1; console.error(`별칭: ${want}여야 함(실제 ${got}, ${Math.round(performance.now() - t)}ms, 이유: ${out?.permissionDecisionReason ?? "없음"}): ${command}`); } };
   const danger = ["pf origin feat/x", "pq origin feat/x", "pd", "ps origin dev", "ps origin +feat/x", "shf origin feat/x", "shfn --force origin feat/x", "shfn origin dev", "shd", "opt origin feat/x", "ch origin feat/x"];
   const safe = ["ps origin feat/x", "ps", "shp", "st", "lg -3", "bad", "status", "log -1", "nosuch x", "lfs pull"];
   for (const w of ["", "env A=1 ", "exec -a n ", "timeout --unknown-opt v 5 ", "bash -c '", "HOME=/h bash -c '"]) for (const f of ["", "xargs ", "xargs --unknown-opt v "]) for (const j of ["", "</dev/null", "<<< v", "< <(cat f)", ">o", "2>&1"]) {
