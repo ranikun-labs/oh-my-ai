@@ -495,7 +495,7 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.match(code, /auto-review-advisory head=\$\{HEAD_SHA\}/);
   assert.ok((code.match(/steps\.dedupe\.outputs\.skip != 'true'/g) ?? []).length >= 3);
   // RPL-541 라벨: 모델·강도 식은 아래 "라벨→모델·강도 매핑" 시험에서 식 전체를 고정한다. 여기서는 Environment 변수에서만 온다는 것만 본다.
-  assert.match(code, /AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| vars\.AI_REVIEW_MODEL \}\}/);
+  assert.match(code, /AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(secrets\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| secrets\.AI_REVIEW_MODEL \}\}/);
   assert.match(code, /AI_REVIEW_EFFORT: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_EFFORT \|\| 'low'\) \|\| vars\.AI_REVIEW_EFFORT \}\}/);
   assert.ok(!/claude-[a-z0-9]+-[0-9]/.test(yml), "워크플로에 구체 모델 ID 금지");
   assert.match(code, /cancel-in-progress: false/);
@@ -505,7 +505,8 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.ok(uses.length >= 2, "uses 줄 확인 불가");
   for (const l of uses) assert.match(l, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, l);
   // 장기 API Key 는 워크플로 어디에도 없다. secret 참조는 WIF 식별자 4개(검수 step env)뿐이다(RPL-541 로그 가림).
-  assert.equal((code.match(/secrets\./g) ?? []).length, 4);
+  // secrets 참조는 식별자 4개(호출 step)와 모델 2개(호출 step·이전 검수 step, 각각)다. step 별 허용 목록은 아래 로그 가림 시험이 고정한다.
+  assert.equal((code.match(/secrets\./g) ?? []).length, 8);
   assert.ok(!code.includes("ANTHROPIC_API_KEY"));
   // WIF 식별자 4개는 검수 step 에만 있고 secrets 에서만 온다(vars 로 읽으면 공개 로그에 그대로 나온다).
   const steps = code.split(/\n      - /);
@@ -844,6 +845,7 @@ function evalExpr(src, ctx) {
   };
   const lookup = (p) => {
     if (p.startsWith("vars.")) return ctx.vars?.[p.slice(5)] ?? null;
+    if (p.startsWith("secrets.")) return ctx.secrets?.[p.slice(8)] ?? null;
     if (!Object.prototype.hasOwnProperty.call(ctx.paths, p)) throw new Error(`식의 알 수 없는 값: ${p}`);
     return ctx.paths[p];
   };
@@ -891,7 +893,11 @@ function evalExpr(src, ctx) {
 }
 // 워크플로 식 한 개(${{ }} 안쪽)를 값 문자열로 바꾼다. 워크플로가 env 에 넣을 때와 같이 null 은 빈 문자열이다.
 const envValueOf = (raw, ctx) => raw.replace(EXPR, (_, expr) => strOf(evalExpr(expr, ctx)));
-const ctxFor = (label, vars = WF_VARS_DEFAULT, over = {}) => ({
+// 모델 이름은 secrets 에서, 강도는 vars 에서 읽는다(RPL-541 로그 가림). 테스트 입력 한 객체를 두 쪽으로 나눈다.
+const SECRET_MODEL_NAMES = ["AI_REVIEW_MODEL", "AI_REVIEW_DEEP_MODEL"];
+const ctxFor = (label, input = WF_VARS_DEFAULT, over = {}) => ({
+  secrets: Object.fromEntries(Object.entries(input).filter(([k]) => SECRET_MODEL_NAMES.includes(k))),
+  vars: Object.fromEntries(Object.entries(input).filter(([k]) => !SECRET_MODEL_NAMES.includes(k))),
   paths: {
     "github.event.label.name": label,
     "github.event.pull_request.head.repo.full_name": REPO,
@@ -900,7 +906,6 @@ const ctxFor = (label, vars = WF_VARS_DEFAULT, over = {}) => ({
     "github.event.repository.default_branch": "dev",
     ...over,
   },
-  vars,
 });
 
 // 실제 run 블록을 bash -eo pipefail 로 실행한다(워크플로 기본 셸과 같은 옵션). env 의 ${{ }} 는 값 표로 치환하고, 표에 없으면 라벨 식 평가기로 계산한다.
@@ -1517,7 +1522,7 @@ const H = (d) => d.repeat(40);
 const BOT = "github-actions[bot]";
 
 await t("RPL-541 라벨→모델·강도: 두 식 전체를 정규식으로 고정하고, 이전 검수 step 과 호출 step 이 같은 모델 식을 쓴다", () => {
-  const modelRe = /^ {10}AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| vars\.AI_REVIEW_MODEL \}\}$/gm;
+  const modelRe = /^ {10}AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(secrets\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| secrets\.AI_REVIEW_MODEL \}\}$/gm;
   const effortRe = /^ {10}AI_REVIEW_EFFORT: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_EFFORT \|\| 'low'\) \|\| vars\.AI_REVIEW_EFFORT \}\}$/gm;
   assert.equal((wfCode.match(modelRe) ?? []).length, 2, "모델 식은 이전 검수 step 과 호출 step 두 곳에만 있어야 한다");
   assert.equal((wfCode.match(effortRe) ?? []).length, 1, "강도 식은 호출 step 한 곳에만 있어야 한다");
@@ -1718,15 +1723,20 @@ await t("RPL-541 MINOR-2: 트리거는 labeled 뿐이라 라벨을 떼거나 바
 });
 
 // ---- RPL-541 WIF 식별자 가림(Writer 수정): 4개는 secrets 에서만 오고, 검수 호출 step 에만 있다 ----
-await t("RPL-541 로그 가림: WIF 식별자 4개는 호출 step env 의 secrets 에서만 오고, secrets 참조는 그 4개뿐이다", () => {
+await t("RPL-541 로그 가림: secrets 참조는 step 별 허용 목록과 정확히 같고, 점 표기만 쓰며, vars 로 읽는 식별자·모델은 없다", () => {
   const WIF4 = ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"];
-  const refs = wfCode.match(/secrets\.[A-Za-z_]+/g) ?? [];
-  assert.deepEqual([...refs].sort(), WIF4.map((v) => `secrets.${v}`).sort());
-  for (const v of WIF4) assert.ok(!wfCode.includes(`vars.${v}`), v);
-  for (const v of WIF4) assert.equal(callStep.env[v], `\${{ secrets.${v} }}`, v);
-  for (const s of steps) if (s !== callStep) for (const v of WIF4) assert.ok(!(s.env && s.env[v]), `${v} 가 다른 step 에 있다`);
-  assert.ok(!/ANTHROPIC_[A-Z_]*\s*:\s*\$\{\{\s*vars\./.test(wfCode));
-  // 워크플로·job 수준 env 에는 secrets 가 없다(job 은 하나, 최상위 env 블록 없음).
+  const MODELS = ["AI_REVIEW_MODEL", "AI_REVIEW_DEEP_MODEL"];
+  const names = (text) => (text.match(/secrets\.[A-Za-z_]+/g) ?? []).map((x) => x.slice(8));
+  // step 별 기대: 호출 step 은 식별자 4 + 모델 2, 이전 검수 찾기 step 은 모델 2, 나머지는 없음
+  const expect = (s) => (s === callStep ? [...WIF4, ...MODELS] : s === prevStep ? [...MODELS] : []);
+  for (const s of steps) {
+    const got = Object.values(s.env ?? {}).flatMap(names);
+    assert.deepEqual([...got].sort(), [...expect(s)].sort(), `${s.name || s.id}: secrets 허용 목록 불일치`);
+  }
+  assert.deepEqual([...names(wfCode)].sort(), [...expect(callStep), ...expect(prevStep)].sort(), "워크플로 전체 secrets 목록 불일치");
+  // 점 표기 외 우회(secrets[..], toJSON(secrets), vars[..], toJSON(vars)) 금지, vars 로 식별자·모델 읽기 금지
+  assert.ok(!/secrets\[|toJSON\(\s*secrets|toJSON\(\s*vars|vars\[|fromJSON\(\s*secrets/.test(wfCode), "우회 참조 사용");
+  for (const v of [...WIF4, ...MODELS]) assert.ok(!wfCode.includes(`vars.${v}`), `${v} 를 vars 에서 읽는다`);
   assert.ok(!/^env:/m.test(wfCode), "최상위 env 가 있다");
   assert.ok(!/^    env:/m.test(wfCode), "job 수준 env 가 있다");
 });
@@ -1751,6 +1761,54 @@ await t("RPL-541 등록 위치 안내: WIF 식별자 이름이 나오는 문서�
   for (const line of wfYml.split("\n")) {
     if (IDS.test(line) && line.trim().startsWith("#")) assert.ok(!/variable|vars 에 둔다/i.test(line), `워크플로 주석이 식별자를 variables 로 안내함`);
   }
+});
+
+await t("RPL-541 선택 식별자가 비면 그 필드를 빼고 교환을 시도하고, 교환이 거절되면 모델 호출 0회다", async () => {
+  const h = harness(okResponse(["src/foo.mjs"]));
+  const r = await h.run({ ...WIF_ENV, ANTHROPIC_SERVICE_ACCOUNT_ID: "", ANTHROPIC_WORKSPACE_ID: "" });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  const ex = JSON.parse(h.exchanges()[0].init.body);
+  assert.ok(!("service_account_id" in ex), "빈 service_account_id 가 본문에 들어갔다");
+  assert.ok(!("workspace_id" in ex), "빈 workspace_id 가 본문에 들어갔다");
+  const h2 = harness(okResponse(["src/foo.mjs"]), ["src/foo.mjs"], { tokenFail: failResponse(401, "denied") });
+  const r2 = await h2.run({ ...WIF_ENV, ANTHROPIC_SERVICE_ACCOUNT_ID: "", ANTHROPIC_WORKSPACE_ID: "" });
+  assert.equal(h2.exchanges().length, 1);
+  assert.equal(h2.messages().length, 0, "교환 거절인데 모델을 불렀다");
+  assert.equal(r2.status, "NOT_RUN");
+});
+
+await t("RPL-541 로그 가림(모의): 식별자 4개·요청 토큰·JWT·access token 표식이 성공·교환 거절·API 오류·OIDC 실패 경로의 결과 JSON·코멘트·stdout·stderr 어디에도 없다", async () => {
+  const FED = "fdrl_MARKER_FED_0001", ORG = "org-MARKER_ORG_0002", SVC = "svac_MARKER_SVC_0003", WS = "wrkspc_MARKER_WS_0004";
+  const env = { ...WIF_ENV, ANTHROPIC_FEDERATION_RULE_ID: FED, ANTHROPIC_ORGANIZATION_ID: ORG, ANTHROPIC_SERVICE_ACCOUNT_ID: SVC, ANTHROPIC_WORKSPACE_ID: WS };
+  const markers = [FED, ORG, SVC, WS, REQ_TOKEN, JWT, ACCESS];
+  let out = "";
+  let err = "";
+  const oo = process.stdout.write.bind(process.stdout);
+  const oe = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (c) => ((out += c), true);
+  process.stderr.write = (c) => ((err += c), true);
+  let results;
+  try {
+    results = [
+      await harness(okResponse(["src/foo.mjs"])).run(env),
+      await harness(okResponse(["src/foo.mjs"]), ["src/foo.mjs"], { tokenFail: failResponse(401, `${FED} ${ORG} ${JWT}`) }).run(env),
+      await harness(failResponse(400, `${SVC} ${WS} ${ACCESS}`)).run(env),
+      await harness(okResponse(["src/foo.mjs"]), ["src/foo.mjs"], { idFail: failResponse(500, REQ_TOKEN) }).run(env),
+    ];
+  } finally {
+    process.stdout.write = oo;
+    process.stderr.write = oe;
+  }
+  for (const r of results) {
+    const texts = [JSON.stringify(r), renderComment(r)];
+    for (const m of markers) for (const t2 of texts) assert.ok(!t2.includes(m), `표식 노출: ${m.slice(0, 6)}…`);
+  }
+  for (const m of markers) {
+    assert.ok(!out.includes(m), `stdout 에 표식 노출: ${m.slice(0, 6)}…`);
+    assert.ok(!err.includes(m), `stderr 에 표식 노출: ${m.slice(0, 6)}…`);
+  }
+  // 모델 이름은 PR 코멘트의 '- 요청 모델' 줄로 그대로 남아 기준점 비교에 쓰인다(로그 가림과 별개).
+  assert.ok(renderComment(results[0]).includes(`- 요청 모델: \`${REQUEST_MODEL}\``), "코멘트에서 요청 모델 줄이 사라졌다");
 });
 
 console.log(`OK ${passed} tests`);
