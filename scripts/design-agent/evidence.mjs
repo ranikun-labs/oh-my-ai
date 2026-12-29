@@ -308,8 +308,10 @@ function claimAnswersKept(dir, run) {
 /** 전문 기준 기록. 이 기록이 없던 예전 실행은 그대로 통과하고, 있으면 id·상태·이유·해시 형식만 확인한다. */
 const EXPERT_STATUS = ["PASS", "SKIPPED", "NOT_RUN"];
 export function expertRulesValid(run) {
-  if (run.expert_rules === undefined) return true;
-  return Array.isArray(run.expert_rules) && run.expert_rules.every(row => row !== null && typeof row === "object" && !Array.isArray(row)
+  return [run.expert_rules, run.evaluation_rules].every(rules => rules === undefined || ruleRowsValid(rules));
+}
+function ruleRowsValid(rules) {
+  return Array.isArray(rules) && rules.every(row => row !== null && typeof row === "object" && !Array.isArray(row)
     && typeof row.id === "string" && typeof row.label === "string" && EXPERT_STATUS.includes(row.status)
     && (row.reason === null || row.reason === undefined || typeof row.reason === "string")
     && (row.sha === null || row.sha === undefined || /^[0-9a-f]{40,64}$/.test(row.sha)));

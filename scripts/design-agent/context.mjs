@@ -208,11 +208,13 @@ function mergeRanges(ranges) {
   return merged;
 }
 
-/** 같은 파일은 한 번만 넣는다. 전체를 넣는 용도가 하나라도 있으면 전체 하나, 아니면 구역의 합집합이다. */
-export function createBundle(reader) {
-  const documents = new Map();
-  const uses = [];
+/** 같은 파일은 한 번만 넣는다. 전체를 넣는 용도가 하나라도 있으면 전체 하나, 아니면 구역의 합집합이다. seed는 fork만 쓴다. */
+export function createBundle(reader, seed = null) {
+  const documents = new Map([...seed?.documents ?? []].map(([key, doc]) => [key, { ...doc, kinds: new Set(doc.kinds), notes: new Set(doc.notes) }]));
+  const uses = [...seed?.uses ?? []];
   return {
+    /** 지금까지 넣은 자료를 그대로 가진 사본. 사본에 더한 자료는 원래 묶음에 들어가지 않는다. */
+    fork: () => createBundle(reader, { documents, uses }),
     add(kind, source, { inject = true, ranges = null } = {}) {
       const file = reader.read(source, kind);
       const use = { kind, file, injected: inject, note: typeof source.note === "string" ? source.note.slice(0, 100) : null, ranges: null };
@@ -911,8 +913,9 @@ export function lateMotionPending({ sizes, context }) {
 /**
  * 평가 직전에 시안을 다시 읽어, 제작 AI가 넣은 움직임이 있으면 §1.2·1.3 원문을 평가·수정 요청문에 더한다.
  * 제작 요청문에 넣은 기준과 섞이지 않게 별도 기록(stage, version)으로 남긴다. 이미 넣은 기준은 다시 넣지 않는다.
+ * 소개 화면은 평가 자료가 따로 있어(context.evaluation) 수정 직전에 stage "revise"로만 부른다.
  */
-export function addLateMotionRules({ config, context, request, html, version }) {
+export function addLateMotionRules({ config, context, request, html, version, stage = "evaluate" }) {
   const facts = motionFacts(html);
   if (facts.status !== "unknown" && facts.none) return [];
   const rows = [];
@@ -920,7 +923,7 @@ export function addLateMotionRules({ config, context, request, html, version }) 
     const rule = EXPERT_RULES.find(item => item.id === id);
     if ((context.expert ?? []).some(row => row.id === id && row.status === "PASS")) continue;
     if ((context.expertLate ?? []).some(row => row.id === id && row.status === "PASS")) continue;
-    const stamp = { stage: "evaluate", version };
+    const stamp = { stage, version };
     if (facts.status === "unknown") { rows.push({ id, label: rule.label, status: "NOT_RUN", reason: "시안 HTML을 읽지 못함", sha: null, ...stamp }); continue; }
     const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
     rows.push({ id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}), ...stamp });
@@ -1267,6 +1270,8 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
   const leaked = omitted.find(item => item.reason === "blind_test" && (bundle.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
   if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);
+  // 소개 화면은 평가 자료를 따로 둔다. 제작 요청문의 남은 자리와 상관없이 평가에 실제로 싣는 글자로 한도를 센다. 다른 화면은 null이고 예전 그대로다.
+  context.evaluation = isIntroBuild(context, request) ? { bundle: bundle.fork(), rows: [] } : null;
   return { experience, expression: context.expression, expert: context.expert, added: bundle.documents().length - before };
 }
 
