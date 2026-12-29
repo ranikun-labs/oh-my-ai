@@ -84,8 +84,8 @@ Writer manifests require `target.repo`, `target.branch`, and `target.primary_jir
 - git 위치 인자는 명령별 모드로 본다. 리비전 인자는 `/`·`~`·`.`로 시작하거나 `..` 경로 구간이 있으면 거부한다(범위 표기 A..B, A...B는 허용). 경로 인자는 `--` 뒤에서 받고(경로 전용 명령 ls-files·status·blame·check-ignore는 앞에서도 받고, ls-tree는 첫 인자(트리 리비전) 뒤의 인자를 앞에서 받는다), 정규화와 realpath가 저장소 안일 때만 허용한다. 절대 경로는 어느 위치에서도 거부한다. `.`·`..` 구간과 `~`로 시작하는 경로는 거부하고, `.github`·`.claude` 같은 이름은 허용한다. `rev:path`는 앞부분이 리비전 문자 규칙이고 뒷부분이 상대 경로일 때만 허용한다. git grep은 `-e`가 없으면 첫 인자를 패턴으로 보고 경로 규칙에서 뺀다.
 - 여러 파일을 받는 읽기 명령(cat·head·tail·wc·cmp·sort·jq·sed 등)은 폴더 인자를 거부한다(일반 파일과 /dev/null만). `ls`는 폴더를 받는다.
 - 명령 길이: 16KB 초과는 판정 없이 거부한다.
-- 거부 메시지: 막힌 명령 이름, 사유, 허용 대안 한 줄, "우회하지 말고 확인하지 못함(UNKNOWN/BLOCKED)으로 보고"만 쓴다. 명령 전문과 비밀은 쓰지 않는다.
-- 시험·재현 실행 불가: 두 역할은 시험이나 스크립트를 실행하지 못한다. 결과는 CI(`scripts/ci/run-all-tests.mjs`가 `scripts/test-*` 패턴을 자동으로 찾는다)와 Writer 기록으로 확인하고, 부족하면 UNKNOWN 또는 BLOCKED로 보고한다.
+- 거부 메시지: 막힌 명령 이름, 사유, 허용 대안 한 줄, "우회하지 말고 확인하지 못함(UNKNOWN/BLOCKED)으로 보고"만 쓴다. 명령 전문과 비밀은 쓰지 않는다. 이 거부 문구는 가드 코드의 문자열이며, 시험이 필요한 검수자의 절차는 아래 시험 항목처럼 실행 요청을 먼저 Main에 돌려주는 것이다.
+- 시험·재현 실행 불가: 두 역할은 시험이나 스크립트를 실행하지 못한다. 시험이 필요하면 검수자는 실행 요청을 Main에 돌려주고, Main이 1회 실행한 원출력과 종료 코드로 최종 판정한다. 실행할 수 없을 때만 UNKNOWN 또는 BLOCKED로 보고한다. CI(`scripts/ci/run-all-tests.mjs`가 `scripts/test-*` 패턴을 자동으로 찾는다)와 Writer 기록은 보조 근거다.
 - 한계: 사용자가 설치한 전역 git 설정(~/.gitconfig)과 RIPGREP_CONFIG_PATH는 보지 않는다. Main이 다른 종류의 Agent에게 맡긴 조회, Codex, 내장 조사 Agent, 가드 설치 전 세션은 대상이 아니다. 재귀 읽기는 대상 아래 `.git`이 있으면 거부하므로 `.git` 안 내용을 읽지 않는다(추적 파일 검색은 `git grep`을 쓴다). git 조회는 상태 파일 갱신(index 등)을 할 수 있다. 비밀 이름 규칙 밖의 추적 파일 내용은 막지 못한다.
 - 시험: `make test-readonly-agent-bash-guard` (`scripts/test-readonly-agent-bash-guard.mjs`, 시험 저장소는 `/var/tmp` 아래에 만든다).
 
