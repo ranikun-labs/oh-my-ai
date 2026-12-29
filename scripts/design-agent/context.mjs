@@ -424,11 +424,12 @@ export function principleRanges(markdown) {
 
 // ---- 요청 유형: 자료를 고르는 기준 ----
 
+const REQUEST_TYPE_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:요청|작업) 유형(?:\*\*)?[ \t]*[:：](?:\*\*)?[ \t]*(.+)$/gm;
 const REQUEST_TYPES = { redesign: ["redesign", "new", "새화면", "재설계", "새화면·재설계", "새화면/재설계"], partial: ["partial", "부분수정"] };
 /** 요청문에 적은 값, 화면 설정, 넓은 쪽(redesign) 순서로 정한다. 내용으로 짐작하지 않는다. 알 수 없거나 서로 다르게 적었으면 넓은 쪽이다. */
 export function requestTypeOf(request, screen = {}) {
   const typeOf = value => Object.keys(REQUEST_TYPES).find(type => REQUEST_TYPES[type].includes(nameKey(value).replace(/[.*]+$/g, "")));
-  const written = [...request.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:요청|작업) 유형(?:\*\*)?[ \t]*[:：](?:\*\*)?[ \t]*(.+)$/gm)].map(match => typeOf(match[1]));
+  const written = [...request.matchAll(REQUEST_TYPE_LINE)].map(match => typeOf(match[1]));
   if (written.length > 0) return new Set(written).size === 1 && written[0] ? { value: written[0], source: "request" } : { value: "redesign", source: "request_unclear" };
   if (screen.requestType !== undefined) {
     if (!Object.hasOwn(REQUEST_TYPES, screen.requestType)) block("config_invalid", "requestType은 redesign 또는 partial입니다.");
@@ -841,47 +842,90 @@ export function addLateMotionRules({ config, context, request, html, version }) 
   return rows;
 }
 
-// ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
-
-const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/evidence.md", import.meta.url));
 // ---- 화면 유형별 기본 구성 절 (Web UX Baseline). 명시 설정이 먼저, 없으면 요청 의도, 원본 신호는 신규·재설계에만 쓴다. ----
 export const PATTERN_KIND = "pattern", PATTERN_CHECK_KIND = "pattern-check";
 export const PATTERN_DOC = "docs/rules/screen-patterns.md";
-// 화면 유형 표. 새 유형은 이 표 한 줄과 정본 절 하나로 더한다. 절이 없는 유형은 표에 없다.
-const PATTERN_TYPES = [{ id: "auth", target: /(로그인|회원가입|가입|비밀번호 재설정)\s*(화면|페이지)|(log[ -]?in|sign[ -]?in|sign[ -]?up|register)( page| screen)/i }];
-const PATTERN_IDS = ["auth", "form"];
+// 화면 유형 표. 새 유형은 이 표 한 줄과 정본 절 하나로 더한다. 위에 있는 유형이 먼저다.
+// words는 화면·페이지·폼 같은 명사(SCREEN)와 붙어 있을 때만 유형으로 본다. alone은 혼자서도 유형인 명사다.
+const PATTERN_TYPES = [
+  { id: "auth", ko: "로그인(?: ?입력)?|회원 ?가입|가입|비밀번호 ?(?:재설정|찾기)|계정 ?(?:생성|만들기)|인증", en: "log[ -]?in|sign[ -]?in|sign[ -]?up|register|registration|password reset|(?:reset|forgot) password|auth(?:entication)?" },
+  { id: "form", ko: "문의|신청|접수|설문|입력|등록|작성", en: "contact|inquiry|feedback|survey", alone: ["폼|양식", "forms?(?! of\\b)"] },
+];
+const PATTERN_IDS = PATTERN_TYPES.map(row => row.id);
+// 명사 뒤에는 조사나 띄어쓰기만 온다. "페이지네이션", "양식장"을 화면으로 읽지 않는다.
+const JOSA = "(?=$|[^가-힣]|[은는이가을를에의도만과와로들인입]|으로|부터|까지|하고|처럼|랑)";
+const SCREEN = `(?:(?:화면|페이지|폼|양식|모달)${JOSA}|(?:page|screen|form|view|modal)s?\\b)`;
+for (const row of PATTERN_TYPES) {
+  const alone = row.alone ? `|(?<![가-힣])(?:${row.alone[0]})${JOSA}|\\b(?:${row.alone[1]})\\b` : "";
+  row.target = new RegExp(`(?:(?<![가-힣])(?:${row.ko})|\\b(?:${row.en}))[ -]*${SCREEN}${alone}`, "gi");
+}
 // 인증 절은 폼 절을 함께 적용한다(고정 규칙). 문서 문장에 기대지 않는다. 폼만 고르면 인증은 따라오지 않는다.
 const PATTERN_WITH = { auth: ["form"] };
 const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다.";
 const PRIORITY_NOTE = "필수 보안·접근성·디자인 기본값 계약은 항상 지킨다 → 승인된 제품 요구 → 공통 화면 기본안 순서다. 제품 결정이 없으면 기본안을 쓴다. 브랜드와 시각 표현은 제품 계약을 따른다. 외부 자료는 이 계약들을 바꾸지 않는다. 제품이 정할 것은 확정하지 말고 가정·질문으로 남기고, 없는 기능을 더하지 않는다.";
-const PATTERN_CREATE = /만들|새로|재설계|새 화면|새화면|from scratch|\bcreate\b|\bbuild\b|\bnew\b/i;
-const PATTERN_MODIFY = /수정|고쳐|개선|바꿔|줄이|키우|조정|다듬|\bupdate\b|\bedit\b|\bfix\b|\bimprove\b|\bchange\b/i;
-const PATTERN_NEGATED = /제외|없이|빼|링크|\bexcept\b|\bwithout\b|\bexcluding\b|only link/i;
-// 색·문구만 바꾸는 요청은 원본에 입력칸이 있어도 전달하지 않는다.
-const PATTERN_STYLE_ONLY = /(색상|색깔|색|문구|글자)만|only (change )?(the )?(colou?rs?|copy|text)/i;
+// 만들기·수정을 뜻하는 말은 이 목록 하나다. 신규인지 부분 수정인지는 requestTypeOf가 정하고 여기서 다시 나누지 않는다.
+const ACTION = "(?:만들|만든|새로|(?<![가-힣])새 |설계|디자인(?=해|하|$)|그려|추가|수정|고쳐|고치|고친|개선|바꿔|바꾸|바꾼|변경|줄여|줄이|줄인|키워|키우|키운|조정|다듬|다시|from scratch|\\b(?:create|build|make|(?:re)?design|new|update|edit|fix|improve|change|add|adjust|tweak|revise|refine)\\b)";
+const ACTS = new RegExp(ACTION, "i"), HAS_SCREEN = new RegExp(SCREEN, "i");
+// "색만 바꿔"처럼 바꾸는 범위를 좁힌 말만 찾는다. "브랜드 색만 써서"는 만들 때의 조건이라 해당하지 않는다.
+const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?크기)?|텍스트|카피)만", STYLE_EN = "(?:the )?(?:\\w+ )?(?:colou?rs?|copy|text|wording)\\b";
+const STYLE_ONLY = new RegExp(`${STYLE_KO}\\s+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담)(?!\\S*${SCREEN})\\S+\\s+){0,3}?${ACTION}|\\bonly ${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
+// 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
+const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
+const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");
+// 그 화면으로 가는 링크, 비슷하게 만들 본보기, 앞뒤 순서를 말한 것은 만들 대상이 아니다.
+const REFERRED_AFTER = /^(?:(?:으로|로)\s*(?:가는|이동|연결|돌아가|넘어가|보내)|(?:으로|로|의)?\s*링크|처럼|(?:과|와)\s*(?:같|비슷)|\s*(?:이후|다음|[후전](?=에|\s)))/;
+const REFERRED_BEFORE = /\b(?:(?:links?|buttons?|redirects?|go|back|navigates?) to|like|similar to|after|before)\s+(?:(?:the|a|an|our)\s+)?$/i;
+const PATTERN_GUIDE = `필요하면 화면 설정에 pattern(${PATTERN_IDS.join(" 또는 ")})을 적는다`;
+
+/** 요청문에서 유형별로 가리킨 자리를 찾는다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
+function mentionsOf(sentence) {
+  let rest = sentence;
+  const found = [];
+  for (const { id, target } of PATTERN_TYPES) {
+    rest = rest.replace(target, (text, at) => {
+      const before = sentence.slice(0, at), after = sentence.slice(at + text.length);
+      const use = EXCLUDED_AFTER.test(after) || EXCLUDED_BEFORE.test(before) ? "excluded" : REFERRED_AFTER.test(after) || REFERRED_BEFORE.test(before) ? "referred" : "target";
+      found.push({ id, use });
+      return "\0".repeat(text.length);
+    });
+  }
+  return found;
+}
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
- * 신규·재설계는 원본 신호(비밀번호 입력칸, 폼+제출)도 본다. 부분 수정은 요청 의도만 본다.
- * 애매하면 켜지 않고 이유를 남긴다.
+ * 신규·재설계(requestTypeOf의 판정)는 원본 신호(비밀번호 입력칸, 폼+제출)도 본다. 부분 수정은 요청 의도만 본다.
+ * 흔한 문장만 맞힌다. 애매하면 켜지 않고 이유를 남기며, 인증·폼으로 보였으면 notice를 켜 결과 요약에도 보인다.
  */
 export function patternFor({ setting, source, request, type = "redesign" }) {
   if (setting !== undefined) {
     if (!PATTERN_IDS.includes(setting)) throw new BlockedError("config_invalid", `pattern은 ${PATTERN_IDS.join(" 또는 ")}입니다.`);
     return { id: setting, by: "setting" };
   }
-  if (PATTERN_STYLE_ONLY.test(request)) return { id: null, by: "none", reason: "색·문구만 바꾸는 요청이라 전달하지 않음" };
+  const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
+  const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/);
+  const all = sentences.flatMap(mentionsOf);
+  const seen = password || form || all.length > 0 || /로그인|회원 ?가입|비밀번호|\b(?:log[ -]?in|sign[ -]?(?:in|up)|password)\b/i.test(body);
+  const none = reason => ({ id: null, by: "none", reason: seen ? `${reason}. ${PATTERN_GUIDE}` : reason, ...(seen ? { notice: true } : {}) });
+
+  // 좁힌 말을 지우고도 만들기·수정이 남으면("새로 만들고 문구만 다듬어") 범위를 좁힌 요청이 아니다.
+  const narrowed = body.replace(STYLE_ONLY, "");
+  if (narrowed !== body && !ACTS.test(narrowed)) return none("색·문구만 바꾸는 요청이라 전달하지 않음");
+
+  // 만들기·수정을 말한 문장에서 찾는다. 그 문장에 화면 이름이 없으면("로그인 화면이 답답하다. 고쳐 줘") 요청문 전체에서 찾는다.
+  const acting = sentences.filter(text => ACTS.test(text)), declared = requestTypeOf(request).source === "request";
+  const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
+  const targets = pool.flatMap(mentionsOf).filter(item => item.use === "target").map(item => item.id);
+  const excluded = id => !targets.includes(id) && all.some(item => item.id === id && item.use === "excluded");
   if (type === "redesign") {
-    const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
-    if (password) return { id: "auth", by: "signal" };
-    if (form && /제출|검증|오류 복구|입력 오류/.test(request)) return { id: "form", by: "signal" };
+    if (password && !excluded("auth")) return { id: "auth", by: "signal" };
+    if (form && !excluded("form") && !targets.includes("auth") && /제출|검증|오류 복구|입력 오류/.test(body)) return { id: "form", by: "signal" };
   }
-  const hit = PATTERN_TYPES.find(row => row.target.test(request));
-  if (hit) {
-    if (PATTERN_NEGATED.test(request)) return { id: null, by: "none", reason: "부정·제외 표현이 있어 켜지 않음" };
-    if (PATTERN_CREATE.test(request) || PATTERN_MODIFY.test(request)) return { id: hit.id, by: "request" };
-    return { id: null, by: "none", reason: "만들기·수정 대상인지 애매해 켜지 않음" };
-  }
-  return { id: null, by: "none", reason: "신호 없음" };
+  const hit = PATTERN_IDS.find(id => targets.includes(id));
+  if (hit) return { id: hit, by: "request" };
+  if (all.some(item => item.use === "excluded")) return none("요청문이 그 화면을 제외해 켜지 않음");
+  if (all.some(item => item.use === "referred")) return none("링크나 본보기로만 말한 화면이라 켜지 않음");
+  if (all.length > 0) return none("만들기·수정 대상인지 애매해 켜지 않음");
+  return none(seen ? "인증·폼으로 보이지만 요청문에서 대상 화면을 찾지 못해 켜지 않음" : "신호 없음");
 }
 // 확인할 것 제목은 문서마다 ###이나 ####일 수 있다. 다음 제목 전까지를 한 덩어리로 본다.
 function checkRange(lines, start, end) {
@@ -894,15 +938,15 @@ function checkRange(lines, start, end) {
 function addScreenPattern({ config, context, request, type }) {
   const explicit = context.screen.pattern !== undefined;
   const sourceText = context.bundle.wholeTexts(["screen"]).join("\n");
-  const { id, by, reason } = patternFor({ setting: context.screen.pattern, source: sourceText, request, type });
-  if (!id) return { id: null, by, status: "NOT_RUN", reason: reason ?? "신호 없음" };
+  const { id, by, reason, notice } = patternFor({ setting: context.screen.pattern, source: sourceText, request, type });
+  if (!id) return { id: null, by, status: "NOT_RUN", reason, ...(notice ? { notice } : {}) };
   let file;
   try { file = context.bundle.add(PATTERN_KIND, { repo: "design-system", path: PATTERN_DOC }, { inject: false }); }
   catch (error) {
     if (!(error instanceof BlockedError)) throw error;
     // 설정에 유형을 직접 적었는데 문서가 없으면 멈춘다. 신호로 고른 경우만 기록을 남기고 넘어간다(옛 정본 고정 버전 대응).
     if (explicit) throw new BlockedError("pattern_doc_missing", `화면 기본 구성 절(${id})을 설정했지만 고정된 디자인 버전에 ${PATTERN_DOC}가 없습니다.`);
-    return { id, by, status: "NOT_RUN", reason: "화면 기본 구성을 전달하지 못함: 정본 문서 없음" };
+    return { id, by, status: "NOT_RUN", reason: "화면 기본 구성을 전달하지 못함: 정본 문서 없음", notice: true };
   }
   const lines = linesOf(file.text);
   const missing = (sid, what) => new BlockedError("pattern_section_missing", `${PATTERN_DOC}에서 ${what}을 찾지 못했습니다(제목 형식 확인): ${sid}`);
@@ -931,11 +975,14 @@ function addScreenPattern({ config, context, request, type }) {
   return { id, by, status: "PASS", path: PATTERN_DOC, sections, chars: after - before };
 }
 
+// ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
+
+const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/evidence.md", import.meta.url));
+
 /**
  * 관점, 질문, 결함 신호만 읽는다. 해결 방법은 제작이 정할 일이라 평가 입력에 넣지 않는다.
  * 표를 읽지 못하면 멈추지 않고 이유를 남긴다. 관점 이름과 문장은 Skill에만 있고 여기에는 위치만 둔다.
  */
-
 export function readReviewLenses(file = REVIEW_FILE) {
   const where = { source: "skills/design/references/evidence.md" };
   try {

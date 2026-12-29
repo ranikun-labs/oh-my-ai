@@ -14,7 +14,7 @@ import { verifyRun } from "./design-agent/evidence.mjs";
 import { GATES, choiceReason } from "./design-agent/prompts.mjs";
 import {
   here, cli, fresh, git, repo, world, html, verdict, saysOutputs, fakeAi, good, pass, go, HINT, requiredWorld, full, says, say, need, setKind, about,
-  SCOPE, shownBy, forge, claimed, answers, policyOf, LEVEL, EMPHASIS, withRules, TITLE, look, CASE_HEAD, caseRow, principle, withCases, call,
+  SCOPE, shownBy, forge, claimed, answers, policyOf, LEVEL, EMPHASIS, withRules, TITLE, look, CASE_HEAD, caseRow, principle, withCases, call, twoGoals,
 } from "./fixtures/design-agent/kit.mjs";
 
 test("근거: 넣어 준 자료·요청에 있는 인용과 제안 표시는 통과하고 AI의 말은 증거와 따로 남는다", async () => {
@@ -799,4 +799,65 @@ test("화면 기본 구성: 설정에 유형을 적었는데 문서가 없거나
   const section = await go(fakeAi(good, pass), { w: world({ files: { "screen.tsx": login }, mutate: (config, repos) => { config.limits.contextChars = 200000; fs.writeFileSync(path.join(repos.design, "docs/rules/screen-patterns.md"), "## 폼 제출·검증·오류 복구 {#form}\n### 확인할 것\n- 오류 뒤 입력이 남는가?\n"); git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "절 제거"); } }), request: "요청 유형: 새화면·재설계\n로그인 화면을 새로 만든다" });
   assert.deepEqual([section.run.result, section.run.blocked?.code], ["BLOCKED", "pattern_section_missing"]);
   assert.match(section.run.blocked.message, /\{#auth\}/, "빠진 제목을 메시지에 적는다");
+});
+
+const PASSWORD_FORM = "<form><input type=\"password\"/></form>";
+test("화면 기본 구성: 흔한 요청 문장은 그 화면을 가리킬 때만 켜고, 그 화면을 뺄 때만 끈다", () => {
+  const TABLE = [
+    // Owner의 6문장(한·영)
+    ["로그인 화면을 처음부터 만들어 줘", "", "auth"], ["Create a login page from scratch", "", "auth"],
+    ["기존 로그인 화면을 수정해 줘", "", "auth"], ["Update the existing login page", "", "auth"],
+    ["회원가입 화면을 만들어 줘", "", "auth"], ["Build a sign-up screen", "", "auth"],
+    ["로그인 화면은 제외하고 만들어 줘", "", null], ["Everything except the login page", "", null],
+    ["설정 화면을 개선해 줘", "", null], ["Improve the settings page", "", null],
+    ["기존 화면의 색상만 수정해 줘", PASSWORD_FORM, null], ["Only change the colors", PASSWORD_FORM, null],
+    // 검수에서 틀렸던 문장
+    ["로그인 화면은 제외하고 만들어 줘", PASSWORD_FORM, null], ["everything except the login page", PASSWORD_FORM, null],
+    ["로그인 화면에 회원가입 링크를 추가해서 다시 만들어 줘", "", "auth"], ["광고 없이 로그인 화면을 만들어 줘", "", "auth"],
+    ["비밀번호 재설정 링크가 있는 로그인 화면을 만들어 줘", "", "auth"], ["회원가입 링크가 있는 로그인 화면을 만들어 줘", "", "auth"],
+    ["브랜드 색만 써서 로그인 화면을 만들어 줘", "", "auth"], ["로그인 페이지를 만들어 줘. 설정 화면은 빼 줘", "", "auth"],
+    ["로그인 폼을 새로 만들어 줘", "", "auth"], ["문의 접수 폼을 만들어 줘", "", "form"],
+    ["Create a login page without ads", "", "auth"], ["Redesign the signup page", "", "auth"], ["Create a page with a new catalog in screen", "", null],
+    // 제외·참조·범위 한정이 다른 말과 섞인 문장
+    ["회원가입 화면은 빼고 로그인 화면을 만들어 줘", "", "auth"], ["로그인 폼 말고 문의 폼을 만들어 줘", PASSWORD_FORM, "form"],
+    ["로그인 화면과 설정 화면은 제외하고 만들어 줘", PASSWORD_FORM, null], ["Create a page except the login form", PASSWORD_FORM, null],
+    ["로그인 화면에서 광고를 빼고 다시 만들어 줘", "", "auth"], ["로그인 화면처럼 설정 화면을 만들어 줘", "", null],
+    ["로그인 화면은 이미 있어. 설정 화면을 만들어 줘", "", null], ["로그인 화면이 답답하다. 고쳐 줘", "", "auth"],
+    ["로그인 화면을 새로 만들고 문구만 다듬어 줘", "", "auth"], ["로그인 화면의 검색만 개선해 줘", "", "auth"],
+    ["플랫폼 소개를 만들어 줘", "", null], ["배송지 목록을 페이지네이션으로 바꿔 줘", "", null],
+  ];
+  const wrong = TABLE.map(([request, source, want]) => [request, source, want, patternFor({ source, request }).id]).filter(([, , want, got]) => got !== want);
+  assert.deepEqual(wrong, []);
+  assert.deepEqual(patternFor({ source: "", request: "설정 화면을 개선해 줘" }), { id: null, by: "none", reason: "신호 없음" }, "신호가 없으면 안내도 없다");
+  for (const request of ["로그인하는 곳을 만들어 줘", "로그인 화면 얘기만 해요", "로그인 화면처럼 설정 화면을 만들어 줘"]) {
+    const { notice, reason } = patternFor({ source: "", request });
+    assert.ok(notice && /pattern\(auth 또는 form\)/.test(reason), `조용히 빠뜨리지 않는다: ${request}`);
+  }
+  assert.equal(patternFor({ source: PASSWORD_FORM, request: "제목을 줄여 줘", type: "partial" }).notice, true, "부분 수정에서 비밀번호 칸을 보고도 켜지 않으면 알린다");
+});
+
+test("화면 기본 구성: 요청 유형 판정을 거친 실행에서도 대표 문장이 맞고, 우선순위 태그는 제작·수정에서 닫힌다", async () => {
+  const run = (request, source, ...replies) => {
+    const ai = fakeAi(...replies);
+    return go(ai, { w: world({ files: { "screen.tsx": `export default () => <main>${source}</main>;\n` }, mutate: config => { config.limits.contextChars = 200000; } }), request }).then(r => ({ r, prompts: ai.calls.map(call => call.prompt) }));
+  };
+  const OPEN = "<화면 기본 구성 우선순위>", count = (text, part) => text.split(part).length - 1;
+  const block = /<화면 기본 구성 우선순위>\n필수 보안[^<]+\n<\/화면 기본 구성 우선순위>\n\n/;
+  const made = await run("로그인 화면을 처음부터 만들어 줘", "<p>빈 화면</p>", good, twoGoals, good, pass);
+  assert.deepEqual([made.r.run.request_type.value, made.r.run.screen_pattern.id, made.r.run.screen_pattern.by], ["redesign", "auth", "request"]);
+  const given = made.prompts.filter(text => text.includes(OPEN));
+  assert.equal(given.length, 2, "제작과 수정 요청문에 넣는다");
+  for (const text of given) assert.ok(block.test(text) && count(text, OPEN) === 1 && count(text, "</화면 기본 구성 우선순위>") === 1, "태그가 닫힌다");
+  const fixed = await run("요청 유형: 부분 수정\n기존 로그인 화면을 수정해 줘", PASSWORD_FORM, good, pass);
+  assert.deepEqual([fixed.r.run.request_type.value, fixed.r.run.screen_pattern.id, fixed.r.run.screen_pattern.status], ["partial", "auth", "PASS"]);
+  for (const [request, reason] of [["로그인 화면은 제외하고 만들어 줘", /제외/], ["기존 화면의 색상만 수정해 줘", /색·문구만/]]) {
+    const off = await run(request, PASSWORD_FORM, good, pass);
+    assert.deepEqual([off.r.run.screen_pattern.id, off.r.run.screen_pattern.status], [null, "NOT_RUN"], request);
+    assert.match(off.r.run.screen_pattern.reason, reason);
+    assert.ok(off.prompts.every(text => !text.includes("화면 기본 구성")), "켜지 않으면 요청문에 아무것도 더하지 않는다");
+    assert.match(shownBy("status", off.r.runDir).stdout, /화면 기본 구성: .*pattern\(auth 또는 form\)/, "결과 요약에 한 줄로 알린다");
+  }
+  const plain = await run("주문 목록을 새로 만들어 줘", "<p>주문 목록</p>", good, twoGoals, good, pass);
+  assert.ok(plain.prompts.length >= 3 && plain.prompts.every(text => !text.includes("화면 기본 구성") && !text.includes("screen-patterns")), "신호가 없으면 제작·평가·수정 요청문이 그대로다");
+  assert.ok(!shownBy("status", plain.r.runDir).stdout.includes("화면 기본 구성"));
 });
