@@ -87,6 +87,8 @@ case "$SVC:$SUB" in
         if [ -f "$S/fn-env.json" ]; then grep -o '"[A-Z_]*":"' "$S/fn-env.json" | tr -d '":'; else printenv | sed -n 's/^FAKE_VAR_\([A-Z_]*\)=.*/\1/p'; fi ;;
       *Environment.Variables.*)
         key="$(printf '%s' "$*" | sed -n 's/.*Environment\.Variables\.\([A-Z_]*\).*/\1/p')"
+        # FAKE_CONF_ERR_KEY와 같은 변수만 읽기 오류로 실패시킨다 (RPL-545: 허용 호스트 읽기 실패).
+        if [ -n "$FAKE_CONF_ERR_KEY" ] && [ "$key" = "$FAKE_CONF_ERR_KEY" ]; then echo "AccessDeniedException: denied" >&2; exit 255; fi
         if [ -f "$S/over-$key" ]; then v="$(cat "$S/over-$key")"
         elif [ -f "$S/fn-env.json" ]; then v="$(sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p" "$S/fn-env.json")"
         else v="$(printenv "FAKE_VAR_$key" || true)"; fi
@@ -99,6 +101,8 @@ case "$SVC:$SUB" in
   lambda:list-tags)
     case "$*" in *ManagedBy*) echo script ;; *) echo remote-harness-pilot ;; esac ;;
   lambda:get-function-url-config)
+    # FAKE_URL_ERR=1이면 URL 조회가 찾을 수 없음이 아닌 오류로 실패한다 (RPL-545).
+    if [ "$FAKE_URL_ERR" = "1" ]; then echo "AccessDeniedException: denied" >&2; exit 255; fi
     if ! url_exists; then fail; fi
     echo "https://abc123.lambda-url.ap-northeast-2.on.aws/" ;;
   lambda:create-function)
@@ -114,8 +118,15 @@ case "$SVC:$SUB" in
   lambda:get-function-concurrency)
     echo 2 ;;
   lambda:get-policy)
+    # FAKE_POLICY_ERR=1이면 찾을 수 없음이 아닌 읽기 오류를 낸다 (RPL-545).
+    if [ "$FAKE_POLICY_ERR" = "1" ]; then echo "AccessDeniedException: denied" >&2; exit 255; fi
+    # FAKE_PERM_SIDS(쉼표 목록)이 있으면 그 Sid만 가진 권한 정책을 돌려준다 (RPL-545: Sid별 확인).
+    if [ -n "$FAKE_PERM_SIDS" ]; then
+      out='{"Statement":['; sep=""
+      for s in $(echo "$FAKE_PERM_SIDS" | tr ',' ' '); do out="$out$sep{\"Sid\":\"$s\"}"; sep=","; done
+      echo "$out]}"
     # FAKE_PERM=1이면 이 스크립트가 남긴 공개 호출 권한이 있는 것처럼 돌려준다 (RPL-446).
-    if [ "$FAKE_PERM" = "1" ]; then echo '{"Statement":[{"Sid":"pilot-public-url"}]}'; else fail; fi ;;
+    elif [ "$FAKE_PERM" = "1" ]; then echo '{"Statement":[{"Sid":"pilot-public-url"}]}'; else fail; fi ;;
   lambda:put-function-concurrency|lambda:add-permission)
     : ;;
   iam:get-role)
@@ -872,4 +883,132 @@ test("기존 자기 소유 로그 그룹에 보관 기간이 없으면(만들다
   const r = run(setup(), DEPLOY, { extraEnv: { ...ONE, FAKE_LG_EXISTS: "1", FAKE_LOG_RET_DAYS: "" } });
   assert.equal(r.status, 0, r.out);
   assert.match(r.calls, /logs put-retention-policy .*--retention-in-days 14\b/);
+});
+
+// RPL-545: 옵션을 빠뜨린 재배포가 공개 Function URL·공개 호출 권한을 새로 만들거나 허용 호스트를 덮어쓰지 못하게
+// 쓰기 전에 막는다. 대상은 이미 있는 함수이고, OAuth가 켜져 있거나 이번에 켜지며, 허용 호스트에 Function URL이 아닌 호스트가 있는 경우다.
+const SID_URL = "pilot-public-url";          // PERMISSION_SID (lambda:InvokeFunctionUrl)
+const SID_INVOKE = "pilot-invoke-via-url";   // PERMISSION_SID_INVOKE (lambda:InvokeFunction)
+const BOTH_PERMS = SID_URL + "," + SID_INVOKE;
+const CUSTOM_EXISTING = onFunction({ ...ONE, REMOTE_HARNESS_PILOT_TOKEN: EXISTING_TOKEN, REMOTE_HARNESS_ALLOWED_HOSTS: API_HOST });
+const DEPLOY_CMD = ["deploy", "--account", ACCOUNT, "--name", NAME, "--role-arn", ROLE_ARN];
+const CHECK_CMD = ["check-config", "--account", ACCOUNT, "--name", NAME, "--role-arn", ROLE_ARN];
+const HOSTS_ARG = ["--allowed-hosts", API_HOST];
+const NOURL_ARG = ["--no-function-url"];
+
+function assertRefused(r) {
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /중단:/);
+  assert.match(r.out, /아무것도 바꾸지 않았습니다/);
+  assert.equal(r.out.includes(API_HOST), false, "오류 문구에 허용 호스트 값이 나오면 안 된다");
+  assert.equal(r.out.includes(MCP_HOST), false, "오류 문구에 Function URL 호스트 값이 나오면 안 된다");
+  assert.doesNotMatch(r.calls, WRITE, "쓰기 호출이 0건이어야 한다");
+  assert.doesNotMatch(r.calls, IAM_WRITE, "IAM 쓰기 호출이 0건이어야 한다");
+  assert.equal(r.written, null, "환경 파일을 AWS에 넘기면 안 된다");
+}
+
+function assertPassed(r) {
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /중단:/);
+}
+
+// 7개 상태표 (RPL-545). url: Function URL 유무, perms: 남아 있는 공개 호출 권한 Sid, extra: 준 옵션.
+// why: 거부 사유 문구가 가리키는 옵션 이름 (거부가 그 사유로 멈췄는지 확인한다).
+const STATES = [
+  { id: "1", label: "URL 없음, 옵션 없음", url: 0, perms: [], extra: [], pass: false, why: /--no-function-url/ },
+  { id: "2", label: "URL 없음, --allowed-hosts만", url: 0, perms: [], extra: HOSTS_ARG, pass: false, why: /--no-function-url/ },
+  { id: "3", label: "URL 없음, --no-function-url만", url: 0, perms: [], extra: NOURL_ARG, pass: false, why: /--allowed-hosts/ },
+  { id: "4", label: "URL 없음, 둘 다, 남은 공개 권한 없음", url: 0, perms: [], extra: [...NOURL_ARG, ...HOSTS_ARG], pass: true },
+  { id: "5", label: "URL 있음, --allowed-hosts 없음", url: 1, perms: [SID_URL, SID_INVOKE], extra: [], pass: false, why: /--allowed-hosts/ },
+  { id: "6", label: "URL 있음, 공개 권한 둘 다, --allowed-hosts만", url: 1, perms: [SID_URL, SID_INVOKE], extra: HOSTS_ARG, pass: true },
+  { id: "7a", label: "URL 있음, 공개 권한 전부 없음, --allowed-hosts만", url: 1, perms: [], extra: HOSTS_ARG, pass: false, why: /공개 호출 권한/ },
+  { id: "7b", label: "URL 있음, 공개 권한 URL 호출 쪽만 있음, --allowed-hosts만", url: 1, perms: [SID_URL], extra: HOSTS_ARG, pass: false, why: /공개 호출 권한/ },
+  { id: "7c", label: "URL 있음, 공개 권한 함수 호출 쪽만 있음, --allowed-hosts만", url: 1, perms: [SID_INVOKE], extra: HOSTS_ARG, pass: false, why: /공개 호출 권한/ },
+];
+
+for (const st of STATES) {
+  for (const [cmdName, base] of [["deploy", DEPLOY_CMD], ["check-config", CHECK_CMD]]) {
+    test("RPL-545 상태 " + st.id + " (" + cmdName + "): " + st.label + " → " + (st.pass ? "통과" : "쓰기 전 거부"), () => {
+      const r = run(setup(), [...base, ...st.extra], { fnExists: 1, url: st.url, extraEnv: { ...CUSTOM_EXISTING, FAKE_PERM_SIDS: st.perms.join(",") } });
+      if (!st.pass) {
+        assertRefused(r);
+        assert.match(r.out, st.why);
+        return;
+      }
+      assertPassed(r);
+      if (cmdName === "check-config") {
+        assert.doesNotMatch(r.calls, WRITE, "check-config는 AWS를 쓰지 않는다");
+        return;
+      }
+      // 허용 호스트: 입력한 값을 그대로 쓴다 (Function URL 호스트로 덮어쓰지 않는다).
+      assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, API_HOST, "허용 호스트는 입력 값이어야 한다");
+      assert.doesNotMatch(r.calls, /CALL .* lambda create-function-url-config/, "이미 있는 URL을 새로 만들면 안 된다");
+      // 공개 호출 권한: 상태 4는 URL도 권한도 만들지 않는다. 상태 6은 있던 권한 위에서만 진행한다.
+      if (st.id === "4") assert.doesNotMatch(r.calls, /CALL .* lambda add-permission/, "공개 호출 권한을 만들면 안 된다");
+    });
+  }
+}
+
+test("RPL-545 OAuth off 명시: 켜져 있던 함수를 끄면서 옵션 없이 재배포하면 거부한다 (현재 상태 기준)", () => {
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, OAUTH_MCP_AUTH: "off", FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertRefused(r);
+  assert.match(r.out, /--allowed-hosts/);
+});
+
+test("RPL-545 OAuth off 명시: 같은 상태에서 --allowed-hosts를 주면 통과하고 입력 호스트를 쓴다", () => {
+  const r = run(setup(), [...DEPLOY_CMD, ...HOSTS_ARG], { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, OAUTH_MCP_AUTH: "off", FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertPassed(r);
+  assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, API_HOST);
+});
+
+test("RPL-545 켜기 경로: OAuth가 꺼진 함수를 이번에 켜면서 옵션 없이 재배포하면 거부한다", () => {
+  // 현재 함수는 OAuth가 꺼져 있고 커스텀 호스트를 쓴다. 이번 실행이 OAUTH_MCP_AUTH=on으로 켠다.
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...ONE, FAKE_VAR_REMOTE_HARNESS_PILOT_TOKEN: EXISTING_TOKEN, FAKE_VAR_REMOTE_HARNESS_ALLOWED_HOSTS: API_HOST, FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertRefused(r);
+  assert.match(r.out, /--allowed-hosts/);
+});
+
+test("RPL-545 통과 경로: Function URL 호스트뿐인 함수의 재배포는 옵션 없이 통과한다", () => {
+  const env = onFunction({ ...ONE, REMOTE_HARNESS_PILOT_TOKEN: EXISTING_TOKEN, REMOTE_HARNESS_ALLOWED_HOSTS: MCP_HOST });
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...env, FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertPassed(r);
+  assert.equal(r.written.REMOTE_HARNESS_ALLOWED_HOSTS, MCP_HOST, "Function URL 호스트는 그대로 유지한다");
+  const c = run(setup(), CHECK_CMD, { fnExists: 1, url: 1, extraEnv: { ...env, FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertPassed(c);
+});
+
+test("RPL-545 통과 경로: OAuth가 꺼진 함수의 재배포는 가드 대상이 아니라 옵션 없이 통과한다", () => {
+  const env = onFunction({ REMOTE_HARNESS_PILOT_TOKEN: EXISTING_TOKEN, REMOTE_HARNESS_ALLOWED_HOSTS: API_HOST });
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 0, extraEnv: env });
+  assertPassed(r);
+  const c = run(setup(), CHECK_CMD, { fnExists: 1, url: 0, extraEnv: env });
+  assertPassed(c);
+});
+
+test("RPL-545 통과 경로: 새 함수 만들기는 옵션 없이 OAuth를 켜도 통과한다", () => {
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 0, url: 0, extraEnv: ONE });
+  assertPassed(r);
+  assert.match(r.calls, /CALL .* create-function /);
+});
+
+test("RPL-545 읽기 실패: 권한 정책을 읽지 못하면 통과시키지 않고 쓰기 전에 멈춘다", () => {
+  const r = run(setup(), [...DEPLOY_CMD, ...HOSTS_ARG], { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_POLICY_ERR: "1" } });
+  assertRefused(r);
+  assert.match(r.out, /AWS 조회가 실패/);
+});
+
+test("RPL-545 읽기 실패: check-config도 권한 정책 읽기 실패에서 멈춘다", () => {
+  const r = run(setup(), [...CHECK_CMD, ...HOSTS_ARG], { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_POLICY_ERR: "1" } });
+  assertRefused(r);
+});
+
+test("RPL-545 읽기 실패: Function URL 조회가 실패하면 통과시키지 않고 쓰기 전에 멈춘다", () => {
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_URL_ERR: "1", FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertRefused(r);
+  assert.match(r.out, /AWS 조회가 실패/);
+});
+
+test("RPL-545 읽기 실패: 허용 호스트 환경변수를 읽지 못하면 통과시키지 않고 쓰기 전에 멈춘다", () => {
+  const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_CONF_ERR_KEY: "REMOTE_HARNESS_ALLOWED_HOSTS", FAKE_PERM_SIDS: BOTH_PERMS } });
+  assertRefused(r);
 });
