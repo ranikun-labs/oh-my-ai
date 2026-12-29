@@ -242,7 +242,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 ## DEV Lambda 자동 배포 (RPL-647, 기본 꺼짐)
 
 - 대상: OAuth 함수(`devai-oauth`)와 MCP 함수(`devai-mcp`). 자동 배포 호출자는 `.github/workflows/dev-lambda-auto-deploy.yml`, 되돌리기 호출자는 `.github/workflows/dev-lambda-rollback.yml`이다.
-- 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `ffa9bed`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
+- 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `412c089e`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
 - 동작: dev에 push될 때마다 스위치가 켜져 있으면 전체 시험(baseline과 같은 명령)을 돌리고, 같은 커밋에서 두 함수 ZIP을 한 번씩 빌드해 배포를 요청한다. 경로 필터는 없다. 바뀌지 않은 함수는 도구가 `already_deployed`로 끝낸다.
 - 스위치가 꺼져 있으면 시험·빌드·배포·되돌리기를 시작하지 않는다. summary에 "SKIPPED"만 남으며, 이는 성공이 아니다.
 
@@ -299,7 +299,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
   1. 현재 별칭을 읽는다: `aws lambda get-alias --function-name <함수 이름> --name live`. 출력의 `FunctionVersion`과 `RevisionId`를 기록한다.
   2. 되돌릴 게시 버전으로 옮긴다: `aws lambda update-alias --function-name <함수 이름> --name live --function-version <되돌릴 버전> --revision-id <1에서 읽은 RevisionId>`.
   3. 다시 읽어 `FunctionVersion`이 되돌릴 버전인지 확인한다.
-  - 함수 이름은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/ffa9bed34fe34138038c3175a44ca75629a4c92f/docs/dev-lambda-release.md) 12.3절 표에서 확인한다.
+  - 함수 이름은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/412c089e18b2f91de3cac9dcca904140fddd0448/docs/dev-lambda-release.md) 12.3절 표에서 확인한다.
 
 ### 알려진 한계
 
