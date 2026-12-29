@@ -7,6 +7,7 @@ import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
+import { onGrantError } from "./refusal-log.mjs";
 
 const REVOCATION_PATH = "/revoke";
 
@@ -45,6 +46,8 @@ export async function createOAuthService(deps) {
     documentScopes: typeof deps.documentScopesSince === "number", clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
   });
   const provider = new Provider(deps.issuer, config);
+  // 라이브러리 거절(없는·이미 쓴 갱신 토큰, 클라이언트·범위·대상 불일치 등)을 고정 사유 한 줄로 남긴다. 응답은 바꾸지 않는다.
+  provider.on("grant.error", (ctx, err) => onGrantError(ctx, err));
   const providerCallback = provider.callback();
   return {
     provider,

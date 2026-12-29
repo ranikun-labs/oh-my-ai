@@ -14,6 +14,7 @@
 import { errors, interactionPolicy } from "oidc-provider";
 import { isLoadedProviderKeys } from "./keys.mjs";
 import { judgeAccount } from "./account-policy.mjs";
+import { accountReasonCode, logRefusal, OAUTH_TOKEN_EVENT } from "./refusal-log.mjs";
 import { BIND_COOKIE_NAME } from "./bind.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { hasDocumentScope, supportedScopes } from "./document-scopes.mjs";
@@ -246,6 +247,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
         const absoluteExpired = isRefresh && typeof source.iiat === "number" && t - source.iiat > REFRESH_ABSOLUTE_SECONDS;
         if (!verdict.ok || idleExpired || absoluteExpired) {
           if (source.grantId) await adapter("Grant").revokeByGrantId(source.grantId);
+          logRefusal(OAUTH_TOKEN_EVENT, !verdict.ok ? accountReasonCode(verdict.reason) : idleExpired ? "refresh_expired_idle" : "refresh_expired_absolute");
           if (!verdict.ok && ACCOUNT_DENIAL_REASONS.has(verdict.reason)) return undefined;
           throw new errors.InvalidGrant({ detail: "토큰 수명 또는 차단 이전 발급 검사에 걸렸다" });
         }

@@ -23,6 +23,7 @@
 //
 // AWS 클라이언트는 주입한다. client.send(command), commands = { GetCommand, PutCommand, UpdateCommand, DeleteCommand, QueryCommand, TransactWriteCommand }.
 import crypto from "node:crypto";
+import { logRefusal, OAUTH_TOKEN_EVENT } from "./refusal-log.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { errors } from "oidc-provider";
 
@@ -466,7 +467,10 @@ class DynamoAdapter {
       const chain = typeof oldRow?.chain === "string" ? oldRow.chain : undefined;
       // O472-R18: chain 표식이 없는 legacy 행은 폐기 사슬을 보장할 수 없으므로 회전을 거부한다(fail-closed).
       // 재사용 탐지가 아니므로 grant는 폐기하지 않는다. 아무것도 쓰지 않고 닫는다.
-      if (oldRow !== undefined && chain === undefined) throw new errors.InvalidGrant({ detail: "사슬 표식이 없는 legacy refresh token은 회전할 수 없다" });
+      if (oldRow !== undefined && chain === undefined) {
+        logRefusal(OAUTH_TOKEN_EVENT, "refresh_unchained_legacy");
+        throw new errors.InvalidGrant({ detail: "사슬 표식이 없는 legacy refresh token은 회전할 수 없다" });
+      }
       if (chain !== undefined) item.chain = chain;
       // O472-R16-G01: 사슬 폐기 표식이 있으면 이 회전은 쓰지 않는다(끝 RT 갱신 차단).
       const chainItems = chain === undefined ? [] : [{ ConditionCheck: { TableName: this.tableName, Key: { pk: pkFor("RevokedChain", chain) }, ConditionExpression: "attribute_not_exists(#pk)", ExpressionAttributeNames: { "#pk": "pk" } } }];
@@ -631,13 +635,20 @@ class DynamoAdapter {
           // O472-R20-M01: 폐기 진행 중인(의도 또는 사슬 표식이 있는) 미소비 RT의 회전 경합은 재사용 탐지가 아니다.
           // grant를 폐기하지 않고 회전만 거부한다. 소비된 RT의 재사용은 아래 기존 경로(grant 폐기)를 그대로 탄다.
           const verdict = await this.judgeConsumeConflict(consumePk, consumeCode);
-          if (verdict === "absent") throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
-          if (verdict === "intent") throw new errors.InvalidGrant({ detail: "폐기 진행 중인 refresh token의 회전을 거부한다(grant 유지)" });
+          if (verdict === "absent") {
+            logRefusal(OAUTH_TOKEN_EVENT, "refresh_absent");
+            throw new errors.InvalidGrant({ detail: "폐기된 refresh token으로 회전할 수 없다" });
+          }
+          if (verdict === "intent") {
+            logRefusal(OAUTH_TOKEN_EVENT, "refresh_revoke_pending");
+            throw new errors.InvalidGrant({ detail: "폐기 진행 중인 refresh token의 회전을 거부한다(grant 유지)" });
+          }
           // O472-M01: TransactionConflict인데 재조회 뒤에도 소비·의도 중 어느 쪽인지 판별되지 않으면 grant를 폐기하지 않는다.
           // 재사용인지 확정할 수 없으므로 재시도 가능한 503으로 닫는다(계약 §4.3 6단계: 판별 전 폐기 금지).
           if (verdict === "undecided" && consumeCode === "TransactionConflict") throw new StorageUnavailableError(err);
         }
         await this.revokeGrantRecord(grantId);
+        logRefusal(OAUTH_TOKEN_EVENT, "refresh_already_used");
         throw new ConsumeConflictError();
       }
       // 2) 소비 사유가 None이거나 스로틀이고, 트랜잭션의 어느 항목이든 스로틀이면 503. grant는 폐기하지 않는다(NOTE-1).
@@ -645,10 +656,12 @@ class DynamoAdapter {
       if (reasons.some((r) => isThrottle(r?.Code))) throw new StorageUnavailableError(err);
       // O472-R16-G01: 사슬 폐기 표식이 있으면 이 RT 사슬의 회전은 거부한다(폐기 진행 중인 사슬).
       if (chainCheckIndex >= 0 && reasons[chainCheckIndex] && reasons[chainCheckIndex].Code !== "None") {
+        logRefusal(OAUTH_TOKEN_EVENT, "refresh_chain_revoked");
         throw new errors.InvalidGrant({ detail: "폐기 중인 refresh token 사슬로 회전할 수 없다" });
       }
       // 3) grant 확인 사유가 경쟁 사유(ConditionalCheckFailed 등)면 폐기된 grant다.
       if (grantCheckIndex >= 0 && reasons[grantCheckIndex] && reasons[grantCheckIndex].Code !== "None") {
+        logRefusal(OAUTH_TOKEN_EVENT, "grant_revoked");
         throw new errors.InvalidGrant({ detail: "폐기된 grant다" });
       }
       throw err;
@@ -719,6 +732,7 @@ class DynamoAdapter {
         const grantId = await this.reuseGrantId(pk);
         if (grantId) await this.revokeGrantRecord(grantId);
       }
+      logRefusal(OAUTH_TOKEN_EVENT, this.model === "RefreshToken" ? "refresh_not_usable" : "authorization_code_not_usable");
       throw new ConsumeConflictError();
     }
   }
