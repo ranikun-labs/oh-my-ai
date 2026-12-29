@@ -275,7 +275,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 
 ### 켜는 순서
 
-1. 담당별로 준비한다. Owner는 승인과 검토자 유무를 정한다. 인프라 담당은 역할·버킷·신뢰 정책을 만든다. 저장소 관리자는 저장소 변수를 넣는다. 배포 환경은 공용 `dev-lambda` 하나이며 제품별 환경 이름을 만들지 않는다.
+1. 담당별로 준비한다. Owner는 켜기를 승인한다. 인프라 담당은 역할·버킷·신뢰 정책을 만든다. 저장소 관리자는 저장소 변수를 넣는다. 배포 환경은 공용 `dev-lambda` 하나이며 제품별 환경 이름을 만들지 않는다.
 2. 두 함수의 현재 `live` 버전을 기록한다(읽기만: `aws lambda get-alias`).
 3. 저장소 변수 `DEV_LAMBDA_RELEASE_ENABLED`를 `true`로 준다.
 4. 다음 dev push에서 Owner가 첫 실행을 지켜본다. 시험, 빌드, 함수별 summary 줄을 확인한다.
