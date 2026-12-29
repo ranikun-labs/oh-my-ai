@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { claimSources, judgeClaims, parseClaims } from "./design-agent/claims.mjs";
 import { copyNeed, requestTypeOf } from "./design-agent/context.mjs";
 import { copyIds, judgeCopy } from "./design-agent/copy.mjs";
 import { shownOn } from "./design-agent/prompts.mjs";
@@ -213,6 +214,56 @@ test("말투: 제품 말투 정본이 있으면 전달하고 견주며, 없는 �
   assert.deepEqual([r.run.copy.voice, copyIds(r.run.copy), r.run.result, r.ai.calls.length], ["given", ["fact", "guidance", "clarity", "voice"], "DELIVERED", 4]);
   const gone = await runWith(COPY_ONLY, rules(product => { product.voice = [{ repo: "design-system", path: "docs/none.md" }]; }));
   assert.deepEqual([gone.run.result, gone.ai.calls.length], ["BLOCKED", 0]);
+});
+
+test("근거: 말투 자료는 표현의 기준일 뿐 기능·가격·보장의 근거가 아니고, 같은 파일이면 정책으로 등록한 구역만 사실이다", async () => {
+  const CLAIMS = ["월 9,900원부터 쓸 수 있어요-6001", "잃어버린 주문은 100% 보상해요-6002", "주문을 자동으로 환불해요-6003"], FACT = "환불은 상담으로만 받는다-6004";
+  const guide = "docs/product-guide.md", at = (start, end) => ({ repo: "design-system", path: guide, sections: [{ start, end }] });
+  const files = { ...RULES, "docs/voice.md": `# 말투\n${CLAIMS.join("\n")}\n`, [guide]: `정책 시작\n${FACT}\n정책 끝\n중간\n말투 시작\n${CLAIMS.join("\n")}\n말투 끝\n` };
+  const apart = product => { product.voice = [{ repo: "design-system", path: "docs/voice.md" }]; product.policy = [...product.policy, at("정책 시작", "정책 끝")]; };
+  const mixed = product => { product.voice = [at("말투 시작", "말투 끝")]; product.policy = [...product.policy, at("정책 시작", "정책 끝")]; };
+  const cited = quote => { const base = JSON.parse(planOf()), row = id => ({ id, text: "주장", basis: "source", quote }); return { ...PAGE, files: { "plan.json": JSON.stringify({ ...base, items: [...base.items.map(item => (item.id === "purpose" ? row("purpose") : item)), row("message"), row("voice"), row("evidence")] }) } }; };
+  for (const setup of [apart, mixed]) {
+    for (const quote of CLAIMS) {
+      const r = await runWith(LANDING, rules(setup, files), cited(quote), said(lie({ source: quote })));
+      assert.deepEqual(["purpose", "message", "voice", "evidence"].map(id => r.step("produce").plan.items.find(item => item.id === id).basis), ["assumption", "assumption", "source", "assumption"], `${setup.name} ${quote}`);
+      assert.deepEqual([keys(r), r.ai.calls.length], [[["copy-unsure|fact|0", "UNKNOWN"]], 2], `${setup.name} ${quote}`);
+      assert.ok(r.prompts.every(prompt => prompt.includes(quote) && /말투·용어 자료는 표현의 기준이지 기능·가격·보장·정책의 근거가 아니다/.test(prompt)));
+      assert.deepEqual(fakeVerify(r.runDir).reasons, []);
+    }
+    const real = await runWith(LANDING, rules(setup, files), cited(FACT), said(lie({ source: FACT })), PAGE, said(lie({ source: FACT })));
+    assert.deepEqual(["purpose", "message", "voice", "evidence"].map(id => real.step("produce").plan.items.find(item => item.id === id).basis), ["source", "source", "assumption", "source"], setup.name);
+    assert.deepEqual(keys(real), [["copy|fact|0", "FAIL"]], setup.name);
+  }
+  const both = await runWith(LANDING, rules(product => { product.policy = [...product.policy, at("말투 시작", "말투 끝")]; product.voice = [at("말투 시작", "말투 끝")]; }, files), cited(CLAIMS[0]), pass);
+  assert.deepEqual(both.step("produce").plan.items.slice(6).map(item => item.basis), ["source", "source", "source"], "정책으로도 등록한 구역은 사실이다");
+  // 제작 AI가 추가 기능의 근거로 말투 자료를 적어도 제품 자료로 보지 않는다.
+  const documents = [{ label: "ds:docs/voice.md", kinds: ["voice"], text: CLAIMS[0] }, { label: "app:policy.md", kinds: ["policy"], text: FACT }];
+  const claims = parseClaims(Buffer.from(JSON.stringify({ additions: ["ds:docs/voice.md", "app:policy.md"].map(source => ({ name: "자동 환불", basis: "source", source })), quotes: [] })));
+  assert.deepEqual(judgeClaims({ claims, sources: claimSources({ documents, request: "", facts: "" }), screens: [] }).additions.map(item => item.source_given), [false, true]);
+  const none = await runWith(COPY_ONLY, rules());
+  assert.ok(none.prompts.every(prompt => !prompt.includes("표현의 기준이지")));
+});
+
+test("불변식: 문구 규칙을 넣을지와 화면 규칙·구조안을 넣을지는 서로를 바꾸지 않는다", async () => {
+  const PATTERNS = { "docs/rules/screen-patterns.md": "# 화면\n## 로그인 {#auth}\n- 로그인 구성-7001\n### 확인할 것\n- 로그인 확인-7002\n## 폼 {#form}\n- 폼 구성-7003\n### 확인할 것\n- 폼 확인-7004\n" };
+  const auth = [7001, 7002, 7003, 7004];
+  // [요청, 문구 규칙, 안내, 구조안, 화면 규칙]
+  for (const [request, on, notice, plan, marks] of [
+    ["화면을 다크 모드로 바꿔 줘", false, true, true, []], ["폼을 가운데로 옮겨 줘", false, true, true, []], ["카드 간격만 좁혀 줘", false, true, true, []], ["버튼 색상을 바꿔 줘", false, true, true, []], ["색상만 바꿔 줘. 문구는 바꾸지 마", false, true, true, []],
+    ["오류 메시지를 더 친절하게", false, true, true, []], ["요청 유형: 부분 수정\n오류 메시지를 더 친절하게", false, false, false, []],
+    ["로그인 화면을 새로 만들어 줘", true, false, true, auth], ["로그인 화면을 재설계해 줘", true, false, true, auth], ["로그인 화면을 개선해 줘", false, true, true, auth],
+  ]) {
+    const [plain, full] = [await runWith(request, rules(() => {}, PATTERNS)), await runWith(request, rules(() => {}, { ...RULES, ...PATTERNS }))];
+    const calls = r => r.ai.calls.map(call => [call.prompt.replace(/(design|product)-\d+/g, "$1-N"), JSON.stringify(call.schema)]);
+    const others = r => [r.run.ux_plan, r.run.screen_pattern, r.run.required_rules, r.run.expert_rules, r.run.expression_rules, r.run.request_type];
+    assert.deepEqual([full.run.copy.on, Boolean(full.run.copy.notice), full.run.ux_plan.required], [on, notice, plan], request);
+    assert.deepEqual([7001, 7002, 7003, 7004].filter(mark => full.prompts[0].includes(`-${mark}`)), marks, request);
+    assert.deepEqual(others(full), others(plain), request);
+    assert.equal(full.prompts[0].includes("-1001"), on, request);
+    if (!on) assert.deepEqual(calls(full), calls(plain), request);
+    assert.equal(/문구 규칙: .*분명하지 않아.*요청 유형: 재설계.*문구를 고쳐 줘/.test(status(full)), notice, request);
+  }
 });
 
 test("평가: 화면 글자와 정본 구절이 모두 실제로 있을 때만 사실 오류가 필수 결함이 된다", async () => {

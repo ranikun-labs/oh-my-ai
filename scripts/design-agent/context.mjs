@@ -237,10 +237,16 @@ export function createBundle(reader) {
     /** 이 종류로 등록한 파일의 전체 글. 구역만 보낸 파일도 전체를 본다. */
     wholeTexts: kinds => [...new Set(uses.filter(use => kinds.includes(use.kind)).map(use => use.file.text))],
     documents(kinds = null) {
+      const cut = (file, ranges) => (ranges === null ? file.text
+        : mergeRanges(ranges).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n…(생략)…\n"));
+      // 한 파일을 정책과 말투로 나누어 등록할 수 있다. 근거를 볼 때는 문서가 아니라 그 종류로 넣은 줄만 가른다.
+      const textOf = file => wanted => {
+        const own = uses.filter(use => use.injected && use.file.key === file.key && wanted(use.kind));
+        return own.length === 0 ? "" : cut(file, own.some(use => use.ranges === null) ? null : own.flatMap(use => use.ranges));
+      };
       return [...documents.values()].filter(doc => !kinds || [...doc.kinds].some(kind => kinds.includes(kind))).map(({ file, kinds: own, notes, ranges }) => ({
         kinds: [...own], notes: [...notes], label: `${path.basename(file.repo)}:${file.path}`, partial: ranges !== null,
-        text: ranges === null ? file.text
-          : mergeRanges(ranges).map(([start, end]) => linesOf(file.text).slice(start, end + 1).join("\n")).join("\n…(생략)…\n"),
+        text: cut(file, ranges), textOf: textOf(file),
       }));
     },
     provenance() {

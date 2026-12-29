@@ -70,7 +70,7 @@ const REQUEST = "요청", FACTS = "제품 사실";
 /** 실제로 넣어 준 글만 원문으로 본다. 파일에 있어도 넣지 않은 구역은 AI가 읽을 수 없었다. */
 export const claimSources = ({ documents, request, facts }) => [
   { label: REQUEST, text: request, product: false }, { label: FACTS, text: facts, product: true },
-  ...documents.map(doc => ({ label: doc.label, text: doc.text, product: doc.kinds.some(kind => PRODUCT_KINDS.includes(kind)), voice: doc.kinds.includes(VOICE_KIND) })),
+  ...documents.map(doc => ({ label: doc.label, text: doc.text, product: doc.kinds.some(kind => PRODUCT_KINDS.includes(kind)), textOf: doc.textOf })),
 ];
 const findSource = (sources, name) => sources.find(item => item.label === name.trim())
   ?? sources.find(item => item.label.includes(":") && (name.includes(item.label) || item.label.slice(item.label.indexOf(":") + 1) === name.trim()));
@@ -78,9 +78,14 @@ const findSource = (sources, name) => sources.find(item => item.label === name.t
 /** 구조안의 인용이 요청문(request)이나 넣어 준 자료(source)에 실제로 있는지. */
 export const supportedBy = sources => (basis, quote) => sources.some(item => (item.label === REQUEST) === (basis === "request") && contains(item.text, quote));
 
-/** 기능·가치·사실의 근거가 될 수 있는 것은 요청문과 제품 정본뿐이다. 디자인 규칙의 예문은 제품 사실이 아니다. */
-export const productSources = sources => sources.filter(item => item.label === REQUEST || item.product || item.voice);
-export const voiceSources = sources => sources.filter(item => item.voice);
+// 자료마다 그 종류로 넣은 줄만 남긴다. 요청문과 설정의 제품 사실은 그대로 둔다.
+const onlyKinds = wanted => sources => sources.map(item => (item.textOf ? { ...item, text: item.textOf(wanted) } : item)).filter(item => item.text !== "");
+/** 기능·가격·보장·정책의 근거는 요청문과 제품 정본뿐이다. 디자인 규칙의 예문과 말투·용어 자료는 제품 사실이 아니다. */
+export const productSources = onlyKinds(kind => PRODUCT_KINDS.includes(kind));
+/** 말투의 근거는 말투·용어 자료뿐이다. */
+export const voiceSources = sources => onlyKinds(kind => kind === VOICE_KIND)(sources).filter(item => item.textOf);
+/** 구조안의 나머지 칸이 기댈 수 있는 자료. 말투·용어 자료로 넣은 줄만 뺀다. */
+export const planSources = onlyKinds(kind => kind !== VOICE_KIND);
 
 /** 이름이 보이는 화면마다 바로 옆에 "제안"이 있어야 표시한 것이다. 화면 글자를 받지 못했으면 null이다. */
 function proposalShown(name, screens) {

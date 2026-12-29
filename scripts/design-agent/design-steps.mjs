@@ -8,7 +8,7 @@ import {
   BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
 import { askedMeanings, contentDefects, contractRecord, textChanges } from "./content.mjs";
-import { claimSources, judgeClaims, parseClaims, productSources, supportedBy, voiceSources } from "./claims.mjs";
+import { claimSources, judgeClaims, parseClaims, planSources, productSources, supportedBy, voiceSources } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
 import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
 import {
@@ -210,7 +210,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     };
     const sourcesNow = () => claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) });
     // 핵심 메시지와 기능 근거는 제품 정본과 요청문에서만, 말투는 제품 말투 정본에서만 확인된 것으로 본다.
-    const planSupports = () => { const all = sourcesNow(), by = supportedBy(all), product = supportedBy(productSources(all)), voice = supportedBy(voiceSources(all)); return (basis, quote, id) => (id === "voice" ? voice : Object.hasOwn(COPY_ITEMS, id) ? product : by)(basis, quote); };
+    const planSupports = () => { const all = sourcesNow(), by = supportedBy(planSources(all)), product = supportedBy(productSources(all)), voice = supportedBy(voiceSources(all)); return (basis, quote, id) => (id === "voice" ? voice : Object.hasOwn(COPY_ITEMS, id) ? product : by)(basis, quote); };
     const inProduct = quote => { const found = supportedBy(productSources(sourcesNow())); return quote.replace(/\s/g, "").length >= 4 && (found("request", quote) || found("source", quote)); };
     const storeMockup = (version, { html, proposal, claims, statement, dropped, absent }) => {
       let proposals = [], proposalNote = proposal ? null : "none";
