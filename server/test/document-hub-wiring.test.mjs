@@ -300,6 +300,7 @@ describe("허브 호출이 실패할 때", () => {
       "권한 없음": reply(403, { "x-amzn-errortype": "AccessDeniedException" }, '{"Message":"비밀 내부 오류"}'),
       "호출 제한": reply(429, { "x-amzn-errortype": "TooManyRequestsException" }, '{"Message":"x"}'),
       "서버 오류": reply(500, { "x-amzn-errortype": "ServiceException" }, '{"Message":"x"}'),
+      "서비스 사용 불가 503": reply(503, { "x-amzn-errortype": "ServiceUnavailableException" }, '{"Message":"x"}'),
       "연결 끊김": res => { res.destroy(); return true; },
     };
     for (const [label, intercept] of Object.entries(broken)) {
