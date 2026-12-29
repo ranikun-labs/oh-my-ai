@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { createLambdaHandler, OAUTH_FLAG_ENV, PRM_URL_ENV } from "../src/lambda.mjs";
 import {
-  accountReasonCode, httpRouteKind, HTTP_REFUSAL_EVENT, logHttpRefusal, logRefusal, mcpReasonCode, MCP_TOKEN_EVENT, OAUTH_TOKEN_EVENT,
-  oauthErrorCode, REFUSAL_CODES, resetRefusalWindowForTest,
+  accountReasonCode, httpRouteKind, HTTP_REFUSAL_EVENT, logHttpRefusal, logRefusal, mcpReasonCode, MCP_TOKEN_EVENT, OAUTH_TOKEN_EVENT, oauthErrorCode, REFUSAL_CODES, resetRefusalWindowForTest, SUPPRESSED_EVENT,
 } from "../oauth/refusal-log.mjs";
 
 const SENTINEL_TOKEN = "sentinel-token-value-0123456789";
@@ -84,13 +83,25 @@ describe("한 줄 형식", () => {
     assert.doesNotThrow(() => logRefusal(MCP_TOKEN_EVENT, "token_revoked", { now: () => { throw new Error("clock"); } }));
   });
 
-  test("인스턴스마다 1분에 30줄까지만 남기고, 다음 창에서 다시 남긴다", () => {
+  test("익명 거절은 1분에 30줄까지, 넘치면 종류만 적은 생략 줄 하나를 쓰고, 다음 창에서 다시 남긴다", () => {
     const out = [];
     const log = (rec) => out.push(rec);
     for (let i = 0; i < 40; i += 1) logRefusal(MCP_TOKEN_EVENT, "token_missing", { log, now: () => 1_000 });
-    assert.equal(out.length, 30);
+    assert.equal(out.filter((r) => r.event === MCP_TOKEN_EVENT).length, 30);
+    const notices = out.filter((r) => r.event === SUPPRESSED_EVENT);
+    assert.deepEqual(notices, [{ level: "info", event: SUPPRESSED_EVENT, kind: "anon" }]);
     for (let i = 0; i < 5; i += 1) logRefusal(MCP_TOKEN_EVENT, "token_missing", { log, now: () => 62_000 });
-    assert.equal(out.length, 35);
+    assert.equal(out.filter((r) => r.event === MCP_TOKEN_EVENT).length, 35);
+    assert.equal(out.filter((r) => r.event === SUPPRESSED_EVENT).length, 1);
+  });
+
+  test("토큰 거절은 익명 요청이 한도를 먹어도 따로 60줄까지 남는다", () => {
+    const out = [];
+    const log = (rec) => out.push(rec);
+    for (let i = 0; i < 40; i += 1) logRefusal(MCP_TOKEN_EVENT, "token_missing", { log, now: () => 1_000 });
+    for (let i = 0; i < 70; i += 1) logRefusal(MCP_TOKEN_EVENT, "token_revoked", { log, now: () => 1_000 });
+    assert.equal(out.filter((r) => r.reason === "token_revoked").length, 60);
+    assert.deepEqual(out.filter((r) => r.event === SUPPRESSED_EVENT).map((r) => r.kind), ["anon", "token"]);
   });
 });
 
