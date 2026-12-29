@@ -494,9 +494,9 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.match(code, /id: dedupe/);
   assert.match(code, /auto-review-advisory head=\$\{HEAD_SHA\}/);
   assert.ok((code.match(/steps\.dedupe\.outputs\.skip != 'true'/g) ?? []).length >= 3);
-  assert.match(code, /AI_REVIEW_MODEL: \$\{\{ vars\.AI_REVIEW_MODEL \}\}/);
-  // RPL-541 effort: 추론 강도도 Environment 변수에서 받는다(미설정이면 스크립트가 medium).
-  assert.match(code, /AI_REVIEW_EFFORT: \$\{\{ vars\.AI_REVIEW_EFFORT \}\}/);
+  // RPL-541 라벨: 모델·강도 식은 아래 "라벨→모델·강도 매핑" 시험에서 식 전체를 고정한다. 여기서는 Environment 변수에서만 온다는 것만 본다.
+  assert.match(code, /AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| vars\.AI_REVIEW_MODEL \}\}/);
+  assert.match(code, /AI_REVIEW_EFFORT: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_EFFORT \|\| 'low'\) \|\| vars\.AI_REVIEW_EFFORT \}\}/);
   assert.ok(!/claude-[a-z0-9]+-[0-9]/.test(yml), "워크플로에 구체 모델 ID 금지");
   assert.match(code, /cancel-in-progress: false/);
   assert.match(code, /node-version: 22/);
@@ -812,8 +812,98 @@ case "$*" in
 esac
 `;
 
-// 실제 run 블록을 bash -eo pipefail 로 실행한다(워크플로 기본 셸과 같은 옵션). env 의 ${{ }} 는 값 표로 치환한다.
-function runStep(step, { values, ghMode = "ok", resultMd, listFile = "" } = {}) {
+// ---- RPL-541 라벨 식 평가기: 워크플로의 if·env 식만 평가한다. 지원: ==, !=, &&, ||, 괄호, 작은따옴표 문자열, 점 경로(github.*), vars.X.
+// GitHub 의미: 빈 문자열·null 은 거짓, && 와 || 는 값을 돌려준다, 없는 vars.X 는 null(빈 값). 그 밖의 문법은 던진다.
+const WF_VARS_DEFAULT = { AI_REVIEW_MODEL: REQUEST_MODEL };
+const truthy = (v) => v !== null && v !== undefined && v !== "" && v !== false;
+const strOf = (v) => (v === null || v === undefined ? "" : String(v));
+function tokenizeExpr(src) {
+  const re = /\s*(&&|\|\||==|!=|\(|\)|'[^']*'|[A-Za-z_][\w.]*)/y;
+  const toks = [];
+  let pos = 0;
+  while (pos < src.length) {
+    re.lastIndex = pos;
+    const m = re.exec(src);
+    if (!m) {
+      if (src.slice(pos).trim() === "") break;
+      throw new Error(`식 문법 밖의 글자: ${src.slice(pos)}`);
+    }
+    toks.push(m[1]);
+    pos = re.lastIndex;
+  }
+  return toks;
+}
+function evalExpr(src, ctx) {
+  const toks = tokenizeExpr(src);
+  let i = 0;
+  const peek = () => toks[i];
+  const take = () => {
+    if (i >= toks.length) throw new Error(`식이 중간에 끝남: ${src}`);
+    return toks[i++];
+  };
+  const lookup = (p) => {
+    if (p.startsWith("vars.")) return ctx.vars?.[p.slice(5)] ?? null;
+    if (!Object.prototype.hasOwnProperty.call(ctx.paths, p)) throw new Error(`식의 알 수 없는 값: ${p}`);
+    return ctx.paths[p];
+  };
+  const primary = () => {
+    const t = take();
+    if (t === "(") {
+      const v = orE();
+      if (take() !== ")") throw new Error(`닫는 괄호 없음: ${src}`);
+      return v;
+    }
+    if (t.startsWith("'")) return t.slice(1, -1);
+    if (/^[A-Za-z_]/.test(t)) return lookup(t);
+    throw new Error(`식 토큰 오류: ${t}`);
+  };
+  const eqE = () => {
+    let v = primary();
+    while (peek() === "==" || peek() === "!=") {
+      const op = take();
+      const same = strOf(v) === strOf(primary());
+      v = op === "==" ? same : !same;
+    }
+    return v;
+  };
+  const andE = () => {
+    let v = eqE();
+    while (peek() === "&&") {
+      take();
+      const w = eqE();
+      v = truthy(v) ? w : v;
+    }
+    return v;
+  };
+  function orE() {
+    let v = andE();
+    while (peek() === "||") {
+      take();
+      const w = andE();
+      v = truthy(v) ? v : w;
+    }
+    return v;
+  }
+  const out = orE();
+  if (i !== toks.length) throw new Error(`식 끝 뒤 토큰이 남음: ${src}`);
+  return out;
+}
+// 워크플로 식 한 개(${{ }} 안쪽)를 값 문자열로 바꾼다. 워크플로가 env 에 넣을 때와 같이 null 은 빈 문자열이다.
+const envValueOf = (raw, ctx) => raw.replace(EXPR, (_, expr) => strOf(evalExpr(expr, ctx)));
+const ctxFor = (label, vars = WF_VARS_DEFAULT, over = {}) => ({
+  paths: {
+    "github.event.label.name": label,
+    "github.event.pull_request.head.repo.full_name": REPO,
+    "github.repository": REPO,
+    "github.event.pull_request.base.ref": "dev",
+    "github.event.repository.default_branch": "dev",
+    ...over,
+  },
+  vars,
+});
+
+// 실제 run 블록을 bash -eo pipefail 로 실행한다(워크플로 기본 셸과 같은 옵션). env 의 ${{ }} 는 값 표로 치환하고, 표에 없으면 라벨 식 평가기로 계산한다.
+function runStep(step, { values, ghMode = "ok", resultMd, listFile = "", ctx = ctxFor("ai-review") } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "rpl541-"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -828,10 +918,7 @@ function runStep(step, { values, ghMode = "ok", resultMd, listFile = "" } = {}) 
   const table = { "runner.temp": dir, ...values };
   const env = { PATH: `${bin}:${process.env.PATH}` };
   for (const [k, raw] of Object.entries(step.env)) {
-    env[k] = raw.replace(EXPR, (_, expr) => {
-      if (!(expr in table)) throw new Error(`값 표에 없는 식: ${expr}`);
-      return table[expr];
-    });
+    env[k] = raw.replace(EXPR, (_, expr) => (expr in table ? table[expr] : strOf(evalExpr(expr, ctx))));
   }
   Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode, FAKE_GH_LIST: listFile });
   const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], { env, encoding: "utf8" });
@@ -1114,18 +1201,19 @@ const prevStep = steps.find((s) => s.id === "prev");
 const LIST_FIXTURE = [
   { id: 10, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"1".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n` },
   { id: 20, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"2".repeat(40)} -->\nADVISORY\n\n- 상태: STARTED (x)\n` },
-  { id: 30, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"3".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n- verdict: MERGE_READY\n- 합류점: ${"8".repeat(40)}\n` },
+  { id: 30, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"3".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n- verdict: MERGE_READY\n- 합류점: ${"8".repeat(40)}\n- 요청 모델: \`${REQUEST_MODEL}\`\n` },
   { id: 35, user: { login: "someone" }, body: `<!-- auto-review-advisory head=${"5".repeat(40)} -->\n- 상태: COMPLETED\n` },
   { id: 40, user: { login: "github-actions[bot]" }, body: `ADVISORY\n<!-- auto-review-advisory head=${"4".repeat(40)} -->\n- 상태: COMPLETED\n` },
   { id: 45, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"A".repeat(40)} -->\n- 상태: COMPLETED\n` },
   { id: 50, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"6".repeat(40)} -->\n- 상태: ERROR (x)\n` },
   { id: 55, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"7".repeat(40)} -->\n- 상태: NOT_RUN (x)\n` },
 ];
-const lookupPrev = (listJson) => {
+// model: 이번 실행이 요청할 모델(라벨 식으로 계산되는 AI_REVIEW_MODEL 값과 같은 자리). 기본은 가벼운 검수 모델이다.
+const lookupPrev = (listJson, model = REQUEST_MODEL) => {
   const dir = mkdtempSync(join(tmpdir(), "rpl541-list-"));
   const f = join(dir, "comments.json");
   writeFileSync(f, JSON.stringify(listJson));
-  return runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f });
+  return runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f, ctx: ctxFor("ai-review", { AI_REVIEW_MODEL: model }) });
 };
 
 await t("워크플로 이전 검수 HEAD: 자기 봇이 쓴 첫 줄 마커의 최신 COMPLETED 만 고른다(STARTED·ERROR·NOT_RUN·사람 글·형식 오류 제외)", async () => {
@@ -1417,6 +1505,145 @@ await t("실패 분류 줄: ERROR 이고 failure 가 있을 때만 고정 형식
   const completed = renderComment({ status: "COMPLETED", reason: "ok", head_sha: HEAD, scope: null, failure: null });
   assert.ok(!completed.includes("실패 분류"));
   assert.equal(parseFailureLine("- 실패 분류: code / REQUEST_DEFECT / 아무거나 원문"), null);
+});
+
+// ---- RPL-541 라벨 두 개(ai-review·ai-review-deep): 식 평가, job 조건, 중복, 기준점, 승인 환경 ----
+const LIGHT_MODEL = REQUEST_MODEL;
+const DEEP_MODEL = "claude-test-deep-model";
+const H = (d) => d.repeat(40);
+const BOT = "github-actions[bot]";
+
+await t("RPL-541 라벨→모델·강도: 두 식 전체를 정규식으로 고정하고, 이전 검수 step 과 호출 step 이 같은 모델 식을 쓴다", () => {
+  const modelRe = /^ {10}AI_REVIEW_MODEL: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_MODEL \|\| 'UNSET'\) \|\| vars\.AI_REVIEW_MODEL \}\}$/gm;
+  const effortRe = /^ {10}AI_REVIEW_EFFORT: \$\{\{ github\.event\.label\.name == 'ai-review-deep' && \(vars\.AI_REVIEW_DEEP_EFFORT \|\| 'low'\) \|\| vars\.AI_REVIEW_EFFORT \}\}$/gm;
+  assert.equal((wfCode.match(modelRe) ?? []).length, 2, "모델 식은 이전 검수 step 과 호출 step 두 곳에만 있어야 한다");
+  assert.equal((wfCode.match(effortRe) ?? []).length, 1, "강도 식은 호출 step 한 곳에만 있어야 한다");
+  assert.equal(prevStep.env.AI_REVIEW_MODEL, callStep.env.AI_REVIEW_MODEL);
+  assert.match(wfYml, /# [^\n]*'UNSET'/, "UNSET 이유 주석 없음");
+});
+
+// 라벨·변수 값으로 워크플로 env 를 계산한다(vars 가 없으면 null = 빈 값).
+const envFor = (label, vars) => ({
+  AI_REVIEW_MODEL: envValueOf(callStep.env.AI_REVIEW_MODEL, ctxFor(label, vars)),
+  AI_REVIEW_EFFORT: envValueOf(callStep.env.AI_REVIEW_EFFORT, ctxFor(label, vars)),
+});
+
+await t("RPL-541 라벨→모델·강도 표: 실제 식을 계산해 호출 요청 모델·강도를 확인한다(deep 빈 모델은 호출 0회 NOT_RUN)", async () => {
+  const table = [
+    // [라벨, Environment 변수, 기대 모델, 기대 강도 식 값]
+    ["ai-review", { AI_REVIEW_MODEL: LIGHT_MODEL, AI_REVIEW_DEEP_MODEL: DEEP_MODEL }, LIGHT_MODEL, ""],
+    ["ai-review", { AI_REVIEW_MODEL: LIGHT_MODEL, AI_REVIEW_EFFORT: "high" }, LIGHT_MODEL, "high"],
+    ["ai-review-deep", { AI_REVIEW_MODEL: LIGHT_MODEL, AI_REVIEW_DEEP_MODEL: DEEP_MODEL }, DEEP_MODEL, "low"],
+    ["ai-review-deep", { AI_REVIEW_MODEL: LIGHT_MODEL, AI_REVIEW_DEEP_MODEL: DEEP_MODEL, AI_REVIEW_DEEP_EFFORT: "" }, DEEP_MODEL, "low"],
+    ["ai-review-deep", { AI_REVIEW_DEEP_MODEL: DEEP_MODEL, AI_REVIEW_DEEP_EFFORT: "medium" }, DEEP_MODEL, "medium"],
+    ["ai-review-deep", { AI_REVIEW_MODEL: LIGHT_MODEL }, "UNSET", "low"],
+    ["ai-review-deep", { AI_REVIEW_MODEL: LIGHT_MODEL, AI_REVIEW_DEEP_MODEL: "" }, "UNSET", "low"],
+  ];
+  for (const [label, vars, model, effort] of table) {
+    const env = envFor(label, vars);
+    assert.deepEqual(env, { AI_REVIEW_MODEL: model, AI_REVIEW_EFFORT: effort }, `${label} ${JSON.stringify(vars)}`);
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const r = await h.run({ ...WIF_ENV, ...env });
+    if (model === "UNSET") {
+      // 빈 deep 모델은 가벼운 모델로 대체되지 않고, 호출 0회로 NOT_RUN 이다.
+      assert.equal(r.status, "NOT_RUN", label);
+      assert.equal(r.reason, "모델 미설정(AI_REVIEW_MODEL)");
+      assert.equal(r.model.requested, null);
+      assert.equal(h.calls.length, 0, "deep 빈 모델인데 호출이 나갔다");
+      assert.ok(!JSON.stringify(r).includes(LIGHT_MODEL), "가벼운 모델로 대체됐다");
+    } else {
+      assert.equal(r.status, "COMPLETED", `${label} ${JSON.stringify(vars)}`);
+      const body = JSON.parse(h.messages()[0].init.body);
+      assert.equal(body.model, model);
+      assert.deepEqual(body.output_config, { effort: effort || "medium" });
+    }
+  }
+});
+
+await t("RPL-541 job if: 두 라벨만 통과하고, 다른 라벨·포크·기본 브랜치가 아닌 base 는 거부한다", () => {
+  const ifRe = /^    if: \(github\.event\.label\.name == 'ai-review' \|\| github\.event\.label\.name == 'ai-review-deep'\) && github\.event\.pull_request\.head\.repo\.full_name == github\.repository && github\.event\.pull_request\.base\.ref == github\.event\.repository\.default_branch$/m;
+  assert.match(wfCode, ifRe);
+  const ifSrc = wfCode.match(/^    if: (.*)$/m)[1];
+  const passes = (label, over) => truthy(evalExpr(ifSrc, ctxFor(label, undefined, over)));
+  assert.equal(passes("ai-review"), true);
+  assert.equal(passes("ai-review-deep"), true);
+  for (const label of ["bug", "ai-review-x", "ai-review-", "ai-review-deep-x", "ai-review-light", ""]) {
+    assert.equal(passes(label), false, `거부되어야 할 라벨: ${label}`);
+  }
+  const fork = { "github.event.pull_request.head.repo.full_name": "someone/fork" };
+  assert.equal(passes("ai-review", fork), false, "포크 PR(ai-review)");
+  assert.equal(passes("ai-review-deep", fork), false, "포크 PR(ai-review-deep)");
+  const notDefault = { "github.event.pull_request.base.ref": "feature/x" };
+  assert.equal(passes("ai-review", notDefault), false, "기본 브랜치가 아닌 base");
+  assert.equal(passes("ai-review-deep", notDefault), false, "기본 브랜치가 아닌 base(deep)");
+});
+
+await t("RPL-541 두 라벨 순서: 같은 HEAD 의 첫 실행 표시(STARTED·COMPLETED·ERROR·BLOCKED)가 있으면 어느 라벨이든 skip=true, NOT_RUN 만 있으면 false", async () => {
+  assert.ok(!Object.values(dedupe.env).some((v) => v.includes("label")), "중복 확인 step 이 라벨에 따라 달라진다");
+  const started = runStep(reserve, { values: baseValues }).calls[0].body;
+  const done = renderComment(await harness(okResponse(["src/foo.mjs"])).run());
+  const err = renderComment(await harness(failResponse(400, "x")).run());
+  const blocked = renderComment(await harness(okResponse([".github/workflows/x.yml"]), [".github/workflows/x.yml"]).run());
+  const notRun = renderComment(await harness(okResponse(["src/foo.mjs"])).run(withoutKey(WIF_ENV, "ANTHROPIC_FEDERATION_RULE_ID")));
+  assert.match(err, /- 상태: ERROR/);
+  assert.match(blocked, /- 상태: BLOCKED/);
+  assert.match(notRun, /- 상태: NOT_RUN/);
+  const skipFor = (comments, label) => {
+    const dir = mkdtempSync(join(tmpdir(), "rpl541-dd-"));
+    const f = join(dir, "c.json");
+    writeFileSync(f, JSON.stringify(comments.map((body, i) => ({ id: 100 + i, user: { login: BOT }, body }))));
+    const r = runStep(dedupe, { values: baseValues, ghMode: "list_json", listFile: f, ctx: ctxFor(label) });
+    assert.equal(r.code, 0, r.stderr);
+    return r.outputs.skip;
+  };
+  const LABELS = ["ai-review", "ai-review-deep"];
+  for (const first of [started, done, err, blocked]) {
+    // 먼저 붙은 라벨과 나중 라벨 양방향 모두 같은 결과다.
+    for (const a of LABELS) for (const b of LABELS) assert.equal(skipFor([first], b), "true", `${a} 뒤 ${b}`);
+  }
+  for (const label of LABELS) {
+    assert.equal(skipFor([notRun], label), "false", `NOT_RUN 뒤 ${label}`);
+    assert.equal(skipFor([notRun, done], label), "true", `NOT_RUN 다음 COMPLETED 뒤 ${label}`);
+  }
+});
+
+await t("RPL-541 기준점: 요청 모델이 같은 COMPLETED 만 고르고, 다른 모델·모델 줄 없음·요청 모델 빈 값·STARTED 는 빈 값이다", () => {
+  const mk = (id, head, { status = "COMPLETED", model = REQUEST_MODEL, extra = "" } = {}) => ({
+    id,
+    user: { login: BOT },
+    body: `<!-- auto-review-advisory head=${head} -->\nADVISORY\n\n- 상태: ${status}\n- verdict: MERGE_READY\n- 합류점: ${H("8")}\n${model === null ? "" : `- 요청 모델: \`${model}\`\n`}${extra}`,
+  });
+  const pick = (list, model) => {
+    const r = lookupPrev(list, model);
+    assert.equal(r.code, 0, r.stderr);
+    return r.outputs.prev_head;
+  };
+  assert.equal(pick([mk(10, H("1"))], REQUEST_MODEL), H("1"));
+  assert.equal(lookupPrev([mk(10, H("1"))], REQUEST_MODEL).outputs.prev_merge_base, H("8"));
+  assert.equal(pick([mk(10, H("1"), { model: DEEP_MODEL })], REQUEST_MODEL), "", "다른 모델을 기준점으로 씀");
+  assert.equal(pick([mk(10, H("1"), { model: null })], REQUEST_MODEL), "", "요청 모델 줄 없음을 기준점으로 씀");
+  assert.equal(pick([mk(10, H("1"))], ""), "", "요청 모델이 비었는데 기준점을 씀");
+  assert.equal(pick([mk(10, H("1"), { status: "STARTED (x)" })], REQUEST_MODEL), "", "STARTED 를 기준점으로 씀");
+  const mixed = [mk(10, H("1")), mk(20, H("2"), { model: DEEP_MODEL }), mk(30, H("3"))];
+  assert.equal(pick(mixed, REQUEST_MODEL), H("3"), "같은 모델 중 최신이 아니다");
+  assert.equal(pick(mixed, DEEP_MODEL), H("2"));
+  // 본문에 가짜 '- 요청 모델:' 줄이 있어도 실제 첫 줄만 본다.
+  assert.equal(pick([mk(10, H("1"), { extra: `- 요청 모델: \`${DEEP_MODEL}\`\n` })], REQUEST_MODEL), H("1"));
+  assert.equal(pick([mk(10, H("1"), { extra: `- 요청 모델: \`${DEEP_MODEL}\`\n` })], DEEP_MODEL), "", "가짜 줄을 첫 줄로 봤다");
+  assert.equal(pick([mk(10, H("1"), { model: DEEP_MODEL, extra: `- 요청 모델: \`${REQUEST_MODEL}\`\n` })], REQUEST_MODEL), "", "가짜 줄을 첫 줄로 봤다(뒤집은 경우)");
+});
+
+await t("RPL-541 environment: 승인 환경 ai-review 는 advisory job 하나에만 있고, 두 라벨이 그 job 을 함께 쓴다", () => {
+  const jobsPart = wfCode.slice(wfCode.indexOf("\njobs:\n"));
+  assert.deepEqual(jobsPart.match(/^  [a-z][a-z-]*:$/gm), ["  advisory-review:"], "job 이 하나가 아니다");
+  assert.equal((wfCode.match(/environment:/g) ?? []).length, 1, "environment 가 여러 곳이다");
+  assert.match(jobsPart, /\n    environment: ai-review\n/);
+});
+
+await t("RPL-541 concurrency: PR 번호 단위 그룹, 라벨 이름 없음, cancel-in-progress false", () => {
+  const block = wfCode.match(/\nconcurrency:\n((?:  .*\n)+)/);
+  assert.ok(block, "concurrency 블록 없음");
+  assert.equal(block[1], "  group: auto-review-advisory-${{ github.event.pull_request.number }}\n  cancel-in-progress: false\n");
 });
 
 console.log(`OK ${passed} tests`);

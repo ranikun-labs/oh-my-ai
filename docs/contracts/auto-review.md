@@ -7,8 +7,23 @@
 - 현재 상태: **Advisory PoC**. 결과는 독립 검수 증거로 기록하지 않는다. 결과 필드는 항상 `advisory: true`다.
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
-- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 이 코멘트는 병합 가드가 읽는 `Review:` 검수 기록이 아니다.
+- 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 또는 `ai-review-deep` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 이 코멘트는 병합 가드가 읽는 `Review:` 검수 기록이 아니다.
 - 라벨 경로(CI)의 범위: 이 경로는 §2의 `HARNESS_AUTO_REVIEW`·위임 범위(scope·id·owner)와 §4의 예산·독립성 가드를 쓰지 않는다. 실제로 쓰는 것은 보호 경로 판정, 모델 설정 확인, 입력 상한, WIF 설정 확인, 호출 1회·재시도 0회다. 워크플로는 라벨을 단 사람을 확인하지 않는다. Environment `ai-review`에 승인자가 적용된 뒤에야 Owner 승인이 관문이 된다(현재 미적용). 금액 상한은 코드에 없고 Console 한도에 의존한다(현재 미설정). 실제 교환·호출은 Owner의 Console·환경 설정 전이라 아직 NOT_RUN이다.
+- 라벨별 검수 깊이(RPL-541 라벨, 기존 워크플로·스크립트 재사용):
+
+  | 라벨 | 용도 | 모델 변수 | 추론 강도 변수 | 강도 기본값 |
+  | --- | --- | --- | --- | --- |
+  | `ai-review` | 가벼운 추가 검수 | `AI_REVIEW_MODEL` | `AI_REVIEW_EFFORT` | medium(스크립트 기본) |
+  | `ai-review-deep` | 어려운 추가 검수 | `AI_REVIEW_DEEP_MODEL` | `AI_REVIEW_DEEP_EFFORT` | low |
+
+  - 새 변수는 `AI_REVIEW_DEEP_MODEL`(형식 `claude-…`)과 `AI_REVIEW_DEEP_EFFORT`(low·medium·high) 두 개다. 같은 Environment `ai-review`에 두고, 둘 다 secret이 아니다. 모델 ID는 공개 문서·코드·커밋에 적지 않는다.
+  - `AI_REVIEW_DEEP_MODEL`이 비었거나 없으면 워크플로가 `UNSET`을 넘기고, 스크립트가 "모델 미설정(AI_REVIEW_MODEL)"으로 NOT_RUN(호출 0회)이 된다. 가벼운 모델로 조용히 바뀌지 않는다.
+  - 두 라벨은 같은 job·같은 Environment를 쓴다(승인 우회 경로 없음). 라벨 조건은 `ai-review` 또는 `ai-review-deep`만 통과하고, 다른 라벨·포크·기본 브랜치가 아닌 base는 거부한다.
+  - 같은 HEAD는 라벨 종류와 무관하게 먼저 실행된 검수 1건만 남는다(STARTED·COMPLETED·ERROR·BLOCKED가 있으면 재호출 0회, NOT_RUN만 재실행 가능). 다른 라벨을 붙여도 다시 호출하지 않는다. 다시 보려면 새 HEAD(새 커밋)가 필요하다.
+  - 기준점(DELTA): 이번 요청 모델과 같은 `- 요청 모델:` 줄을 가진 COMPLETED 검수만 이전 검수 HEAD로 쓴다. 모델이 다르거나 요청 모델이 없으면 기준점이 비어 전체 검수다. 가벼운 검수의 변경분만으로 어려운 검수를 하지 않는다.
+  - 두 라벨 모두 참고 의견(advisory)이다. 독립 검수(PR 검수 기록 `Review:`)를 대체하지 않는다. 독립 검수가 이미 충분하면 라벨을 붙이지 않는다.
+  - 라벨이 붙은 PR은 Environment `ai-review`의 승인 대기나 ERROR 체크 때문에 pr-finish 병합이 멈출 수 있다. 라벨이 없는 PR은 이 워크플로가 실행되지 않으므로 자동 병합·배포 경로에 영향이 없다.
+  - 비용 상한: 월 한도는 Console 설정이며 코드는 금액을 막지 않는다. 코드가 막는 상한은 회당 입력 200,000바이트, 출력 4,096토큰, 호출 1회(재시도 0회)다. 월 최악 비용은 Console 한도와 호출 횟수로 따로 본다.
 - 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
 - 변수(Environment `ai-review`의 variables, secret 아님). 필수: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `AI_REVIEW_MODEL`. 선택: `AI_REVIEW_EFFORT`(추론 강도 low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다), `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다), `ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 등록은 다섯 개 모두 권장한다. 다섯 변수는 검수 step의 env에만 전달된다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
@@ -28,7 +43,7 @@
 - 보안(실제 보장 범위): 트리거는 `pull_request_target`이라 워크플로 정의(YAML)는 PR이 아니라 기본 브랜치(dev) 것이 실행된다. 검수 스크립트도 기본 브랜치 고정 SHA에서 실행된다. job이 `environment: ai-review`를 지정하므로 Environment 보호 규칙과 변수 접근 제한이 적용된다. 이 설정이 없으면 위 보장은 성립하지 않는다.
 - 자격 증명 비보존: checkout은 `persist-credentials: false`다. 이후 `git fetch`는 토큰 없이 한다(공개 저장소 전제).
 - 추론 강도: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_EFFORT`(low·medium·high, 앞뒤 공백 제거)로 받고, 미설정·공백이면 medium이다. 허용 밖 값(xhigh·max·대문자·오타)은 토큰 교환과 호출 0회로 NOT_RUN이며 입력 원문은 사유·코멘트에 싣지 않는다.
-- 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 모델 선택은 비공개 정책 몫이다.
+- 모델: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 라벨 `ai-review-deep`이면 `AI_REVIEW_DEEP_MODEL`을 같은 방식으로 받는다(위 라벨별 검수 깊이 참고). 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 표시(마커) 코멘트가 남아 있는 HEAD에서만 재호출을 막는다. RPL-541: 표시는 유료 호출 전에 먼저 남긴다. 같은 마커와 `- 상태: STARTED`(호출 결과가 아직 없다는 설명 포함) 코멘트를 만들고 그 id를 결과 기록 step에 넘긴다. 표시를 만들지 못하면(작성 실패·id 없음) step이 실패하고 호출 step은 실행되지 않는다(`continue-on-error` 없음). 결과 기록 step은 새 코멘트를 만들지 않고 같은 코멘트를 결과로 고친다(PATCH). 결과가 NOT_RUN이면 중복 확인 규칙대로 재실행이 가능하고, 그 밖의 결과(COMPLETED·ERROR·BLOCKED)와 STARTED는 같은 HEAD 재호출을 막는다. 결과 파일이 없거나 고치기에 실패하면 표시를 지우지 않고 STARTED를 남긴다(안전한 쪽). 중복 확인이 조회에 실패하면 진행하지 않고 실패로 끝난다. 남는 알려진 한계: (1) 호출 전에 job이 취소되거나 시간 초과되면 STARTED가 남아, 사람이 그 코멘트를 지워야 같은 HEAD를 다시 실행할 수 있다. (2) 봇 코멘트를 사람이 지우면 같은 HEAD에서 유료 호출이 다시 나갈 수 있다. 실제 실행은 여전히 0회(NOT_RUN)다. 워크플로 변경은 보호 파일이라 병합은 Owner 승인 후에만 한다.
 - 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
 - 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 단, WIF 교환 실패는 NOT_RUN이지만 종료 코드 1이다(`exchange_failed: true`, `exitCodeFor`와 일치). 설정 없음·모델 미설정·가드 차단은 종료 코드 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
@@ -193,7 +208,7 @@ Owner 조건(지켜야 하는 경계):
 ## 11. DELTA 검수 범위 (RPL-541, 완료 조건 2 후속)
 
 - 목적: 이미 AI 검수(`- 상태: COMPLETED`)를 받은 PR에 커밋이 더해지면, PR 전체가 아니라 이전 검수 HEAD 이후 바뀐 부분만 보내 검수 비용을 줄인다. 불확실하면 지금처럼 전체를 보낸다.
-- 이전 검수 HEAD 찾기: 워크플로의 `이전 검수 HEAD 찾기` step이 같은 PR의 `github-actions[bot]` 코멘트 중 첫 줄 마커(CRLF 허용)가 있고, 본문에서 처음 나오는 `- 상태: ` 줄이 `- 상태: COMPLETED`이거나 `- 상태: COMPLETED (`로 시작하는 것 가운데 가장 최근 것의 HEAD를 고른다. 실제 완료 본문은 `- 상태: COMPLETED (판정 JSON 검증 통과)`처럼 사유를 붙이므로 줄 전체 일치로 보지 않는다. 뒤쪽 줄의 같은 문자열은 인정하지 않는다. STARTED·ERROR·BLOCKED·NOT_RUN은 쓰지 않는다. 조회 실패·없음·40자 소문자 16진수가 아니면 빈 값이고, 이 step은 실패로 끝나지 않는다(유료 호출 아님). 호출 step에는 env `PREV_HEAD`로만 넘기고, `--prev`는 값이 있을 때만 붙인다.
+- 이전 검수 HEAD 찾기: 워크플로의 `이전 검수 HEAD 찾기` step이 같은 PR의 `github-actions[bot]` 코멘트 중 첫 줄 마커(CRLF 허용)가 있고, 본문에서 처음 나오는 `- 상태: ` 줄이 `- 상태: COMPLETED`이거나 `- 상태: COMPLETED (`로 시작하는 것 가운데 가장 최근 것의 HEAD를 고른다. RPL-541 라벨: 그중 `- 요청 모델: ` 첫 줄의 값이 이번 요청 모델과 같은 것만 고른다(요청 모델이 비었거나 다르면 빈 값 = 전체 검수). 본문의 다른 곳에 있는 같은 문구는 보지 않는다. 실제 완료 본문은 `- 상태: COMPLETED (판정 JSON 검증 통과)`처럼 사유를 붙이므로 줄 전체 일치로 보지 않는다. 뒤쪽 줄의 같은 문자열은 인정하지 않는다. STARTED·ERROR·BLOCKED·NOT_RUN은 쓰지 않는다. 조회 실패·없음·40자 소문자 16진수가 아니면 빈 값이고, 이 step은 실패로 끝나지 않는다(유료 호출 아님). 호출 step에는 env `PREV_HEAD`로만 넘기고, `--prev`는 값이 있을 때만 붙인다.
 - 합류점 기준(RPL-541 MINOR-1): 매 실행은 `git merge-base <base> <새 HEAD>`를 구해 `scope.merge_base`와 코멘트 줄 `- 합류점: <SHA>`에 남긴다. 구하지 못하면 `UNKNOWN`이고 다음 기준점이 되지 않는다. 워크플로는 기준 코멘트의 HEAD와 합류점을 같은 코멘트에서 한 쌍으로 읽어 `--prev`·`--prev-merge-base`로 넘기고, 쌍이 안 맞으면 둘 다 비운다(옛 형식 코멘트 포함 전체 검수).
 - 기준 코멘트 선택(RPL-541 MINOR-2): `- verdict: `가 `MERGE_READY`·`CHANGES_REQUIRED`인 완료 코멘트만 인정한다. `BLOCKED`는 제외하고 더 오래된 유효 검수로 물러난다. 가장 최근 유효 검수에 합류점이 없으면 물러나지 않고 전체 검수다.
 - 범위 판정(`decideScope`, `scripts/auto-review-ci.mjs`): DELTA는 아래를 모두 만족할 때만이다. (a) 이전 SHA가 40자 소문자 16진수이고 새 HEAD와 다름 (b) 로컬 git에 있음 (c) 이전 HEAD가 새 HEAD의 조상 (d) base와의 merge-base가 이전 HEAD와 새 HEAD에서 같음 (d') 기록된 이전 합류점이 40자 소문자 16진수이고 지금의 merge-base(base, 새 HEAD)와 같음 (e) 이전 HEAD 이후 merge 커밋 없음 (f) 이전 HEAD 이후 변경 파일이 있음. 하나라도 어긋나거나 git 오류면 FULL(`base...head` 전체)이고, 사유를 `scope.reason`에 적는다. DELTA의 git 오류는 BLOCKED가 아니라 FULL로 돌아간다.
