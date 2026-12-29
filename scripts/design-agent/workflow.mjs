@@ -60,6 +60,11 @@ const KEPT_NOTE = { unverified: "revision_unverified_previous_kept", regression:
 /** 이전 판을 둔 이유. 고친 판을 썼으면 없다. */
 export const keptNote = ({ use, by }) => (use === "previous" ? KEPT_NOTE[by] : null);
 
+/** 시각 판단만 고치려다 끝내지 못해 앞선 판을 쓴 경우. 두 판을 비교한 것이 아니라 더 나빠졌다는 뜻이 아니다. */
+export const STOPPED_NOTE = "revision_incomplete_previous_kept";
+/** 고칠 것이 시각 판단뿐인지. 필수 결함(FAIL)이나 기계 검사 결함이 하나라도 있으면 아니다. */
+export const onlyVisualLeft = defects => defects.some(defect => defect.status === "BELOW") && defects.every(defect => defect.status === "BELOW" || (defect.fixable === false && defect.status !== "FAIL"));
+
 /** 최종 상태의 유일한 판정. 기록을 다시 확인할 때도 이 함수를 쓴다. */
 export function decideResult({ steps, finalVersion, openDefects, halt, deliverables }) {
   if (halt) return halt.result;
@@ -153,6 +158,11 @@ export async function runWorkflow({ ops, save = () => {}, now = Date.now, delive
     state.openDefects = next.defects;
   }
 
+  // 의견 때문에 시작한 수정이나 재평가가 멈췄다고 평가를 마친 앞선 판까지 잃지 않는다. 권한 거부(BLOCKED)와 내부 오류(FAILED)는 그대로 멈춘다.
+  if (best && state.revisions > 0 && state.halt?.result === "INCOMPLETE" && onlyVisualLeft(best.defects)) {
+    const { step: id, version, reason } = state.halt;
+    Object.assign(state, { revisionNote: STOPPED_NOTE, revisionStop: { step: id, version, reason }, halt: null });
+  }
   if (best) await step("deliver", state.finalVersion);
   // 어떤 경로로 끝나든 제품 저장소가 그대로인지 확인한다.
   let guard;

@@ -868,7 +868,10 @@ const ACTION = "(?:만들|만든|새로|(?<![가-힣])새 |설계|디자인(?=�
 const ACTS = new RegExp(ACTION, "i"), HAS_SCREEN = new RegExp(SCREEN, "i");
 // "색만 바꿔"처럼 바꾸는 범위를 좁힌 말만 찾는다. "브랜드 색만 써서"는 만들 때의 조건이라 해당하지 않는다.
 const STYLE_KO = "(?:(?<![검탐모])색(?:상|깔)?|컬러|문구|글자(?: ?크기)?|텍스트|카피)만", STYLE_EN = "(?:the )?(?:\\w+ )?(?:colou?rs?|copy|text|wording)\\b";
-const STYLE_ONLY = new RegExp(`${STYLE_KO}\\s+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담)(?!\\S*${SCREEN})\\S+\\s+){0,3}?(?:(?:크게|새로|다시)\\s+)*${ACTION}(?:\\S*\\s*필요)?|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
+// "만"과 동작 사이에는 어떻게 바꿀지를 꾸미는 말만 온다. 그 사이에서 말이 끝나면(줄바꿈·문장 부호, "많아서", "맞추고") 뒤의 동작은 색·문구에 대한 것이 아니다. "밝고 선명하게"는 꾸미는 말이다.
+// 그대로 두거나 빼라는 말은 바꾸는 범위가 아니라 지킬 것이다. 애매하면 좁힌 요청으로 보지 않는다.
+const KEEPS = "유지|그대로|남기|남겨|두고|제외|빼", CLAUSE_END = "\\S*(?:[.!?。,]|서|요|니다|는데|지만)[ \\t]|\\S*고[ \\t]+(?!\\S*게[ \\t])";
+const STYLE_ONLY = new RegExp(`${STYLE_KO}[ \\t]+(?:(?!써|쓰|쓴|사용|이용|활용|넣|담|${KEEPS})(?!${CLAUSE_END})(?!\\S*${SCREEN})\\S+[ \\t]+){0,3}?(?:(?:크게|새로|다시)[ \\t]+)*${ACTION}(?:\\S*\\s*필요)?|\\b(?:needs? to )?only (?:needs? to )?${ACTION} ${STYLE_EN}|${ACTION} only ${STYLE_EN}|${ACTION} ${STYLE_EN} only\\b`, "gi");
 // 제외는 그 화면 바로 뒤(한국어)나 바로 앞(영어)에 붙은 말만 본다. "A 화면과 B 화면은 빼고"처럼 이어 적은 것도 같이 뺀다.
 const EXCLUDED_AFTER = new RegExp(`^(?:\\s*(?:과|와|이나|하고|,|및)\\s*[^.,\\n]{1,15}?${SCREEN})*(?:은|는|을|를|만|도|이|가)?\\s*(?:제외|빼(?=고|\\s|줘|주|$|[.,])|뺀|말고|없이|외에|이외|생략|아닌|아니라|필요 ?없|그대로 (?:두|둔|둬)|(?:만들|건드리|고치|바꾸|수정하|포함하)지 ?(?:말|마|않)|(?:is |are )?(?:excluded|unchanged|as is)\\b)`, "i");
 const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:everything|all|anything) but|but not|other than|apart from|instead of|skip|omit|leave out|without(?: (?:changing|touching|modifying))?|(?:don't|do not|never) \\w+)\\s+(?:[\\w-]+(?: ${SCREEN})?(?:,| and| or)\\s+)*(?:(?:the|a|an|any|our|existing|current)\\s+)*$`, "i");

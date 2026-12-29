@@ -428,7 +428,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
 
     const save = state => {
       Object.assign(run, {
-        steps: state.steps, final_version: state.finalVersion, revisions: state.revisions, revision_note: state.revisionNote, ...(state.selection ? { selection: state.selection } : {}),
+        steps: state.steps, final_version: state.finalVersion, revisions: state.revisions, revision_note: state.revisionNote, ...(state.revisionStop ? { revision_stop: state.revisionStop } : {}), ...(state.selection ? { selection: state.selection } : {}),
         open_defects: state.openDefects, halt: state.halt, result: state.result, cost_usd: budget?.spentUsd ?? 0,
         cost_has_estimate: run.ai_calls.some(call => call.cost_usd === null && !["NOT_RUN"].includes(call.status)),
       });

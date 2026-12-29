@@ -12,6 +12,7 @@ import { runKind, verifyRun } from "./evidence.mjs";
 import { killActiveProcesses } from "./process.mjs";
 import { PLAN_FILE, PLAN_ITEMS, QUALITY, readPlan } from "./plan.mjs";
 import { PRODUCT_APPLICATION } from "./prompts.mjs";
+import { STOPPED_NOTE } from "./workflow.mjs";
 import { choiceLine, keptLine, openLine } from "./human.mjs";
 
 const USAGE = `사용법
@@ -207,13 +208,15 @@ function unresolvedWhy(run, item) {
   const note = run.revision_note ?? "";
   if (note === "revision_budget_short") return "예산이 모자라 고치지 못함";
   if (note === "revision_unchanged") return "수정했으나 바뀐 것이 없음";
+  if (note === STOPPED_NOTE) return "수정이나 재평가가 끝나지 않아 앞선 판을 씀";
   if (note.endsWith("_previous_kept")) return "고친 판이 더 나빠 앞선 판을 씀";
   if (run.halt) return `${run.halt.step} 단계에서 멈춤`;
   return run.revisions > 0 ? "수정 1회 뒤에도 남음" : "이것만으로는 자동 수정을 시작하지 않음";
 }
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
-/** 구조안, 대조, 품질 답. 글은 run.json에 없어 저장된 파일에서 읽는다. 구조안을 요구하지 않은 실행과 이전 기록에는 나오지 않는다. */
+/** 구조안, 대조, 품질 답. 글은 run.json에 없어 저장된 파일에서 읽는다. 색·문구만 바꾸는 요청에는 받지 않았다는 한 줄만, 부분 수정과 이전 기록에는 아무것도 나오지 않는다. */
 function planLines(run, runDir) {
+  if (run?.ux_plan?.reason === "style_only") return ["구조안: 받지 않음(색·문구만 바꾸는 요청)"];
   if (!run?.ux_plan?.required || !Array.isArray(run.steps)) return [];
   const made = run.steps.find(step => step.id === "produce")?.plan;
   if (!made) return ["구조안: 받지 못함"];
@@ -294,6 +297,9 @@ function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
     if (run.blocked) lines.push(`이유: ${run.blocked.message}`);
     else if (run.halt) lines.push(`멈춘 단계: ${run.halt.step}, 이유: ${run.halt.reason}`);
     if (run.revision_note === "revision_budget_short") lines.push("고친 판을 다시 평가할 돈까지 남지 않아 수정을 시작하지 않았습니다. 평가를 마친 판을 그대로 전달합니다.");
+    // 고치다 멈춰 완료가 아니어도 평가를 마친 판과 그 기록이 어디 있는지 알린다.
+    if (run.halt?.result === "INCOMPLETE" && run.halt.version > run.final_version && of("evaluate")?.gates) lines.push(`${run.final_version}판은 평가까지 마쳤지만 필수 결함이 남아 있어 완료로 전달하지 않음. 평가 기록: ${path.join(runDir, `evaluation/v${run.final_version}.json`)}`);
+    if (run.revision_stop) lines.push(`수정이 멈춘 단계: ${run.revision_stop.step}, 이유: ${run.revision_stop.reason}`);
     if (keptLine(run.revision_note)) lines.push(keptLine(run.revision_note));
     lines.push(...revisionLines(run), ...dataLines(run), ...externalLines(run));
     if (run.deliverables) lines.push(`필수 산출물: ${run.deliverables.map(file => `${file}(${of("deliver")?.delivered?.some(item => item.file === file) ? "전달 때 파일, 렌더, 평가가 같은 것인지 확인함" : "확인하지 못함"})`).join(", ")}`);
