@@ -37,6 +37,9 @@ for (const old of ["architecture", "ADR", "최신 ADR·spec", "정본", "대체"
   requireText("description: existing call condition kept", description, old);
 }
 requireText("description: resolver command", description, "ohmyai knowledge resolve");
+// 제외 문구가 교훈 조회와 운영 적용 전 조회 두 가지에만 걸리는지(문장 전체 제외로 넓어지지 않게)
+requireText("description: exclusion limited to these two lookups", description, "Skip these two lookups for ordinary coding");
+requireText("description: production rollout wording", description, "production rollout");
 
 // 2. 새 절: 경계와 중지 조건
 const headingRe = /^## 운영 적용 전 점검에서 기존 기록 찾기$/;
