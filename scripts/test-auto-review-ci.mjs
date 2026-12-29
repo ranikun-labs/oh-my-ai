@@ -2052,4 +2052,36 @@ await t("맥락 항목 형식: 보이지 않는 문자만 있는 항목이 든 �
   assert.equal(r.status, "ERROR");
   assert.equal(r.api_calls, 1);
 });
+// RPL-541 DESIGN: 디자인 시험 허용 목록은 참고 검수 보호 가드에서만 쓴다. 혼합·DELTA 판정은 전체 PR 파일 기준이다.
+await t("참고 검수 허용: 디자인 코드 + 허용 시험 PR 은 OIDC·교환·Messages 가 각각 1회까지 진행한다", async () => {
+  const p = ["src/design/card.mjs", "scripts/test-design-agent-plan.mjs"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run();
+  assert.equal(h.oidc().length, 1);
+  assert.equal(h.exchanges().length, 1);
+  assert.equal(h.messages().length, 1);
+  assert.equal(r.api_calls, 1);
+});
+
+await t("참고 검수 차단: 허용 시험 + 보호 파일 혼합 PR 은 BLOCKED, 어떤 통신도 0회", async () => {
+  const p = ["scripts/test-design-agent-plan.mjs", "scripts/lib/merge-boundary.mjs"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run();
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /보호 경로/);
+  assert.equal(h.calls.length, 0, "혼합 PR 인데 통신이 있었다");
+});
+
+await t("참고 검수 DELTA: 이번 변경분은 허용 시험뿐이어도 PR 전체에 보호 파일이 있으면 BLOCKED, 호출 0회", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "scripts/lib/merge-boundary.mjs": "// 이전 커밋의 보호 파일\n" }, "protected earlier");
+  const h1 = repo.commit({ "scripts/test-design-agent-plan.mjs": "// 이번 변경분은 허용 시험\n" }, "allowed later");
+  const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, mb: b0, base: b0 });
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /보호 경로/);
+  assert.equal(bodies.length, 0, "보호 파일이 PR 전체에 있는데 Messages 호출이 있었다");
+});
+
 console.log(`OK ${passed} tests`);
