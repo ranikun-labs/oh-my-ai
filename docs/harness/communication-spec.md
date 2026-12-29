@@ -247,6 +247,7 @@ Order가 하위 세션에 승인을 전달할 때는 아래 일곱 항목을 모
   - 실행 중 PR이 권고 상한(3개, RPL-549)에 닿으면 같은 범위·같은 공유 파일의 새 PR은 미루고 브랜치·검증 준비만 한다. 검수·CI가 끝나 Owner 병합만 기다리는 PR은 세지 않으며, 전체 PR 개수만으로 독립 업무와 CI를 막지 않는다.
 
 필수 Gate 목록: 제품 결정, 권한·설정 변경, 보호 경로 병합, 비용·유료 결제, Secret·운영 배포·PROD, Jira 신규 생성 미리보기 승인, YOU-CORE 위임, main 승격, 실제 제품 보안·권한·인증, Actor dispatch·Writer 재배정.
+Owner가 승인 범위 안의 병렬 실행을 명시 요청했으면 그 범위의 새 Worker 생성은 이미 승인된 것으로 보고 다시 묻지 않는다. Writer 재배정·승계는 계속 Gate다.
 이 목록은 예시이며 instructions/harness.md의 Owner 확인 대상과 dev-main-flow 승인 경계를 모두 포함한다. 애매하면 Gate로 본다.
 일반 dev 통합 브랜치(dev·develop) 대상 PR 병합은 필수 Gate가 아니라 실행 대상이다. 고정 HEAD·필수 CI 등 기존 병합 조건이 확인되면 AI가 병합하고 결과만 보고한다(RPL-555). 병합 가드가 같은 HEAD의 검수 기록을 확인하는 것은 required 저장소뿐이다. 고위험 필수 게이트(보안·권한·인증, DB 마이그레이션, 운영 변경)는 required 여부와 무관하게 독립 검수가 필요하다. main 승격과 Owner 확인 대상 병합(보호 규칙·신뢰 루트·보안·PROD·migration·secret)은 계속 Gate다.
 

@@ -22,6 +22,7 @@ import { createAuthFailureLimiter } from "./auth-failure-limit.mjs";
 import { protectedResourceBodyFromEnv } from "../oauth/protected-resource.mjs";
 import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
+import { logRefusal, mcpReasonCode, MCP_TOKEN_EVENT } from "../oauth/refusal-log.mjs";
 import { logHubFailure, logHubPrepareFailure, readDocumentHubConfig } from "./document-hub-switch.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
@@ -100,7 +101,10 @@ function buildGuard(env, requestLimit, oauthMode, servesProtectedResource) {
 async function authorizeOAuth(headers, oauth, sourceIp) {
   const match = typeof headers.authorization === "string" ? /^bearer\s+(\S+)\s*$/i.exec(headers.authorization) : null;
   const challenge = { "WWW-Authenticate": `Bearer resource_metadata="${oauth.prmUrl}"` };
-  if (!match) return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
+  if (!match) {
+    logRefusal(MCP_TOKEN_EVENT, "token_missing");
+    return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
+  }
   // 인증 실패가 많은 IP는 저장소를 읽기 전에 막는다(인스턴스 메모리 한도, 성공은 세지 않는다).
   if (oauth.authFailures.isLimited(sourceIp)) {
     return { ok: false, response: rpcError(429, -32002, "인증 실패가 많아 잠시 후 다시 시도해 주세요.", { "Retry-After": "60" }) };
@@ -120,6 +124,7 @@ async function authorizeOAuth(headers, oauth, sourceIp) {
     return { ok: false, response: jsonResponse(503, { error: "StorageUnavailable", error_description: "저장소가 일시적으로 응답하지 않는다." }, { "Retry-After": "5" }) };
   }
   oauth.authFailures.recordFailure(sourceIp);
+  logRefusal(MCP_TOKEN_EVENT, mcpReasonCode(verdict?.reason));
   return { ok: false, response: rpcError(401, -32001, "인증이 필요합니다.", challenge) };
 }
 

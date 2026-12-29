@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { describe, test } from "node:test";
 import { createOAuthService } from "../oauth/handler.mjs";
 import { createOAuthLambdaHandler, PRM_PATH, STORAGE_UNAVAILABLE } from "../oauth/lambda-entry.mjs";
+import { resetRefusalWindowForTest } from "../oauth/refusal-log.mjs";
 import { normalizeClientMetadata, isAllowedRedirectUri, CLAUDE_CALLBACK_URI } from "../oauth/provider-config.mjs";
 import { createLambdaHandler, OAUTH_FLAG_ENV, PRM_URL_ENV } from "../src/lambda.mjs";
 import { commands, createFakeDynamo } from "./oauth/fake-dynamo.mjs";
@@ -174,6 +175,28 @@ describe("offline_access 처리 (RPL-448 §4)", () => {
     const res = await entry(fnEvent({ method: "POST", rawPath: "/token", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form.toString() }));
     assert.equal(res.statusCode, 400);
     assert.equal(JSON.parse(res.body).error, "invalid_grant");
+  });
+
+  test("4xx 거절은 응답을 바꾸지 않고 한 줄(경로 종류·상태·오류 코드)만 남긴다", async () => {
+    resetRefusalWindowForTest();
+    const { service } = await buildService();
+    const entry = createOAuthLambdaHandler({ service, issuer: ISSUER, resourceId: RESOURCE });
+    const form = new URLSearchParams({ grant_type: "refresh_token", refresh_token: "no-such-refresh-token", client_id: CLIENT_ID, resource: RESOURCE });
+    const lines = [];
+    const original = console.error;
+    console.error = (line) => lines.push(String(line));
+    let res;
+    try {
+      res = await entry(fnEvent({ method: "POST", rawPath: "/token", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form.toString() }));
+    } finally {
+      console.error = original;
+    }
+    assert.equal(res.statusCode, 400);
+    assert.equal(JSON.parse(res.body).error, "invalid_grant");
+    const http = lines.filter((l) => l.includes("oauth_http_refused"));
+    assert.equal(http.length, 1, lines.join("\n"));
+    assert.deepEqual(JSON.parse(http[0]), { level: "info", event: "oauth_http_refused", status: 400, route: "token", error: "invalid_grant" });
+    assert.equal(lines.join("\n").includes("no-such-refresh-token"), false);
   });
 });
 
