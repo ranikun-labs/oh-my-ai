@@ -266,7 +266,11 @@ function copyTree(src, dst) {
   fs.cpSync(src, dst, {
     recursive: true,
     verbatimSymlinks: true,
-    filter: file => path.relative(src, file).split(path.sep)[0] !== ".git",
+    // 최상위 .oh-my-ai 는 실행 중 상태 폴더라 다른 시험이 지우면 복사가 ENOENT 로 실패한다. 하위의 같은 이름 폴더는 그대로 복사한다.
+    filter: file => {
+      const top = path.relative(src, file).split(path.sep)[0];
+      return top !== ".git" && top !== ".oh-my-ai";
+    },
   });
 }
 
