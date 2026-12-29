@@ -75,12 +75,12 @@ shared 기본값은 `patch-with-approval`이다. (`HARNESS_PRESET`을 쓰면 묶
 | 보고 시점 | 단계마다 | batch 끝 | batch 끝 |
 | 결정 질문 | 하나씩 | 묶어서 | 되돌릴 수 있는 설계 선택은 AI 추천안으로 정하고 보고 |
 | Jira 후속 티켓 | 확인 후 생성 | 제안 후 생성 | 기존 티켓 재사용은 묻지 않음. 신규 생성은 Preview 승인(preview_id) 후 생성(Task 상시 범위 예외는 아래 "Jira 티켓 생성 계약") |
-| 다음 작업 | 매번 확인 | 확인 | 같은 승인 Objective 안의 READY 작업은 자동으로 이어감 |
+| 다음 작업 | 매번 확인 | `goal`이면 승인된 Objective 안의 READY는 묻지 않고 이어감. `step`이거나 Objective·승인 범위 밖이면 확인 | 같은 승인 Objective 안의 READY 작업은 자동으로 이어감 |
 | MINOR 후속 티켓 | 건별 질문 | 묶어서 1회 질문 | 재사용은 묻지 않음. 신규 생성은 Preview 승인 후 생성하고 보고 |
 | 진행 보고 빈도 | 단계마다 | 묶음 끝에 1회 | 묶음 끝에 1회 |
 | Writer·검수 모델 | 활성 모델 정책(개인 정책 파일)을 따름 | 활성 모델 정책을 따름 | 활성 모델 정책을 따름 |
 
-`report`는 `instructions/harness.md`의 "보고만 하는 병합"(RPL-316) 규칙과 같고, `delegate`도 병합 확인 범위는 같다. `delegate`가 더 넓히는 것은 기존 티켓 재사용, 같은 Objective 안의 다음 READY 작업 자동 진행, 되돌릴 수 있는 설계 선택뿐이다. 신규 티켓 생성은 `delegate`에서도 Preview 승인이 필요하다(아래 Jira 티켓 생성 계약).
+`report`는 `instructions/harness.md`의 "보고만 하는 병합"(RPL-316) 규칙과 같고, `delegate`도 병합 확인 범위는 같다. `delegate`가 더 넓히는 것은 기존 티켓 재사용, 되돌릴 수 있는 설계 선택, 그리고 진행 방식이 `step`이어도 같은 Objective 안의 다음 READY 작업을 자동으로 이어가는 것이다. `goal`에서는 `report`도 같은 READY를 이어간다. 신규 티켓 생성은 `delegate`에서도 Preview 승인이 필요하다(아래 Jira 티켓 생성 계약).
 
 위 세 행(RPL-326)은 반복 질문을 기본값으로 정한 것이다. 진행 보고 빈도에서도 즉시 보고 경계(`docs/harness/batch-report-composition.md`)는 모든 레벨에서 유지한다. 모델은 개인 정책 파일 내용을 이 문서에 옮기지 않고 정책을 따른다는 사실만 둔다. 이 기본값 중 어느 것도 아래 고정 목록을 건너뛰게 하지 못하고, 새 세션 생성은 모든 레벨에서 Owner만 한다.
 
@@ -162,7 +162,7 @@ goal의 연속 실행은 Owner가 승인한 Objective에만 적용한다. 명시
 ### 다른 설정과의 관계
 
 - 진행 방식은 승인 범위를 넓히지 않는다.
-- 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다.
+- 승인 레벨이 `careful`이면 단계마다 확인한다. 두 설정이 부딪히면 더 자주 멈추는 쪽을 따른다. `goal`은 승인된 목표 안의 작업을 잇는 실행 방식이며 승인 레벨을 올리지 않는다. 허용된 작업은 잇고, 별도 Owner Gate가 필요한 작업만 멈춘다.
 - 위 고정 목록, 즉시 보고 경계(`docs/harness/batch-report-composition.md`), required 저장소의 같은 HEAD 검수 기록 요구와 고위험 필수 게이트의 독립 검수 요구, senior MAJOR 규칙, 세션 간 전달(relay) 규칙은 모든 값에서 그대로다.
 - 하위 세션이 승인된 Objective 안의 일반 개발을 이어가는 규칙(위임)은 `docs/harness/communication-spec.md` §6.2.1이 정본이다. `goal`·`delegate`의 "같은 Objective 안의 READY 작업은 이어감"과 같은 뜻이며, 전달의 "1회용"은 같은 전달 ID 재실행 금지이지 업무 범위 소진이 아니다. 병합·고정 목록은 위임 대상이 아니다.
 - 알려진 비용: 검수를 끝에 몰면 앞 작업의 결함을 늦게 발견해 재작업이 커질 수 있다. 서로 의존하는 작업이 많으면 Owner가 `step`을 고를 수 있다.
