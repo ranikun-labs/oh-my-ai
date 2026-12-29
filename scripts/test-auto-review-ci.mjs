@@ -1740,4 +1740,17 @@ await t("RPL-541 로그 가림: WIF 필수 식별자가 secrets 에서 빈 값�
   }
 });
 
+// ---- RPL-541 식별자 등록 위치 안내(Writer 수정): 식별자를 variables 로 안내하지 않는다 ----
+await t("RPL-541 등록 위치 안내: WIF 식별자 이름이 나오는 문서·워크플로 줄은 variables 라고 쓰지 않고, 문서는 옛 실행 재실행 금지를 적는다", () => {
+  const IDS = /ANTHROPIC_(FEDERATION_RULE_ID|ORGANIZATION_ID|SERVICE_ACCOUNT_ID|WORKSPACE_ID)/;
+  const docText = readFileSync(fileURLToPath(new URL("../docs/contracts/auto-review.md", import.meta.url)), "utf8");
+  for (const line of docText.split("\n")) {
+    if (IDS.test(line)) assert.ok(!/variable|vars\./i.test(line), `식별자를 variables 로 안내함: ${line.slice(0, 80)}`);
+  }
+  assert.match(docText, /옛 실행 재실행 금지/);
+  for (const line of wfYml.split("\n")) {
+    if (IDS.test(line) && line.trim().startsWith("#")) assert.ok(!/variable|vars 에 둔다/i.test(line), `워크플로 주석이 식별자를 variables 로 안내함`);
+  }
+});
+
 console.log(`OK ${passed} tests`);
