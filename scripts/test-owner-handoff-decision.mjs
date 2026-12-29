@@ -192,5 +192,41 @@ ok("OH-SKILL adaptive-goal-closure가 §6.2.2를 참조한다 (Stop 항목)", ()
   assert.ok(line.includes("6.2.2"), "Stop item must reference communication-spec §6.2.2");
 });
 
+// RPL-555 반복 질문 억제: 안내 문구만 바꾸고 감지(판정·정규식·조건)는 그대로 둔다.
+const { OWNER_HANDOFF_BLOCK_REASON, OWNER_HANDOFF_REPORT_BLOCK_REASON, evaluateOwnerHandoffAdvisory } = advisory;
+ok("OH-RPL555 재질문 억제 문구: 두 안내 모두 READY 재점검 지시와 이전 질문 재사용 지시를 포함한다", () => {
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("승인된 READY 업무가 남았는지 한 번 재점검하세요"));
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("남은 READY가 없으면 그 근거를 한 줄로 적고 마치세요."));
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("\"결정 대기: <결정 이름>\"만 덧붙이세요."));
+  assert.ok(OWNER_HANDOFF_BLOCK_REASON.includes("새 결정이나 바뀐 대상이 있으면 그것만 새로 물으세요."));
+  assert.ok(OWNER_HANDOFF_REPORT_BLOCK_REASON.includes("READY"), "report reason must keep READY terms");
+  assert.ok(OWNER_HANDOFF_REPORT_BLOCK_REASON.includes("\"변경 없음\"과 READY가 없는 근거만 한 줄로 적으세요."));
+});
+ok("OH-RPL555 보고 안내는 기존 5종 사유와 기록 필드를 유지한다", () => {
+  const r = OWNER_HANDOFF_REPORT_BLOCK_REASON;
+  for (const part of ["시간 한도", "승인 READY 소진", "사용량·Runtime 한도", "필수 안전상 전체 중단", "Owner 명시 중단", "종료 사유", "남은 READY·BLOCKED·OWNER_GATE 개수", "사용 시간과 한도"]) {
+    assert.ok(r.includes(part), `report reason must keep: ${part}`);
+  }
+});
+ok("OH-RPL555 감지 불변: 일상 질문은 여전히 block이고 재발 시 stop_hook_active면 block하지 않는다", () => {
+  const env = {};
+  const first = evaluateOwnerHandoffAdvisory({ last_assistant_message: "다음 업무를 진행할까요?", stop_hook_active: false }, env);
+  assert.equal(first.decision, "block");
+  assert.equal(first.reason, OWNER_HANDOFF_BLOCK_REASON);
+  const second = evaluateOwnerHandoffAdvisory({ last_assistant_message: "다음 업무를 진행할까요?", stop_hook_active: true }, env);
+  assert.notEqual(second?.decision, "block");
+});
+ok("OH-RPL555 감지 불변: main 승격·보호 규칙·migration 질문은 block하지 않는다", () => {
+  const env = {};
+  for (const q of [
+    "dev → main 승격 PR을 병합할까요?",
+    "보호 규칙 파일이 바뀐 PR 병합을 승인해 주시겠습니까?",
+    "migration이 포함된 PR을 dev에 병합할까요?",
+  ]) {
+    const r = evaluateOwnerHandoffAdvisory({ last_assistant_message: q, stop_hook_active: false }, env);
+    assert.notEqual(r?.decision, "block", `must not block: ${q}`);
+  }
+});
+
 console.log(failed === 0 ? "ALL PASS" : `FAILED: ${failed}`);
 process.exitCode = failed === 0 ? 0 : 1;
