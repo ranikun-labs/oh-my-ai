@@ -5,10 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, locateRule, motionFacts } from "./design-agent/context.mjs";
+import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, collectContext, collectKnowledge, createSourceReader, loadConfig, locateRule, measureInput, motionFacts } from "./design-agent/context.mjs";
+import { QUALITY_RULES, qualityRulesFor } from "./design-agent/plan.mjs";
 import { verifyRun, expertRulesValid } from "./design-agent/evidence.mjs";
 import { previewContext } from "./design-agent/design-steps.mjs";
-import { askedSchema, expertProduceBlock } from "./design-agent/prompts.mjs";
+import { askedSchema, expertProduceBlock, producePrompt } from "./design-agent/prompts.mjs";
 import {
   claimed, cli, EMPHASIS, fakeAi, fakeClaude, fakeVerify, forge, fresh, go, good, goal, html, LEVEL, NO_CLAIMS, pass, planAnswers, planOf, repo, shownBy, verdict, withRules, REQUEST,
 } from "./fixtures/design-agent/kit.mjs";
@@ -294,4 +295,86 @@ test("전달 못한 규칙 줄: 시안이 없거나 기록이 무효인 실행�
   assert.doesNotMatch(shownBy("verify", noVersion.runDir).stdout, /이 규칙 없이 만든 결과임/);
   const made = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
   assert.match(shownBy("status", made.runDir).stdout, /\(글자 수 상한을 넘어 넣지 못함\)\. 이 규칙 없이 만든 결과임$/m);
+});
+
+// ---- 소개 화면 전문 기준: 소개 화면의 새 화면·재설계에만 절을 더하고, 업무 화면·부분 수정은 예전과 같다. ----
+const INTRO_MOTION = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n### 1.11 불러오는 화면의 배치\n배치 본문-7111\n### 1.12 화면 쓰임새: 업무 화면과 소개 화면\n소개 본문-7112\n### 1.13 움직임 패턴 고르기 (권장)\n고르기 본문-7113\n### 1.14 다음\n다음 본문-7114\n## 2. 끝\n끝\n";
+const INTRO_LAYOUT = "# 반응형\n## 1. 정식\n### 1.1 구성 패턴 고르기 (권장)\n구성 본문-7201\n### 1.2 다음\n다음 본문-7202\n## 2. 끝\n끝\n";
+const INTRO_DECORATION = "# 장식\n## 1. 허용\n### 1.1 장식 개수와 자리 기준\n개수 본문-7301\n### 1.2 브랜드 표현 면과 정보를 담은 브랜드 머리 면\n면 본문-7302\n### 1.3 화면 목적별 브랜드 표현 강도\n강도 본문-7303\n## 2. 끝\n끝\n";
+const INTRO_FILES = { "docs/rules/motion.md": INTRO_MOTION, "docs/rules/responsive-layout.md": INTRO_LAYOUT, "docs/rules/decoration.md": INTRO_DECORATION };
+const INTRO_IDS = ["intro-motion", "intro-motion-pattern", "intro-layout", "intro-decoration-count", "intro-decoration-face"];
+const PART_REQUEST = `${REQUEST}\n요청 유형: 부분 수정`;
+/** surface와 상한을 정한 시험 저장소. 움직임·반응형·장식 정본은 같은 모양의 글을 넣는다. */
+const surfaceWorld = (surface, limit = 120000) => withRules(INTRO_FILES, config => {
+  if (surface !== "none") Object.assign(config.products.sample.screens.list, { surface });
+  config.limits.contextChars = limit;
+});
+function knowledgeFor(w, request = REQUEST) {
+  const config = loadConfig(w.configPath), reader = createSourceReader(config);
+  const context = collectContext({ config, reader, productId: "sample", screenId: "list", request });
+  const knowledge = collectKnowledge({ config, context, request });
+  return { context, knowledge };
+}
+const allText = context => context.bundle.documents().map(doc => doc.text).join("\n");
+
+test("소개 화면 새 화면: 소개 절과 감소·금지 절이 실리고 역할 문장이 바뀐다", () => {
+  const { context, knowledge } = knowledgeFor(surfaceWorld("intro"));
+  const status = Object.fromEntries(knowledge.expert.map(row => [row.id, row.status]));
+  for (const id of [...INTRO_IDS, "motion-reduced", "motion-forbidden"]) assert.equal(status[id], "PASS", id);
+  const text = allText(context);
+  for (const marker of ["소개 본문-7112", "고르기 본문-7113", "구성 본문-7201", "개수 본문-7301", "면 본문-7302", "감소 본문-7102", "금지 본문-7103"]) assert.ok(text.includes(marker), marker);
+  assert.ok(!text.includes("다음 본문-7114"), "다음 절은 싣지 않는다");
+  const prompt = producePrompt({ context, request: REQUEST });
+  assert.ok(prompt.includes("처음 온 사람이 제품을 이해하고 직접 써 보고 싶게 만드는"), "소개 역할 문장");
+  assert.ok(!prompt.includes("기존 제품의 화면을 개선하는"), "기존 화면 개선 문장은 빠진다");
+  assert.ok(prompt.includes("현재 화면이 있으면 그 기능과 필요한 정보를 빠뜨리지 않는다"), "정보 보존 문장은 남는다");
+});
+
+test("업무 화면·surface 없음·부분 수정: 소개 절과 소개 문장이 없고 기준 목록은 예전과 같다", () => {
+  const cases = [["task", REQUEST], [undefined, REQUEST], ["none", REQUEST], ["intro", PART_REQUEST]];
+  for (const [surface, request] of cases) {
+    const { context, knowledge } = knowledgeFor(surfaceWorld(surface ?? "none"), request);
+    assert.deepEqual(knowledge.expert.map(row => row.id), EXPERT_RULES.map(rule => rule.id), `${surface}: 기록 행 목록`);
+    assert.ok(!allText(context).includes("소개 본문-7112") && !allText(context).includes("구성 본문-7201"), `${surface}: 소개 절 없음`);
+    const prompt = producePrompt({ context, request });
+    assert.ok(!prompt.includes("처음 온 사람이"), `${surface}: 소개 문장 없음`);
+    assert.ok(prompt.includes("너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다."), `${surface}: 기존 문장 그대로`);
+  }
+});
+
+test("소개 화면 상한: 상한을 좁히면 빠진 절이 NOT_RUN으로 남고 받지 못한 기준 안내에 나오며 본문을 자르지 않는다", () => {
+  const full = knowledgeFor(surfaceWorld("intro")).context;
+  const total = measureInput({ context: full, request: REQUEST, limit: Infinity }).chars;
+  let found = null;
+  for (let cut = 0; cut <= 40 && !found; cut += 1) {
+    try {
+      const { context, knowledge } = knowledgeFor(surfaceWorld("intro", total - cut * 150));
+      const missed = knowledge.expert.filter(row => INTRO_IDS.includes(row.id) && row.status === "NOT_RUN");
+      if (missed.length > 0) found = { context, missed };
+    } catch (error) {
+      if (error.name !== "BlockedError") throw error;
+    }
+  }
+  assert.ok(found, "상한을 좁혀 소개 절 하나 이상이 빠지는 조건을 찾아야 한다");
+  assert.equal(found.missed[0].reason, "글자 수 상한을 넘어 넣지 못함");
+  // 빠진 절의 본문 표식은 글에 없어야 한다(잘린 절이 들어가지 않는다). 남은 절은 그대로 있다.
+  const marker = { "intro-motion": "소개 본문-7112", "intro-motion-pattern": "고르기 본문-7113", "intro-layout": "구성 본문-7201", "intro-decoration-count": "개수 본문-7301", "intro-decoration-face": "면 본문-7302" };
+  const text = allText(found.context);
+  for (const row of found.missed) assert.ok(!text.includes(marker[row.id]), `${row.id} 본문이 들어가지 않음`);
+  assert.ok(found.context.expert.some(row => row.status === "PASS" && INTRO_IDS.includes(row.id)) || found.missed.length === INTRO_IDS.length, "남은 소개 절은 그대로 있다");
+  // 받지 못한 기준 안내에 빠진 절의 NOT_RUN 이유가 나온다.
+  assert.match(expertProduceBlock(found.context), /받지 못한 전문 기준: .*글자 수 상한을 넘어 넣지 못함/);
+});
+
+test("제품 계약과 기초 규칙: 소개 화면에서도 필수 규칙은 모두 PASS이고 전체 목록에 남는다", () => {
+  const { context } = knowledgeFor(surfaceWorld("intro"));
+  assert.ok(context.requiredRules.length > 0);
+  assert.ok(context.requiredRules.every(row => row.status === "PASS"), JSON.stringify(context.requiredRules));
+});
+
+test("finish 설명: 소개 화면일 때만 한 줄이 더해지고 나머지 품질 기준은 그대로다", () => {
+  const line = "- (소개 화면만) 글과 구분선만 이어지고 제품 모습이 보이지 않으면 finish를 below로 한다.";
+  assert.equal(qualityRulesFor(false), QUALITY_RULES);
+  assert.equal(qualityRulesFor(true).replace(`\n${line}`, ""), QUALITY_RULES);
+  assert.ok(qualityRulesFor(true).includes(line));
 });

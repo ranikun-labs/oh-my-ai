@@ -178,7 +178,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     const craftFor = (mode, version, goal = false) => {
       const facts = expertFacts({ bundle: context.bundle, context, request });
       context.craftFile ??= readCraft();
-      const craft = { mode, plan: craftPlan({ mode, requestType: context.requestType.value, motion: facts.motionCode || facts.motionAsked, goal }), file: context.craftFile };
+      const craft = { mode, plan: craftPlan({ mode, requestType: context.requestType.value, motion: facts.motionCode || facts.motionAsked, goal, intro: facts.intro, file: context.craftFile }), file: context.craftFile };
       run.craft = [...(run.craft ?? []), craftRecord(craft, { step: mode, version })];
       return craftBlock(craft);
     };

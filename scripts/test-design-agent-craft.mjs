@@ -374,3 +374,25 @@ test("열람 기록: 전달하지 않은 이름을 읽었다고 적은 기록은
   assert.equal(referenceUseValid(wrong), false);
   assert.equal(referenceUseValid({ references: { delivered: [] }, reference_use: [] }), true);
 });
+
+// ---- 소개 화면 제작 절: 제작에서만 더하고, 상한을 넘으면 덜 필요한 마감 절 하나와 바꾼다. 상한은 올리지 않는다. ----
+test("소개 화면 제작 절: 제작에만 더하고 상한을 넘으면 finishLate와 바꾸며 상한은 그대로다", () => {
+  const file = readCraft();
+  assert.equal(file.status, "PASS");
+  assert.equal(CRAFT_CHAR_LIMIT, 1800, "상한은 올리지 않는다");
+  assert.equal(CRAFT_TITLES.intro, "소개 화면");
+  const section = file.sections.get("소개 화면");
+  assert.equal(section.split("\n").filter(line => line.startsWith("- ")).length, 5, "짧은 질문 다섯 개");
+  assert.ok(!/반드시|정답|이렇게 만들어/.test(section), "정답 모양을 강요하는 문장 금지");
+  const plain = craftPlan({ mode: "produce", requestType: "redesign", file });
+  assert.ok(!plain.keys.includes("intro") && plain.replaced === null, "소개 화면이 아니면 더하지 않는다");
+  const intro = craftPlan({ mode: "produce", requestType: "redesign", intro: true, file });
+  assert.deepEqual(intro.keys, ["common", "hierarchy", "finish", "finishLate", "intro", "trim"]);
+  assert.equal(intro.replaced, null);
+  const tight = craftPlan({ mode: "produce", requestType: "redesign", motion: true, intro: true, file });
+  assert.ok(tight.keys.includes("intro") && !tight.keys.includes("finishLate"), "상한을 넘으면 마감 절 하나와 바꾼다");
+  assert.equal(tight.replaced, "finishLate");
+  assert.ok(craftBlock({ plan: tight, file }).length <= CRAFT_CHAR_LIMIT);
+  assert.deepEqual(craftPlan({ mode: "revise", requestType: "redesign", goal: true, intro: true, file }).keys, ["fix", "finishLate"], "수정에는 더하지 않는다");
+  assert.deepEqual(craftPlan({ mode: "produce", requestType: "partial", intro: true, file }).keys, [], "부분 수정은 빈 목록");
+});
