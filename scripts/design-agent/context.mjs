@@ -848,6 +848,65 @@ const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/eviden
  * 관점, 질문, 결함 신호만 읽는다. 해결 방법은 제작이 정할 일이라 평가 입력에 넣지 않는다.
  * 표를 읽지 못하면 멈추지 않고 이유를 남긴다. 관점 이름과 문장은 Skill에만 있고 여기에는 위치만 둔다.
  */
+
+// ---- 화면 유형별 기본 구성 절 (Web UX Baseline). 명시 설정이 먼저, 없으면 원본·요청 신호. 신호가 없으면 아무것도 넣지 않는다. ----
+export const PATTERN_KIND = "pattern", PATTERN_CHECK_KIND = "pattern-check";
+export const PATTERN_DOC = "docs/rules/screen-patterns.md";
+const PATTERN_IDS = ["auth", "form"];
+/** 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다. 신호는 원본의 비밀번호 입력칸과 요청문의 로그인·회원가입 표현을 함께 본다. */
+export function patternFor({ setting, source, request }) {
+  if (setting !== undefined) {
+    if (!PATTERN_IDS.includes(setting)) throw new BlockedError("config_invalid", `pattern은 ${PATTERN_IDS.join(" 또는 ")}입니다.`);
+    return { id: setting, by: "setting" };
+  }
+  const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
+  if (password) return { id: "auth", by: "signal" };
+  if (form && /로그인 화면|로그인 페이지|회원가입|가입 화면/.test(request)) return { id: "auth", by: "signal" };
+  if (form && /제출|검증|오류 복구|입력 오류/.test(request)) return { id: "form", by: "signal" };
+  return { id: null, by: "none" };
+}
+const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다.";
+function checkRange(lines, start, end) {
+  const at = lines.slice(start, end + 1).findIndex(line => line.startsWith("#### 확인할 것"));
+  if (at < 0) return null;
+  const from = start + at;
+  const stop = lines.slice(from + 1, end + 1).findIndex(line => line.startsWith("#"));
+  return [from, stop < 0 ? end : from + stop];
+}
+function addScreenPattern({ config, context, request, type }) {
+  if (type !== "redesign") return { id: null, by: "partial", status: "NOT_RUN", reason: "부분 수정에는 넣지 않음" };
+  const sourceText = context.bundle.wholeTexts(["screen"]).join("\n");
+  const { id, by } = patternFor({ setting: context.screen.pattern, source: sourceText, request });
+  if (!id) return { id: null, by, status: "NOT_RUN", reason: "신호 없음" };
+  let file;
+  try { file = context.bundle.add(PATTERN_KIND, { repo: "design-system", path: PATTERN_DOC }, { inject: false }); }
+  catch (error) { if (!(error instanceof BlockedError)) throw error; return { id, by, status: "NOT_RUN", reason: "전달 안 함: 문서 없음" }; }
+  const lines = linesOf(file.text);
+  const main = sectionFor(lines, { heading: "## ", contains: `{#${id}}` });
+  if (!main) return { id, by, status: "NOT_RUN", reason: "전달 안 함: 절 없음" };
+  // 절이 다른 절을 가리키면(예: 인증 절이 폼 절을 함께 적용) 그 절도 넣고, 근거를 가리킨 절로 적는다.
+  const rows = [{ id, by, section: main }];
+  const [start0, end0] = main[0];
+  for (const other of PATTERN_IDS) {
+    if (other === id || !lines.slice(start0, end0 + 1).some(line => line.includes(`{#${other}}`))) continue;
+    const section = sectionFor(lines, { heading: "## ", contains: `{#${other}}` });
+    if (section) rows.push({ id: other, by: `${id}가 가리킴`, section });
+  }
+  const limit = config.limits.contextChars, before = measureInput({ context, request, limit: Infinity }).chars;
+  const sections = [], checks = [];
+  for (const row of rows) {
+    const [start, end] = row.section[0], check = checkRange(lines, start, end);
+    if (!check) return { id, by, status: "NOT_RUN", reason: `전달 안 함: 확인할 것 없음(${row.id})` };
+    context.bundle.add(PATTERN_KIND, { repo: "design-system", path: PATTERN_DOC }, { ranges: row.section });
+    context.bundle.add(PATTERN_CHECK_KIND, { repo: "design-system", path: PATTERN_DOC }, { ranges: [check] });
+    checks.push(lines.slice(check[0], check[1] + 1).join("\n"));
+    sections.push({ id: row.id, by: row.by, ranges: row.section, check_ranges: [check], sha256: sha256(lines.slice(start, end + 1).join("\n")) });
+  }
+  context.screenPatternCheck = `${checks.join("\n\n")}\n${PATTERN_NOTE}`;
+  const after = measureInput({ context, request, limit: Infinity }).chars;
+  if (after > limit) throw new BlockedError("context_too_large", `화면 기본 구성 절(${sections.map(row => row.id).join(", ")})을 넣으면 입력 상한(${limit}자)을 넘습니다(실제 ${after}자, 넣기 전 ${before}자). 자르지 않고 멈춥니다.`);
+  return { id, by, status: "PASS", path: PATTERN_DOC, sections, chars: after - before };
+}
 export function readReviewLenses(file = REVIEW_FILE) {
   const where = { source: "skills/design/references/evidence.md" };
   try {
@@ -898,6 +957,7 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   for (const source of config.skillRefs ?? []) add("skill", source);
   // 필수 규칙을 먼저 넣는다. §10.3은 강약 규칙과 겹치므로, 나중에 넣는 강약 절은 이미 있다고 보고 두 번 싣지 않는다.
   context.requiredRules = addRequiredRules({ config, context, request, type });
+  context.screenPattern = addScreenPattern({ config, context, request, type });
   // 사례는 참고 자료다. 판단 기준을 먼저 넣고 남은 자리에 넣는다.
   context.expression = addExpressionRules({ config, context, request });
   context.expert = addExpertRules({ config, context, request });

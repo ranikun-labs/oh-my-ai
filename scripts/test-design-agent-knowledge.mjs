@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { claimSources, judgeClaims, parseClaims } from "./design-agent/claims.mjs";
-import { REQUIRED_RULES, locateRequired, parseCaseIndex, pickCases, requestTypeOf, sha256 as digestOf } from "./design-agent/context.mjs";
+import { REQUIRED_RULES, locateRequired, parseCaseIndex, patternFor, pickCases, requestTypeOf, sha256 as digestOf } from "./design-agent/context.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { GATES, choiceReason } from "./design-agent/prompts.mjs";
 import {
@@ -725,4 +725,30 @@ test("상한 안내: 필수 규칙과 무관하게 이미 넘은 입력은 그�
   const r = await go(fakeAi(good, pass), { w: world({ mutate: config => { config.limits.contextChars = 100; } }) });
   assert.equal(r.run.blocked.code, "context_too_large");
   assert.ok(r.run.blocked.message.includes("필수 디자인 규칙과 무관하게"), r.run.blocked.message);
+});
+
+test("화면 기본 구성: 설정이 먼저, 없으면 원본·요청 신호로 고르고, 단어 하나만 스친 경우는 켜지 않는다", () => {
+  assert.deepEqual(patternFor({ setting: "auth", source: "", request: "" }), { id: "auth", by: "setting" });
+  assert.throws(() => patternFor({ setting: "login", source: "", request: "" }), { code: "config_invalid" });
+  assert.deepEqual(patternFor({ setting: undefined, source: "<input type=\"password\" />", request: "" }), { id: "auth", by: "signal" });
+  assert.deepEqual(patternFor({ setting: undefined, source: "<button>Google로 로그인</button>", request: "주문 목록을 고쳐 주세요" }), { id: null, by: "none" }, "문구 한 단어만으로 인증 절을 고르지 않는다");
+  assert.deepEqual(patternFor({ setting: undefined, source: "<form><input /></form>", request: "로그인 없이 보는 안내를 쉽게" }), { id: null, by: "none" }, "로그인 없이라는 말은 인증 화면이 아니다");
+  assert.deepEqual(patternFor({ setting: undefined, source: "<form><input /></form>", request: "회원가입 화면을 새로 만든다" }), { id: "auth", by: "signal" });
+});
+
+test("화면 기본 구성: 로그인 화면은 제작에 인증 절을, 평가에 그 절의 확인할 것만 받는다. 신호 없는 화면은 넣지 않는다", async () => {
+  const login = "export default () => <main><form><input name=\"email\" /><input type=\"password\" /><button>로그인</button></form></main>;\n";
+  const cfg = files => world({ files: { "screen.tsx": files }, mutate: config => { config.limits.contextChars = 200000; } });
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: cfg(login), request: "요청 유형: 새화면·재설계\n로그인 화면을 새로 만든다" });
+  const [produce, evaluate] = ai.calls.map(call => call.prompt);
+  assert.equal(r.run.screen_pattern?.id, "auth");
+  assert.equal(r.run.screen_pattern?.status, "PASS");
+  assert.deepEqual(r.run.screen_pattern?.sections.map(row => [row.id, row.by]), [["auth", "signal"], ["form", "auth가 가리킴"]], "인증 절이 가리킨 폼 절도 같이 넣고 이유를 적는다");
+  assert.ok(produce.includes("쓸 부품") && produce.includes("주 행동은 로그인 하나다"), "제작 요청문에 인증 절 전체가 들어간다");
+  assert.ok(evaluate.includes("헤더와 본문에 같은 인증 행동이 중복되는가"), "평가 요청문에 확인할 것이 들어간다");
+  assert.ok(!evaluate.includes("주 행동은 로그인 하나다") && !evaluate.includes("쓸 부품") && evaluate.includes("[조작] 로그인 실패 뒤 입력이 남는가?"), "평가에는 확인할 것만 넣는다");
+  const plain = await go(fakeAi(good, pass), { w: cfg("export default () => <p>주문 목록</p>;\n"), request: "요청 유형: 새화면·재설계\n주문 목록을 새로 만든다" });
+  assert.equal(plain.run.screen_pattern?.status, "NOT_RUN");
+  assert.equal(plain.run.screen_pattern?.reason, "신호 없음");
 });
