@@ -317,10 +317,12 @@ describe("동의 단계: 로그인 + 유효한 기존 동의가 있어야만 cod
     assert.ok((await finishConsent(c, uid)).code);
     const key = { pk: consentKey(ACCOUNT, CLIENT_ID) };
     const row = ddb.rawGet(CONSENT, key);
-    ddb.rawPut(CONSENT, { ...row, consentedAt: now() - 8 * HOUR - 120 });
+    // 저장값을 한 번만 계산해 저장과 비교에 같이 쓴다(now()를 따로 읽으면 초가 넘어갈 때 어긋난다).
+    const old = now() - 8 * HOUR - 120;
+    ddb.rawPut(CONSENT, { ...row, consentedAt: old });
     const r = await restartWithoutConsent(c, { query: authQuery("s-2") });
     assert.equal(codeOf(r.login.location), null, "재로그인에 동의 확인이 없으면 code가 없다");
-    assert.equal(ddb.rawGet(CONSENT, key).consentedAt, now() - 8 * HOUR - 120, "옛 동의 행을 고치지 않는다");
+    assert.equal(ddb.rawGet(CONSENT, key).consentedAt, old, "옛 동의 행을 고치지 않는다");
   });
 
   test("폐기(연결 해제) 뒤 재연결 전에는 code가 없고, 해제 뒤 명시 동의 확정 뒤에만 code가 나온다", async () => {
