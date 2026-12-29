@@ -80,6 +80,7 @@ PR을 올릴 때 위에서부터 보고 처음 맞는 줄을 고른다. 애매�
 - 다른 저장소 PR(중앙 실행, RPL-541): 워크플로 `auto-review-central.yml`(수동 실행 `workflow_dispatch`)을 Owner가 실행한다. 대상은 `platform-services`·`platform-infra`·`harness-foundation-docs` 3곳뿐이고, 입력은 저장소·PR 번호·고정 HEAD 전체 SHA·깊이(`light`|`deep`, 기본 `deep`)다. 실행은 dev에서 시작한 경우만 된다.
   - 쓰는 법: GitHub Actions 화면에서 `auto-review-central`을 골라 위 입력을 넣고 실행한다. 같은 저장소·PR·HEAD·깊이의 이전 실행이 하나라도 있으면 호출하지 않는다(실패한 실행 포함).
   - 판정: 대상 PR이 열려 있고 dev 대상이며 포크가 아니고 공개 저장소이며 HEAD가 입력과 같아야 한다. 차단 경로(인증·IAM·토큰·비밀·마이그레이션·스키마·삭제·철회·배포·보안 설정·Terraform·`.github/workflows/`)가 하나라도 있으면 호출 0회다. 이때 로컬 독립 검수를 쓴다.
+  - 인증 조건(운영 세션 몫, Owner가 추가): 기존 규칙은 `pull_request_target`과 라벨 워크플로에만 고정되어 있다. 중앙 실행이 동작하려면 연결 규칙(federation rule)을 하나 더 추가해야 한다. 조건은 이벤트 이름 `workflow_dispatch`, 워크플로 참조가 이 저장소 dev 브랜치의 `auto-review-central.yml`, Environment `ai-review`다. 식별자 값은 이 문서에 적지 않는다.
   - 대상 코드는 실행하지 않는다. git 객체만 임시 디렉터리에 가져와 diff 입력으로만 쓴다. PR 제목·본문은 작성자의 주장으로만 전달된다.
   - 결과 위치: 이 실행의 요약(GITHUB_STEP_SUMMARY)뿐이다. 대상 저장소 PR에는 아무것도 쓰지 않는다. 결과 문구는 라벨 경로와 같은 "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님"이다.
   - 한계: 실패한 실행도 중복으로 막으므로 NOT_RUN 결과를 같은 HEAD로 다시 돌릴 수 없다(새 커밋이 필요). 중복 조회는 최근 100개 실행 안에서만 본다. 차단 기준이 엄격해 검수 가능한 PR 비율이 낮다(2026-12-22 이후 병합 PR 기준, 저장소별로 12%~59%). 연결 규칙(federation rule)이 이 파일 경로와 workflow_dispatch를 허용하는지는 운영 세션에서 확인해야 하며 이 문서는 그 상태를 단정하지 않는다.
