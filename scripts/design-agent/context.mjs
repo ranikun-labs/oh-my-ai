@@ -875,15 +875,19 @@ const EXCLUDED_BEFORE = new RegExp(`\\b(?:except(?: for)?|excluding|exclude|(?:e
 // 그 화면으로 가는 링크, 비슷하게 만들 본보기, 앞뒤 순서를 말한 것은 만들 대상이 아니다.
 const REFERRED_AFTER = /^(?:(?:으로|로)\s*(?:가는|이동|연결|돌아가|넘어가|보내)|(?:으로|로|의)?\s*링크|처럼|(?:과|와)\s*(?:같|비슷)|\s*(?:이후|다음|[후전](?=에|\s)))/;
 const REFERRED_BEFORE = /\b(?:(?:links?|buttons?|redirects?|go|back|navigates?) to|like|similar to|after|before)\s+(?:(?:the|a|an|our)\s+)?$/i;
+// 유형 표에 없는 "이름 + 화면/페이지"는 다른 화면이다. 지시·상태·기기를 말하는 말과 꾸미는 말("깔끔한 화면")은 이름이 아니다.
+const NAMED_SCREEN = new RegExp(`([가-힣\\w-]+)\\s*(?:(?:화면|페이지)${JOSA}|(?:page|screen)s?\\b)`, "gi");
+const NOT_A_NAME = /^(?:이|그|저|본|새|첫|한|빈|위|아래|기존|현재|지금|해당|전체|모든|원래|이전|다음|다시|새로|웹|모바일|데스크톱|pc|this|that|the|an?|new|existing|current|whole|entire|same|our|my|web|mobile|desktop|redesign|rebuild|improve|update|fix)$|(?:는|은|된|운|던|를|을|에서|대로|으로|부터|[가-힣]{2}한)$/i;
 const PATTERN_GUIDE = `필요하면 화면 설정에 pattern(${PATTERN_IDS.join(" 또는 ")})을 적는다`;
 
-/** 요청문에서 유형별로 가리킨 자리를 찾는다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
+/** 요청문에서 유형별로 가리킨 자리를 찾는다. 유형 표에 없는 이름의 화면은 other로 센다. 앞 유형이 가져간 자리("로그인 폼")는 뒤 유형이 다시 세지 않는다. */
 function mentionsOf(sentence) {
   let rest = sentence;
   const found = [];
-  for (const { id, target } of PATTERN_TYPES) {
-    rest = rest.replace(target, (text, at) => {
-      const before = sentence.slice(0, at), after = sentence.slice(at + text.length);
+  for (const { id, target } of [...PATTERN_TYPES, { id: "other", target: NAMED_SCREEN }]) {
+    rest = rest.replace(target, (text, ...groups) => {
+      if (id === "other" && NOT_A_NAME.test(groups[0])) return text;
+      const at = groups.find(Number.isInteger), before = sentence.slice(0, at), after = sentence.slice(at + text.length);
       const use = EXCLUDED_AFTER.test(after) || EXCLUDED_BEFORE.test(before) ? "excluded" : REFERRED_AFTER.test(after) || REFERRED_BEFORE.test(before) ? "referred" : "target";
       found.push({ id, use });
       return "\0".repeat(text.length);
@@ -903,7 +907,7 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
   }
   const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
   const body = request.replace(REQUEST_TYPE_LINE, ""), sentences = body.split(/[.!?。\n]+/);
-  const all = sentences.flatMap(mentionsOf);
+  const every = sentences.flatMap(mentionsOf), all = every.filter(item => item.id !== "other");
   const seen = password || form || all.length > 0 || /로그인|회원 ?가입|비밀번호|\b(?:log[ -]?in|sign[ -]?(?:in|up)|password)\b/i.test(body);
   const none = reason => ({ id: null, by: "none", reason: seen ? `${reason}. ${PATTERN_GUIDE}` : reason, ...(seen ? { notice: true } : {}) });
 
@@ -916,8 +920,10 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
   const pool = acting.some(text => HAS_SCREEN.test(text)) ? acting : acting.length > 0 || declared ? sentences : [];
   const targets = pool.flatMap(mentionsOf).filter(item => item.use === "target").map(item => item.id);
   const excluded = id => !targets.includes(id) && all.some(item => item.id === id && item.use === "excluded");
+  // 다른 화면을 이름으로 가리켰으면 원본의 비밀번호 칸(예: 설정 화면의 비밀번호 변경)만으로 인증 화면이라 보지 않는다.
+  const elsewhere = !targets.includes("auth") && every.some(item => item.id === "other" && item.use === "target");
   if (type === "redesign") {
-    if (password && !excluded("auth")) return { id: "auth", by: "signal" };
+    if (password && !elsewhere && !excluded("auth")) return { id: "auth", by: "signal" };
     if (form && !excluded("form") && !targets.includes("auth") && /제출|검증|오류 복구|입력 오류/.test(body)) return { id: "form", by: "signal" };
   }
   const hit = PATTERN_IDS.find(id => targets.includes(id));
@@ -925,6 +931,7 @@ export function patternFor({ setting, source, request, type = "redesign" }) {
   if (all.some(item => item.use === "excluded")) return none("요청문이 그 화면을 제외해 켜지 않음");
   if (all.some(item => item.use === "referred")) return none("링크나 본보기로만 말한 화면이라 켜지 않음");
   if (all.length > 0) return none("만들기·수정 대상인지 애매해 켜지 않음");
+  if (seen && elsewhere) return none("요청문이 다른 화면을 이름으로 가리켜 원본의 입력칸만으로는 켜지 않음");
   return none(seen ? "인증·폼으로 보이지만 요청문에서 대상 화면을 찾지 못해 켜지 않음" : "신호 없음");
 }
 // 확인할 것 제목은 문서마다 ###이나 ####일 수 있다. 다음 제목 전까지를 한 덩어리로 본다.
