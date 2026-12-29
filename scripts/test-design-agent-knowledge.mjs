@@ -866,3 +866,40 @@ test("화면 기본 구성: 요청 유형 판정을 거친 실행에서도 대�
   assert.ok(plain.prompts.length >= 3 && plain.prompts.every(text => !text.includes("화면 기본 구성") && !text.includes("screen-patterns")), "신호가 없으면 제작·평가·수정 요청문이 그대로다");
   assert.ok(!shownBy("status", plain.r.runDir).stdout.includes("화면 기본 구성"));
 });
+
+test("화면 기본 구성: 원본의 비밀번호 칸·폼은 요청문이 지금 화면을 가리킬 때만 신호로 쓰고, 아니면 안내를 남긴다", () => {
+  const SUBMIT_FORM = "<form><input/></form>";
+  const TABLE = [
+    ["설정을 개선해 줘", PASSWORD_FORM, null], ["프로필 편집을 개선해 줘", PASSWORD_FORM, null], ["Redesign settings", PASSWORD_FORM, null],
+    ["계정 관리를 처음부터 다시 만들어 줘", PASSWORD_FORM, null], ["Improve the profile editor", PASSWORD_FORM, null], ["알림 설정을 새로 만들어 줘", PASSWORD_FORM, null],
+    ["설정을 개선해 줘. 모바일 화면도 고려해 줘", PASSWORD_FORM, null], ["설정 폼을 개선해 줘", PASSWORD_FORM, "form"],
+    ["주문 목록을 개선하고 제출 버튼을 키워 줘", SUBMIT_FORM, null], ["설정 화면의 제출 버튼을 키워 줘", SUBMIT_FORM, null],
+    ["이 화면을 다시 만들어 줘", PASSWORD_FORM, "auth"], ["현재 화면을 개선해 줘", PASSWORD_FORM, "auth"], ["Redesign this page", PASSWORD_FORM, "auth"], ["이 폼을 다시 만들어 줘", PASSWORD_FORM, "auth"],
+    ["", PASSWORD_FORM, "auth"], ["이 화면의 제출 버튼을 키워 줘", SUBMIT_FORM, "form"],
+  ];
+  const wrong = TABLE.map(([request, source, want]) => [request, want, patternFor({ source, request })]).filter(([, want, got]) => got.id !== want || (want === null && !got.notice));
+  assert.deepEqual(wrong, []);
+});
+
+test("화면 기본 구성: 리뉴얼·정리·필요 같은 말도 만들기·수정으로 읽고, 색·문구만 바꾸는 요청은 그대로 끈다", () => {
+  for (const request of ["로그인 화면 리뉴얼", "로그인 화면을 정리해 줘", "로그인 화면이 필요해", "로그인 화면 제목을 크게", "Modernize the login page", "Refresh the login page", "We need a login page"]) assert.equal(patternFor({ source: "", request }).id, "auth", request);
+  for (const request of ["이 화면은 색상만 수정이 필요해", "이 화면의 글자만 크게 바꿔 줘", "이 화면의 문구만 정리해 줘", "We only need to change the colors on this page"]) assert.equal(patternFor({ source: PASSWORD_FORM, request }).id, null, request);
+});
+
+test("화면 기본 구성: 평가에는 제품 요구가 먼저라고 알리고, 켜졌을 때도 전달한 절과 이유를 요약에 보인다", async () => {
+  const ai = fakeAi(good, pass);
+  const r = await go(ai, { w: world({ mutate: config => { config.limits.contextChars = 200000; } }), request: "로그인 화면을 만들어 줘" });
+  assert.ok(ai.calls[1].prompt.includes("승인된 제품 요구와 다르면 제품을 따르고, 기본안과 다르다는 이유만으로 must로 적지 않는다."));
+  assert.match(shownBy("status", r.runDir).stdout, /화면 기본 구성: auth, form 절을 전달함\(고른 이유: 요청문이 가리킨 화면\)/);
+});
+
+test("화면 기본 구성: 확인할 것 제목 아래에 항목이 없으면 빠진 절과 같이 멈춘다", async () => {
+  const w = world({ mutate: (config, repos) => {
+    config.limits.contextChars = 200000;
+    fs.writeFileSync(path.join(repos.design, "docs/rules/screen-patterns.md"), "## 폼 제출·검증·오류 복구 {#form}\n### 기본안\n- 입력이 남는다.\n### 확인할 것\n\n나중에 적는다.\n### 다음\n- 다른 항목\n");
+    git(repos.design, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "항목 제거");
+  } });
+  const r = await go(fakeAi(good, pass), { w, request: "문의 폼을 만들어 줘" });
+  assert.deepEqual([r.run.result, r.run.blocked?.code], ["BLOCKED", "pattern_section_missing"]);
+  assert.match(r.run.blocked.message, /확인할 것.*항목/);
+});
