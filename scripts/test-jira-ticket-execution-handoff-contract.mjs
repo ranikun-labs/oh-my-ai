@@ -193,6 +193,8 @@ check("new ticket rules (whole-project search, parent/link decision, read-back) 
   assert.ok(policy.includes("검색은 RPL 프로젝트 전체(JQL)"), "execution-policy item 1 must state whole-project search");
   assert.ok(policy.includes("Foundation Portfolio Governance v1.4 §3.8"), "execution-policy item 3 must point to Foundation §3.8");
   assert.ok(harness.includes("프로젝트 전체에서 찾고"), "harness 티켓 먼저 제안 must state whole-project search");
+  assert.ok(ticketSkill.includes("Before the Preview, confirm the work has its own completion criteria"), "jira-ticket C must check separate completion criteria");
+  assert.ok(policy.includes("기존 티켓·상위와 별개인 완료 조건이 있을 때만 새로 만들고"), "execution-policy 3 must state the separate completion criteria rule");
 });
 
 if (failures) {
