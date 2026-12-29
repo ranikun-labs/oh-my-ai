@@ -1131,7 +1131,8 @@ test("installer in a temp copy with temp HOME: a conflicting install keeps the u
   // 독립된 복사본(자체 .git)과 임시 HOME 에서만 돌린다.
   const copyRoot = fs.mkdtempSync(path.join(tempRoot, "installer-copy-"));
   const copy = path.join(copyRoot, "repo");
-  const skip = (src) => !src.split(path.sep).some((part) => part === ".git" || part === "node_modules");
+  // 최상위 .oh-my-ai 는 실행 중 상태 폴더라 다른 시험이 동시에 파일을 만들고 지운다. 복사 대상에서 뺀다.
+  const skip = (src) => !path.relative(repoRoot, src).split(path.sep).some((part, index) => part === ".git" || part === "node_modules" || (index === 0 && part === ".oh-my-ai"));
   fs.cpSync(repoRoot, copy, { recursive: true, filter: skip });
   git(copy, ["init", "-q"]);
   const home = path.join(copyRoot, "home");
@@ -1158,7 +1159,8 @@ function realInstallFixture(label) {
     const base = fs.mkdtempSync(path.join(tempRoot, "real-install-"));
     const seed = path.join(base, "seed");
     realRemote = path.join(base, "remote.git");
-    const skip = (src) => !path.relative(repoRoot, src).split(path.sep).some((part) => part === ".git" || part === "node_modules");
+    // 최상위 .oh-my-ai 는 실행 중 상태 폴더라 다른 시험이 동시에 파일을 만들고 지운다. 복사 대상에서 뺀다.
+    const skip = (src) => !path.relative(repoRoot, src).split(path.sep).some((part, index) => part === ".git" || part === "node_modules" || (index === 0 && part === ".oh-my-ai"));
     fs.cpSync(repoRoot, seed, { recursive: true, filter: skip, verbatimSymlinks: true });
     git(base, ["init", "-q", "-b", "main", seed]);
     git(seed, ["add", "-f", "-A"]);
