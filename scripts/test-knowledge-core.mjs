@@ -354,6 +354,129 @@ test("RPL-418 작성 규칙: 따옴표 없는 한 줄 superseded_by [[ID]]는 �
   assert.equal(r2.reason, "unparsed_relation");
 });
 
+// ---------- RPL-683: 결정 기록 파일의 결정 하나하나 ----------
+const dec = (id, status, body = "") => `## ${id} — ${id} 공통어 제목\n\n${status}\n**Owner:** architecture\n\n### Decision\n\n본문 ${id}\n${body}\n---\n\n`;
+const st = v => `**Status:** ${v}`;
+const LOG = "docs/decisions/decision-log.md";
+const logFile = (sections, status = "draft") => `---\ntitle: Decision Log\nstatus: ${status}\n---\n\n# Decision Log\n\n## 1. 목적\n\n${sections}`;
+const LOG_OPTS = { types: ["spec", "adr", "decision"], includeDraft: false, noPartial: false };
+function snapOf(files, keys = ["공통어"], opts = {}) {
+  const manifest = serializeManifest(buildManifestFromSource(fakeSource(files)).manifest);
+  return judgeSnapshot({ repoId: "r1", ref: "origin/main", source: fakeSource({ ...files, [MANIFEST_FILE]: manifest }), opts: { ...LOG_OPTS, ...opts }, keys });
+}
+// 결정 id → "판정/사유"
+function verdicts(sections, { keys, opts, status, files = {} } = {}) {
+  const d = snapOf({ [LOG]: logFile(sections, status), ...files }, keys, opts).judged.decisions ?? { results: [], excluded: [] };
+  return Object.fromEntries([...d.results.map(r => [r.id, `${r.eligibility}/${r.reason ?? ""}`]), ...d.excluded.map(r => [r.id, `excluded/${r.reason}`])]);
+}
+
+test("RPL-683: 초안 파일 안의 승인된 결정만 effective 로 나오고 파일 자체의 판정은 그대로다", () => {
+  const files = { [LOG]: logFile(dec("DEC-016", st("accepted")) + dec("DEC-017", st("accepted_with_constraints")) + dec("DEC-128", st("proposed"))) };
+  const snap = snapOf(files, ["공통어", "decision-log"]);
+  assert.deepEqual(snap.judged.results, []);
+  assert.deepEqual(snap.judged.excluded.map(e => [e.id, e.reason]), [["decision-log", "draft_hidden"]]);
+  const { results, excluded } = snap.judged.decisions;
+  assert.deepEqual(results[0], { repo: "r1", id: "DEC-016", path: LOG, type: "decision", title: "DEC-016 — DEC-016 공통어 제목", status: "accepted", eligibility: "effective", effective_scope: null, superseded_by: [], matched: ["공통어"] });
+  assert.deepEqual([results[1].id, results[1].status, results[1].status_raw, results[1].eligibility], ["DEC-017", "accepted", "accepted_with_constraints", "effective"]);
+  assert.deepEqual(excluded.map(e => [e.id, e.reason, e.status_raw]), [["DEC-128", "decision_not_accepted", "proposed"]]);
+});
+
+test("RPL-683: 검색어가 없거나 결정이 맞지 않거나 유형이 다르면 decisions 를 만들지 않는다", () => {
+  const files = { [LOG]: logFile(dec("DEC-016", st("accepted"))), "adr/ADR-0001.md": ADR1 };
+  for (const [keys, opts] of [[[], {}], [["없는말"], {}], [["decision-log"], {}], [["공통어"], { types: ["adr"] }]]) assert.ok(!("decisions" in snapOf(files, keys, opts).judged), JSON.stringify([keys, opts]));
+});
+
+test("RPL-683: 상태 값별 판정", () => {
+  const cases = {
+    "accepted": "effective/", "accepted_with_constraints": "effective/",
+    "accepted (잠정)": "uncertain/decision_status_note", "accepted_with_constraints (구현 전)": "uncertain/decision_status_note", "accepted / EFFECTIVE": "uncertain/decision_status_note", "accepted.": "uncertain/decision_status_note", "Accepted": "uncertain/decision_status_note",
+    "proposed (승인 전)": "uncertain/unmapped_status", "strategy direction": "uncertain/unmapped_status", "active": "uncertain/unmapped_status",
+    "proposed": "excluded/decision_not_accepted", "candidate": "excluded/decision_not_accepted", "deferred": "excluded/decision_not_accepted", "experiment": "excluded/decision_not_accepted", "open": "excluded/decision_not_accepted", "rejected": "excluded/decision_not_accepted",
+    "superseded": "excluded/superseded_status", "deprecated": "excluded/deprecated",
+  };
+  for (const [value, want] of Object.entries(cases)) assert.equal(verdicts(dec("DEC-1", st(value)))["DEC-1"], want, value);
+  for (const value of ["proposed", "deferred", "experiment", "open"]) assert.equal(verdicts(dec("DEC-1", st(value)), { opts: { includeDraft: true } })["DEC-1"], "draft/decision_not_accepted", value);
+  assert.equal(verdicts(dec("DEC-1", st("rejected")), { opts: { includeDraft: true } })["DEC-1"], "excluded/decision_not_accepted");
+});
+
+test("RPL-683: 상태 줄을 하나로 읽지 못하면 uncertain 이다", () => {
+  const unreadable = "uncertain/decision_status_unreadable";
+  const cases = {
+    없음: "",
+    둘: `${st("accepted")}\n${st("accepted")}`,
+    "문장형(DEC-219)": "- 상태: 발효 방향 승인. `main` 병합부터 적용한다.",
+    "문장형(DEC-233)": "- 상태: 방향 승인. 계약은 발효 전 draft이며 이 병합만으로 발효되지 않는다.",
+    "강조 없음": "Status: accepted",
+    "목록": "- **Status:** accepted",
+    "문장형과 함께": `${st("accepted")}\n- 상태: 발효 전`,
+    "펜스 안": "```text\n**Status:** accepted\n```",
+    "주석 안": "<!--\n**Status:** accepted\n-->",
+    "H3 뒤": `### 상태\n\n${st("accepted")}`,
+    "빈 값": "**Status:**",
+  };
+  for (const [name, line] of Object.entries(cases)) assert.equal(verdicts(dec("DEC-1", line))["DEC-1"], unreadable, name);
+});
+
+test("RPL-683: 같은 id 가 둘 이상이거나 문서 id 와 겹치면 uncertain 이고 항목은 하나다", () => {
+  const two = snapOf({ [LOG]: logFile(dec("DEC-1", st("accepted")) + dec("DEC-1", st("accepted"))) }).judged.decisions;
+  assert.deepEqual(two.results.map(r => [r.id, r.eligibility, r.reason]), [["DEC-1", "uncertain", "duplicate_decision_id"]]);
+  assert.equal(verdicts(dec("DEC-1", st("accepted")) + "## DEC-1: 다른 표기\n\n본문\n")["DEC-1"], "uncertain/duplicate_decision_id");
+  assert.equal(verdicts(dec("DEC-0009", st("accepted")), { files: { "docs/decisions/DEC-0009.md": DRAFT } })["DEC-0009"], "uncertain/duplicate_decision_id");
+});
+
+test("RPL-683: 구조화된 대체 필드는 어느 쪽에 적어도, 펜스 안이어도 uncertain 이다", () => {
+  const relation = "uncertain/decision_relation";
+  const pair = (one, two) => { const v = verdicts(dec("DEC-1", st("accepted"), one) + dec("DEC-2", st("accepted"), two)); return [v["DEC-1"], v["DEC-2"]]; };
+  const none = "supersedes: []\nsuperseded_by: none\n";
+  assert.deepEqual(pair(none, none), ["effective/", "effective/"]);
+  assert.deepEqual(pair("superseded_by:\n\n---\n", "supersedes: 없음 (DEC-1을 대체하지 않는다)\n"), ["effective/", "effective/"]);
+  for (const one of ["superseded_by: DEC-9", "superseded_by: [DEC-2 (일부)]", "```text\npartial_superseded_by:\n  - DEC-2\n```", "superseded_by:\n\n- 새 정책 문서", "**Superseded by:** ADR-0001"]) assert.equal(pair(`${one}\n`, "")[0], relation, one);
+  for (const two of ["supersedes: [DEC-1]", "```yaml\npartial_supersedes:\n  - DEC-7\n  - DEC-1 (일부)\n```", "partial_supersedes: DEC-7의 범위와\n이어진 줄의 DEC-1 범위", "- supersedes: DEC-1"]) assert.deepEqual(pair("", `${two}\n`), [relation, "effective/"], two);
+  // id 앞부분만 같은 결정은 걸리지 않는다.
+  assert.deepEqual(pair("", "supersedes: [DEC-10]\n"), ["effective/", "effective/"]);
+  const listed = snapOf({ [LOG]: logFile(dec("DEC-1", st("accepted")) + dec("DEC-2", st("accepted"), "supersedes: [DEC-1]\n")) }).judged.decisions;
+  assert.deepEqual(listed.results[0].superseded_by, ["DEC-2"]);
+});
+
+test("RPL-683: 다른 결정의 상태 줄이 대체한다고 적으면 uncertain, 대체하지 않는다고 적으면 그대로다", () => {
+  const v = status => verdicts(dec("DEC-1", st("accepted")) + dec("DEC-2", st(status)))["DEC-1"];
+  assert.equal(v("accepted. DEC-1을 부분 대체한다"), "uncertain/decision_relation");
+  assert.equal(v("accepted. DEC-1을 대체하지 않는다"), "effective/");
+});
+
+test("RPL-683: 다른 상태 칸이 승인과 어긋나면 uncertain 이다", () => {
+  const v = line => verdicts(dec("DEC-1", `${st("accepted")}\n${line}`))["DEC-1"];
+  for (const line of ["**Document lifecycle:** candidate", "**Document lifecycle:** draft (검토 중)", "ADR document status: in_review; 미확정", "문서 상태: 발효 전"]) assert.equal(v(line), "uncertain/decision_status_conflict", line);
+  for (const line of ["**Document lifecycle:** accepted (v1.3)", "**Implementation status:** not_started", "구현 상태: 계약 문구만 개정했다.", "```text\n- Status: candidate\n```"]) assert.equal(v(line), "effective/", line);
+});
+
+test("RPL-683: 펜스·주석 안의 절, OPEN-, 자리표시, 다른 파일은 결정으로 보지 않는다", () => {
+  const inner = dec("DEC-5", st("accepted"));
+  assert.deepEqual(verdicts(`\`\`\`\`md\n\`\`\`\n${inner}\`\`\`\`\n<!--\n${inner}-->\n## OPEN-001 — 공통어\n\n${st("accepted")}\n## DEC-번호 — 공통어\n\n${st("accepted")}\n`), {});
+  assert.equal(snapOf({ "docs/decisions/notes.md": logFile(inner) }).judged.decisions, undefined);
+});
+
+test("RPL-683: 닫히지 않은 펜스가 있는 절은 uncertain 이고, 그 안에 묻힌 대체 표시도 놓치지 않는다", () => {
+  const v = verdicts(dec("DEC-1", st("accepted")) + dec("DEC-2", st("accepted"), "```text\n열린 펜스\n") + dec("DEC-3", st("accepted"), "supersedes: [DEC-1]\n"));
+  assert.deepEqual(v, { "DEC-1": "uncertain/decision_relation", "DEC-2": "uncertain/decision_status_unreadable" });
+});
+
+test("RPL-683: 파일 자체가 폐기·대체·불확실이면 결정을 effective 로 내지 않는다", () => {
+  const one = dec("DEC-1", st("accepted"));
+  assert.equal(verdicts(one, { status: "deprecated" })["DEC-1"], "excluded/deprecated");
+  assert.equal(verdicts(one, { status: "superseded" })["DEC-1"], "excluded/superseded_status");
+  assert.equal(verdicts(one, { status: "알 수 없음" })["DEC-1"], "uncertain/unmapped_status");
+  assert.equal(verdicts(one, { status: "accepted" })["DEC-1"], "effective/");
+});
+
+test("RPL-683: decisionBody 는 그 결정의 절만 원문 그대로 잘라 낸다", () => {
+  const text = logFile(dec("DEC-1", st("accepted"), "```text\n## DEC-9 — 예시\n```\n") + dec("DEC-2", st("accepted")));
+  const body = core.decisionBody(text, "DEC-1");
+  assert.ok(body.startsWith("## DEC-1 — ") && body.includes("DEC-9") && !body.includes("DEC-2"));
+  assert.ok(text.includes(body));
+  assert.equal(core.decisionBody(text, "DEC-9"), null);
+});
+
 if (failed) {
   console.log(`${failed} knowledge core test(s) failed`);
   process.exit(1);

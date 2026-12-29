@@ -231,6 +231,7 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
   const allResults = [];
   const allExcluded = [];
   const allWarnings = [];
+  const decisions = { results: [], excluded: [] };
   selected.forEach((repo, i) => {
     const s = settled[i];
     coverage[repo.id] = s.coverage;
@@ -238,8 +239,13 @@ export async function runKnowledgeResolve(args, { repos, env = process.env, fetc
     if (s.judged) {
       allResults.push(...s.judged.results.map(r => toResult(r, true)));
       allExcluded.push(...s.judged.excluded.map(e => toExcluded(e, true)));
+      decisions.results.push(...(s.judged.decisions?.results ?? []).map(r => toResult(r, true)));
+      decisions.excluded.push(...(s.judged.decisions?.excluded ?? []).map(e => toExcluded(e, true)));
     }
   });
+  // 결정 기록 파일의 결정(RPL-683)은 모든 문서 뒤에 붙인다. 상한에서 기존 문서를 밀어내지 않는다.
+  allResults.push(...decisions.results);
+  allExcluded.push(...decisions.excluded);
 
   // 응답에 실제로 나갈 항목(잘린 뒤)에서만 effective_from 경고를 만든다. 그 뒤 경고 목록 전체를 자른다.
   const shownResults = allResults.slice(0, MAX_RESULTS);

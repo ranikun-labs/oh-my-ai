@@ -237,3 +237,29 @@ describe("doc_missing → source_removed (MCP v2)와 CLI 경로 무변경", () =
     }
   });
 });
+
+describe("결정 기록 파일의 결정 (RPL-683)", () => {
+  const LOG = ["---", "status: draft", "effective_from: 2026-01-01", "---", "# Decision Log", "",
+    "## DEC-016 — retriever 분리", "", "**Status:** accepted", "",
+    "## DEC-020 — retriever 시험", "", "**Status:** experiment", "",
+    "## DEC-219 — retriever 문장형", "", "- 상태: 방향 승인. 발효 전 draft", ""].join("\n");
+  const runWith = files => runKnowledgeResolve({ topic: "retriever" }, {
+    repos: [REPO], env: ALLOW_ENV, fetchImpl: fakeGithub({ "acme/docs-a": buildRepoFixture({ files }) }).fetchImpl, readOptions: { timeoutMs: 200 },
+  });
+
+  test("서버도 같은 코어로 판정하고 기존 스키마를 지킨다. 결정은 문서 뒤에 붙는다", async () => {
+    const out = await runWith({ ...FILES, "docs/decisions/decision-log.md": LOG });
+    assert.deepEqual(outputErrors(out), []);
+    assert.deepEqual(out.results.slice(-2).map(r => [r.id, r.eligibility, r.reason, r.effective_from, r.verified]), [["DEC-016", "effective", undefined, null, true], ["DEC-219", "uncertain", "decision_status_unreadable", null, true]]);
+    assert.deepEqual(out.excluded.map(e => [e.id, e.reason, e.status_raw]), [["decision-log", "draft_hidden", undefined], ["DEC-020", "decision_not_accepted", "experiment"]]);
+  });
+
+  test("결정이 많아도 상한에서 기존 문서를 밀어내지 않는다", async () => {
+    const many = Array.from({ length: 60 }, (_, i) => `## DEC-${300 + i} — retriever ${i}\n\n**Status:** accepted\n\n`).join("");
+    const out = await runWith({ ...FILES, "docs/decisions/decision-log.md": `---\nstatus: draft\n---\n# Decision Log\n\n${many}` });
+    const before = await run({ topic: "retriever" });
+    assert.deepEqual(out.results.slice(0, before.results.length).map(r => r.id), before.results.map(r => r.id));
+    assert.equal(out.counts.results, before.results.length + 60);
+    assert.equal(out.truncated_results.results, true);
+  });
+});
