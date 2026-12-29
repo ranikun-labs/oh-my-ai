@@ -1993,17 +1993,45 @@ check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the appro
   const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
     { encoding: "utf8", env: { TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...iso.env, ...approvedEnv, AI_INSTRUCTIONS_DIR: fx.repo } });
   const installed = fs.existsSync(iso.defaultFile) ? fs.readFileSync(iso.defaultFile, "utf8") : null;
-  const after = checkoutState(fx.repo);
   const problems = [];
+  // 읽기 실패(git 오류 등)도 판정에 넣는다. 잡아서 문제로 남기므로 통과로 이어지지 않는다.
+  let after = null;
+  try {
+    after = checkoutState(fx.repo);
+  } catch (error) {
+    problems.push(`checkout read failed: ${oneLine(error.message, 200)}`);
+  }
   if (r.status !== 0) problems.push(`exit expected=0 actual=${r.status} signal=${r.signal}`);
   if (installed !== fx.text) problems.push(`installed file differs: expected_bytes=${fx.text.length} actual_bytes=${installed === null ? "missing" : installed.length}`);
-  CHECKOUT_LABELS.forEach((label, i) => {
-    if (before[i] !== after[i]) problems.push(`${label} changed: expected=${oneLine(before[i], 120)} actual=${oneLine(after[i], 120)}`);
-  });
+  if (after) {
+    CHECKOUT_LABELS.forEach((label, i) => {
+      if (before[i] !== after[i]) problems.push(`${label} changed: expected=${oneLine(before[i], 120)} actual=${oneLine(after[i], 120)}`);
+    });
+  }
   if (problems.length) {
     const approved = approvedEnv[APPROVED_ENV].slice(0, 12);
-    const worktrees = git(fx.repo, ["worktree", "list", "--porcelain"]).split("\n").filter(l => l.startsWith("worktree "));
-    throw new Error(`FX-MP-084 ${problems.join("; ")}; approved_commit=${approved}; leftover_worktrees=${worktrees.length} [${worktrees.map(l => oneLine(l, 120)).join(" | ")}]; stdout_tail="${oneLine(r.stdout)}"; stderr_tail="${oneLine(r.stderr)}"`);
+    let worktreeText;
+    try {
+      const worktrees = git(fx.repo, ["worktree", "list", "--porcelain"]).split("\n").filter(l => l.startsWith("worktree "));
+      worktreeText = `${worktrees.length} [${worktrees.map(l => oneLine(l, 120)).join(" | ")}]`;
+    } catch (error) {
+      worktreeText = `unreadable: ${oneLine(error.message, 160)}`;
+    }
+    // 4개 실행의 거부 사유(skip·install-approved·code·reasons 줄)를 골라 한 줄로 모은다. 끝부분만으로는 잘린다.
+    // "reasons": [ 다음 줄들(사유 문자열)도 닫는 ] 전까지 함께 모은다.
+    const outLines = r.stdout.split("\n");
+    const reasonLines = [];
+    outLines.forEach((l, i) => {
+      if (/\[model-policy\] (skip|install-approved):|"code":/.test(l)) reasonLines.push(l);
+      if (/"reasons"/.test(l)) {
+        for (let j = i; j < outLines.length && j < i + 8; j += 1) {
+          reasonLines.push(outLines[j]);
+          if (j > i && /^\s*\]/.test(outLines[j])) break;
+        }
+      }
+    });
+    const reasons = oneLine(reasonLines.join(" | "), 2000);
+    throw new Error(`FX-MP-084 ${problems.join("; ")}; approved_commit=${approved}; leftover_worktrees=${worktreeText}; reasons="${reasons}"; stdout_tail="${oneLine(r.stdout)}"; stderr_tail="${oneLine(r.stderr)}"`);
   }
 });
 
