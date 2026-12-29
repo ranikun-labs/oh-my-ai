@@ -262,12 +262,15 @@ export function createOAuthLambdaHandler(options) {
 
   return async function oauthLambdaHandler(event = {}) {
     // 요청마다 거절 사유 범위를 연다. 상세 사유가 남으면 라이브러리 이벤트(grant.error)는 같은 요청에서 추가 줄을 쓰지 않는다.
-    const response = await runRefusalScope(() => handleOAuthRequest(event));
-    try {
-      if (response && typeof response === "object") logHttpRefusal(response.statusCode, event?.rawPath ?? "/", response.body, { loginCallbackPath });
-    } catch {
-      // 로그 실패가 응답을 바꾸지 않는다.
-    }
-    return response;
+    // 4xx 한 줄도 같은 범위에서 쓴다(/authorize 거절의 오류 코드를 범위에서 읽는다, RPL-605).
+    return runRefusalScope(async () => {
+      const response = await handleOAuthRequest(event);
+      try {
+        if (response && typeof response === "object") logHttpRefusal(response.statusCode, event?.rawPath ?? "/", response.body, { loginCallbackPath });
+      } catch {
+        // 로그 실패가 응답을 바꾸지 않는다.
+      }
+      return response;
+    });
   };
 }

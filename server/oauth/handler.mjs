@@ -7,7 +7,7 @@ import { loadProviderKeys } from "./keys.mjs";
 import { createProviderConfig } from "./provider-config.mjs";
 import { createDynamoAdapterFactory, createDynamoReadStore, runInRevocationScope, runInRotationScope } from "./dynamo-adapter.mjs";
 import { createAccessVerifier } from "./verify-access.mjs";
-import { onGrantError } from "./refusal-log.mjs";
+import { onAuthorizationError, onGrantError } from "./refusal-log.mjs";
 
 const REVOCATION_PATH = "/revoke";
 
@@ -32,6 +32,7 @@ export function isRevocationPath(rawUrl) {
  * @param {{client: object, commands: object, tableName: string, accountStatusTable: string}} deps.dynamo
  * @param {{hasExplicitConsent: Function}} deps.consent
  * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, 없으면 꺼짐)
+ * @param {boolean} [deps.officialClients] 공식 앱 주소 등록 스위치(RPL-605, 없으면 꺼짐)
  * @param {() => number} [deps.now]
  */
 export async function createOAuthService(deps) {
@@ -43,11 +44,13 @@ export async function createOAuthService(deps) {
     client: deps.dynamo.client, commands: deps.dynamo.commands, tableName: deps.dynamo.tableName, accountStatusTable: deps.dynamo.accountStatusTable,
   });
   const config = createProviderConfig({
-    documentScopes: typeof deps.documentScopesSince === "number", clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
+    documentScopes: typeof deps.documentScopesSince === "number", officialClients: deps.officialClients === true, clients: deps.clients, resourceId: deps.resourceId, keys, adapter: adapterFor, consent: deps.consent, accountStore: readStore, now, interactionBase: deps.interactionBase, authStartRecorder: deps.authStartRecorder,
   });
   const provider = new Provider(deps.issuer, config);
   // 라이브러리 거절(없는·이미 쓴 갱신 토큰, 클라이언트·범위·대상 불일치 등)을 고정 사유 한 줄로 남긴다. 응답은 바꾸지 않는다.
   provider.on("grant.error", (ctx, err) => onGrantError(ctx, err));
+  // /authorize의 거절 화면은 HTML이라 본문에서 오류 코드를 읽지 못한다. 오류 코드만 요청 범위에 남겨 4xx 한 줄에 쓴다(RPL-605).
+  provider.on("authorization.error", (ctx, err) => onAuthorizationError(ctx, err));
   const providerCallback = provider.callback();
   return {
     provider,

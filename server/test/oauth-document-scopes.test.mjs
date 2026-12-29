@@ -150,12 +150,12 @@ describe("스위치: 값이 정확히 on일 때만 켜진다", () => {
     assert.deepEqual(JSON.parse((await get(w.on, "/.well-known/oauth-authorization-server")).body).scopes_supported, [MCP, "documents:read", "documents:create", "openid"]);
   });
 
-  test("on이어도 문서 권한은 devai-claude만 요청할 수 있다(인증 계약 부록 T.2). ChatGPT 앱은 mcp:read만 된다", async () => {
+  test("on이면 ChatGPT 앱도 문서 읽기·만들기까지 요청할 수 있다.(인증 계약 부록 T.2, RPL-605)", async () => {
     const w = await world();
     const start = async (scope) => (await w.on({ rawPath: "/authorize", headers: {}, requestContext: { http: { method: "GET", sourceIp: "203.0.113.40" } }, rawQueryString: new URLSearchParams({
       client_id: "devai-chatgpt", response_type: "code", redirect_uri: CHATGPT_CALLBACK_URI, scope, resource: RESOURCE, state: "s", code_challenge: "A".repeat(43), code_challenge_method: "S256",
     }).toString() })).headers.location;
-    assert.equal(paramOf(await start(WIDE), "error"), "invalid_scope");
+    assert.match(await start(WIDE), /oauth-consent/);
     assert.match(await start(MCP), /oauth-consent/);
   });
 
