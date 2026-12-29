@@ -30,9 +30,10 @@ requireText("description: new ops call condition", description, "운영 적용")
 requireText("description: deploy approval condition", description, "배포 승인");
 requireText("description: ops phrase", description, "운영에 써도");
 requireText("description: exclusion of ordinary coding", description, "ordinary coding");
-requireText("description: exclusion of DEV-only work", description, "DEV-only");
+// DEV라는 이유로 안전하다고 읽히는 문구는 쓰지 않는다(DEV 제외 문구는 없어야 한다)
+if (/\bDEV\b/.test(description)) problems.push("description must not mention DEV (DEV 제외 문구 금지)");
 // 기존 호출 조건이 남아 있는지
-for (const old of ["architecture", "ADR", "정본", "대체", "검수 교훈", "반복 지적", "review lessons"]) {
+for (const old of ["architecture", "ADR", "최신 ADR·spec", "정본", "대체", "검수 교훈", "반복 지적", "review lessons"]) {
   requireText("description: existing call condition kept", description, old);
 }
 requireText("description: resolver command", description, "ohmyai knowledge resolve");
@@ -50,7 +51,8 @@ if (start < 0) {
   if (sectionLines > 20) problems.push(`new section should stay about 15 lines (now ${sectionLines})`);
   requireText("section: when to use", section, "쓰는 때");
   requireText("section: when not to use", section, "쓰지 않는 때");
-  requireText("section: stop condition", section, "멈춘다");
+  requireText("section: no extra search after the steps", section, "더 찾지 않");
+  if (/DEV/.test(section)) problems.push("section must not mention DEV (DEV 제외 문구 금지)");
   requireText("section: no full search", section, "전체 검색");
   requireText("section: unverified rule", section, "확인하지 못함");
   requireText("section: no-problem rule", section, "문제 없음");
