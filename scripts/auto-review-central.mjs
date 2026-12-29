@@ -13,21 +13,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
-import { centralDedupeKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, centralDedupeKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const API = "https://api.github.com";
 const CENTRAL_WORKFLOW_FILE = "auto-review-central.yml";
 const FILE_LIST_CAP = 3000; // GitHub 파일 목록 API 상한. 이 값에 닿으면 전체를 봤다고 볼 수 없어 판정 불가다.
 const ENV_PREFIXES = /^(ANTHROPIC_|AI_REVIEW_|ACTIONS_ID_)/;
 
-const blockedResult = (input, reasons) => ({
-  status: "BLOCKED",
-  reason: `${reasons.join("; ")} → 로컬 독립 검수 사용(호출 0회)`,
+// 결과 객체. 입력 값은 형식 검사를 통과한 것만 싣는다(형식이 틀리면 null).
+const resultWith = (status, input, reasons, tail) => ({
+  status,
+  reason: `${reasons.join("; ")}${tail}`,
   repo: input?.repo ?? null,
   pr: input?.pr ?? null,
   head_sha: input?.head ?? null,
   api_calls: 0,
   scope: { kind: "NONE", prev_head: null, reason: "유료 호출 전에 막힘", merge_base: null },
+});
+const blockedResult = (input, reasons) => resultWith("BLOCKED", input, reasons, " → 로컬 독립 검수 사용(호출 0회)");
+// 형식이 맞는 값만 결과에 싣는다.
+const checkedView = (repo, pr, head) => ({
+  repo: CENTRAL_REPOS.includes(repo) ? repo : null,
+  pr: /^[1-9][0-9]{0,8}$/.test(String(pr ?? "")) ? Number(pr) : null,
+  head: typeof head === "string" && /^[0-9a-f]{40}$/.test(head) ? head : null,
 });
 
 // GitHub 읽기 전용 조회. 실패는 예외로 돌려 호출자가 판정 불가로 막게 한다. 응답 본문·토큰은 오류에 싣지 않는다.
@@ -76,7 +84,8 @@ export async function readPriorRuns({ fetchImpl, token, oma, key, currentRunId }
   const data = await ghGet(fetchImpl, `repos/${oma}/actions/workflows/${CENTRAL_WORKFLOW_FILE}/runs?per_page=100&event=workflow_dispatch`, token);
   if (!data || !Array.isArray(data.workflow_runs)) return null;
   return data.workflow_runs
-    .filter((r) => r?.display_title === key && String(r.id) !== String(currentRunId))
+    // 현재 실행보다 작은 run id 만 이전 실행으로 본다(현재 실행 ID 는 숫자여야 한다, 호출자가 확인).
+    .filter((r) => r?.display_title === key && Number.isSafeInteger(Number(r.id)) && Number(r.id) < Number(currentRunId))
     .map((r) => String(r.id));
 }
 
@@ -103,10 +112,17 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
   const head = env.HEAD;
   const depth = env.DEPTH;
   const parsed = parseCentralInput({ repo, pr, depth, head });
-  if (!parsed.ok) return { result: blockedResult({ repo, pr, head }, parsed.reasons), exitCode: 0, dedupeKey: null };
+  if (!parsed.ok) return { result: blockedResult(checkedView(repo, pr, head), parsed.reasons), exitCode: 0, dedupeKey: null };
   const input = parsed.input;
   const key = centralDedupeKey(input);
   const oma = env.GITHUB_REPOSITORY ?? "ranikun-labs/oh-my-ai";
+  // 재실행(run_attempt 가 1 이 아님, 없음 포함)은 같은 실행 ID 를 공유하므로 중복 확인이 틀릴 수 있다. 조회 전에 막는다.
+  if (env.GITHUB_RUN_ATTEMPT !== "1") return { result: blockedResult(input, ["재실행이거나 실행 시도 번호 확인 불가(중복 확인 불가)"]), exitCode: 0, dedupeKey: key };
+  if (!/^[0-9]{1,18}$/.test(env.GITHUB_RUN_ID ?? "")) return { result: blockedResult(input, ["현재 실행 ID 확인 불가(중복 확인 불가)"]), exitCode: 0, dedupeKey: key };
+  // 중앙 전용 연결 식별자. 비어 있으면 기존 라벨 경로의 식별자로 대체하지 않고 호출 0회로 NOT_RUN 한다.
+  if (typeof env.ANTHROPIC_FEDERATION_RULE_ID !== "string" || env.ANTHROPIC_FEDERATION_RULE_ID.trim() === "") {
+    return { result: resultWith("NOT_RUN", input, ["중앙 전용 연결 식별자(ANTHROPIC_CENTRAL_FEDERATION_RULE_ID) 없음"], " (호출 0회)"), exitCode: 0, dedupeKey: key };
+  }
 
   const safe = async (fn) => {
     try {
@@ -160,7 +176,9 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
 async function main() {
   const token = process.env.GITHUB_TOKEN ?? "";
   const { result, exitCode } = await runCentral({ env: process.env, fetchImpl: fetch, token });
-  const md = renderComment(result);
+  // 실행 요약에 대상 저장소와 PR 번호를 먼저 보인다(형식이 맞는 값만, 아니면 UNKNOWN).
+  const target = `- 대상 저장소·PR: ${result.repo ?? "UNKNOWN"}#${result.pr ?? "UNKNOWN"}`;
+  const md = `${target}\n\n${renderComment(result)}`;
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
   if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
   process.stdout.write(`auto-review-central: ${result.status}\n`);

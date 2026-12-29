@@ -18,9 +18,14 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 // 대상 저장소용 차단(대소문자 무시). 인증·권한·IAM·OAuth·토큰·비밀·identity·migration·DB schema·삭제/erase/withdrawal·배포 워크플로·Terraform·보안 설정.
 const CENTRAL_BLOCK_RE = new RegExp(
   [
-    "auth", "permission", "rbac", "iam", "oauth", "token", "secret", "password", "credential", "identity",
-    "migration", "schema", "erase", "withdraw", "delete", "deploy", "security", "cors", "csp",
-    "\\.tf$", "\\.tfvars$", "\\.github/workflows/", "(^|/)terraform/",
+    // 인증·권한·세션·신원 계열(JWT·OIDC·블랙리스트 등 실제 파일명에서 확인한 낱말 포함)
+    "auth", "permission", "rbac", "iam", "oauth", "oidc", "jwt", "jwk", "token", "secret", "password", "credential",
+    "identity", "trust", "admin", "session", "login", "blacklist", "grant", "revok", "revoc",
+    // 삭제·파기·정책·부트스트랩 계열
+    "migration", "schema", "erase", "withdraw", "delete", "destroy", "purge", "policy", "policies", "bootstrap",
+    "deploy", "security", "cors", "csp",
+    // 경로·확장자: CI 설정 전체, Terraform·HCL 설정, 스키마·인증서·키 파일
+    "\\.github/", "\\.tf$", "\\.tfvars", "\\.hcl", "\\.sql$", "\\.pem$", "\\.key$", "(^|/)terraform/",
   ].join("|"),
   "i",
 );
@@ -42,8 +47,11 @@ export function isCentralBlockedPath(p) {
 export function parseCentralInput({ repo, pr, depth, head } = {}) {
   const reasons = [];
   if (!CENTRAL_REPOS.includes(repo)) reasons.push("저장소가 허용 목록(platform-services·platform-infra·harness-foundation-docs) 밖");
-  const prNum = typeof pr === "number" ? pr : typeof pr === "string" && /^[0-9]{1,9}$/.test(pr) ? Number(pr) : NaN;
-  if (!Number.isInteger(prNum) || prNum <= 0) reasons.push("PR 번호가 양의 정수가 아님");
+  // PR 번호는 첫 자리가 1~9이고 최대 9자리인 숫자 문자열(또는 그 숫자)만 받는다. 0·앞자리 0·부호·공백·문자는 막는다.
+  const prText = typeof pr === "number" && Number.isSafeInteger(pr) ? String(pr) : typeof pr === "string" ? pr : "";
+  const prOk = /^[1-9][0-9]{0,8}$/.test(prText);
+  const prNum = prOk ? Number(prText) : NaN;
+  if (!prOk) reasons.push("PR 번호 형식 오류(1~9로 시작하는 숫자 9자리 이내)");
   if (!CENTRAL_DEPTHS.includes(depth)) reasons.push("깊이가 light·deep 이 아님");
   if (typeof head !== "string" || !FULL_SHA.test(head)) reasons.push("고정 HEAD 가 소문자 40자 전체 SHA 가 아님");
   return reasons.length === 0
