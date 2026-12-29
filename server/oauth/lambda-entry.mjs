@@ -12,6 +12,7 @@
 //   - 저장소 스로틀·일시 오류(503)는 503 StorageUnavailable로 응답한다 (#419 규칙). 원문 오류는 넣지 않는다.
 //   - 응답 목표는 10초 이내다. 저장소가 그보다 오래 걸리면 503 StorageUnavailable로 닫는다.
 //   - AWS를 호출하지 않는다. 서비스 객체(createOAuthService 결과)는 호출자가 주입한다. 배포 연결은 NOT_RUN.
+import { logHttpRefusal, runRefusalScope } from "./refusal-log.mjs";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { isOriginAllowed } from "../src/request-guard.mjs";
@@ -174,7 +175,7 @@ export function createOAuthLambdaHandler(options) {
   if (typeof resourceId !== "string" || resourceId === "") throw new Error("resourceId가 없다");
   const prm = buildProtectedResourceMetadata({ resourceId, issuer, documentScopes });
 
-  return async function oauthLambdaHandler(event = {}) {
+  const handleOAuthRequest = async function handleOAuthRequest(event = {}) {
     const { http, method, path, headers } = readRequest(event);
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
     // Origin 판정. 기본은 MCP 요청 검사와 같다(request-guard.isOriginAllowed, 허용 목록 없음: Origin이 있으면 거부).
@@ -257,5 +258,16 @@ export function createOAuthLambdaHandler(options) {
       // 예외 내용·요청 본문·토큰은 응답에 넣지 않는다.
       return jsonResult(500, { error: "server_error" });
     }
+  };
+
+  return async function oauthLambdaHandler(event = {}) {
+    // 요청마다 거절 사유 범위를 연다. 상세 사유가 남으면 라이브러리 이벤트(grant.error)는 같은 요청에서 추가 줄을 쓰지 않는다.
+    const response = await runRefusalScope(() => handleOAuthRequest(event));
+    try {
+      if (response && typeof response === "object") logHttpRefusal(response.statusCode, event?.rawPath ?? "/", response.body, { loginCallbackPath });
+    } catch {
+      // 로그 실패가 응답을 바꾸지 않는다.
+    }
+    return response;
   };
 }
