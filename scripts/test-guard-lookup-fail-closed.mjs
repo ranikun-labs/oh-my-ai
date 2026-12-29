@@ -125,6 +125,17 @@ try {
     check(`깨진 전역 설정, ${name}: 내장 명령 허용`, decision(guard("git status")) === "allow", "deny");
   }
   process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  // 저장소를 쓸 수 있는지는 git이 내는 글이 아니라 종료 상태로 가른다(글은 git 버전마다 다르다).
+  const byState = [
+    ["저장소는 되는데 설정만 못 읽음", fakePath('case "$*" in *rev-parse*) exit 0 ;; *-C*) echo "fatal: bad config" >&2; exit 128 ;; esac; exit 1'), "deny"],
+    ["저장소 확인이 신호로 끝남", fakePath('case "$*" in *rev-parse*) exit 137 ;; *-C*) echo "fatal: bad config" >&2; exit 128 ;; esac; exit 1'), "deny"],
+    ["처음 보는 글로 저장소를 못 쓴다고 함", fakePath('case "$*" in *-C*) echo "fatal: unfamiliar" >&2; exit 128 ;; esac; exit 1'), "allow"],
+    ["모든 조회가 128", fakePath("exit 128"), "deny"],
+  ];
+  for (const [label, dir, want] of byState) for (const [name, guard] of guards) {
+    const out = withPath(dir, () => guard("git unset-name"));
+    check(`${label}, ${name}: ${want}`, decision(out) === want, show(out));
+  }
   // 5. 판정 밖의 조회(Jira 생성 검사, pre-push 훅): 답이 없으면 관리 대상으로 본다.
   const killed = faults[0][1];
   const outside = path.join(top, "outside");
@@ -135,6 +146,17 @@ try {
   const context = (cwd) => resolveGuardContext({ cwd, gitDir: null, workTree: null }, {}).optedIn;
   check("저장소 조회 실패: 관리 대상", withPath(killed, () => context(repo)) === true, false);
   check("표시 없는 저장소: 관리 대상 아님", context(repo) === false && context(path.join(top, "none")) === false, true);
+  // 저장소를 따로 지정한 호출은 그 저장소를 읽지 못하면 관리 대상으로 본다.
+  const pointed = { cwd: outside, gitDir: path.join(repo, ".git"), workTree: null };
+  for (const code of [128, 137]) {
+    const dir = fakePath(`exit ${code}`);
+    check(`지정한 저장소 조회 실패 ${code}: 관리 대상`, withPath(dir, () => resolveGuardContext(pointed, {}).optedIn) === true, false);
+    const out = withPath(dir, () => jira(`git --git-dir=${pointed.gitDir} push origin feat/no-key`, outside));
+    check(`지정한 저장소 조회 실패 ${code}: 키 없는 push 거부`, decision(out) === "deny", show(out));
+  }
+  check("지정하지 않은 저장소 조회 실패 137: 관리 대상", withPath(fakePath("exit 137"), () => context(outside)) === true, false);
+  check("지정한 저장소를 읽음: 관리 대상 아님", resolveGuardContext(pointed, {}).optedIn === false, true);
+  check("저장소 아닌 폴더: 관리 대상 아님", context(outside) === false, true);
   // 6. 이름이 맞는 관리 대상 저장소의 원격을 읽지 못하면 그 저장소의 규칙을 적용한다.
   const managed = path.join(top, "managed");
   initRepo(managed);
@@ -143,7 +165,24 @@ try {
   git(managed, "remote", "add", "origin", "https://github.com/example/managed.git");
   const create = (slug) => jira(`gh pr create -R ${slug} --title "x" --head feat/x`);
   check("형제 저장소: 거부", decision(create("example/managed")) === "deny", show(create("example/managed")));
-  writeFileSync(path.join(managed, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/example/managed.git\n[broken\n');
+  const beside = path.join(top, "beside");
+  mkdirSync(beside);
+  initRepo(path.join(beside, "repo"));
+  git(managed, "worktree", "add", "-q", "--detach", path.join(beside, "tree"));
+  mkdirSync(path.dirname(path.join(beside, "tree", OPT_IN_MARKER)), { recursive: true });
+  writeFileSync(path.join(beside, "tree", OPT_IN_MARKER), "");
+  const unreadable = (url) => writeFileSync(path.join(managed, ".git", "config"), `[remote "origin"]\n\turl = ${url}\n[broken\n`);
+  for (const name of ["managed-tools", "managed.tools", "managed2"]) {
+    unreadable(`https://github.com/example/${name}.git`);
+    check(`이름이 더 긴 저장소 ${name}: 허용`, decision(create("example/managed")) === "allow", show(create("example/managed")));
+  }
+  for (const url of ["https://github.com/example/managed", "git@github.com:example/managed.git", "https://github.com/Example/Managed/"]) {
+    unreadable(url);
+    check(`원격을 읽지 못한 형제 저장소 ${url}: 거부`, decision(create("example/managed")) === "deny", show(create("example/managed")));
+  }
+  unreadable("https://github.com/example/managed.git");
+  const fromTree = jira('gh pr create -R example/managed --title "x" --head feat/x', path.join(beside, "repo"));
+  check("원격을 읽지 못한 형제 작업 폴더(worktree): 거부", decision(fromTree) === "deny", show(fromTree));
   check("원격을 읽지 못한 형제 저장소: 거부", decision(create("example/managed")) === "deny", show(create("example/managed")));
   check("다른 저장소 PR: 허용", decision(create("example/other")) === "allow", show(create("example/other")));
 } finally {

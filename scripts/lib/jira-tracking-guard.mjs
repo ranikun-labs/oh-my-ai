@@ -900,13 +900,13 @@ function cloudUnknownEvent(words, cwd, cause) {
 }
 
 // RPL-520: the value of an alias, null when it is not set, undefined when git did not say. `config --get` exits 0 (value) or 1 (not
-// set). When the directory, its .git or its config cannot be used (or the line has yet to create it), the user's own config still
-// applies, so it is asked from a neutral directory. Every other status can hide an alias, and ends a judgement. The C locale keeps
-// git's message readable here; it is never shown.
+// set). When git can use no repository there (both queries exit 128: a missing directory, a broken .git or config), the user's own
+// config still applies, so it is asked from a neutral directory. Every other status can hide an alias, and ends a judgement. Only exit
+// statuses count: git's messages differ between versions.
 function aliasValue(base, name) {
-  const ask = args => judgeSpawn([...args, "config", "--get", `alias.${name}`], { cwd: "/", env: { ...process.env, LC_ALL: "C" } });
+  const ask = args => judgeSpawn([...args, "config", "--get", `alias.${name}`], { cwd: "/" });
   let result = ask(base);
-  if (base.length && result.status === 128 && /^fatal: (?:bad config|not a git repository|cannot change to)/mu.test(result.stderr)) result = ask([]);
+  if (base.length && result.status === 128 && judgeSpawn([...base, "rev-parse", "--git-dir"], { cwd: "/" }).status === 128) result = ask([]);
   if (result.status === 0) return result.stdout.trim();
   if (result.status === 1) return null;
   if (judgeDeadline !== null) endJudging(`exit ${result.status}`);
@@ -1246,7 +1246,10 @@ export function resolveGuardContext(target, options = {}) {
   if (target.workTree) base.push(`--work-tree=${target.workTree}`);
   const found = judgeSpawn([...base, "rev-parse", "--absolute-git-dir"], { cwd: target.cwd });
   const gitDir = found.status === 0 ? found.stdout.trim() : null;
-  const unanswered = lookupFault(found, target.cwd) !== null; // RPL-520: outside a judgement only (the pre-push hook)
+  // RPL-520: no answer is not "no repository". Exit 128 means "not a repository" only for a plain directory: a call that names its git
+  // directory points at one, so there any failure counts.
+  const unanswered = lookupFault(found, target.cwd) !== null
+    || (found.status !== 0 && (Boolean(target.gitDir) || (found.status !== null && found.status !== 128)));
   let root = null;
   if (gitDir) {
     root = path.basename(gitDir) === ".git"
@@ -1306,10 +1309,17 @@ function cannotNameSlug(dir, slug) {
     return !/include|worktreeconfig|insteadof|\\/u.test(text) && !text.includes(slug.split("/")[1]);
   } catch { return false; } // a worktree's .git file, or unreadable: ask git
 }
-// RPL-520: an opted-in checkout whose own config names the slug, for when git cannot read its origin.
+// RPL-520: an opted-in checkout whose own config names the slug, for when git cannot read its origin. In a worktree .git is a file that
+// points to its git directory, and the config is in the common one.
 function namesOptedInSlug(dir, slug) {
+  if (!isFile(path.join(dir, OPT_IN_MARKER))) return false;
   try {
-    return isFile(path.join(dir, OPT_IN_MARKER)) && readFileSync(path.join(dir, ".git", "config"), "utf8").toLowerCase().includes(slug);
+    let gitDir = path.join(dir, ".git");
+    if (isFile(gitDir)) gitDir = path.resolve(dir, readFileSync(gitDir, "utf8").replace(/^gitdir:/u, "").trim());
+    const common = path.join(gitDir, "commondir");
+    if (isFile(common)) gitDir = path.resolve(gitDir, readFileSync(common, "utf8").trim());
+    const words = readFileSync(path.join(gitDir, "config"), "utf8").toLowerCase().split(/[\s"'=;#]+/u);
+    return words.map(word => word.replace(/\/+$/u, "").replace(/\.git$/u, "")).some(word => word === slug || word.endsWith(`/${slug}`) || word.endsWith(`:${slug}`));
   } catch { return false; }
 }
 function findCheckoutBySlug(slug, repoRoot) {
