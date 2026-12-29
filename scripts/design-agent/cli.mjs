@@ -79,10 +79,11 @@ function missedRulesLine(record, head = "전달 못한 디자인 규칙", tail =
   const latest = new Map();
   for (const rules of [record?.expression_rules, record?.required_rules, record?.expert_rules]) {
     if (!Array.isArray(rules)) continue;
-    for (const rule of rules) if (rule !== null && typeof rule === "object" && !Array.isArray(rule)) latest.set(typeof rule.id === "string" ? rule.id : Symbol(), rule);
+    // 수정 자료에 못 넣은 것은 제작 때의 기록과 따로 센다. 한쪽에 넣었다고 다른 쪽의 빠짐을 가리지 않는다.
+    for (const rule of rules) if (rule !== null && typeof rule === "object" && !Array.isArray(rule)) latest.set(typeof rule.id === "string" ? `${rule.stage === "revise" ? "revise|" : ""}${rule.id}` : Symbol(), rule);
   }
   const missed = [...latest.values()].filter(rule => rule.status === "NOT_RUN");
-  const label = rule => (typeof rule.label === "string" ? rule.label : String(rule.id ?? "이름 없음")), why = rule => (typeof rule.reason === "string" && rule.reason !== "" ? rule.reason : "이유 없음");
+  const label = rule => `${rule.stage === "revise" ? "수정 단계 " : ""}${typeof rule.label === "string" ? rule.label : String(rule.id ?? "이름 없음")}`, why = rule => (typeof rule.reason === "string" && rule.reason !== "" ? rule.reason : "이유 없음");
   // tail이 빈 문자열이면 "이 규칙 없이 만든 결과임"을 붙이지 않는다(시안이 없거나 기록이 무효인 실행).
   return missed.length > 0 ? [`${head} ${missed.length}개: ${missed.map(rule => `${label(rule)}(${why(rule)})`).join(", ")}.${tail ? ` ${tail}` : ""}`] : [];
 }
@@ -103,6 +104,7 @@ function verdictLines({ status, run, runDir }) {
     `디자인 품질: 합격 여부는 판정하지 않음. ${evaluated ? `${adviceSummary(run, runDir)}${partial}` : `평가하지 못함${unusable ? `(${unusable})` : ""}`}`,
     `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
     ...missedRulesLine(run, undefined, run.final_version && !["INVALIDATED", "FAILED"].includes(status) ? undefined : ""),
+    ...missedRulesLine({ expert_rules: run.evaluation_rules }, "평가 기준 빠짐", "이 기준 없이 평가함"),
     ...contentLines(run, of, { unusable, evaluated, partial }),
   ];
 }

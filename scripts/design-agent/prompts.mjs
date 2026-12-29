@@ -1,7 +1,7 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
-import { COPY_KIND, INTRO_KIND, VOICE_KIND, EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, isIntroBuild, lensQuestions, sha256 } from "./context.mjs";
+import { COPY_KIND, INTRO_KIND, VOICE_KIND, EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, EXPERT_RULES, INTRO_RULES, BlockedError, collectGapAnswers, colorTable, isIntroBuild, lensQuestions, locateRule, motionFacts, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 import { copyBlock, copyDefects, copyEvaluateBlock, copyRecord, judgeCopy } from "./copy.mjs";
@@ -72,11 +72,17 @@ const TWO_LAYERS = [
   "- 순서 번호, 상태, 선택, 정보를 전하는 요소는 브랜드 강조의 개수로 세지 않는다.",
 ];
 /** 넣은 기준이나 받지 못한 기준(NOT_RUN)이 있을 때만 블록을 낸다. 조건이 안 맞아 뺀 기준(SKIPPED)은 말하지 않는다. */
-const allExpert = context => [...(context.expert ?? []), ...(context.expertLate ?? [])];
-const expertShown = context => allExpert(context).some(rule => rule.status === "PASS" || rule.status === "NOT_RUN");
-const expertMissing = context => allExpert(context).filter(rule => rule.status === "NOT_RUN").map(rule => `- 받지 못한 전문 기준: ${rule.label}, ${rule.reason}. 추측해서 채우거나 근거로 들지 않는다.`);
-export const expertProduceBlock = context => (expertShown(context) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...expertMissing(context), "</전문 기준>"].join("\n") : "");
-const expertEvaluateBlock = (context, motion) => (expertShown(context) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", ...expertMissing(context), motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
+const allExpert = context => {
+  const rows = [...(context.expert ?? []), ...(context.expertLate ?? [])];
+  // 소개 화면은 수정 직전에 넣은 기준이 제작 때의 기록을 대신한다. 이미 준 기준을 "받지 못한 기준"으로 적지 않는다.
+  return context.evaluation ? [...new Map(rows.map(row => [row.id, row])).values()] : rows;
+};
+/** 평가 요청문은 평가에 넣은 기록만 본다. 소개 화면이 아니면 제작과 같은 기록이다. */
+const evaluationExpert = context => context.evaluation?.rows ?? allExpert(context);
+const expertShown = rows => rows.some(rule => rule.status === "PASS" || rule.status === "NOT_RUN");
+const expertMissing = rows => rows.filter(rule => rule.status === "NOT_RUN").map(rule => `- 받지 못한 전문 기준: ${rule.label}, ${rule.reason}. 추측해서 채우거나 근거로 들지 않는다.`);
+export const expertProduceBlock = context => (expertShown(allExpert(context)) ? ["<전문 기준>", "- 전문 기준(움직임·접근성·표기) 자료는 만들 때 지킬 기준이다. 움직임이 화면에 필요 없으면 넣지 않는다.", ...expertMissing(allExpert(context)), "</전문 기준>"].join("\n") : "");
+const expertEvaluateBlock = (context, motion) => (expertShown(evaluationExpert(context)) ? ["<전문 기준 평가>", "- 전문 기준에 어긋난 것을 결함으로 적고, 근거가 된 항목 이름을 댄다.", "- 정지 이미지로 알 수 없는 것(실제 움직임, 키보드 순환, 화면 낭독기)은 통과로 쓰지 않고 확인 안 함으로 남긴다.", ...expertMissing(evaluationExpert(context)), motion ? `- 움직임 사실(기계로 읽음, 판정 아님): ${motion.line}. ${motion.note}` : "", "</전문 기준 평가>"].filter(Boolean).join("\n") : "");
 
 const expressionBlock = (context, rules) => ["<강약·표현 강도>", ...TWO_LAYERS, ...rules, ...absentRules(context), "</강약·표현 강도>"].join("\n");
 /** 요청대로 만들었는데 정본의 필수 규칙과 부딪치는 지적. 시안을 고칠지 규칙을 넓힐지는 사람이 정하므로 자동으로 고치지 않고 남긴다. */
@@ -266,11 +272,48 @@ const mustAnswer = notice => ANSWER_REQUIRED.includes(notice.check);
  */
 export function evaluationDocuments(context) {
   // 같은 파일의 절과 확인할 것은 한 문서로 합쳐진다. 평가에는 확인할 것 글만 넣는다.
-  const all = context.bundle.documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND, REQUIRED_KIND, PATTERN_CHECK_KIND, COPY_KIND, VOICE_KIND])
+  const all = (context.evaluation?.bundle ?? context.bundle).documents([...PRODUCT_KINDS, EXPRESSION_KIND, EXPERT_KIND, REQUIRED_KIND, PATTERN_CHECK_KIND, COPY_KIND, VOICE_KIND])
     .map(doc => doc.kinds.includes(PATTERN_KIND) && context.screenPatternCheck ? { ...doc, kinds: [PATTERN_CHECK_KIND], text: context.screenPatternCheck } : doc);
   const style = doc => /\.(?:css|scss|less)$/i.test(doc.label) && doc.kinds.every(kind => ["shell", "screen"].includes(kind));
   const documents = all.filter(doc => !style(doc));
   return documents.some(doc => doc.kinds.includes("screen")) ? { documents, omitted: all.filter(style) } : { documents: all, omitted: [] };
+}
+
+const lensLines = lenses => lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n");
+
+/** 평가 요청문에 실제로 싣는 자료의 글자 수. 제작에만 싣는 절차·사례와 전문 지식 목차는 세지 않는다. */
+export const evaluationChars = ({ context, request }) => evaluationDocuments(context).documents.reduce((sum, doc) => sum + doc.text.length, 0)
+  + colorTable(context.colors, context.product.modes).length + lensLines(context.lenses?.rows ?? []).length + contractBlock(context.content).length + request.length;
+
+/**
+ * 소개 화면의 평가 자료를 채운다. 제작 때 넣은 기준, 시안에 움직임이 있을 때의 움직임 기준, 소개 절 순서로 정본 원문을 넣는다.
+ * 제작 AI에게 무엇을 어떻게 줬는지와 무관하다. 이미 넣은 기준은 다시 넣지 않고, 넣지 못한 것은 자르지 않고 이유를 남긴다.
+ */
+export function addEvaluationRules({ config, context, request, html, version }) {
+  const { evaluation } = context, facts = motionFacts(html), unknown = facts.status === "unknown", intro = INTRO_RULES.map(rule => rule.id);
+  const given = (context.expert ?? []).filter(row => row.status !== "SKIPPED" && !intro.includes(row.id)).map(row => row.id);
+  const late = unknown || !facts.none ? ["motion-timing", "motion-reduced", "motion-forbidden"] : [];
+  const visible = () => evaluationDocuments(context).documents;
+  for (const id of new Set([...given, ...late, ...intro])) {
+    if (evaluation.rows.some(row => row.id === id && row.status === "PASS")) continue;
+    const rule = [...EXPERT_RULES, ...INTRO_RULES].find(item => item.id === id), source = { repo: "design-system", path: rule.path };
+    const put = row => { evaluation.rows = [...evaluation.rows.filter(item => item.id !== id), { id, label: rule.label, reason: null, sha: null, ...row, stage: "evaluate", version }]; };
+    if (unknown && !given.includes(id) && !intro.includes(id)) { put({ status: "NOT_RUN", reason: "시안 HTML을 읽지 못함" }); continue; }
+    try {
+      const file = evaluation.bundle.add(EXPERT_KIND, source, { inject: false }), located = locateRule(file.text, rule);
+      if (located.reason) { put({ status: "NOT_RUN", reason: located.reason }); continue; }
+      const already = visible().some(doc => doc.text.replace(/\r\n/g, "\n").includes(located.body)), before = evaluation.bundle;
+      // 사본에 넣어 보고 평가에 실제로 실리는 글자를 다시 센다. 넘으면 사본을 버린다.
+      evaluation.bundle = before.fork();
+      evaluation.bundle.add(EXPERT_KIND, source, { ranges: located.ranges });
+      if (!already && evaluationChars({ context, request }) > config.limits.contextChars) { evaluation.bundle = before; put({ status: "NOT_RUN", reason: "글자 수 상한을 넘어 넣지 못함" }); continue; }
+      put({ status: "PASS", reason: already ? "이미 자료에 있음" : null, sha: file.sha, sha256: sha256(located.body), chars: located.body.length });
+    } catch (error) {
+      if (!(error instanceof BlockedError)) throw error;
+      put({ status: "NOT_RUN", reason: "정본에서 읽지 못함" });
+    }
+  }
+  return evaluation.rows;
 }
 
 export function evaluatePrompt({ context, request, images, defects, notices, exceptions, missing = [], claimNotices = [], gaps = [], lenses = [], recheck = [], advice = [], meanings = [], changes = [], before = [], keep = [], askKeep = false, words = [], motion = null, plan = null }) {
@@ -321,7 +364,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
 - 관점에 대한 의견은 should다. 필수를 어겼거나, 그 때문에 실제로 읽기 어렵거나 할 일을 찾지 못할 때만 must다.
 - 고지와 안전 안내는 줄이거나 빼라고 하지 않는다.
 - 점수를 매기지 않는다. 다른 관점이 좋다는 이유로 결함을 낮추거나 빼지 않는다.
-${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n")}
+${lensLines(lenses)}
 </렌더 검토 관점>`] : []),
     ...copyBlock(context.copy), ...copyEvaluateBlock(context.copy),
     ...(plan ? [planEvaluateBlock(plan), qualityRulesFor(isIntroBuild(context, request))] : []),

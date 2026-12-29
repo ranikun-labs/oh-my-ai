@@ -462,3 +462,73 @@ test("짝: 감소·금지 절과 권하는 움직임 절은 함께 넣거나 함
   }
   assert.ok(seen > 0, "짝이 빠지는 상한을 한 번은 만나야 한다");
 });
+
+// ---- 평가 한도: 소개 화면은 평가에 실제로 싣는 글자로 따로 센다. 지식을 파일로 주는 것과 별개의 시험이다. ----
+const TIMING = "시간 본문-7101", LATE_IDS = ["motion-timing", "motion-reduced", "motion-forbidden"];
+const INTRO_MARKS = { "intro-motion": "소개 본문-7112", "intro-motion-pattern": "고르기 본문-7113", "intro-layout": "구성 본문-7201", "intro-decoration-count": "개수 본문-7301", "intro-decoration-face": "면 본문-7302" };
+const MOVING = "<style>.a{transition: opacity 600ms}</style>";
+const fixing = { output: verdict({ issues: [goal("배치")] }) };
+/** 제작에만 싣는 큰 절차 문서(skillRefs)가 상한을 거의 채운 저장소. 그 문서는 평가에 싣지 않는다. room은 소개 절을 넣기 전에 남는 자리다. */
+function tightWorld(room, { surface = "intro", files = {}, change = () => {} } = {}) {
+  const make = limit => withRules({ "docs/06-qa-checklist.md": CHECKLIST, ...INTRO_FILES, "docs/skill.md": `# 절차\n${"절차 본문-8801 ".repeat(400)}\n`, ...files }, config => {
+    config.skillRefs = [{ repo: "design-system", path: "docs/skill.md" }];
+    Object.assign(config.products.sample.screens.list, { surface });
+    config.limits.contextChars = limit;
+    change(config);
+  });
+  const plain = make(120000), saved = JSON.parse(fs.readFileSync(plain.configPath, "utf8"));
+  saved.products.sample.screens.list.surface = "task";
+  fs.writeFileSync(plain.configPath, JSON.stringify(saved));
+  return make(measureInput({ context: knowledgeFor(plain).context, request: REQUEST, limit: Infinity }).chars + room);
+}
+
+test("평가 한도: 제작 자료가 상한을 채워도 평가에는 소개 절 5개와 움직임 기준 3개가 모두 실린다", async () => {
+  const w = tightWorld(0), ai = fakeAi(claimed({}, MOVING), pass);
+  const r = await go(ai, { w });
+  const evaluate = ai.calls[1].prompt;
+  for (const marker of [...Object.values(INTRO_MARKS), TIMING, "감소 본문-7102", "금지 본문-7103"]) assert.ok(evaluate.includes(marker), marker);
+  assert.ok(!evaluate.includes("절차 본문-8801") && ai.calls[0].prompt.includes("절차 본문-8801"), "큰 문서는 제작에만 실린다");
+  const status = Object.fromEntries(r.run.evaluation_rules.map(row => [row.id, row.status]));
+  for (const id of [...INTRO_IDS, ...LATE_IDS, "accessibility"]) assert.equal(status[id], "PASS", id);
+  assert.ok(r.run.evaluation_input.chars <= r.run.evaluation_input.limit);
+  assert.doesNotMatch(evaluate, /받지 못한 전문 기준/, "평가에 실은 기준을 받지 못했다고 적지 않는다");
+  assert.doesNotMatch(shownBy("status", r.runDir).stdout, /평가 기준 빠짐/);
+});
+
+test("평가 한도: 평가에 실제로 싣는 자료가 상한을 넘을 때만 빠지고, 첫머리에 평가 기준 빠짐으로 알린다", async () => {
+  const w = tightWorld(0, { files: { "docs/rules/decoration.md": INTRO_DECORATION.replace("면 본문-7302", `면 본문-7302${"가".repeat(20000)}`) } }), ai = fakeAi(good, pass);
+  const r = await go(ai, { w });
+  assert.deepEqual(r.run.evaluation_rules.filter(row => row.status === "NOT_RUN").map(row => [row.id, row.reason]), [["intro-decoration-face", "글자 수 상한을 넘어 넣지 못함"]]);
+  assert.ok(!ai.calls[1].prompt.includes("면 본문-7302"), "자른 원문을 싣지 않는다");
+  assert.match(ai.calls[1].prompt, /받지 못한 전문 기준: 브랜드 표현 면, 글자 수 상한을 넘어 넣지 못함/);
+  for (const command of ["status", "verify"]) assert.match(shownBy(command, r.runDir).stdout, /^평가 기준 빠짐 1개: 브랜드 표현 면\(글자 수 상한을 넘어 넣지 못함\)\. 이 기준 없이 평가함$/m);
+});
+
+test("평가 한도: 뒤늦은 움직임 기준은 평가와 수정에 따로 넣고 따로 기록한다", async () => {
+  // 제작 자료에 시간 기준이 들어갈 자리가 없다. 평가에는 들어가고 수정에는 못 들어간다.
+  const long = INTRO_MOTION.replace(TIMING, `${TIMING}${"가".repeat(3000)}`);
+  const w = tightWorld(2000, { files: { "docs/rules/motion.md": long } }), ai = fakeAi(claimed({}, MOVING), fixing, claimed({}, `${MOVING}<p>고침</p>`), pass);
+  const r = await go(ai, { w });
+  assert.equal(ai.calls.length, 4);
+  assert.ok(ai.calls[1].prompt.includes(TIMING) && ai.calls[3].prompt.includes(TIMING), "평가와 재평가에는 있다");
+  assert.ok(!ai.calls[2].prompt.includes(TIMING), "수정에는 자리가 없다");
+  assert.match(ai.calls[2].prompt, /받지 못한 전문 기준: 시간과 이징\(.+\), 글자 수 상한을 넘어 넣지 못함/);
+  assert.doesNotMatch(ai.calls[3].prompt, /받지 못한 전문 기준: 시간과 이징/, "수정의 빠짐을 평가에 옮기지 않는다");
+  assert.deepEqual(r.run.expert_rules.filter(row => row.id === "motion-timing").map(row => [row.stage ?? "produce", row.status]), [["produce", "SKIPPED"], ["revise", "NOT_RUN"]]);
+  assert.deepEqual(r.run.evaluation_rules.filter(row => row.id === "motion-timing").map(row => [row.stage, row.status]), [["evaluate", "PASS"]]);
+  assert.match(shownBy("status", r.runDir).stdout, /^전달 못한 디자인 규칙 .*수정 단계 시간과 이징/m);
+  // 자리가 있으면 수정에도 원문이 들어간다.
+  const roomy = fakeAi(claimed({}, MOVING), fixing, claimed({}, `${MOVING}<p>고침</p>`), pass);
+  const full = await go(roomy, { w: tightWorld(9000, { files: { "docs/rules/motion.md": long } }) });
+  assert.ok(!roomy.calls[0].prompt.includes(TIMING) && roomy.calls[2].prompt.includes(TIMING));
+  assert.equal(full.run.expert_rules.find(row => row.id === "motion-timing" && row.stage === "revise").status, "PASS");
+});
+
+test("평가 한도: 업무 화면과 부분 수정은 따로 세지 않고 예전 기록 그대로다", async () => {
+  for (const [surface, request] of [["task", REQUEST], ["intro", PART_REQUEST]]) {
+    const r = await go(fakeAi(claimed({}, MOVING), pass), { w: tightWorld(0, { surface }), request });
+    assert.equal(r.run.evaluation_rules, undefined);
+    assert.equal(r.run.evaluation_input, undefined);
+    assert.deepEqual(r.run.expert_rules.filter(row => row.stage).map(row => row.stage), ["evaluate", "evaluate", "evaluate"]);
+  }
+});

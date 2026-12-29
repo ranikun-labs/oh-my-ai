@@ -16,7 +16,7 @@ import {
   unmeasured,
 } from "./measure.mjs";
 import { addLateMotionRules, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, isGoal, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, addEvaluationRules, beforeName, evaluationChars, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, isGoal, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { COPY_ITEMS, PLAN_FILE, planOrder, planRecord, readPlan } from "./plan.mjs";
 import { copyIds } from "./copy.mjs";
 import { runWorkflow } from "./workflow.mjs";
@@ -314,6 +314,11 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       async revise({ version, from, defects }) {
         const previous = versions[from];
         const goal = defects.some(isGoal);
+        // 소개 화면은 평가 자료와 수정 자료의 한도를 따로 센다. 앞 판의 움직임에 필요한 기준은 여기서 수정 자료에만 넣는다.
+        if (context.evaluation) {
+          addLateMotionRules({ config, context, request, html: readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8"), version, stage: "revise" });
+          run.expert_rules = [...(context.expert ?? []), ...(context.expertLate ?? [])];
+        }
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
           step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), plan, withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, goal), external: context.external ? externalFor("revise", version, goal, readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8")) : "", references: referenceNote(refsOf().map(item => item.name)) }),
@@ -385,7 +390,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const pairs = !before ? [] : images.flatMap(image => { const old = before.images.find(item => item.file === image.file && item.sha256 !== image.sha256); return old ? [{ view: image.file.replace(/\.png$/, ""), old }] : []; });
         const compareViews = pairs.map(pair => pair.view), beforeFiles = compareViews.map(beforeName), fixIds = recheck.map((_, index) => fixId(index)), askKeep = !before;
       const htmlText = () => { try { return readRegular(record.path(`versions/v${version}/index.html`)).toString("utf8"); } catch { return null; } };
-      addLateMotionRules({ config, context, request, html: htmlText(), version });
+      if (context.evaluation) {
+        run.evaluation_rules = addEvaluationRules({ config, context, request, html: htmlText(), version });
+        run.evaluation_input = { chars: evaluationChars({ context, request }), limit: limits.contextChars };
+      } else addLateMotionRules({ config, context, request, html: htmlText(), version });
       run.expert_rules = [...(context.expert ?? []), ...(context.expertLate ?? [])];
       const lateMotion = () => motionFacts(htmlText());
         const call = await callAi({
