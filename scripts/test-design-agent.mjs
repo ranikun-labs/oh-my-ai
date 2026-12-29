@@ -14,10 +14,11 @@ import { extractColors } from "./design-agent/context.mjs";
 import { previewContext } from "./design-agent/design-steps.mjs";
 import { verifyRun } from "./design-agent/evidence.mjs";
 import { buildMeasureConfig, buildViews, runMeasure } from "./design-agent/measure.mjs";
+import { askedSchema } from "./design-agent/prompts.mjs";
 import { STEPS, decideResult, runWorkflow } from "./design-agent/workflow.mjs";
 import {
   here, cli, root, fresh, git, repo, REQUEST, world, html, verdict, saysOutputs, NO_CLAIMS, fakeAi, good, pass, go, say, setKind, SCOPE, shownBy, forge,
-  costs, answers, fakeClaude, call,
+  costs, answers, fakeClaude, call, planAnswers, planOf,
 } from "./fixtures/design-agent/kit.mjs";
 
 test("정상 전 경로: 순서대로 실행하고 증거와 함께 완료된다", async () => {
@@ -533,7 +534,7 @@ test("Claude 어댑터: 시간 초과면 하위 프로세스까지 끝내고 UNK
 test("CLI: 종료 코드와 지원하지 않는 요청", () => {
   const w = world(), request = path.join(fresh("request"), "r.txt"), stateRoot = fresh("state");
   fs.writeFileSync(request, REQUEST);
-  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({modelUsage:{"claude-opus-5-6":{}},structured_output:${JSON.stringify(verdict())}})}else{fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({modelUsage:{"claude-opus-5-6":{}},})}`);
+  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({modelUsage:{"claude-opus-5-6":{}},structured_output:${JSON.stringify(planAnswers({ schema: askedSchema({ words: [], gaps: [], missing: null, withPlan: true }) }, ["m375.png", "d1440.png"], verdict()))}})}else{fs.writeFileSync("plan.json",${JSON.stringify(planOf())});fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({modelUsage:{"claude-opus-5-6":{}},})}`);
   const env = { ...process.env, OH_MY_AI_CLAUDE_BIN: file, OH_MY_AI_DESIGN_MODEL: "" };
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env });
   const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath];

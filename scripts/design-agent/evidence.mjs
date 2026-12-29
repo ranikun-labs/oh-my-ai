@@ -10,6 +10,7 @@ import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from ".
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
 import { GATES, judgeCompared, judgeFixes, judgeMeanings, judgeMissing, ruleConflicts } from "./prompts.mjs";
+import { PLAN_FILE, answerRecord, judgePlan, judgeQuality, planDefects, qualityDefects, readPlan } from "./plan.mjs";
 import { WORKFLOW, chooseVersion, comparable, decideResult, keptNote } from "./workflow.mjs";
 import { realRuntime } from "./adapters/runtimes.mjs";
 
@@ -204,6 +205,37 @@ function deliverableDefectsKept(run) {
   return wanted.every(item => run.open_defects.some(defect => defect.key === item.key));
 }
 
+/**
+ * 구조안을 요구한 실행이면 저장된 구조안과 평가 답으로 다시 계산해 기록·남은 결함·판 고르기와 같은지 본다.
+ * 인용이 원문에 있었는지는 자료 원문이 기록에 없어 기록된 결과를 쓰되, 근거라고 적지 않은 칸이 근거로 바뀌었는지는 본다.
+ * 구조안을 요구하지 않던 이전 기록에는 구조안 파일이 없어야 그대로 둔다.
+ */
+function planKept(dir, run) {
+  const file = `versions/v1/${PLAN_FILE}`, stored = run.files.find(item => item.path === file);
+  const steps = run.steps.filter(step => step.id === "evaluate" && ["PASS", "FAIL"].includes(step.status)), produced = run.steps.find(step => step.id === "produce");
+  if (!run.ux_plan?.required) return !stored && !produced?.plan && steps.every(step => !step.plan_sha256);
+  if (!produced?.plan) return !stored && produced?.status !== "PASS" && steps.length === 0;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  try {
+    const { plan } = produced, saved = readPlan(readRegular(path.join(dir, file)), basis => ["request", "source"].includes(basis));
+    // 인용이 모두 맞다고 보고 읽은 값보다 기록이 더 강할 수는 없다. 같거나, 확인되지 않아 가정으로 낮아진 것이다.
+    const items = plan.items.length === saved.items.length && saved.items.every(({ id, said, basis }, index) => { const row = plan.items[index]; return row.id === id && row.said === said && (row.basis === basis || (row.basis === "assumption" && ["request", "source"].includes(said))); });
+    if (!items || plan.path !== file || plan.sha256 !== stored?.sha256 || plan.decision !== saved.decision || plan.assumptions !== saved.assumptions.length || plan.questions !== saved.questions.length || !["yes", "no", "unknown"].includes(plan.written_before_html)) return false;
+    const stopped = run.halt?.step === "produce" && run.halt.reason === "owner_decision_needed" && run.halt.result === "BLOCKED";
+    if (saved.decision === "owner") return stopped && produced.status === "BLOCKED" && !run.files.some(item => item.path.endsWith("/index.html"));
+    if (stopped) return false;
+    return steps.every(step => {
+      const output = JSON.parse(readRegular(path.join(dir, `evaluation/v${step.version}.json`)));
+      const seen = { images: run.steps.find(item => item.id === "render" && item.version === step.version).views.map(view => `${view}.png`), readFiles: step.images_read };
+      const answers = judgePlan(output.plan, seen), quality = judgeQuality(output.quality, seen), defects = [...planDefects(answers), ...qualityDefects(quality)];
+      const keys = run.selection && { [run.selection.from]: run.selection.inputs.before, [run.selection.to]: run.selection.inputs.after }[step.version];
+      return step.plan_sha256 === stored.sha256 && same(answerRecord(answers), step.plan_answers) && same(answerRecord(quality), step.quality_answers) && !(defects.length > 0 && step.status === "PASS")
+        && (!keys || defects.every(item => keys.includes(item.key)))
+        && (step.version !== run.final_version || defects.every(item => run.open_defects.some(open => open.key === item.key && open.status === item.status)));
+    });
+  } catch { return false; }
+}
+
 export function readRun(dir) {
   const bytes = readRegular(path.join(dir, "run.json"));
   const run = JSON.parse(bytes);
@@ -303,6 +335,7 @@ export function verifyRun(runDir) {
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && !(run.content_contract?.open ?? []).every(key => run.open_defects.some(defect => defect.key === key))) reasons.push("content_decision_changed");
+    if (!planKept(dir, run)) reasons.push("plan_record_changed");
     if (!selectionKept(dir, run)) reasons.push("selection_changed");
     if (!deliverableDefectsKept(run)) reasons.push("deliverable_defect_changed");
     if (run.deliverables !== undefined && ["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result)) {

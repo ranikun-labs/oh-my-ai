@@ -8,7 +8,7 @@ import {
   BlockedError, collectContext, contextDoubts, collectKnowledge, createSourceReader, git, loadConfig, measureInput, productRepos, sha256, snapshotRepos,
 } from "./context.mjs";
 import { askedMeanings, contentDefects, contractRecord, textChanges } from "./content.mjs";
-import { claimSources, judgeClaims, parseClaims } from "./claims.mjs";
+import { claimSources, judgeClaims, parseClaims, supportedBy } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
 import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
 import {
@@ -16,7 +16,8 @@ import {
   unmeasured,
 } from "./measure.mjs";
 import { addLateMotionRules, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
-import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
+import { NOT_VERIFIABLE, acceptEvaluation, beforeName, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, isGoal, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
+import { PLAN_FILE, planOrder, planRecord, readPlan } from "./plan.mjs";
 import { runWorkflow } from "./workflow.mjs";
 import { ExternalError, externalBlock, resolveForm, screenSignals, selectExternal } from "./external.mjs";
 import { limitKey } from "./human.mjs";
@@ -27,6 +28,7 @@ const MAX_REVISE_IMAGES = 4;
 const MAX_HTML = 3 * 1024 * 1024;
 const MAX_EXCEPTIONS = 64 * 1024;
 const MAX_CLAIMS = 256 * 1024;
+const MAX_PLAN = 32 * 1024;
 const MAX_STATEMENT = 2000;
 const MAX_REQUEST = 20000;
 
@@ -51,6 +53,20 @@ export function takeFile(dir, name, maxBytes) {
     if (opened.ino !== stat.ino || opened.nlink !== 1 || opened.size > maxBytes) throw new Error(`unsafe_output_file:${name}`);
     return fs.readFileSync(descriptor);
   } finally { fs.closeSync(descriptor); }
+}
+
+/** 구조안을 요구한 제작이면 먼저 읽는다. Owner 결정을 기다린다고 했으면 시안을 받지 않는다. */
+function acceptPlanned(dir, result, given, supports) {
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("unsafe_work_dir");
+  const bytes = takeFile(dir, PLAN_FILE, MAX_PLAN);
+  let plan = null, problem = null;
+  try { plan = readPlan(bytes, supports); } catch (error) { problem = error; }
+  const planned = { bytes, plan, order: planOrder(result.filesOpened) };
+  if (plan?.decision === "owner") return { planned };
+  // 안전하지 않은 시안 파일은 구조안이 없어도 먼저 거절한다. 형식 오류로 다시 부르지 않는다.
+  const mockup = acceptMockup(dir, result.output, [...given, PLAN_FILE]);
+  if (problem) throw problem;
+  return { ...mockup, planned };
 }
 
 function acceptMockup(dir, output, given = []) {
@@ -92,7 +108,7 @@ export function previewContext({ configPath, productId, screenId, request = "" }
   return {
     product: productId, screen: screenId, name: context.product.name.expected, modes: context.product.modes, states: context.screen.states, missing: context.missing, gaps: context.gaps, request_outputs: otherOutputs(request), required: context.required.length, content_contract: contractRecord(context.content),
     colors: { light: Object.keys(context.colors.light).length, dark: Object.keys(context.colors.dark).length, alpha: context.colors.alpha, unresolved: context.colors.unresolved },
-    request_type: context.requestType, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, required_rules: context.requiredRules ?? [], input: measureInput({ context, request, limit: config.limits.contextChars }),
+    request_type: context.requestType, ux_plan: context.uxPlan, blind_test: context.blind, omitted_sources: context.omitted, experience: knowledge.experience, expression_rules: knowledge.expression, required_rules: context.requiredRules ?? [], input: measureInput({ context, request, limit: config.limits.contextChars }),
     sources: context.bundle.provenance(), views: buildViews(context).map(view => view.id), ai_calls: 0,
   };
 }
@@ -132,7 +148,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     const limits = config?.limits;
     const budget = limits && createBudget({ totalUsd: limits.totalUsd, totalMs: limits.totalTimeoutSec * 1000 });
     const measureMs = () => Math.min(limits.measureTimeoutSec * 1000, budget.remainingMs());
-    let context, tool, folders = 0;
+    let context, tool, plan = null, folders = 0;
     const versions = {};
 
     const onRecord = entry => { if (!run.ai_calls.includes(entry)) run.ai_calls.push(entry); record.save(); };
@@ -220,6 +236,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           const { colors } = context;
           run.context = context.bundle.provenance();
           run.request_type = context.requestType;
+          run.ux_plan = context.uxPlan;
           run.blind_test = context.blind;
           run.omitted_sources = context.omitted;
           run.context_missing = context.missing;
@@ -266,16 +283,29 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const call = await callAi({
           step: "produce", version, prompt: producePrompt({ context, request, craft: craftFor("produce", version), external: externalFor("produce", version, false), references: referenceNote(refsOf().map(item => item.name)) }),
           files: refsOf().map(item => [item.name, item.bytes]), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd,
-          accept: (result, dir) => { noteReads("produce", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, refsOf().map(item => item.name)); },
+          accept: (result, dir) => {
+            const given = refsOf().map(item => item.name);
+            noteReads("produce", version, given, result.readFiles);
+            return context.uxPlan.required ? acceptPlanned(dir, result, given, supportedBy(claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }))) : acceptMockup(dir, result.output, given);
+          },
         });
-        return call.status === "OK" ? storeMockup(version, call.value) : aiFailure(call, { hasMockup: false });
+        if (call.status !== "OK") return aiFailure(call, { hasMockup: false });
+        if (!call.value.planned) return storeMockup(version, call.value);
+        const { bytes, order } = call.value.planned, file = record.write(`versions/v${version}/${PLAN_FILE}`, bytes);
+        // 구조안은 이 한 번만 정한다. 수정 판에도 같은 것을 주고 같은 것과 대조한다.
+        plan = { ...call.value.planned.plan, sha256: file.sha256 };
+        const detail = { plan: planRecord(plan, file, order) };
+        if (plan.decision === "owner") return { status: "BLOCKED", halt: "BLOCKED", reason: "owner_decision_needed", detail };
+        const stored = storeMockup(version, call.value);
+        return { ...stored, detail: { ...stored.detail, ...detail } };
       },
       reviseBlocked: () => (budget.remainingUsd() < budgetFor(limits.reviseUsd, limits.evaluateUsd) ? "revision_budget_short" : null),
       async revise({ version, from, defects }) {
         const previous = versions[from];
+        const goal = defects.some(isGoal);
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
-          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry)), external: context.external ? externalFor("revise", version, defects.some(defect => defect.id === "must" && !defect.carry), readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8")) : "", references: referenceNote(refsOf().map(item => item.name)) }),
+          step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), plan, withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, goal), external: context.external ? externalFor("revise", version, goal, readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8")) : "", references: referenceNote(refsOf().map(item => item.name)) }),
           files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)]), ...refsOf().map(item => [item.name, item.bytes])],
           allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd,
           accept: (result, dir) => { noteReads("revise", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, [...images.map(image => image.file), ...refsOf().map(item => item.name)]); },
@@ -284,7 +314,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const stored = storeMockup(version, call.value);
         versions[version].previousClaims = previous.claims;
         // 다시 볼 것은 평가가 찾아 고치라고 한 지적뿐이다. 측정 결함과 빠진 문구는 코드가 다시 확인하고, 사람이 정할 것은 그대로 이어진다.
-        versions[version].recheck = defects.filter(defect => defect.status === "FAIL" && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ key, area, reason }) => ({ key, area, reason }));
+        versions[version].recheck = defects.filter(defect => ["FAIL", "BELOW"].includes(defect.status) && !defect.check && !defect.carry && !defect.required && defect.id !== "claim").map(({ key, area, reason }) => ({ key, area, reason }));
         Object.assign(versions[version], { from: previous, recheckAdvice: previous.advice ?? [] });
         return { ...stored, detail: { ...stored.detail, images_given: images.map(image => image.file), image_limit: MAX_REVISE_IMAGES, states_without_image: withoutImage, keep_given: (previous.keep ?? []).map(item => item.view) }, unchanged: versions[version].html.sha256 === previous.html.sha256 && versions[version].claimsSha === previous.claimsSha };
       },
@@ -348,15 +378,15 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       run.expert_rules = [...(context.expert ?? []), ...(context.expertLate ?? [])];
       const lateMotion = () => motionFacts(htmlText());
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, motion: lateMotion(),  defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words }),
-          files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: [...compareViews, ...fixIds], withKeep: askKeep }), maxUsd: limits.evaluateUsd,
+          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, motion: lateMotion(),  defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words, plan }),
+          files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: [...compareViews, ...fixIds], withKeep: askKeep, withPlan: plan !== null }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));
-            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, meant: context.content.states.map(item => item.state), screens: required.screens, before: compareViews, recheck, askKeep, earlier: attempt === 1 ? [] : earlier });
+            return acceptEvaluation(result.output, { images: names, exceptions: exceptions.matched, readFiles: result.readFiles, required: withRequired ? required : null, request, claimNotices, gaps: asked, notices, words: run.request_words, foundOutputs: run.request_outputs, meanings, classes, meant: context.content.states.map(item => item.state), screens: required.screens, before: compareViews, recheck, askKeep, withPlan: plan !== null, earlier: attempt === 1 ? [] : earlier });
           },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
-        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared, fixes, keep } = call.value;
+        const { adopted, defects: found, output, readFiles, judged, claimAnswers, contextAnswers, noticeAnswers, outputAnswers, contentAnswers, compared, fixes, planned, keep } = call.value;
         // 앞선 판에서 지켜졌는데 이번 판에서 아니면 회귀다. 원문을 찾는 항목도 함께 본다.
         const kept = { ...Object.fromEntries([...new Set(context.required.map(item => `required|${item.id}`))].map(key => [key, !found.some(item => item.key === key || item.key === key.replace("required|", "decision|"))])), ...Object.fromEntries(contentAnswers.map(item => [`content|${item.id}`, item.verified])) };
         const regressions = before ? Object.keys(kept).filter(key => before.kept?.[key] && !kept[key]) : [];
@@ -370,7 +400,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           // 등록했는데 빈 자료, 이번 요청에 필요 없다고 확인되지 않은 자료는 남는다. 시안을 고쳐서 풀리지 않으므로 이것만으로 수정하지 않는다.
           defects: [...found, ...doubts.map(({ kind, reason }) => ({ id: "context", status: "NOTICE", area: "제품 자료", reason, evidence: [], key: `context|${kind}`, fixable: false }))],
           detail: { in: images.map(image => image.sha256), out: [saved], recheck_count: recheck.length, recheck_advice_count: versions[version].recheckAdvice?.length ?? 0, regressions,
-            ...(meanings.length > 0 ? { content_answers: contentAnswers.map(({ id, verdict, verified, quote }) => ({ id, verdict, verified, quote_sha256: sha256(quote) })) } : {}), producer_text_withheld: ["선택 이유", "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles.filter(file => !beforeFiles.includes(file)), ...(pairs.length > 0 ? { compared_views: compared.map(({ id, verdict }) => ({ id, verdict, before_sha256: pairs.find(pair => pair.view === id).old.sha256 })), before_images_read: readFiles.filter(file => beforeFiles.includes(file)) } : {}), ...(fixes.length > 0 ? { fix_answers: fixes.map(({ id, key, verdict }) => ({ id, key, verdict })) } : {}), ...(askKeep ? { keep_views: keep.map(item => item.view) } : {}), documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
+            ...(meanings.length > 0 ? { content_answers: contentAnswers.map(({ id, verdict, verified, quote }) => ({ id, verdict, verified, quote_sha256: sha256(quote) })) } : {}), ...(planned ? { plan_sha256: plan.sha256, ...planned } : {}), producer_text_withheld: ["선택 이유", planned ? "마지막 설명의 구성" : "구성", "예외 이유", "파일 이름", "그 밖의 설명"], images_read: readFiles.filter(file => !beforeFiles.includes(file)), ...(pairs.length > 0 ? { compared_views: compared.map(({ id, verdict }) => ({ id, verdict, before_sha256: pairs.find(pair => pair.view === id).old.sha256 })), before_images_read: readFiles.filter(file => beforeFiles.includes(file)) } : {}), ...(fixes.length > 0 ? { fix_answers: fixes.map(({ id, key, verdict }) => ({ id, key, verdict })) } : {}), ...(askKeep ? { keep_views: keep.map(item => item.view) } : {}), documents_omitted: evaluationDocuments(context).omitted.map(doc => doc.label),
             // 이미지를 열었다는 기록, 빠진 항목의 판정, 디자인 판정(gates)은 서로를 대신하지 않는다. 요청문 인용은 원문 대신 해시만 남긴다.
             ...(withRequired ? { required_judgement: judged.map(({ id, kind, states, verdict, verified, quote }) => ({ id, kind, states, verdict, verified, ...(verdict === "rephrased" ? { quote } : verdict === "requested" ? { quote_sha256: sha256(quote) } : {}) })) } : {}),
             output_answers: outputAnswers.map(({ quote, ...item }) => ({ ...item, quote_sha256: sha256(quote) })),
