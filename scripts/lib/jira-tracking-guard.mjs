@@ -172,30 +172,56 @@ const WIDE_DESCRIPTOR = /(^|[\s;|&()"'`])(?:[0-9]{2,}|\{[A-Za-z_][A-Za-z0-9_]*(?
 // hooks load this file on its own and must not depend on the merge boundary module.
 const JUDGE_LIMIT_MS = 2200;
 const JUDGE_FLOOR_MS = 300;
-let judgeDeadline = null;
+let judgeDeadline = null; // on the monotonic clock: a change of the system time neither ends nor extends a judgement
+let judgeFault = null; // RPL-520: why a lookup of this judgement gave no answer. Once set, the judgement ends in a refusal.
 let withinHookBudget = ms => ms;
 export function limitJudgingBy(budget) { withinHookBudget = budget; }
 const judgeTimeout = () => Object.assign(new Error("judgement time limit"), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+const TIME_LIMIT_REASON = "명령이 크거나 git 응답이 늦어 제한 시간 안에 push 여부를 판정하지 못해 차단합니다 (RPL-392). 명령을 나눠 다시 실행하세요";
 export function denyEitherReading(command, judge, { limitMs = JUDGE_LIMIT_MS, denyWith = deny } = {}) {
   let limit = JUDGE_FLOOR_MS;
   try { limit = Math.max(JUDGE_FLOOR_MS, withinHookBudget(limitMs)); } catch { /* the hook budget is spent: keep the floor */ }
-  judgeDeadline = Date.now() + limit;
+  judgeDeadline = performance.now() + limit;
+  judgeFault = null;
   try {
-    return runInNewContext("run()", { run: () => judgeThenDeny(command, judge, denyWith) }, { timeout: limit });
+    const verdict = runInNewContext("run()", { run: () => judgeThenDeny(command, judge, denyWith) }, { timeout: limit });
+    return judgeFault === null ? verdict : denyWith(judgeFault);
   } catch (error) {
-    if (error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
-    return denyWith("명령이 너무 크거나 복잡해 제한 시간 안에 push 여부를 판정하지 못해 차단합니다 (RPL-392). 명령을 나눠 다시 실행하세요");
+    if (judgeFault === null && error?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+    return denyWith(judgeFault ?? TIME_LIMIT_REASON);
   } finally {
     judgeDeadline = null;
   }
 }
-// spawnSync for a git query made while judging. A query cut short by the limit is "no time", never "no such value".
+// RPL-520: ends the judgement in a refusal. `code` is an error code, a signal or an exit status, never command text or a config value.
+function endJudging(code) {
+  judgeFault = code === null ? TIME_LIMIT_REASON
+    : `git 조회가 ${code === "ETIMEDOUT" ? "제한 시간 안에 끝나지 않아" : "실패해"}(${code}) push·PR 여부를 확인하지 못했으므로 차단합니다 (RPL-520). git 상태를 확인하고 다시 실행하세요`;
+  throw judgeTimeout();
+}
+// RPL-520: the code of a query that ended without an exit status (signal, time limit, spawn error), or null when git answered. A
+// directory that does not exist is an answer too: no repository is there. Without that check it looks like a missing git (ENOENT).
+function lookupFault(result, cwd) {
+  if (!result.error && result.status !== null) return null;
+  const code = result.error?.code ?? result.signal ?? "UNKNOWN";
+  return (code === "ENOENT" || code === "ENOTDIR") && cwd !== undefined && !isDirectory(cwd) ? null : code;
+}
+function isDirectory(dir) {
+  try { return statSync(dir).isDirectory(); } catch (error) { return error?.code !== "ENOENT" && error?.code !== "ENOTDIR"; }
+}
+// spawnSync for a git query made while judging. A query without an answer ends the judgement, it is never "no such value". Outside a
+// judgement the result is returned as it is: a caller that decides something reads lookupFault itself.
 export function judgeSpawn(argv, { timeout = 3000, ...options } = {}) {
   if (judgeDeadline === null) return spawnSync("git", argv, { encoding: "utf8", timeout, ...options });
-  const left = judgeDeadline - Date.now();
-  if (left <= 0) throw judgeTimeout();
-  const result = spawnSync("git", argv, { encoding: "utf8", ...options, timeout: Math.min(timeout, left), killSignal: "SIGKILL" });
-  if (Date.now() >= judgeDeadline) throw judgeTimeout();
+  const left = Math.ceil(judgeDeadline - performance.now());
+  if (left <= 0) endJudging(null);
+  let result;
+  try {
+    result = spawnSync("git", argv, { encoding: "utf8", ...options, timeout: Math.min(timeout, left), killSignal: "SIGKILL" });
+  } catch (error) { result = { status: null, error }; } // an argument Node refuses to pass
+  const fault = lookupFault(result, options.cwd);
+  if (fault !== null) endJudging(fault);
+  if (performance.now() >= judgeDeadline) endJudging(null);
   return result;
 }
 
@@ -873,6 +899,20 @@ function cloudUnknownEvent(words, cwd, cause) {
   return unknownEvent(words, cwd, cause).map(event => ({ ...event, cloudDeny: true, cloudDenyReason: cause }));
 }
 
+// RPL-520: the value of an alias, null when it is not set, undefined when git did not say. `config --get` exits 0 (value) or 1 (not
+// set). When git can use no repository there (both queries exit 128: a missing directory, a broken .git or config), the user's own
+// config still applies, so it is asked from a neutral directory. Every other status can hide an alias, and ends a judgement. Only exit
+// statuses count: git's messages differ between versions.
+function aliasValue(base, name) {
+  const ask = args => judgeSpawn([...args, "config", "--get", `alias.${name}`], { cwd: "/" });
+  let result = ask(base);
+  if (base.length && result.status === 128 && judgeSpawn([...base, "rev-parse", "--git-dir"], { cwd: "/" }).status === 128) result = ask([]);
+  if (result.status === 0) return result.stdout.trim();
+  if (result.status === 1) return null;
+  if (judgeDeadline !== null) endJudging(`exit ${result.status}`);
+  return undefined;
+}
+
 // `git <alias>`: what it runs, from the command line (`-c alias.x=...`) or the target repository's and global config. Returns null when
 // the name is no alias or its alias is not a push. Otherwise { rest } holds the push words of a plain alias. { unverified, body, after }
 // is an alias this guard cannot settle: `body` is the shell line it runs (a `!...` alias, or one that starts with a git global
@@ -883,11 +923,12 @@ function gitAliasPush(target, subcommand, depth = 0) {
   if (depth > GIT_ALIAS_MAX_DEPTH) return { unverified: true, body: null, after: [] };
   // A repository path with an expansion is unknown (and git cannot be asked for it): only the user's own config is read then.
   const known = ![target.cwd, target.gitDir, target.workTree].some(value => value?.includes(DYN));
-  const base = known ? ["-C", target.cwd] : [];
+  const base = known ? ["-C", path.resolve(target.cwd)] : [];
   if (known && target.gitDir) base.push(`--git-dir=${target.gitDir}`);
   if (known && target.workTree) base.push(`--work-tree=${target.workTree}`);
-  const value = target.aliases?.[subcommand.toLowerCase()] ?? gitQuery([...base, "config", "--get", `alias.${subcommand}`], known ? target.cwd : "/");
+  const value = target.aliases?.[subcommand.toLowerCase()] ?? aliasValue(base, subcommand);
   if (value === null) return null;
+  if (value === undefined) return { unverified: true, body: null, after: [] };
   if (value.includes(DYN)) return { unverified: true, body: null, after: [] };
   if (value.startsWith("!")) return { unverified: true, body: value.slice(1), after: [] };
   if (value.startsWith("-")) return { unverified: true, body: `git ${value}`, after: [] };
@@ -1171,12 +1212,18 @@ export function isJiraTrackingOptedIn(cwd) {
   }
   if (!process.env.GIT_DIR) return false;
   const top = judgeSpawn(["-C", start, "rev-parse", "--show-toplevel"]);
+  if (lookupFault(top) !== null) return true; // RPL-520: no answer is not "not opted in"
   return top.status === 0 && isFile(path.join(top.stdout.trim(), OPT_IN_MARKER));
 }
 
 function gitQuery(argv, cwd) {
   const result = judgeSpawn(argv, { cwd });
   return result.status === 0 ? result.stdout.trim() : null;
+}
+// `git config --get` / `--get-all`: the value, null when it is not set (exit 1), undefined when git could not read the config.
+function gitConfigValue(argv, cwd) {
+  const { status, stdout } = judgeSpawn(["config", ...argv], { cwd });
+  return status === 0 ? stdout.trim() : status === 1 ? null : undefined;
 }
 
 // owner/repo in lower case from a GitHub remote URL (https or ssh). Null when it names no GitHub repository.
@@ -1197,7 +1244,12 @@ export function resolveGuardContext(target, options = {}) {
   const base = ["-C", target.cwd];
   if (target.gitDir) base.push(`--git-dir=${target.gitDir}`);
   if (target.workTree) base.push(`--work-tree=${target.workTree}`);
-  const gitDir = gitQuery([...base, "rev-parse", "--absolute-git-dir"], target.cwd);
+  const found = judgeSpawn([...base, "rev-parse", "--absolute-git-dir"], { cwd: target.cwd });
+  const gitDir = found.status === 0 ? found.stdout.trim() : null;
+  // RPL-520: no answer is not "no repository". Exit 128 means "not a repository" only for a plain directory: a call that names its git
+  // directory points at one, so there any failure counts.
+  const unanswered = lookupFault(found, target.cwd) !== null
+    || (found.status !== 0 && (Boolean(target.gitDir) || (found.status !== null && found.status !== 128)));
   let root = null;
   if (gitDir) {
     root = path.basename(gitDir) === ".git"
@@ -1216,7 +1268,7 @@ export function resolveGuardContext(target, options = {}) {
   const originSlug = slugFromRemoteUrl(originUrl);
   const optedIn = typeof options.optedIn === "boolean"
     ? options.optedIn
-    : (bare ? true : isJiraTrackingOptedIn(where));
+    : (bare || unanswered ? true : isJiraTrackingOptedIn(where));
   const wantsAll = Array.isArray(target.branches) && target.branches.includes(ALL_BRANCHES);
   const listed = wantsAll && gitDir ? gitQuery([...gitDirArg, "for-each-ref", "--format=%(refname:short)", "refs/heads"], where) : null;
   const localBranches = listed === null ? null : listed.split(/\r?\n/u).map(name => name.trim()).filter(Boolean);
@@ -1257,6 +1309,19 @@ function cannotNameSlug(dir, slug) {
     return !/include|worktreeconfig|insteadof|\\/u.test(text) && !text.includes(slug.split("/")[1]);
   } catch { return false; } // a worktree's .git file, or unreadable: ask git
 }
+// RPL-520: an opted-in checkout whose own config names the slug, for when git cannot read its origin. In a worktree .git is a file that
+// points to its git directory, and the config is in the common one.
+function namesOptedInSlug(dir, slug) {
+  if (!isFile(path.join(dir, OPT_IN_MARKER))) return false;
+  try {
+    let gitDir = path.join(dir, ".git");
+    if (isFile(gitDir)) gitDir = path.resolve(dir, readFileSync(gitDir, "utf8").replace(/^gitdir:/u, "").trim());
+    const common = path.join(gitDir, "commondir");
+    if (isFile(common)) gitDir = path.resolve(gitDir, readFileSync(common, "utf8").trim());
+    const words = readFileSync(path.join(gitDir, "config"), "utf8").toLowerCase().split(/[\s"'=;#]+/u);
+    return words.map(word => word.replace(/\/+$/u, "").replace(/\.git$/u, "")).some(word => word === slug || word.endsWith(`/${slug}`) || word.endsWith(`:${slug}`));
+  } catch { return false; }
+}
 function findCheckoutBySlug(slug, repoRoot) {
   const parent = path.dirname(repoRoot);
   let siblings = [];
@@ -1265,12 +1330,15 @@ function findCheckoutBySlug(slug, repoRoot) {
   // A rewrite rule that names only a host (`url.https://github.com/.insteadOf`) cannot add a repository name.
   const plainUrls = rules.status === 1
     || (rules.status === 0 && rules.stdout.trim().split(/\r?\n/u).every(name => /^url\.[a-z+]+:\/\/[^/]+\/?\.(?:push)?insteadof$/iu.test(name)));
+  let unread = null;
   for (const dir of [repoRoot, ...siblings]) {
     if (!existsSync(path.join(dir, ".git"))) continue;
     if (plainUrls && cannotNameSlug(dir, slug)) continue;
-    if (slugFromRemoteUrl(gitQuery(["-C", dir, "remote", "get-url", "origin"], dir)) === slug) return dir;
+    const origin = judgeSpawn(["-C", dir, "remote", "get-url", "origin"], { cwd: dir });
+    if (origin.status === 0 && slugFromRemoteUrl(origin.stdout) === slug) return dir;
+    if (origin.status !== 0 && unread === null && namesOptedInSlug(dir, slug)) unread = dir;
   }
-  return null;
+  return unread;
 }
 
 // RPL-392 (round 4): the push destination is fixed once per call and never re-read later. Git's own answer for the current branch
@@ -1300,9 +1368,9 @@ function parsePushDestination(where, branch) {
 const IMPLICIT_PUSH_DEFAULTS = new Set(["simple", "current", "upstream"]);
 function implicitPushSettled(where, remote, atPush) {
   if (!atPush || remote === null || atPush.remote !== remote) return false;
-  const mode = gitQuery(["config", "--get", "push.default"], where) ?? "simple";
-  if (!IMPLICIT_PUSH_DEFAULTS.has(mode)) return false;
-  return gitQuery(["config", "--get-all", `remote.${remote}.push`], where) === null;
+  const mode = gitConfigValue(["--get", "push.default"], where);
+  if (mode === undefined || !IMPLICIT_PUSH_DEFAULTS.has(mode ?? "simple")) return false;
+  return gitConfigValue(["--get-all", `remote.${remote}.push`], where) === null;
 }
 function resolvePushTarget(where, target, headBranch) {
   const branch = headBranch && headBranch !== HEAD_REF ? headBranch : null;
@@ -1321,9 +1389,11 @@ function resolvePushTarget(where, target, headBranch) {
 function pushOwnerOf(where, remote) {
   if (remote.includes(DYN)) return null; // RPL-392: an expanded remote is unknown, and git cannot be asked for it (NUL argument)
   if (/^[0-9]*(?:[<>]|&>)/u.test(remote)) return null; // RPL-392: a kept redirection (see parseShellCommands) names no repository
-  const url = gitQuery(["remote", "get-url", "--push", remote], where);
-  if (url !== null) return remoteOwnerOf(url);
-  return /[:/@]/u.test(remote) ? remoteOwnerOf(remote) : null;
+  const { status, stdout } = judgeSpawn(["remote", "get-url", "--push", remote], { cwd: where });
+  if (status === 0) return remoteOwnerOf(stdout.trim());
+  // RPL-520: a name with only "@" is an address when git says there is no such remote (exit 2). With ":" or "/" a config that cannot be
+  // read is already unknown (insteadOfValues).
+  return /[:/]/u.test(remote) || (status === 2 && remote.includes("@")) ? remoteOwnerOf(remote) : null;
 }
 
 // RPL-392 (R10): the values of every url.<base>.insteadOf and url.<base>.pushInsteadOf rule. `git config --get-regexp` exits 1 when
@@ -1538,7 +1608,9 @@ export function branchNameVerdict(branch, options = {}) {
 // branch never fetched here reads as new. The pre-push hook, which sees the remote sha, decides exactly.
 function remoteHasBranch(branch, remote, where) {
   // RPL-392 review: exact match on refs/remotes/<remote>/<branch>. A suffix match let `release/hotfix` stand in for `hotfix`.
-  const effective = remote ?? gitQuery(["config", "--get", "remote.pushDefault"], where) ?? "origin";
+  const pushDefault = remote ?? gitConfigValue(["--get", "remote.pushDefault"], where);
+  if (pushDefault === undefined) return false;
+  const effective = pushDefault ?? "origin";
   const refs = gitQuery(["for-each-ref", "--format=%(refname)", "refs/remotes"], where) ?? "";
   const prefix = "refs/remotes/";
   return refs.split(/\r?\n/u).some(ref => {

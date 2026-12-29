@@ -14,9 +14,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { requestedModelMode } from "./cross-runtime-codex-exec.mjs";
 import { ownerApprovalDigest } from "./cross-runtime-codex-runner.mjs";
 import { isOwnerConfirmPath } from "./merge-boundary.mjs";
-import { installedCapabilitiesPath, resolveExecutionPolicyPath } from "./model-policy.mjs";
+import { installedCapabilitiesPath, MODES, resolveExecutionPolicyPath } from "./model-policy.mjs";
 
 export const GOAL_APPROVAL_SCHEMA = "f4-goal-approval/v1";
 // Exactly these. Push, merge, Jira, deploy and install can never be part of a goal approval.
@@ -26,6 +27,9 @@ const RECORD_KEYS = ["approval_schema_version", "approval_ref", "approval_artifa
   "approved_actions", "approved_by", "approved_at", "expires_at", "approved_scope"];
 const SCOPE_KEYS = ["objective_id", "scope_revision", "items_sha256", "repository", "runtime", "environment_sha256", "limits", "tasks"];
 const RUNTIME_KEYS = ["configuredExecutablePath", "model", "effort", "timeoutMs", "usageCeilingPercent"];
+// RPL-120: runtime.modelMode is optional. Absent means standard, so older approvals keep their shape and digest.
+const runtimeShapeValid = runtime => isObject(runtime) && MODES.includes(requestedModelMode(runtime))
+  && exactKeys(runtime, [...RUNTIME_KEYS, ...(Object.hasOwn(runtime, "modelMode") ? ["modelMode"] : [])]);
 const LIMIT_KEYS = ["max_runs", "max_total_tokens", "max_concurrent_writers"];
 const TASK_KEYS = ["task_id", "worktree_path", "branch", "base_revision", "paths", "prompt_sha256", "independent_of"];
 const REVISION = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -93,7 +97,7 @@ function shapeProblem(record) {
   if (!isDeepStrictEqual(record.approved_actions, [...GOAL_ACTIONS])) return "GOAL_ACTIONS_NOT_ALLOWED";
   if (!(instant(record.approved_at) < instant(record.expires_at))) return "GOAL_APPROVAL_INVALID";
   const scope = record.approved_scope;
-  if (!exactKeys(scope, SCOPE_KEYS) || !exactKeys(scope.runtime, RUNTIME_KEYS) || !exactKeys(scope.limits, LIMIT_KEYS)
+  if (!exactKeys(scope, SCOPE_KEYS) || !runtimeShapeValid(scope.runtime) || !exactKeys(scope.limits, LIMIT_KEYS)
     || !SHA256.test(scope.environment_sha256 ?? "") || !Array.isArray(scope.tasks) || scope.tasks.length === 0) {
     return "GOAL_APPROVAL_INVALID";
   }
@@ -133,7 +137,8 @@ export function createGoalApprovalGate({ read, verifyHost, expected, git, policy
     const { objective, codex, branches, promptDigests } = expected;
     if (scope.objective_id !== objective.objectiveId || scope.scope_revision !== objective.scopeRevision
       || scope.items_sha256 !== goalItemsDigest(objective.items) || scope.repository !== expected.repository) return "GOAL_SCOPE_MISMATCH";
-    if (RUNTIME_KEYS.some(key => scope.runtime[key] !== codex[key])) return "GOAL_RUNTIME_CHANGED";
+    if (RUNTIME_KEYS.some(key => scope.runtime[key] !== codex[key])
+      || requestedModelMode(scope.runtime) !== requestedModelMode(codex)) return "GOAL_RUNTIME_CHANGED";
     let environment;
     try { environment = expected.readEnvironment(); } catch { return "GOAL_RUNTIME_CHANGED"; }
     if (environment !== scope.environment_sha256) return "GOAL_RUNTIME_CHANGED";

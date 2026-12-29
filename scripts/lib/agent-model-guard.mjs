@@ -1,5 +1,6 @@
 // RPL-142: 작성·검수 Agent(harness-writer, independent-reviewer)를 발효된 모델 정책 밖의 모델·강도로 띄우면
-// 실행 전에 거부한다. Claude Code PreToolUse(tool_name Agent 또는 옛 이름 Task)에서만 쓰인다.
+// 실행 전에 거부한다. 정책이 허용하지만 자동으로는 고르지 않는 모델은 사람 확인 창(ask)으로 넘긴다.
+// Claude Code PreToolUse(tool_name Agent 또는 옛 이름 Task)에서만 쓰인다.
 //
 // 한계(docs/contracts/model-policy.md의 "Agent 모델 가드" 절과 같다):
 // - 역할은 subagent_type 이름으로만 안다. 일반 Agent에게 검수를 맡기면 역할을 몰라 막지 못한다.
@@ -11,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  APPROVED_SHA_ENV, INSTALL_RECORD_FILE, TRUSTED_SOURCE_ENV, describeApproval, loadExecutionPolicy, readInstalledCapabilities,
+  APPROVED_SHA_ENV, INSTALL_RECORD_FILE, TRUSTED_SOURCE_ENV, describeApproval, loadExecutionPolicy, overrideState, readInstalledCapabilities,
   resolveApprovedSha, resolveExecutionPolicyPath, resolveModelSelection,
 } from "./model-policy.mjs";
 
@@ -104,14 +105,35 @@ function resolveRequestedModel(raw, policy, env) {
   return { id: candidates[0].id };
 }
 
-const deny = (code, reasons = []) => ({ status: "DENY", code, reasons });
+// 자동으로 고를 수 있는 모델인지 본다: 어느 역할의 default, 발효 중인 temporary_overrides, review_grades 중 한 곳에라도 있다.
+// 강도가 아니라 모델 단위다. 어디에도 없으면 사람이 건별로 고른 모델이므로 Owner 확인이 필요하다.
+// 모델 이름은 공개 코드에 적지 않고 정책 데이터로만 판별한다.
+function isAutoSelectable(policy, modelId, now) {
+  const same = item => item?.provider === PROVIDER && item?.model === modelId;
+  return Object.values(policy.roles ?? {}).some(entry => (entry?.default ?? []).some(same))
+    || (policy.temporary_overrides ?? []).some(item => same(item) && overrideState(item, now) === "active")
+    || Object.values(policy.review_grades ?? {}).some(entries => (entries ?? []).some(same));
+}
+
+// 사람에게 확인 창을 띄울 수 있는 요청인지 본다. 병합 가드의 askEnvelopeProblem(merge-boundary-guard.mjs)과 같은 조건이다.
+// 그 함수는 병합 대상과 병합 명령 형태까지 함께 검사해 Agent 호출에는 그대로 쓸 수 없고, 허용 모드 목록은 export되지 않는다.
+// 두 조건이 어긋나면 test-agent-model-guard.mjs의 비교 시험이 실패한다.
+const ASK_PERMISSION_MODES = Object.freeze(["default", "acceptEdits", "auto"]);
+function canAskHuman(hookEvent) {
+  const agentId = hookEvent.agent_id;
+  return ASK_PERMISSION_MODES.includes(hookEvent.permission_mode) && (agentId === undefined || agentId === null || agentId === "");
+}
+
+// messageKey는 코드만으로 원인을 구분할 수 없을 때 쓰는 안내 문구 키다(기본: code).
+const deny = (code, messageKey = code) => ({ status: "DENY", code, messageKey, reasons: [] });
 const ALLOW = Object.freeze({ status: "ALLOW", code: "ALLOW", reasons: [] });
 
 /**
  * 판정 한 번. role은 writer 또는 reviewer, toolInput은 Agent 호출의 tool_input이다.
- * options.load는 시험용 주입점이다(기본: loadExecutionPolicy). 판정 예외는 호출자가 거부로 바꾼다.
+ * ALLOW, DENY, ASK(정책은 허용하지만 건별 Owner 확인이 필요) 중 하나다. ASK를 통과로 다루면 안 된다.
+ * load·now는 시험용 주입점이다(기본: loadExecutionPolicy, 현재 시각). 판정 예외는 호출자가 거부로 바꾼다.
  */
-export function judgeAgentModel({ role, toolInput, env = process.env, load = loadExecutionPolicy } = {}) {
+export function judgeAgentModel({ role, toolInput, env = process.env, load = loadExecutionPolicy, now = Date.now() } = {}) {
   const input = toolInput && typeof toolInput === "object" ? toolInput : {};
 
   // 1) 정책을 전혀 쓰지 않는 환경은 기존 계약대로 통과한다: 정책 파일 없음 + 승인 SHA 없음 + 설치 기록 없음.
@@ -156,7 +178,12 @@ export function judgeAgentModel({ role, toolInput, env = process.env, load = loa
     requested: { provider: PROVIDER, model: model.id, effort, mode: MODE },
     runtimeCapabilities: caps.value,
   });
-  if (verdict.status !== "ALLOW") return deny(verdict.code);
+  if (verdict.status !== "ALLOW") {
+    return deny(verdict.code, verdict.code === "RUNTIME_UNSUPPORTED" && caps.state === "absent" ? "RUNTIME_CAPABILITIES_ABSENT" : verdict.code);
+  }
+
+  // 6) 정책이 허용해도 자동으로 고르지 않는 모델은 건별 Owner 확인이 필요하다.
+  if (!isAutoSelectable(loaded.policy, model.id, now)) return { status: "ASK", code: "OWNER_APPROVAL_REQUIRED", reasons: [] };
   return ALLOW;
 }
 
@@ -177,22 +204,67 @@ const REASON_KO = Object.freeze({
   SUBAGENT_MODEL_FORCED: "CLAUDE_CODE_SUBAGENT_MODEL_FORCE가 켜져 있어 요청한 model·effort가 무시됩니다",
   EFFORT_INHERIT: "effort 값이 inherit입니다. 상속된 강도는 확인할 수 없습니다",
   RUNTIME_CAPABILITIES_INVALID: "설치된 실행 환경 정보가 잘못됐습니다",
+  RUNTIME_CAPABILITIES_ABSENT: "설치된 실행 환경 정보 파일이 없습니다",
+  OWNER_APPROVAL_REQUIRED: "이 모델은 자동으로 고르지 않는 모델이라 건별 Owner 승인이 필요한데, 하위 에이전트 요청이거나 확인 창이 뜨지 않는 권한 모드라서 물어볼 수 없습니다",
   GUARD_ERROR: "판정 중 내부 오류가 났습니다",
 });
 const ROLE_KO = Object.freeze({ writer: "작성(writer)", reviewer: "검수(reviewer)" });
 
-// 거부 메시지: 무엇이·왜(코드)와 해결 명령만 쓴다. 정책 파일 내용은 쓰지 않는다.
-export function denyMessage(role, code) {
-  const reason = REASON_KO[code] ?? "정책 밖 모델·강도 요청입니다";
-  const risk = role === "reviewer"
-    ? "ohmyai models default --role reviewer --runtime claude --grade <등급>"
-    : "ohmyai models default --role writer --runtime claude --risk <low|medium|high>";
-  return `${ROLE_KO[role] ?? role} 역할 Agent 호출을 거부했습니다. 사유: ${reason} (코드: ${code}). `
-    + `해결: \`${risk}\` 로 허용되는 값을 확인하고, Agent 호출의 model과 effort를 그 값으로 직접 지정하세요.`;
+// 해결 안내. 사유마다 실제로 풀리는 행동이 다르다. 표에 없는 코드는 모델·강도 사유로 보고 models default를 안내한다.
+// AI가 정책 파일을 만들거나 승인 SHA를 바꾸게 안내하지 않는다.
+const OWNER_ONLY = "정책 파일과 승인 SHA는 Owner만 바꿉니다(AI가 만들거나 고치지 않습니다)";
+const FIX_POLICY_STATE = "`ohmyai models status` 로 정책 상태를 확인하세요. 설치 직후라면 잠시 뒤 다시 시도하세요. "
+  + "클라우드라면 정책 저장소가 세션에 붙어 있는지 확인하고, 없으면 붙여서 새 세션을 시작하세요(세션 시작 때 승인된 정책을 자동 설치합니다). "
+  + `그래도 같으면 Owner에게 알리세요. ${OWNER_ONLY}.`;
+const FIX_APPROVED_SHA = `\`ohmyai models status\` 로 승인 상태를 확인하고 Owner에게 알리세요. ${OWNER_ONLY}.`;
+const FIX_BY_KEY = Object.freeze({
+  POLICY_MISSING: FIX_POLICY_STATE,
+  POLICY_INVALID: FIX_POLICY_STATE,
+  POLICY_NOT_APPROVED: FIX_POLICY_STATE,
+  APPROVAL_DRIFT: FIX_POLICY_STATE,
+  APPROVAL_UNKNOWN: FIX_POLICY_STATE,
+  RUNTIME_CAPABILITIES_INVALID: FIX_POLICY_STATE,
+  RUNTIME_CAPABILITIES_ABSENT: FIX_POLICY_STATE,
+  SOURCE_INVALID: FIX_APPROVED_SHA,
+  INSTALL_SHA_MISSING: FIX_APPROVED_SHA,
+  INSTALL_SHA_MISMATCH: FIX_APPROVED_SHA,
+  SUBAGENT_MODEL_FORCED: "CLAUDE_CODE_SUBAGENT_MODEL_FORCE 환경 변수를 켠 설정을 Owner에게 알리고, 끈 뒤 새 세션에서 다시 시도하세요. model·effort를 바꿔도 풀리지 않습니다.",
+  GUARD_ERROR: "`ohmyai models status` 로 정책 상태를 확인하고 한 번만 다시 시도하세요. 반복되면 Owner에게 알리세요.",
+});
+const defaultCommand = role => (role === "reviewer"
+  ? "ohmyai models default --role reviewer --runtime claude --grade <등급>"
+  : "ohmyai models default --role writer --runtime claude --risk <low|medium|high>");
+
+function fixFor(role, key) {
+  if (Object.hasOwn(FIX_BY_KEY, key)) return FIX_BY_KEY[key];
+  if (key === "OWNER_APPROVAL_REQUIRED") {
+    return `\`${defaultCommand(role)}\` 의 기본값을 쓰거나, 이 모델이 꼭 필요하면 메인 대화에서 확인 창이 뜨는 권한 모드(default·acceptEdits·auto)로 요청해 Owner의 확인을 받으세요.`;
+  }
+  return `\`${defaultCommand(role)}\` 로 허용되는 값을 확인하고, Agent 호출의 model과 effort를 그 값으로 직접 지정하세요.`;
 }
 
+// 거부 메시지: 무엇이·왜(코드)와 해결 방법만 쓴다. 정책 파일 내용은 쓰지 않는다.
+export function denyMessage(role, code, messageKey = code) {
+  const reason = REASON_KO[messageKey] ?? "정책 밖 모델·강도 요청입니다";
+  return `${ROLE_KO[role] ?? role} 역할 Agent 호출을 거부했습니다. 사유: ${reason} (코드: ${code}). 해결: ${fixFor(role, messageKey)}`;
+}
+
+// 확인 창 문구. 요청값은 이미 정책 판정을 통과한 모델·강도다. 정책 내용(다른 모델·역할 값)은 쓰지 않는다.
+function askMessage(role, toolInput) {
+  return [
+    `[RPL-142] Owner 확인: ${ROLE_KO[role] ?? role} 역할 Agent를 자동으로 고르지 않는 모델로 실행하려고 합니다.`,
+    `요청: model ${toolInput.model.trim()}, effort ${toolInput.effort.trim()}`,
+    "비용이 클 수 있습니다. 허용하면 이번 1회만 실행하며, 다음 호출은 다시 묻습니다.",
+    `허용하지 않으면 실행하지 않습니다. 기본값은 \`${defaultCommand(role)}\` 로 확인할 수 있습니다.`,
+  ].join("\n");
+}
+
+const decide = (permissionDecision, permissionDecisionReason) => ({
+  hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision, permissionDecisionReason },
+});
+
 /**
- * PreToolUse 입력(hookEvent)을 보고 거부 출력 객체 또는 null(통과)을 돌려준다. 예외를 던지지 않는다.
+ * PreToolUse 입력(hookEvent)을 보고 거부·확인(ask) 출력 객체 또는 null(통과)을 돌려준다. 예외를 던지지 않는다.
  * 역할이 없는 Agent는 정책을 읽기 전에 통과한다. 역할이 있는 Agent의 판정 예외는 거부다.
  */
 export function evaluateAgentModelGuard(hookEvent, env = process.env, options = {}) {
@@ -206,16 +278,11 @@ export function evaluateAgentModelGuard(hookEvent, env = process.env, options = 
 
   let verdict;
   try {
-    verdict = judgeAgentModel({ role, toolInput: hookEvent.tool_input, env, load: options.load });
+    verdict = judgeAgentModel({ role, toolInput: hookEvent.tool_input, env, load: options.load, now: options.now });
   } catch {
     verdict = deny("GUARD_ERROR");
   }
   if (verdict.status === "ALLOW") return null;
-  return {
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: denyMessage(role, verdict.code),
-    },
-  };
+  if (verdict.status === "ASK" && canAskHuman(hookEvent)) return decide("ask", askMessage(role, hookEvent.tool_input));
+  return decide("deny", denyMessage(role, verdict.code, verdict.messageKey));
 }

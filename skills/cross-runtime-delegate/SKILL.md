@@ -97,6 +97,9 @@ A delegation where the Writer finishes without Main intervention still requires 
 
 Run from the repository root. The request JSON requires `mode` (NEW or RESUME), `resumeThreadId`
 for RESUME, `model`, `effort`, `timeoutMs`, `usageCeilingPercent`, and `configuredExecutablePath`.
+`modelMode` (`standard` or `fast`, default `standard`) is the model-policy mode. Set the mode the policy allows for
+the role; a refused mode is never swapped. A RESUME must ask for the mode the thread was started with. Details:
+`docs/contracts/f4-auto-continue.md`, "모델 모드".
 Read-only also requires `cwd` (an Owner-approved absolute path) and `worktreeRoots`. Writer mode
 takes `cwd` from `writerLease.worktreePath`, and its `worktreeRoots` always include that path.
 Provide the absolute path to a trusted Codex executable outside the worktree; the runner does not

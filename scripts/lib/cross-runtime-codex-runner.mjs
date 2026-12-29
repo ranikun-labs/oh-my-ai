@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn as spawnDefault, execFileSync } from "node:child_process";
-import { buildCodexExecArgs, buildPolicyCheckedCodexExecArgs, resolveCodexExecutable, buildSpawnEnv,
+import { buildCodexExecArgs, buildPolicyCheckedCodexExecArgs, requestedModelMode, resolveCodexExecutable, buildSpawnEnv,
   classifyLoginStatus, classifyUsage } from "./cross-runtime-codex-exec.mjs";
 import { summarizeExecEvents, extractEffectiveSettings, evaluateExecOutcome,
   normalizeSandbox, isValidUsage } from "./cross-runtime-codex-observe.mjs";
@@ -184,7 +184,7 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
   let dispatched = false, dir, request;
   try { request = snapshotRequest(input); } catch { return blocked("REQUEST_INVALID"); }
   const requested = { model: request?.model, effort: request?.effort, sandbox,
-    cwd: request?.cwd, mode: request?.mode, modelProvider: MODEL_PROVIDER };
+    cwd: request?.cwd, mode: request?.mode, modelMode: requestedModelMode(request), modelProvider: MODEL_PROVIDER };
   try {
     if (!Array.isArray(request.worktreeRoots)) return blocked("WORKTREE_ROOT_INVALID");
     if (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > 2147483647 ||
@@ -198,12 +198,12 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     // Model policy gate (RPL-224), shared by read-only and Writer, before any process is started.
     // Fail-closed: a missing, corrupt or non-ACTIVE execution policy returns its status (POLICY_MISSING,
     // POLICY_INVALID, POLICY_NOT_APPROVED). Missing runtime evidence gives RUNTIME_UNSUPPORTED from the resolver.
-    // The dispatcher supplies role and runtimeCapabilities in deps. The Codex exec argv has no fast-mode flag,
-    // so the mode is always standard.
+    // The dispatcher supplies role and runtimeCapabilities in deps. The mode is the one the request names (RPL-120);
+    // a refused mode is never replaced by another one.
     const policy = loadExecutionPolicy(env);
     if (policy.status !== "VALID") return blocked(policy.status);
     const modelGate = buildPolicyCheckedCodexExecArgs(probe, {
-      policy: policy.policy, role: deps.modelPolicyRole, provider: MODEL_PROVIDER, mode: "standard",
+      policy: policy.policy, role: deps.modelPolicyRole, provider: MODEL_PROVIDER, mode: requested.modelMode,
       runtimeCapabilities: deps.runtimeCapabilities, platform,
     });
     if (modelGate.status !== "READY") return modelGate;
@@ -278,8 +278,13 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     if (request.mode === "RESUME") {
       const file = rollout(fs, home, request.resumeThreadId);
       if (!file) return blocked("ROLLOUT_NOT_FOUND");
-      try { baseline = extractEffectiveSettings(readRollout(file)).turnIds; }
+      let saved;
+      try { saved = extractEffectiveSettings(readRollout(file)); baseline = saved.turnIds; }
       catch { return { status: "INDETERMINATE", code: "ROLLOUT_UNREADABLE", retryAllowed: false }; }
+      // Codex resumes with the tier saved in the thread, so a run in another mode than the checked one stops here.
+      if (saved.selectedMode === "UNKNOWN") {
+        if (requested.modelMode !== "standard") return blocked("RESUME_MODE_UNKNOWN");
+      } else if (saved.selectedMode !== requested.modelMode) return blocked("RESUME_MODE_MISMATCH");
     }
     dir = fs.mkdtempSync(path.join(deps.tmpDir || os.tmpdir(), "codex-runner-"));
     const outputLastMessagePath = path.join(dir, "message.txt");
@@ -344,7 +349,9 @@ async function runCodexCore(input, deps, sandbox, report, extraEnv, hooks, instr
     }
     return { ...outcome, threadId, turnId: effective.turnId, requested,
       effective: { model: effective.model, effort: effective.effort, sandbox: normalizeSandbox(effective.sandbox),
-        cwd: effective.cwd, modelProvider: effective.modelProvider }, usage: safeUsage(events.usage),
+        cwd: effective.cwd, modelProvider: effective.modelProvider, selectedMode: effective.selectedMode ?? "UNKNOWN" },
+      // Codex records the selected tier only. No event or rollout line shows the tier the server applied.
+      effectiveMode: "UNKNOWN", usage: safeUsage(events.usage),
       usageBasis: events.usageBasis, finalMessage, durationMs: now() - start,
       processTreeExitConfirmed: execution.treeConfirmed, retryAllowed: outcome.status === "SUCCEEDED" };
   } catch {

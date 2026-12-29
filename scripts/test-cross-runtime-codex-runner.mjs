@@ -313,5 +313,87 @@ try {
     assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
     assert.ok(f.calls.some(call => call.args.includes("exec")));
   });
+  // RPL-120: the request names the policy mode (modelMode) and the runner asks the policy for exactly that mode.
+  const modePolicy = mode => {
+    const policy = activePolicy();
+    policy.models[0].modes = { standard: mode === "standard", fast: mode === "fast" };
+    for (const role of Object.values(policy.roles)) for (const entry of role.allowed) entry.mode = mode;
+    return policy;
+  };
+  const modeFixture = (allowed, modelMode, tier) => {
+    const evidence = runtimeEvidence();
+    evidence.openai.modes = ["standard", "fast"];
+    evidence.openai.by_model["test-model"].modes = ["standard", "fast"];
+    const f = fixture("ok", tier === undefined ? {} : { FAKE_CODEX_TIER: tier }, { runtimeCapabilities: evidence });
+    f.deps.env = { ...f.deps.env, XDG_CONFIG_HOME: policyFixture(root, modePolicy(allowed)) };
+    if (modelMode !== undefined) f.request.modelMode = modelMode;
+    return f;
+  };
+  const execCalls = f => f.calls.filter(call => call.args[0] === "exec").map(call => call.args);
+  const tierOf = args => args[args.indexOf("--service-tier") + 1];
+  await test("mode: a fast-only policy runs a fast request and passes the fast tier", async () => {
+    const f = modeFixture("fast", "fast", "echo");
+    const result = await run(f);
+    assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+    assert.equal(tierOf(execCalls(f)[0]), "fast");
+    assert.equal(result.requested.modelMode, "fast");
+    assert.equal(result.effective.selectedMode, "fast");
+    assert.equal(result.effectiveMode, "UNKNOWN", "the tier the server applied is not in any Codex record");
+  });
+  await test("mode: a mode outside the policy stays refused and is never swapped", async () => {
+    for (const [allowed, asked] of [["fast", undefined], ["fast", "standard"], ["standard", "fast"]]) {
+      const f = modeFixture(allowed, asked, "echo");
+      assert.equal((await run(f)).code, "MODE_DISABLED", `${allowed}/${asked}`);
+      assert.equal(f.calls.length, 0);
+    }
+  });
+  await test("mode: an unknown mode is refused before any process", async () => {
+    for (const modelMode of ["", "FAST", "flex", "ultrafast", "priority", null, true]) {
+      const f = modeFixture("fast", modelMode);
+      assert.equal((await run(f)).code, "MODEL_MODE_INVALID", String(modelMode));
+      assert.equal(f.calls.length, 0);
+    }
+  });
+  await test("mode: omitted means standard, pinned so that the user's Codex config cannot make it fast", async () => {
+    for (const modelMode of [undefined, "standard"]) {
+      const f = modeFixture("standard", modelMode, "echo");
+      const result = await run(f);
+      assert.equal(result.status, "SUCCEEDED", JSON.stringify(result));
+      assert.equal(tierOf(execCalls(f)[0]), "default");
+      assert.equal(result.effective.selectedMode, "standard");
+    }
+  });
+  await test("mode: another recorded tier is INDETERMINATE, a missing record is UNKNOWN", async () => {
+    for (const [mode, tier] of [["fast", "default"], ["standard", "priority"], ["standard", "flex"], ["fast", "ultrafast"]]) {
+      const result = await run(modeFixture(mode, mode, tier));
+      assert.deepEqual([result.status, result.code, result.retryAllowed], ["INDETERMINATE", "MODE_MISMATCH", false], tier);
+    }
+    const silent = await run(modeFixture("fast", "fast"));
+    assert.deepEqual([silent.status, silent.effective.selectedMode, silent.effectiveMode], ["SUCCEEDED", "UNKNOWN", "UNKNOWN"]);
+  });
+  await test("mode: resume runs only in the tier the thread was saved with", async () => {
+    const f = modeFixture("fast", "fast", "echo");
+    assert.equal((await run(f)).status, "SUCCEEDED");
+    Object.assign(f.request, { mode: "RESUME", resumeThreadId: thread });
+    const resumed = await run(f);
+    assert.equal(resumed.status, "SUCCEEDED", JSON.stringify(resumed));
+    assert.equal(resumed.effective.selectedMode, "fast");
+    assert.ok(!execCalls(f)[1].includes("--service-tier"), "codex exec resume rejects this flag");
+    // The same fast thread, asked for as standard: Codex would keep the saved fast tier.
+    f.deps.env = { ...f.deps.env, XDG_CONFIG_HOME: policyFixture(root, modePolicy("standard")) };
+    delete f.request.modelMode;
+    assert.equal((await run(f)).code, "RESUME_MODE_MISMATCH");
+    assert.equal(execCalls(f).length, 2);
+  });
+  await test("mode: resume of a thread without a saved tier runs as standard only", async () => {
+    for (const mode of ["fast", "standard"]) {
+      const f = modeFixture(mode, mode);
+      assert.equal((await run(f)).status, "SUCCEEDED");
+      Object.assign(f.request, { mode: "RESUME", resumeThreadId: thread });
+      const result = await run(f);
+      assert.equal(result.code ?? result.status, mode === "fast" ? "RESUME_MODE_UNKNOWN" : "SUCCEEDED");
+      assert.equal(execCalls(f).length, mode === "fast" ? 1 : 2);
+    }
+  });
   console.log(`cross-runtime runner tests passed: ${count}`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
