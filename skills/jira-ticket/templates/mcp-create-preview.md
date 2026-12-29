@@ -24,6 +24,8 @@
 - Priority:
 - Technical Labels:
 - Issue Type (name and ID):
+- Parent (key, or `none` + one-line reason):
+- Related issues to link (key + link type, or `none`):
 - Product and Component options (§8.3 only: field ID, option ID, value):
 - Not on Create Screen (will not be sent):
 - Default unknown (§8.3 only: field ID and handling; Assignee account ID when sent):
