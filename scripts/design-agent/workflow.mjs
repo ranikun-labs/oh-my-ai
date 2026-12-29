@@ -29,30 +29,34 @@ const executed = step => Boolean(step) && (step.status === "PASS" || (step.statu
  * 위치가 "회귀"인 must는 상태의 뜻, 필수 안내, 행동이 나빠졌다는 답이라 필수로 센다.
  */
 const isDesign = key => /^must\|/.test(key) && !/^must\|\d+\|\s*회귀/.test(key);
+/** 정보 계층, 반응형 구성, 시각 완성도 같은 전문 시각 판단. 객관 결함과 디자인 지적보다 뒤에 센다. */
+const classOf = key => (/^visual\|/.test(key) ? "visual" : isDesign(key) ? "design" : "required");
 /** 같은 요소의 같은 문제는 폭이 여러 개여도 한 건으로 센다. 가벼운 알림 문제(NOTICE)와 수정으로 풀 수 없는 결함(carry)은 판 비교에 넣지 않는다. 판 고르기에 쓰는 값만 남긴다. 기록에 그대로 저장해 나중에 같은 함수로 다시 계산한다. */
 export const comparable = defects => [...new Set(defects.filter(defect => defect.status !== "NOTICE" && !defect.carry).map(defect => defect.key))];
 /**
  * 고친 판을 쓸지 정한다. 아래 순서로 보고 처음 갈리는 곳에서 정한다. 이름이 같은 지적인지는 보지 않고 수만 센다.
- * 1 지켜지던 뜻·필수 안내의 회귀, 2 필수 결함 수, 3 디자인 지적 수, 4 근거가 있는 품질 저하.
+ * 1 지켜지던 뜻·필수 안내의 회귀, 2 필수 결함 수, 3 디자인 지적 수, 4 시각 판단 수, 5 근거가 있는 품질 저하.
  * before·after는 결함의 key, fixes는 고칠 항목마다의 답, worse는 나빠졌다고 확인된 화면이다.
  */
 export function chooseVersion({ before, after, fixes = [], worse = [], regressed = false }) {
-  const count = (keys, design) => keys.filter(key => isDesign(key) === design).length;
+  const count = (keys, kind) => keys.filter(key => classOf(key) === kind).length;
   // 고치지 못했다고 답하고 지적에는 적지 않았어도 줄어든 것으로 세지 않는다.
-  const left = design => Math.max(count(after, design), count(fixes.filter(item => item.verdict !== "fixed").map(item => item.key), design));
+  const left = kind => Math.max(count(after, kind), count(fixes.filter(item => item.verdict !== "fixed").map(item => item.key), kind));
   // 확인하지 못하게 된 링크·제목(확인 필요)은 결함과 함께 세고, 확인하던 것을 확인 못 하게 만든 판은 쓰지 않는다.
-  // 순서: 지켜지던 뜻 회귀 > 확인하던 것을 못 재게 됨 > 필수 결함 수 > 디자인 지적 수 > 품질 저하.
+  // 순서: 지켜지던 뜻 회귀 > 확인하던 것을 못 재게 됨 > 필수 결함 수 > 디자인 지적 수 > 시각 판단 수 > 품질 저하.
   // 이전 판을 우선하는 것은 확인할 수 있던 링크·제목을 못 재게 된 경우뿐이다. 같은 이름 링크의 자리 바꿈·추가는 필수 결함 수에만 센다.
   const lost = key => /^contract-limit\|(link-not-listed|link-unmeasured|link-truncated|link-name-cut|title-|view-missing)/.test(key);
   const unverified = [before, after].map(keys => keys.filter(lost).length);
-  const counts = { required: [count(before, false), left(false)], design: [count(before, true), left(true)], worse: worse.length, ...(unverified.some(Boolean) ? { unverified } : {}) };
+  const visual = [count(before, "visual"), left("visual")];
+  // 시각 판단을 묻지 않던 기록은 예전과 같은 값이 나와야 다시 확인할 수 있다.
+  const counts = { required: [count(before, "required"), left("required")], design: [count(before, "design"), left("design")], worse: worse.length, ...(unverified.some(Boolean) ? { unverified } : {}), ...(visual.some(Boolean) ? { visual } : {}) };
   const pick = (by, bad) => ({ use: bad ? "previous" : "revised", by, counts });
   if (regressed) return pick("regression", true);
   if (unverified[1] > unverified[0]) return pick("unverified", true);
-  for (const by of ["required", "design"]) if (counts[by][0] !== counts[by][1]) return pick(by, counts[by][1] > counts[by][0]);
+  for (const by of ["required", "design", "visual"]) if (counts[by] && counts[by][0] !== counts[by][1]) return pick(by, counts[by][1] > counts[by][0]);
   return pick("quality", worse.length > 0);
 }
-const KEPT_NOTE = { unverified: "revision_unverified_previous_kept", regression: "revision_regressed_previous_kept", required: "revision_worse_previous_kept", design: "revision_worse_previous_kept", quality: "revision_quality_worse_previous_kept" };
+const KEPT_NOTE = { unverified: "revision_unverified_previous_kept", regression: "revision_regressed_previous_kept", required: "revision_worse_previous_kept", design: "revision_worse_previous_kept", visual: "revision_visual_worse_previous_kept", quality: "revision_quality_worse_previous_kept" };
 /** 이전 판을 둔 이유. 고친 판을 썼으면 없다. */
 export const keptNote = ({ use, by }) => (use === "previous" ? KEPT_NOTE[by] : null);
 
