@@ -844,16 +844,19 @@ export function addLateMotionRules({ config, context, request, html, version }) 
 // ---- 렌더 검토 관점: design Skill의 표를 그대로 읽어 평가에 쓴다 ----
 
 const REVIEW_FILE = fileURLToPath(new URL("../../skills/design/references/evidence.md", import.meta.url));
-/**
- * 관점, 질문, 결함 신호만 읽는다. 해결 방법은 제작이 정할 일이라 평가 입력에 넣지 않는다.
- * 표를 읽지 못하면 멈추지 않고 이유를 남긴다. 관점 이름과 문장은 Skill에만 있고 여기에는 위치만 둔다.
- */
-
 // ---- 화면 유형별 기본 구성 절 (Web UX Baseline). 명시 설정이 먼저, 없으면 원본·요청 신호. 신호가 없으면 아무것도 넣지 않는다. ----
 export const PATTERN_KIND = "pattern", PATTERN_CHECK_KIND = "pattern-check";
 export const PATTERN_DOC = "docs/rules/screen-patterns.md";
 const PATTERN_IDS = ["auth", "form"];
-/** 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다. 신호는 원본의 비밀번호 입력칸과 요청문의 로그인·회원가입 표현을 함께 본다. */
+// 인증 절은 폼 절을 함께 적용한다(고정 규칙). 문서 문장에 기대지 않는다. 폼만 고르면 인증은 따라오지 않는다.
+const PATTERN_WITH = { auth: ["form"] };
+const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다.";
+const PRIORITY_NOTE = "제품의 확정 요구가 공통 기본안보다 먼저다. 다르면 제품을 따르고 차이를 적는다. 허용 변형은 필수가 아니다. 제품이 정할 것은 확정하지 말고 가정·질문으로 남긴다. 없는 인증 수단이나 기능을 더하지 않는다.";
+// 만들 대상 표현만 인정한다. 완벽한 문장 이해가 아니라 "대상 + 만들기" 두 조건과 부정 표현 제외다.
+const PATTERN_TARGET = /(로그인|회원가입|가입|비밀번호 재설정)\s*(화면|페이지)/;
+const PATTERN_CREATE = /만들|새로|재설계|새 화면|새화면/;
+const PATTERN_NEGATED = /제외|없이|빼|링크/;
+/** 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다. 신호: 원본 비밀번호 입력칸, 폼+제출 요청, 요청문의 만들 대상 표현. 애매하면 켜지 않고 이유를 남긴다. */
 export function patternFor({ setting, source, request }) {
   if (setting !== undefined) {
     if (!PATTERN_IDS.includes(setting)) throw new BlockedError("config_invalid", `pattern은 ${PATTERN_IDS.join(" 또는 ")}입니다.`);
@@ -861,36 +864,39 @@ export function patternFor({ setting, source, request }) {
   }
   const password = /<input\b[^>]*type=["']password["']/i.test(source), form = /<form\b/i.test(source);
   if (password) return { id: "auth", by: "signal" };
-  if (form && /로그인 화면|로그인 페이지|회원가입|가입 화면/.test(request)) return { id: "auth", by: "signal" };
   if (form && /제출|검증|오류 복구|입력 오류/.test(request)) return { id: "form", by: "signal" };
+  if (PATTERN_TARGET.test(request) && PATTERN_CREATE.test(request)) {
+    if (PATTERN_NEGATED.test(request)) return { id: null, by: "none", reason: "부정·제외 표현이 있어 켜지 않음" };
+    return { id: "auth", by: "request" };
+  }
+  if (PATTERN_TARGET.test(request)) return { id: null, by: "none", reason: "만들 대상인지 애매해 켜지 않음" };
   return { id: null, by: "none" };
 }
-const PATTERN_NOTE = "조작이 필요한 항목([조작]·[실패 상태]처럼 누르거나 입력해야 보이는 것)은 정지 이미지로 확인할 수 없으면 통과로 세지 말고 확인 안 함으로 적는다.";
+// 확인할 것 제목은 문서마다 ###이나 ####일 수 있다. 다음 제목 전까지를 한 덩어리로 본다.
 function checkRange(lines, start, end) {
-  const at = lines.slice(start, end + 1).findIndex(line => line.startsWith("#### 확인할 것"));
+  const at = lines.slice(start, end + 1).findIndex(line => /^#{3,4} 확인할 것/.test(line));
   if (at < 0) return null;
   const from = start + at;
-  const stop = lines.slice(from + 1, end + 1).findIndex(line => line.startsWith("#"));
+  const stop = lines.slice(from + 1, end + 1).findIndex(line => /^#{1,4} /.test(line));
   return [from, stop < 0 ? end : from + stop];
 }
 function addScreenPattern({ config, context, request, type }) {
-  if (type !== "redesign") return { id: null, by: "partial", status: "NOT_RUN", reason: "부분 수정에는 넣지 않음" };
+  // 부분 수정은 명시 설정이 있을 때만 넣는다. 설정이 없으면 지금처럼 넣지 않는다.
+  if (type !== "redesign" && context.screen.pattern === undefined) return { id: null, by: "partial", status: "NOT_RUN", reason: "부분 수정에는 넣지 않음" };
   const sourceText = context.bundle.wholeTexts(["screen"]).join("\n");
-  const { id, by } = patternFor({ setting: context.screen.pattern, source: sourceText, request });
-  if (!id) return { id: null, by, status: "NOT_RUN", reason: "신호 없음" };
+  const { id, by, reason } = patternFor({ setting: context.screen.pattern, source: sourceText, request });
+  if (!id) return { id: null, by, status: "NOT_RUN", reason: reason ?? "신호 없음" };
   let file;
   try { file = context.bundle.add(PATTERN_KIND, { repo: "design-system", path: PATTERN_DOC }, { inject: false }); }
-  catch (error) { if (!(error instanceof BlockedError)) throw error; return { id, by, status: "NOT_RUN", reason: "전달 안 함: 문서 없음" }; }
+  catch (error) { if (!(error instanceof BlockedError)) throw error; return { id, by, status: "NOT_RUN", reason: "전달 안 함: 정본 문서 없음" }; }
   const lines = linesOf(file.text);
   const main = sectionFor(lines, { heading: "## ", contains: `{#${id}}` });
-  if (!main) return { id, by, status: "NOT_RUN", reason: "전달 안 함: 절 없음" };
-  // 절이 다른 절을 가리키면(예: 인증 절이 폼 절을 함께 적용) 그 절도 넣고, 근거를 가리킨 절로 적는다.
+  if (!main) return { id, by, status: "NOT_RUN", reason: `전달 안 함: 절 없음(${id})` };
   const rows = [{ id, by, section: main }];
-  const [start0, end0] = main[0];
-  for (const other of PATTERN_IDS) {
-    if (other === id || !lines.slice(start0, end0 + 1).some(line => line.includes(`{#${other}}`))) continue;
+  for (const other of PATTERN_WITH[id] ?? []) {
     const section = sectionFor(lines, { heading: "## ", contains: `{#${other}}` });
-    if (section) rows.push({ id: other, by: `${id}가 가리킴`, section });
+    if (!section) return { id, by, status: "NOT_RUN", reason: `전달 안 함: 함께 적용할 절 없음(${other})` };
+    rows.push({ id: other, by: `${id} 선택 시 고정 규칙(함께 적용)`, section });
   }
   const limit = config.limits.contextChars, before = measureInput({ context, request, limit: Infinity }).chars;
   const sections = [], checks = [];
@@ -903,10 +909,17 @@ function addScreenPattern({ config, context, request, type }) {
     sections.push({ id: row.id, by: row.by, ranges: row.section, check_ranges: [check], sha256: sha256(lines.slice(start, end + 1).join("\n")) });
   }
   context.screenPatternCheck = `${checks.join("\n\n")}\n${PATTERN_NOTE}`;
+  context.screenPatternNote = PRIORITY_NOTE;
   const after = measureInput({ context, request, limit: Infinity }).chars;
   if (after > limit) throw new BlockedError("context_too_large", `화면 기본 구성 절(${sections.map(row => row.id).join(", ")})을 넣으면 입력 상한(${limit}자)을 넘습니다(실제 ${after}자, 넣기 전 ${before}자). 자르지 않고 멈춥니다.`);
   return { id, by, status: "PASS", path: PATTERN_DOC, sections, chars: after - before };
 }
+
+/**
+ * 관점, 질문, 결함 신호만 읽는다. 해결 방법은 제작이 정할 일이라 평가 입력에 넣지 않는다.
+ * 표를 읽지 못하면 멈추지 않고 이유를 남긴다. 관점 이름과 문장은 Skill에만 있고 여기에는 위치만 둔다.
+ */
+
 export function readReviewLenses(file = REVIEW_FILE) {
   const where = { source: "skills/design/references/evidence.md" };
   try {
