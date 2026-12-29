@@ -123,7 +123,7 @@ export const referenceNote = names => (names.length === 0 ? "" : `<참고 화면
 export function producePrompt({ context, request, craft = "", external = "", references = "" }) {
   const planned = context.uxPlan?.required === true;
   // 소개 화면의 새 화면·재설계는 기존 제품 화면을 고치는 역할이 아니라 처음 온 사람에게 제품을 소개하는 역할로 쓴다.
-  const intro = isIntroBuild(context);
+  const intro = isIntroBuild(context, request);
   return [
     intro ? "너는 처음 온 사람이 제품을 이해하고 직접 써 보고 싶게 만드는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 소개 시안을 만든다." : "너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 시안을 만든다.",
     intro ? "먼저 처음 온 사람이 무엇을 할 수 있는지 한눈에 보도록 정하고, 설명보다 제품 장면을 먼저 보여 준다. 현재 화면이 있으면 그 기능과 필요한 정보를 빠뜨리지 않는다." : "먼저 사용자 목적과 정보 우선순위를 정하고, 현재 화면의 기능을 빠뜨리지 않으면서 위계·배치·문구를 개선한다.",
@@ -324,7 +324,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
 ${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n")}
 </렌더 검토 관점>`] : []),
     ...copyBlock(context.copy), ...copyEvaluateBlock(context.copy),
-    ...(plan ? [planEvaluateBlock(plan), qualityRulesFor(context.screen?.surface === "intro")] : []),
+    ...(plan ? [planEvaluateBlock(plan), qualityRulesFor(isIntroBuild(context, request))] : []),
     ...(recheck.length > 0 ? [`<고쳐졌는지 확인할 목록>
 앞선 판의 화면을 두고 나온 지적이다. 지금 화면에 대한 결론이 아니다. 고쳐졌다고도 남아 있다고도 미리 보지 말고 이미지에서 하나씩 확인한다. 남아 있으면 지금 화면을 근거로 다시 적고, 고쳐졌으면 적지 않는다. 여기에 없는 문제도 화면 처음부터 끝까지 똑같이 찾는다.
 compared에도 id마다 정확히 한 번 답한다. 다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown이다. 자리나 모양만 바뀌고 지적한 문제가 남아 있으면 fixed가 아니라 partial이다. reason에 지금 화면에서 본 것을 적는다. 답이 없거나 fixed가 아니면 남은 결함이 된다.

@@ -9,7 +9,7 @@ import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, collectContext, collectKnowledge
 import { QUALITY_RULES, qualityRulesFor } from "./design-agent/plan.mjs";
 import { verifyRun, expertRulesValid } from "./design-agent/evidence.mjs";
 import { previewContext } from "./design-agent/design-steps.mjs";
-import { askedSchema, expertProduceBlock, producePrompt } from "./design-agent/prompts.mjs";
+import { askedSchema, evaluatePrompt, expertProduceBlock, producePrompt } from "./design-agent/prompts.mjs";
 import {
   claimed, cli, EMPHASIS, fakeAi, fakeClaude, fakeVerify, forge, fresh, go, good, goal, html, LEVEL, NO_CLAIMS, pass, planAnswers, planOf, repo, shownBy, verdict, withRules, REQUEST,
 } from "./fixtures/design-agent/kit.mjs";
@@ -377,4 +377,23 @@ test("finish 설명: 소개 화면일 때만 한 줄이 더해지고 나머지 �
   assert.equal(qualityRulesFor(false), QUALITY_RULES);
   assert.equal(qualityRulesFor(true).replace(`\n${line}`, ""), QUALITY_RULES);
   assert.ok(qualityRulesFor(true).includes(line));
+});
+
+test("좁은 기본값 요청: 소개 화면이라도 유형을 적지 않은 색·문구만 바꾸는 요청에는 소개 기준을 더하지 않는다", () => {
+  const { context, knowledge } = knowledgeFor(surfaceWorld("intro"), "색상만 바꿔 주세요");
+  assert.equal(context.requestType.source, "default");
+  assert.deepEqual(knowledge.expert.map(row => row.id), EXPERT_RULES.map(rule => rule.id));
+  assert.ok(producePrompt({ context, request: "색상만 바꿔 주세요" }).startsWith("너는 기존 제품의 화면을 개선하는"));
+});
+
+test("소개 화면 부분 수정 평가: finish 한 줄이 붙지 않아 변경 전 평가 요청문과 같다", () => {
+  const plan = { items: [], assumptions: [] };
+  const { context } = knowledgeFor(surfaceWorld("intro"), PART_REQUEST);
+  const evaluated = evaluatePrompt({ context, request: PART_REQUEST, images: [], defects: [], notices: [], exceptions: [], plan });
+  assert.ok(!evaluated.includes("(소개 화면만)"), "소개 화면만 붙는 finish 한 줄은 부분 수정 평가에 없다");
+  // 같은 입력을 소개 화면이 아닌 설정으로 만든 평가 요청문과 글자 단위로 같아야 한다(변경 전 동작과 같다).
+  const plain = knowledgeFor(surfaceWorld("task"), PART_REQUEST).context;
+  // 두 시험 저장소는 경로만 다르므로 경로 조각을 지우고 본다. 글은 한 글자도 다르지 않아야 한다.
+  const clean = text => text.replace(/(design|product)-\d+/g, "$1-N").replace(/\/[^\s'"`)\]]+/g, "<PATH>").replace(/[0-9a-f]{8,}/g, "<HEX>");
+  assert.equal(clean(evaluated), clean(evaluatePrompt({ context: plain, request: PART_REQUEST, images: [], defects: [], notices: [], exceptions: [], plan })));
 });

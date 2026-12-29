@@ -683,8 +683,12 @@ export const INTRO_RULES = [
   { id: "intro-decoration-count", label: "장식 개수와 자리", ...DECORATION, heading: "### 1.1 ", contains: "장식 개수", when: () => true, whenLabel: null },
   { id: "intro-decoration-face", label: "브랜드 표현 면", ...DECORATION, heading: "### 1.2 ", contains: "브랜드 표현 면", when: () => true, whenLabel: null },
 ];
-/** 소개 화면의 새 화면·재설계인지. 부분 수정과 문구 수정은 아니다. */
-export const isIntroBuild = context => context.screen?.surface === "intro" && context.requestType?.value === "redesign";
+/**
+ * 소개 화면의 새 화면·재설계인지. 부분 수정과 문구 수정은 아니다.
+ * 유형을 적지 않은 기본값(source "default")이고 색·문구만 바꾸는 말이면 소개 화면이라도 제외한다(기존 styleOnly 판별 재사용).
+ */
+export const isIntroBuild = (context, request = "") => context.screen?.surface === "intro" && context.requestType?.value === "redesign"
+  && !(context.requestType.source === "default" && styleOnlyRequest(request));
 // 낱말 경계로 잡아 promotion·emotion·공개 전환 같은 말에 걸리지 않게 한다.
 export const MOTION_CODE = /\btransition\b|\banimation\b|\banimate-[\w-]+|@keyframes|\bframer-motion\b|<motion\.|\bmotion-(?:safe|reduce)\b|\bmotion\/react\b/i;
 // 한국어 "모션"은 앞 글자가 한글이면 프로모션·이모션이므로 걸리지 않게 한다.
@@ -695,7 +699,7 @@ const NUMBER_ASK = /숫자|금액|날짜|시각|시간 표기|표기|통화/;
 export function expertFacts({ bundle, context, request }) {
   const code = bundle.documents(["screen", "shell"]).some(doc => MOTION_CODE.test(doc.text));
   return {
-    motionCode: code, motionAsked: MOTION_ASK.test(request), intro: isIntroBuild(context),
+    motionCode: code, motionAsked: MOTION_ASK.test(request), intro: isIntroBuild(context, request),
     loading: context.screen.states.includes("loading") || context.content.states.some(item => item.outcome === "progress"),
     numbers: (context.screen.dataFields ?? []).some(item => ["number", "amount", "date"].includes(item.kind)) || NUMBER_ASK.test(request),
   };
@@ -947,6 +951,8 @@ function styleOnly(body) {
   const narrowed = body.replace(STYLE_ONLY, "");
   return narrowed !== body && !ACTS.test(narrowed);
 }
+/** 요청문이 색·문구만 바꾸자는 좁은 요청인지. 유형 줄은 뺀 본문으로 본다. */
+export const styleOnlyRequest = request => styleOnly(String(request).replace(REQUEST_TYPE_LINE, ""));
 /** 제작 전 구조안을 요구할지와 그 이유. 부분 수정과 색·문구만 바꾸는 요청에는 요구하지 않는다. */
 export function uxPlanNeed(request, requestType) {
   if (requestType.value === "partial") return { required: false, reason: "partial" };
