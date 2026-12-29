@@ -88,7 +88,7 @@ test("요청 고르기: 문구를 고치거나 새로 만드는 요청에만 켜
     ["로그인 화면을 새로 만들어 줘", "redesign"], ["색상만 유지하고 새로 만들어 줘", "redesign"], ["문구만 다듬고 간격만 줄여 줘", "redesign"],
   ]) assert.deepEqual([need(request).on, need(request).reason], [true, reason], request);
   for (const [request, reason, notice] of [
-    ["색상만 바꿔 줘", "style_only"], ["글자 크기만 키워 줘", "style_only"], ["배치만 바꿔 줘", "layout_only"], ["버튼 간격만 줄여 줘", "layout_only"], ["색상과 간격만 바꿔 줘", "layout_only"], [`${partial}아이콘을 바꿔 줘`, "partial"],
+    ["색상만 바꿔 줘", "style_only"], ["글자 크기만 키워 줘", "style_only"], ["배치만 바꿔 줘", "layout_only", true], ["버튼 간격만 줄여 줘", "layout_only", true], ["색상과 간격만 바꿔 줘", "layout_only", true], [`${partial}아이콘을 바꿔 줘`, "partial"],
     [`${partial}문구는 그대로 두고 색을 바꿔 줘`, "partial"], [`${partial}문구를 바꾸지 말고 간격을 줄여 줘`, "partial"], ["Only change the text color", "style_only"],
     ["텍스트만 크게 키워 줘", "style_only", true], ["글자만 바꿔 줘", "style_only", true], [`${partial}문구 색을 바꿔 줘`, "partial", true], [`${partial}문구를 담은 상자를 고쳐 줘`, "partial", true],
   ]) assert.deepEqual([need(request).on, need(request).reason, Boolean(need(request).notice)], [false, reason, Boolean(notice)], request);
@@ -133,25 +133,32 @@ test("전달: 색·배치·문구와 무관한 수정의 요청문과 답 형식
     assert.deepEqual(same(plain), same(full), request);
     assert.ok(full.ai.calls.every(call => !/<콘텐츠>|<콘텐츠 답>|UX 문구|message\(/.test(call.prompt) && !("content" in (call.schema?.properties ?? {}))));
     assert.deepEqual([full.run.copy.on, full.run.copy.sections, fakeVerify(full.runDir).reasons], [false, undefined, []]);
-    assert.ok(!status(full).includes("문구 규칙"));
+    // 구조안이 필요한 넓은 요청에서 꺼졌으면 요약에만 한 줄로 알린다.
+    assert.equal(status(full).match(/^문구 규칙: .*요청 유형: 재설계/gm)?.length ?? 0, full.run.ux_plan.required ? 1 : 0, request);
+    assert.equal(status(full).match(/문구 규칙/g)?.length ?? 0, full.run.ux_plan.required ? 2 : 0, request);
   }
 });
 
 // 고치는 대상이 색·크기·글꼴·배치·간격·위치뿐이면 "만"이 있든 없든, 동사가 무엇이든 문구 규칙을 넣지 않는다.
 const LOOK_REQUESTS = ["색상만 바꿔 줘", "배치만 바꿔 줘", "버튼 간격만 줄여 줘", "글자 크기만 키워 줘", "요청 유형: 부분 수정\n아이콘을 바꿔 줘", "Only adjust the spacing", "카드 간격만 좁혀 줘", "버튼 위치만 오른쪽으로 옮겨 줘", "정렬만 맞춰 줘", "여백만 넓혀 줘", "폰트만 바꿔 줘",
-  "색상만 바꿔 줘. 문구는 바꾸지 마", "버튼 색상을 바꿔 줘", "카드 간격을 줄여 줘", "색과 여백만 조금 손봐 줘", "Just change the colors", "배치를 조정해 줘", "로그인 화면의 버튼 색상을 바꿔 줘", "로그인 화면은 간격을 줄여 줘", "로그인 화면이 답답하다. 여백을 넓혀 줘", "로그인 화면 버튼 색을 바꿔 줘", "배치를 새로 만들어 줘", "문구 수정 없이 색상을 바꿔 줘", "로그인 화면을 파란색으로 바꿔 줘", "로그인 화면은 그대로 두고 여백만 줄여 줘", "Change the colors of the login page", "Fix the login page spacing"];
-const WORD_REQUESTS = ["문구만 다듬어 줘", "빈 상태 문구를 고쳐 줘", "로그인 화면의 문구를 다듬어 줘", "로그인 화면을 새로 만들어 줘", "새 설정 화면을 만들어 줘", "주문 목록을 새로 만들어 줘", "로그인 화면이 답답하다. 고쳐 줘", "로그인 화면을 개선해 줘", "로그인 화면 좀 더 보기 쉽게 개선해 줘", "로그인 화면이 답답하다. 더 보기 쉽게 고쳐 줘", "로그인 화면을 고치고 색도 바꿔 줘", "로그인 화면 디자인을 바꿔 줘", "Redesign the login screen", "Improve the login page", "색상만 유지하고 새로 만들어 줘", "요청 유형: 재설계\n더 편하게 해 줘", LANDING];
-test("바이트 비교: 모양만 고치는 요청은 문구 자료가 없을 때와 요청문·답 형식이 같고, 문구·새 화면·화면 전체 요청만 달라진다", async () => {
+  "색상만 바꿔 줘. 문구는 바꾸지 마", "버튼 색상을 바꿔 줘", "카드 간격을 줄여 줘", "색과 여백만 조금 손봐 줘", "Just change the colors", "배치를 조정해 줘", "로그인 화면의 버튼 색상을 바꿔 줘", "로그인 화면은 간격을 줄여 줘", "로그인 화면이 답답하다. 여백을 넓혀 줘", "로그인 화면 버튼 색을 바꿔 줘", "배치를 새로 만들어 줘", "문구 수정 없이 색상을 바꿔 줘", "로그인 화면을 파란색으로 바꿔 줘", "로그인 화면은 그대로 두고 여백만 줄여 줘", "Change the colors of the login page", "Fix the login page spacing",
+  "화면을 어둡게 바꿔 줘", "화면을 다크 모드로 바꿔 줘", "목록 화면을 두 열로 바꿔 줘", "화면을 더 밝게 바꿔 줘", "설정 화면을 다크모드로 바꿔 주세요", "화면을 넓게 조정해 줘", "목록 화면을 한 줄에 카드 두 개로 바꿔 줘", "페이지를 좀 더 어둡게 해 줘", "폼을 가운데로 옮겨 줘", "Change the page to dark mode"];
+// 새로 만들라고 분명히 말하지 않은 개선 요청과, 모양 낱말이 섞여 알아보지 못한 요청. 넣지 않되 켜는 방법을 알린다.
+const UNSURE_REQUESTS = ["로그인 화면이 답답하다. 고쳐 줘", "로그인 화면을 개선해 줘", "로그인 화면 좀 더 보기 쉽게 개선해 줘", "로그인 화면이 답답하다. 더 보기 쉽게 고쳐 줘", "로그인 화면을 고치고 색도 바꿔 줘", "로그인 화면 디자인을 바꿔 줘", "Improve the login page",
+  "대시보드를 만들어 줘. 배경은 흰색으로", "온보딩 화면 3개를 만들어 줘. 색은 파란색", "주문 목록을 개선해 줘. 버튼 색은 그대로 둬", "로그인 화면의 사용성과 배치를 개선해 줘", "새 설정 화면. 배치는 2단", "Redesign the page layout and copy", "Change the button color and text",
+  "아이콘을 둥글게 바꿔 줘", "랜딩 페이지로 가는 링크를 추가해 줘", "로그인 화면 버튼 고쳐 줘", "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요"];
+const WORD_REQUESTS = ["문구만 다듬어 줘", "빈 상태 문구를 고쳐 줘", "로그인 화면의 문구를 다듬어 줘", "로그인 화면을 새로 만들어 줘", "새 설정 화면을 만들어 줘", "설정 화면을 만들어 줘", "주문 목록을 새로 만들어 줘", "로그인 페이지를 리뉴얼해 줘", "재설계해 줘", "Redesign the login screen", "Create a landing page", "요청 유형: 새 화면\n설정", "색상만 유지하고 새로 만들어 줘", "요청 유형: 재설계\n더 편하게 해 줘", LANDING];
+test("바이트 비교: 문구를 고치거나 새로 만들라고 분명히 말하지 않은 요청은 문구 자료가 없을 때와 요청문·답 형식이 같다", async () => {
   const must = { output: verdict({ issues: [{ severity: "must", area: "여백", fix: "맞춘다", evidence: ["m375.png"] }] }) }, answers = [good, must, { html: html("<p>고침</p>") }, pass];
-  for (const request of LOOK_REQUESTS) {
+  for (const request of [...LOOK_REQUESTS, ...UNSURE_REQUESTS]) {
     const [plain, full] = [await runWith(request, rules(() => {}, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); product.screens.list.intro = true; }), ...answers)];
     const same = r => r.ai.calls.map(call => [call.prompt.replace(/(design|product)-\d+/g, "$1-N"), JSON.stringify(call.schema)]);
     assert.equal(full.ai.calls.length, 4, request);
     assert.deepEqual(same(plain), same(full), request);
-    assert.ok(full.run.copy.on === false && !full.run.copy.notice && full.ai.calls.every(call => !/<콘텐츠>|UX 문구|message\(/.test(call.prompt)), request);
+    assert.equal(/요청 유형: 재설계.*문구를 고쳐 줘/.test(full.run.copy.notice), full.run.ux_plan.required, `넓은 요청에서 끄면 켜는 방법을 알린다: ${request}`);
+    assert.ok(full.run.copy.on === false && full.ai.calls.every(call => !/<콘텐츠>|UX 문구|message\(/.test(call.prompt)), request);
   }
   for (const request of WORD_REQUESTS) assert.equal(need(request).on, true, request);
-  for (const request of ["아이콘을 둥글게 바꿔 줘", "랜딩 페이지로 가는 링크를 추가해 줘", "로그인 화면 버튼 고쳐 줘", "주문 목록의 빈 상태를 더 알기 쉽게 고쳐 주세요"]) assert.deepEqual([need(request).on, Boolean(need(request).notice)], [false, true], `애매하면 끄고 알린다: ${request}`);
   assert.equal(copyNeed("버튼 색상을 바꿔 줘", { value: "redesign", source: "config" }).on, true, "설정에 재설계로 적었으면 따른다");
 });
 
