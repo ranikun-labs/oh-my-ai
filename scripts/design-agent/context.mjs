@@ -633,13 +633,18 @@ export function locateRule(text, rule) {
   return { ranges: found.ranges, body: lines.slice(found.top.index, found.endOf(found.top)).join("\n") };
 }
 
+const ruleLabel = rule => `${rule.label}(${rule.path} ${rule.rows ? "표 X행" : `§${rule.heading.replace(/[# ]/g, "")}`})`;
+/** 요청문에 이미 있는 글인지. 설정이 정본 파일을 직접 넣은 경우다. */
+const alreadyGiven = ({ config, bundle, rule, body }) => bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && linesOf(doc.text).join("\n").includes(body));
+const expertRow = row => ({ id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) });
+
 /**
  * 정본의 절 또는 표 행을 넣는다. 정본에 없거나 본문이 없거나 글자 수 상한을 넘으면 멈추지 않고 이유를 남긴다.
  * 결과의 모양은 기존 강약 기준과 같다. extra가 참이면 정본 파일 해시와 글자 수를 더한다.
  */
 function addSection({ config, context, request, kind, rule, extra = false }) {
   const { bundle } = context;
-  const where = { id: rule.id, label: `${rule.label}(${rule.path} ${rule.rows ? "표 X행" : `§${rule.heading.replace(/[# ]/g, "")}`})` };
+  const where = { id: rule.id, label: ruleLabel(rule) };
   const absent = reason => ({ ...where, status: "NOT_RUN", reason });
   try {
     const source = { repo: "design-system", path: rule.path };
@@ -648,7 +653,7 @@ function addSection({ config, context, request, kind, rule, extra = false }) {
     if (located.reason) return absent(located.reason);
     const { ranges, body } = located;
     // 설정이 이미 넣은 글이면 글자 수는 늘지 않는다. 평가에도 보이도록 용도만 더한다.
-    const already = bundle.documents().some(doc => doc.label === `${path.basename(config.designSystem.repo)}:${rule.path}` && linesOf(doc.text).join("\n").includes(body));
+    const already = alreadyGiven({ config, bundle, rule, body });
     if (!already && measureInput({ context, request, limit: Infinity }).chars + body.length + 20 > config.limits.contextChars) return absent("글자 수 상한을 넘어 넣지 못함");
     bundle.add(kind, source, { ranges });
     const row = { ...where, status: "PASS", reason: already ? "이미 자료에 있음" : null };
@@ -677,13 +682,15 @@ export const EXPERT_RULES = [
   { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "설정에 숫자 칸이 적혀 있지 않고 요청문에도 숫자·금액·날짜 표기 언급이 없음" },
 ];
 // 소개 화면(surface "intro")의 새 화면·재설계에만 더한다. 정본 절 위치는 실제 문서 제목으로 확인했다.
+// use는 목차에 적는 읽을 때, needs는 요청문에 함께 있어야 하는 제한 기준이다. 제한 없이 권장만 주지 않는다.
+const MOTION_LIMITS = ["motion-reduced", "motion-forbidden"];
 const DECORATION = { path: "docs/rules/decoration.md" };
 export const INTRO_RULES = [
-  { id: "intro-motion", label: "소개 화면 쓰임새(움직임)", ...MOTION, heading: "### 1.12 ", contains: "소개 화면", when: () => true, whenLabel: null },
-  { id: "intro-motion-pattern", label: "움직임 패턴 고르기", ...MOTION, heading: "### 1.13 ", contains: "움직임 패턴", when: () => true, whenLabel: null },
-  { id: "intro-layout", label: "전폭·구성 패턴 고르기", path: "docs/rules/responsive-layout.md", heading: "### 1.1 ", contains: "구성 패턴", when: () => true, whenLabel: null },
-  { id: "intro-decoration-count", label: "장식 개수와 자리", ...DECORATION, heading: "### 1.1 ", contains: "장식 개수", when: () => true, whenLabel: null },
-  { id: "intro-decoration-face", label: "브랜드 표현 면", ...DECORATION, heading: "### 1.2 ", contains: "브랜드 표현 면", when: () => true, whenLabel: null },
+  { id: "intro-motion", label: "소개 화면 쓰임새(움직임)", ...MOTION, heading: "### 1.12 ", contains: "소개 화면", when: () => true, whenLabel: null, use: "움직임을 어디에 어떻게 쓸지 정할 때", needs: MOTION_LIMITS },
+  { id: "intro-motion-pattern", label: "움직임 패턴 고르기", ...MOTION, heading: "### 1.13 ", contains: "움직임 패턴", when: () => true, whenLabel: null, use: "움직임 패턴을 고를 때", needs: MOTION_LIMITS },
+  { id: "intro-layout", label: "전폭·구성 패턴 고르기", path: "docs/rules/responsive-layout.md", heading: "### 1.1 ", contains: "구성 패턴", when: () => true, whenLabel: null, use: "구역의 폭과 구성 패턴을 고를 때" },
+  { id: "intro-decoration-count", label: "장식 개수와 자리", ...DECORATION, heading: "### 1.1 ", contains: "장식 개수", when: () => true, whenLabel: null, use: "장식을 몇 개, 어디에 둘지 정할 때" },
+  { id: "intro-decoration-face", label: "브랜드 표현 면", ...DECORATION, heading: "### 1.2 ", contains: "브랜드 표현 면", when: () => true, whenLabel: null, use: "브랜드 색이나 그림을 넓은 면에 쓸지 정할 때", needs: ["expression-level"] },
 ];
 /**
  * 소개 화면의 새 화면·재설계인지. 부분 수정과 문구 수정은 아니다.
@@ -790,47 +797,65 @@ function addRequiredRules({ config, context, request, type }) {
   return listed();
 }
 
+/** 파일로 주는 전문 지식의 상한. 넘는 파일은 자르지 않고 빼고 이유를 남긴다. */
+export const EXPERT_FILE_LIMITS = { count: 12, bytes: 64 * 1024, tocChars: 1000 };
+export const EXPERT_FILE_DIR = "references";
+
+/** 요청문에 넣는 파일 목차. 경로, 읽을 때, 글자 수만 적는다. 폴더를 찾아보게 하지 않는다. */
+export const expertToc = files => (files.length === 0 ? "" : [
+  "<전문 지식 파일>",
+  "작업 폴더에 둔 정본 원문이다. 아래 결정을 하기 전에 그 파일을 처음부터 끝까지 읽고 정한다. 적힌 경로만 열고 폴더를 찾아보지 않는다. 고치지 않는다.",
+  ...files.map(file => `- ${file.name}: ${file.use} 읽는다(${file.chars}자)`), "</전문 지식 파일>",
+].join("\n"));
+
+/** 주기로 한 파일을 모두 거둔다. 목차만 남거나 파일만 남지 않게 함께 뺀다. */
+export function withdrawExpertFiles(context, reason) {
+  const ids = context.expertFiles.map(file => file.id);
+  context.expert = context.expert.map(row => (ids.includes(row.id) ? { id: row.id, label: row.label, status: "NOT_RUN", reason, sha: null } : row));
+  context.expertFiles = [];
+  context.expertToc = "";
+}
+
 /**
  * 소개 화면 전용 기준. 기존 자료(문구 규칙·말투·사례 등)가 모두 들어간 뒤, 남은 자리에만 넣는다.
- * 움직임 권장 절(§1.12·§1.13)은 감소·금지 절과 한 묶음이다. 묶음이 한꺼번에 안 들어가면 셋 다 넣지 않고 NOT_RUN으로 남긴다.
- * 소개 화면이 아니면 아무것도 바꾸지 않는다.
+ * 감소·금지 절은 요청문에 넣고, 소개 절은 정본 원문을 작업 폴더의 파일로 준다. 요청문에 이미 있는 절은 파일로 또 주지 않는다.
+ * 권하는 절은 짝이 되는 제한 절(needs)이 요청문에 있을 때만 준다. 소개 화면이 아니면 아무것도 바꾸지 않는다.
  */
 export function addIntroRules({ config, context, request }) {
   const facts = expertFacts({ bundle: context.bundle, context, request });
   const rows = [...(context.expert ?? [])];
   if (!facts.intro) return rows;
-  const byId = id => EXPERT_RULES.find(rule => rule.id === id) ?? INTRO_RULES.find(rule => rule.id === id);
-  const put = (id, row) => { const at = rows.findIndex(item => item.id === id); if (at === -1) rows.push(row); else rows[at] = row; };
-  const fromRow = row => ({ id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) });
-  const isPass = id => rows.some(item => item.id === id && item.status === "PASS");
-  // 묶음 검사: 자리 안에 다 들어가는지 먼저 본다. 한 절이라도 못 읽으면 묶음 전체를 뺀다.
-  const group = ["motion-reduced", "motion-forbidden", "intro-motion", "intro-motion-pattern"].filter(id => !isPass(id));
-  const sizes = group.map(id => {
-    const rule = byId(id);
-    try {
-      const file = context.bundle.add(EXPERT_KIND, { repo: "design-system", path: rule.path }, { inject: false });
-      const located = locateRule(file.text, rule);
-      return located.reason ? { id, reason: located.reason } : { id, chars: located.body.length };
-    } catch (error) {
-      // addSection과 같다: 정본을 못 읽으면 멈추지 않고 그 절만 NOT_RUN으로 남긴다.
+  const put = row => { const at = rows.findIndex(item => item.id === row.id); if (at === -1) rows.push(row); else rows[at] = row; };
+  const inPrompt = rule => put(expertRow(addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true })));
+  const isPass = id => [...rows, ...(context.expression ?? [])].some(item => item.id === id && item.status === "PASS");
+  for (const id of ["motion-reduced", "motion-forbidden"]) if (!isPass(id)) inPrompt(EXPERT_RULES.find(rule => rule.id === id));
+  const files = [];
+  let bytes = 0;
+  for (const rule of INTRO_RULES) {
+    const where = { id: rule.id, label: ruleLabel(rule) }, absent = reason => put({ ...where, status: "NOT_RUN", reason, sha: null });
+    let file;
+    try { file = context.bundle.add(EXPERT_KIND, { repo: "design-system", path: rule.path }, { inject: false }); } catch (error) {
       if (!(error instanceof BlockedError)) throw error;
-      return { id, reason: "정본에서 읽지 못함" };
+      absent("정본에서 읽지 못함");
+      continue;
     }
-  });
-  const broken = sizes.find(item => item.reason);
-  const room = config.limits.contextChars - measureInput({ context, request, limit: Infinity }).chars;
-  const need = sizes.reduce((sum, item) => sum + (item.chars ?? 0) + 20, 0);
-  if (group.length > 0) {
-    if (broken || need > room) {
-      const reason = broken ? broken.reason : "글자 수 상한을 넘어 넣지 못함(움직임 권장 절은 감소·금지 절과 함께만 넣음)";
-      for (const id of group) put(id, { id, label: byId(id).label, status: "NOT_RUN", reason, sha: null });
-    } else {
-      for (const id of group) put(id, fromRow(addSection({ config, context, request, kind: EXPERT_KIND, rule: byId(id), extra: true })));
-    }
+    const located = locateRule(file.text, rule);
+    if (located.reason) { absent(located.reason); continue; }
+    if (alreadyGiven({ config, bundle: context.bundle, rule, body: located.body })) { inPrompt(rule); continue; }
+    const missing = (rule.needs ?? []).filter(id => !isPass(id));
+    if (missing.length > 0) { absent(`함께 지킬 제한 기준(${missing.join(", ")})을 요청문에 넣지 못해 파일을 주지 않음`); continue; }
+    // 줄 끝 표시까지 정본 그대로 쓴다. 줄 번호는 linesOf와 같다.
+    const text = located.ranges.map(([start, end]) => file.text.split("\n").slice(start, end + 1).join("\n")).join("\n"), size = Buffer.byteLength(text);
+    if (files.length >= EXPERT_FILE_LIMITS.count || bytes + size > EXPERT_FILE_LIMITS.bytes) { absent("파일 개수나 크기 상한을 넘어 주지 못함"); continue; }
+    bytes += size;
+    files.push({ id: rule.id, name: `${EXPERT_FILE_DIR}/${rule.id}.md`, use: rule.use, source: `${path.basename(config.designSystem.repo)}:${rule.path}`, path: rule.path, ranges: located.ranges, sha: file.sha, sha256: sha256(text), bytes: size, chars: text.length, text });
+    put({ ...where, status: "PASS", reason: null, sha: file.sha, chars: text.length, via: "file" });
   }
-  // 나머지 소개 절은 자리가 남을 때만 하나씩 넣는다(넘으면 그 절만 NOT_RUN).
-  for (const id of ["intro-layout", "intro-decoration-count", "intro-decoration-face"]) put(id, fromRow(addSection({ config, context, request, kind: EXPERT_KIND, rule: byId(id), extra: true })));
-  return rows;
+  Object.assign(context, { expert: rows.map(row => (row.status === "PASS" && !row.via ? { ...row, via: "prompt" } : row)), expertFiles: files, expertToc: expertToc(files) });
+  if (files.length > 0 && (context.expertToc.length > EXPERT_FILE_LIMITS.tocChars || measureInput({ context, request, limit: Infinity }).chars > config.limits.contextChars)) {
+    withdrawExpertFiles(context, "파일 목차를 넣을 자리가 없어 목차와 파일을 모두 주지 않음");
+  }
+  return context.expert;
 }
 
 /** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
@@ -838,8 +863,7 @@ export function addExpertRules({ config, context, request }) {
   const facts = expertFacts({ bundle: context.bundle, context, request });
   return EXPERT_RULES.map(rule => {
     if (!rule.when(facts)) return { id: rule.id, label: rule.label, status: "SKIPPED", reason: rule.whenLabel, sha: null };
-    const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
-    return { id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) };
+    return expertRow(addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true }));
   });
 }
 
@@ -1267,8 +1291,11 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
   // 뺀 답이 다른 항목이나 자동으로 넣는 기준으로 한 줄이라도 들어왔으면 미노출 시험이 아니다. 다른 파일에 복사된 글은 전체가 같을 때만 찾는다.
   // 소개 절은 기존 자료가 모두 들어간 뒤에 넣는다(자리를 먼저 빼앗지 않게).
   context.expert = addIntroRules({ config, context, request });
-  const flat = value => value.replace(/\s+/g, ""), given = bundle.documents().map(doc => flat(doc.text));
-  const leaked = omitted.find(item => item.reason === "blind_test" && (bundle.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
+  // 파일로 주는 절도 제작 AI가 읽는 자료다. 요청문에 넣은 것과 같이 본다.
+  const readable = context.expertFiles?.length > 0 ? bundle.fork() : bundle;
+  for (const file of context.expertFiles ?? []) readable.add(EXPERT_KIND, { repo: "design-system", path: file.path }, { ranges: file.ranges });
+  const flat = value => value.replace(/\s+/g, ""), given = readable.documents().map(doc => flat(doc.text));
+  const leaked = omitted.find(item => item.reason === "blind_test" && (readable.given(...item.at) || (flat(item.text) !== "" && given.some(text => text.includes(flat(item.text))))));
   if (leaked) block("blind_test_leaked", `미노출 시험에서 빼야 할 자료가 다른 항목으로 들어갑니다: ${leaked.label}`);
   // 소개 화면은 평가 자료를 따로 둔다. 제작 요청문의 남은 자리와 상관없이 평가에 실제로 싣는 글자로 한도를 센다. 다른 화면은 null이고 예전 그대로다.
   context.evaluation = isIntroBuild(context, request) ? { bundle: bundle.fork(), rows: [] } : null;
@@ -1278,10 +1305,10 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
 /** 넣는 자료의 전체 글자 수. 상한을 넘으면 몰래 자르지 않고 멈춘다. */
 export function measureInput({ context, request, limit }) {
   const documents = context.bundle.documents();
-  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length, dataChars = dataBlock(context.data?.fields).length;
+  const colorChars = colorTable(context.colors, context.product.modes).length, lensChars = lensQuestions(context).length, contractChars = contractBlock(context.content).length, dataChars = dataBlock(context.data?.fields).length, tocChars = (context.expertToc ?? "").length;
   // 외부 지침 블록은 실행 중 가장 큰 크기만큼 미리 잡아 둔다. 뒤늦은 움직임 절이 이 몫을 함께 본다.
-  const chars = (context.externalChars ?? 0) + documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + dataChars + request.length;
-  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...(dataChars > 0 ? [{ label: "(나쁜 값)", chars: dataChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
+  const chars = (context.externalChars ?? 0) + documents.reduce((sum, doc) => sum + doc.text.length, 0) + colorChars + lensChars + contractChars + dataChars + tocChars + request.length;
+  const detail = { chars, limit, files: [{ label: "(색 표)", chars: colorChars }, ...(lensChars > 0 ? [{ label: "(만들기 전 질문)", chars: lensChars }] : []), ...(contractChars > 0 ? [{ label: "(콘텐츠 계약)", chars: contractChars }] : []), ...(dataChars > 0 ? [{ label: "(나쁜 값)", chars: dataChars }] : []), ...(tocChars > 0 ? [{ label: "(전문 지식 파일 목차)", chars: tocChars }] : []), ...documents.map(doc => ({ label: doc.label, kinds: doc.kinds, partial: doc.partial, chars: doc.text.length }))] };
   if (chars > limit) throw Object.assign(new BlockedError("context_too_large", `넣을 자료가 ${chars}자로 상한 ${limit}자를 넘습니다.`), { detail });
   return detail;
 }

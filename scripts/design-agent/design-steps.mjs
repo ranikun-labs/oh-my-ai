@@ -10,12 +10,12 @@ import {
 import { askedMeanings, contentDefects, contractRecord, textChanges } from "./content.mjs";
 import { claimSources, judgeClaims, parseClaims, planSources, productSources, supportedBy, voiceSources } from "./claims.mjs";
 import { MOCKUP, claimedButAbsent, deliverableDefects, droppedFiles, otherOutputs, outputWords, requestDefects, requiredDeliverables, separateAnswers } from "./deliverables.mjs";
-import { REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished } from "./evidence.mjs";
+import { NOT_JUDGED, REPO_ROOT, checkDeliverables, checkFiles, createRunRecord, htmlFinished, judgeFileRead } from "./evidence.mjs";
 import {
   buildMeasureConfig, buildViews, pickDefectImages, defectsDigest, extractMeasureTool, judgeMeasurement, matchExceptions, probeMeasure, readMeasurement, readRegular, runMeasure,
   unmeasured,
 } from "./measure.mjs";
-import { addLateMotionRules, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
+import { EXPERT_FILE_DIR, addLateMotionRules, withdrawExpertFiles, lateMotionPending, lateMotionSizes, motionFacts, craftBlock, craftPlan, craftRecord, expertFacts, readCraft } from "./context.mjs";
 import { NOT_VERIFIABLE, acceptEvaluation, addEvaluationRules, beforeName, evaluationChars, fixId, choiceReason, compositionOf, evaluatePrompt, evaluationDocuments, askedSchema, isGoal, producePrompt, productFacts, referenceNote, revisePrompt } from "./prompts.mjs";
 import { COPY_ITEMS, PLAN_FILE, planOrder, planRecord, readPlan } from "./plan.mjs";
 import { copyIds } from "./copy.mjs";
@@ -80,13 +80,25 @@ function acceptMockup(dir, output, given = []) {
   return { html, proposal, claims: takeFile(dir, "claims.json", MAX_CLAIMS), statement, dropped, absent: claimedButAbsent(statement, dropped) };
 }
 
+/** 작업 폴더에 둔 전문 지식 파일이 정본에서 읽은 글과 같은지. 폴더에서 다시 읽어 본다. */
+export function expertFileState(dir, file) {
+  try { const bytes = takeFile(dir, file.name, Number.MAX_SAFE_INTEGER); return bytes === null ? "missing" : sha256(bytes) === file.sha256 ? "same" : "changed"; } catch { return "changed"; }
+}
+function expertFileProblem(dir, files) {
+  for (const file of files) { const state = expertFileState(dir, file); if (state !== "same") return `expert_file_${state}:${file.name}`; }
+  return null;
+}
+
 const HALT_BY_AI = { DENIED: "BLOCKED", BUDGET: "INCOMPLETE", UNKNOWN: "INCOMPLETE" };
 
 /** AI 호출이 성공하지 못했을 때의 단계 결과. 아직 시안이 없으면 FAILED, 시안이 있으면 INCOMPLETE다. */
-const aiFailure = (call, { hasMockup }) => ({
-  status: call.status === "DENIED" ? "BLOCKED" : "NOT_RUN", reason: `ai_${call.status.toLowerCase()}:${call.reason}`,
-  halt: HALT_BY_AI[call.status] ?? (hasMockup ? "INCOMPLETE" : "FAILED"),
-});
+const aiFailure = (call, { hasMockup }) => (call.status === "INPUT"
+  // 넣어 줄 파일이 온전하지 않아 부르지 않았다. 첫 제작이면 막힘이고, 수정이면 앞 판을 두고 끝나지 않은 것이다.
+  ? { status: hasMockup ? "NOT_RUN" : "BLOCKED", reason: call.reason, halt: hasMockup ? "INCOMPLETE" : "BLOCKED" }
+  : {
+    status: call.status === "DENIED" ? "BLOCKED" : "NOT_RUN", reason: `ai_${call.status.toLowerCase()}:${call.reason}`,
+    halt: HALT_BY_AI[call.status] ?? (hasMockup ? "INCOMPLETE" : "FAILED"),
+  });
 
 function runnerVersion() {
   try {
@@ -158,16 +170,24 @@ export async function runDesign({ configPath, productId, screenId, request, adap
 
     const onRecord = entry => { if (!run.ai_calls.includes(entry)) run.ai_calls.push(entry); record.save(); };
     // AI 폴더는 실행 기록 폴더 밖에 매번 새로 만든다.
-    const workDir = files => {
+    const workDir = (files, expert) => {
       const dir = path.join(scratch, `work-${folders += 1}`);
       fs.mkdirSync(dir, { mode: 0o700 });
       for (const [name, bytes] of files) fs.writeFileSync(path.join(dir, name), bytes, { mode: 0o600 });
+      // 쓰지 못한 파일은 부르기 직전의 확인이 찾아 그 시도를 막는다.
+      if (expert.length > 0) try { fs.mkdirSync(path.join(dir, EXPERT_FILE_DIR), { mode: 0o700 }); for (const file of expert) fs.writeFileSync(path.join(dir, file.name), file.text, { mode: 0o600 }); } catch { /* 아래 확인이 이유를 남긴다 */ }
       return dir;
     };
-    const callAi = async ({ step, version, prompt, files = [], allowedTools, schema, maxUsd, reserveUsd, accept }) => {
+    // 제작·수정에만 주는 전문 지식 파일. 제공한 것과 읽은 것, 반영된 것을 따로 적는다. 평가에는 파일도 기록도 넘기지 않는다.
+    const expertFiles = () => context.expertFiles ?? [];
+    const noteExpertFiles = () => { if (context.evaluation) run.expert_files = { toc_chars: context.expertToc.length, files: expertFiles().map(({ text, use, ranges, ...file }) => file) }; };
+    const noteFileReads = (step, version, expert) => (result, dir, attempt) => {
+      if (expert.length > 0) run.expert_file_use = [...(run.expert_file_use ?? []), { step, version, attempt, files: expert.map(file => ({ name: file.name, read: judgeFileRead(file, result.textReads), after: expertFileState(dir, file) })), applied: NOT_JUDGED }];
+    };
+    const callAi = async ({ step, version, prompt, files = [], expert = [], allowedTools, schema, maxUsd, reserveUsd, accept }) => {
       const name = `${step}-v${version}`;
       const call = await callWithFormatRetry({
-        adapter, budget, onRecord, prepare: () => workDir(files), accept,
+        adapter, budget, onRecord, prepare: () => workDir(files, expert), inspect: dir => expertFileProblem(dir, expert), observe: noteFileReads(step, version, expert), accept,
         request: { step: name, prompt, allowedTools, schema, maxUsd, reserveUsd, timeoutMs: limits.timeoutSec * 1000, maxOutputTokens: limits.maxOutputTokens, model, effort },
       });
       // 외부 원문 블록을 넣은 호출만 "보냄"을 적는다. 요청하지 않은 시도는 no, 알 수 없으면 unknown이다. 읽었는지·썼는지는 적지 않는다.
@@ -199,9 +219,19 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       // 움직임 절 몫은 제작 전 첫 호출에서 한 번만 잰다. 이후 단계는 아직 안 넣은 몫만 남겨 두고, 넣은 절은 base에서 이미 센다.
       context.lateSizes ??= lateMotionSizes({ config, context });
       const reserve = lateMotionPending({ sizes: context.lateSizes, context });
-      const base = measureInput({ context, request, limit: Infinity }).chars - (context.externalChars ?? 0);
+      const blockNow = () => externalBlock(loaded, plan, { base: measureInput({ context, request, limit: Infinity }).chars - (context.externalChars ?? 0), contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });
       // 상한·선택 오류(ExternalError)는 아래 haltOnExternal이 AI를 부르기 전 막힘(BLOCKED)으로 바꾼다.
-      const block = externalBlock(loaded, plan, { base, contextChars: limits.contextChars, targetChars, runId: run.run_id, reserve, worst });
+      let block;
+      try { block = blockNow(); } catch (error) {
+        // 파일 목차 때문에 지금까지 되던 실행이 멈추면 안 된다. 제작 전이면 목차와 파일을 거두고 한 번 더 재 본다. 그래도 넘으면 처음 이유로 멈춘다.
+        const toc = context.expertToc;
+        if (step !== "produce" || !toc) throw error;
+        context.expertToc = "";
+        try { block = blockNow(); } catch { context.expertToc = toc; throw error; }
+        withdrawExpertFiles(context, "외부 지침의 필수 자료를 넣으면 목차를 넣을 자리가 없어 목차와 파일을 모두 주지 않음");
+        noteExpertFiles();
+        Object.assign(run, { expert_rules: context.expert, input: measureInput({ context, request, limit: limits.contextChars }) });
+      }
       const empty = plan.required.length === 0 && plan.help.length === 0;
       if (!empty) context.externalChars = Math.max(context.externalChars ?? 0, block.chars);
       run.external = { enabled: true, hashes: loaded.hashes, reserve_chars: reserve, prompts: [...(run.external?.prompts ?? []), { step: `${step}-v${version}`, form: resolved.form, form_conflict: resolved.conflict, form_signal: resolved.signal, motion, motion_read: html === null ? "해당 없음" : motionFacts(html).status, table: plan.table, required: plan.required, help_used: block.used, dropped: block.dropped, irrelevant: block.irrelevant, delivered: block.delivered, chars: empty ? 0 : block.chars, ...(empty ? { reason: "넣을 전문 지침 없음" } : {}), read: "확인 안 함", used: "확인 안 함" }] };
@@ -212,7 +242,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
     const noteReads = (step, version, names, readFiles) => {
       run.reference_use = [...(run.reference_use ?? []), { step, version, images: names.map(name => ({ name, delivered: true, read: readFiles === null ? "unknown" : readFiles.includes(name) ? "read" : "not_read" })) }];
     };
-    const sourcesNow = () => claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) });
+    const sourcesNow = () => claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context), files: expertFiles() });
+    // 제작 AI가 구조안이나 근거에 적은 작업 폴더 경로가 평가 요청문에 섞이지 않게 정본 이름으로 바꾼다.
+    const withoutFilePaths = text => expertFiles().reduce((out, file) => out.replaceAll(file.name, file.source).replaceAll(path.posix.basename(file.name), file.source), text);
     // 핵심 메시지와 기능 근거는 제품 정본과 요청문에서만, 말투는 제품 말투 정본에서만 확인된 것으로 본다.
     const planSupports = () => { const all = sourcesNow(), by = supportedBy(planSources(all)), product = supportedBy(productSources(all)), voice = supportedBy(voiceSources(all)); return (basis, quote, id) => (id === "voice" ? voice : Object.hasOwn(COPY_ITEMS, id) ? product : by)(basis, quote); };
     const inProduct = quote => { const found = supportedBy(productSources(sourcesNow())); return quote.replace(/\s/g, "").length >= 4 && (found("request", quote) || found("source", quote)); };
@@ -274,6 +306,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
           run.experience = experience;
           run.expression_rules = expression;
           run.expert_rules = expert;
+          noteExpertFiles();
           run.copy = context.copy;
           if (context.requiredRules) run.required_rules = context.requiredRules;
           if (context.screenPattern) run.screen_pattern = context.screenPattern;
@@ -293,10 +326,10 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       async produce({ version }) {
         const call = await callAi({
           step: "produce", version, prompt: producePrompt({ context, request, craft: craftFor("produce", version), external: externalFor("produce", version, false), references: referenceNote(refsOf().map(item => item.name)) }),
-          files: refsOf().map(item => [item.name, item.bytes]), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd,
+          files: refsOf().map(item => [item.name, item.bytes]), expert: expertFiles(), allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.produceUsd, reserveUsd: limits.evaluateUsd,
           accept: (result, dir) => {
-            const given = refsOf().map(item => item.name);
-            noteReads("produce", version, given, result.readFiles);
+            const images = refsOf().map(item => item.name), given = [...images, ...expertFiles().map(file => file.name)];
+            noteReads("produce", version, images, result.readFiles);
             return context.uxPlan.required ? acceptPlanned(dir, result, given, planSupports(), context.copy) : acceptMockup(dir, result.output, given);
           },
         });
@@ -322,9 +355,9 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const { images, withoutImage } = pickDefectImages(previous.images, defects, MAX_REVISE_IMAGES);
         const call = await callAi({
           step: "revise", version, prompt: revisePrompt({ context, request, defects, images: images.map(image => image.file), plan, withoutImage, keep: previous.keep ?? [], craft: craftFor("revise", version, goal), external: context.external ? externalFor("revise", version, goal, readRegular(record.path(`versions/v${from}/index.html`)).toString("utf8")) : "", references: referenceNote(refsOf().map(item => item.name)) }),
-          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)]), ...refsOf().map(item => [item.name, item.bytes])],
+          files: [["index.html", readRegular(record.path(`versions/v${from}/index.html`))], ...(previous.claimsSha ? [["claims.json", readRegular(record.path(`versions/v${from}/claims.json`))]] : []), ...images.map(image => [image.file, readRegular(image.path)]), ...refsOf().map(item => [item.name, item.bytes])], expert: expertFiles(),
           allowedTools: ["Read", "Write", "Edit"], maxUsd: limits.reviseUsd, reserveUsd: limits.evaluateUsd,
-          accept: (result, dir) => { noteReads("revise", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, [...images.map(image => image.file), ...refsOf().map(item => item.name)]); },
+          accept: (result, dir) => { noteReads("revise", version, refsOf().map(item => item.name), result.readFiles); return acceptMockup(dir, result.output, [...images.map(image => image.file), ...refsOf().map(item => item.name), ...expertFiles().map(file => file.name)]); },
         });
         if (call.status !== "OK") return aiFailure(call, { hasMockup: true });
         const stored = storeMockup(version, call.value);
@@ -366,7 +399,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
         const exceptions = matchExceptions(proposals, defects);
         const { defects: claimDefects, ...claims } = judgeClaims({
           claims: versions[version].claims, previous: versions[version].previousClaims,
-          sources: claimSources({ documents: context.bundle.documents(), request, facts: productFacts(context) }), screens: Object.values(required.screens).map(screen => screen.text),
+          sources: sourcesNow(), screens: Object.values(required.screens).map(screen => screen.text),
         });
         const all = [...defects, ...claimDefects, ...deliverableDefects(versions[version]), ...requestDefects(run.request_outputs), ...contentDefects(context.content), ...limitDefects];
         Object.assign(versions[version], { defects: all, notices, exceptions, required, claimNotices: claims.notices });
@@ -397,7 +430,7 @@ export async function runDesign({ configPath, productId, screenId, request, adap
       run.expert_rules = [...(context.expert ?? []), ...(context.expertLate ?? [])];
       const lateMotion = () => motionFacts(htmlText());
         const call = await callAi({
-          step: "evaluate", version, prompt: evaluatePrompt({ context, request, images, motion: lateMotion(),  defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words, plan }),
+          step: "evaluate", version, prompt: withoutFilePaths(evaluatePrompt({ context, request, images, motion: lateMotion(),  defects, notices, exceptions: exceptions.matched, missing: required.missing, claimNotices, gaps: asked, lenses: context.lenses.rows, recheck, advice: versions[version].recheckAdvice, meanings, changes: before ? textChanges(before.required.screens, required.screens) : [], before: pairs.map(({ view }) => ({ view, file: beforeName(view) })), keep: before?.keep, askKeep, words: run.request_words, plan })),
           files: [...images.map(image => [image.file, readRegular(image.path)]), ...pairs.map(({ view, old }) => [beforeName(view), readRegular(old.path)])], allowedTools: ["Read"], schema: askedSchema({ words: run.request_words, gaps: asked.map(gap => gap.kind), missing: withRequired ? required.missing.map(item => item.id) : null, meanings: meanings.map(item => item.id), before: [...compareViews, ...fixIds], withKeep: askKeep, withPlan: plan !== null, copy: copyIds(context.copy) }), maxUsd: limits.evaluateUsd,
           accept: (result, _, attempt) => {
             if (attempt === 1) earlier.push(...separateAnswers(result.output, run.request_words));

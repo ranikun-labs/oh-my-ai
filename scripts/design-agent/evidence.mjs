@@ -317,6 +317,38 @@ function ruleRowsValid(rules) {
     && (row.sha === null || row.sha === undefined || /^[0-9a-f]{40,64}$/.test(row.sha)));
 }
 
+// ---- 파일로 준 전문 지식: 제공함, 읽음, 반영됨을 섞지 않는다 ----
+
+export const FILE_READ = ["full", "partial", "not_read", "unknown"];
+/** 결과에 반영됐는지는 기계가 판정하지 않는다. 기록에는 이 값 말고 다른 값을 쓸 수 없다. */
+export const NOT_JUDGED = "확인 안 함";
+/**
+ * 읽기 응답이 돌려준 줄을 원문과 대조한다. 글이 있는 줄이 모두 같은 번호로 나와야 "전체"다.
+ * AI가 고친 뒤의 읽기, 원문과 다른 줄은 세지 않는다. 읽었다는데 원문 줄을 하나도 확인하지 못하면 "알 수 없음"이다.
+ */
+export function judgeFileRead({ name, text }, reads) {
+  if (!Array.isArray(reads)) return "unknown";
+  const mine = reads.filter(read => read.path === name && !read.edited);
+  if (mine.length === 0) return "not_read";
+  const source = text.split("\n").map(line => line.replace(/\r$/, "")), seen = new Set();
+  for (const read of mine) for (const [number, line] of read.lines) if (source[number - 1] === line) seen.add(number - 1);
+  if (seen.size === 0) return "unknown";
+  return source.every((line, index) => line.trim() === "" || seen.has(index)) ? "full" : "partial";
+}
+
+/** 파일 기록. 이 기록이 없던 예전 실행은 그대로 통과한다. 제공하지 않은 파일이나 하지 않은 호출의 읽음, 반영됐다는 판정은 깨진 기록이다. */
+export function expertFilesValid(run) {
+  const rows = Array.isArray(run.expert_rules) ? run.expert_rules : [];
+  if (rows.some(row => row?.via !== undefined && !["prompt", "file"].includes(row.via))) return false;
+  const viaFile = rows.filter(row => row?.via === "file").map(row => row.id), files = run.expert_files?.files ?? [], uses = run.expert_file_use ?? [];
+  if (!Array.isArray(files) || !Array.isArray(uses) || JSON.stringify([...viaFile].sort()) !== JSON.stringify(files.map(file => file.id).sort())) return false;
+  const given = files.map(file => file.name);
+  return files.every(file => /^references\/[a-z0-9-]+\.md$/.test(file.name) && /^[0-9a-f]{64}$/.test(file.sha256) && /^[0-9a-f]{40,64}$/.test(file.sha))
+    && uses.every(use => use.applied === NOT_JUDGED && Array.isArray(use.files) && JSON.stringify(use.files.map(file => file.name)) === JSON.stringify(given)
+      && use.files.every(file => FILE_READ.includes(file.read) && ["same", "changed", "missing"].includes(file.after))
+      && (run.ai_calls ?? []).some(call => call.step === `${use.step}-v${use.version}` && call.attempt === use.attempt && call.status !== "NOT_RUN"));
+}
+
 /** 최종 판까지의 평가에 적힌 규칙 충돌은 모두 남은 결함에 있어야 한다. 이 기준을 넣기 전의 기록은 그대로 둔다. */
 function ruleConflictsKept(dir, run) {
   if (!Array.isArray(run.expression_rules)) return true;
@@ -365,6 +397,7 @@ export function verifyRun(runDir) {
     reasons.push(...checkFiles(dir, run));
     if (!contextGapsValid(dir, run)) reasons.push("context_gap_changed");
     if (!expertRulesValid(run)) reasons.push("expert_rules_invalid");
+    if (!expertFilesValid(run)) reasons.push("expert_files_invalid");
     if (!referenceUseValid(run)) reasons.push("reference_record_invalid");
     if (!claimAnswersKept(dir, run)) reasons.push("claim_answer_changed");
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");

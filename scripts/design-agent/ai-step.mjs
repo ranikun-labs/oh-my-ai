@@ -1,8 +1,9 @@
 // 범용 후보: 실행 환경에 묶이지 않은 AI 호출 계약, 예산 확인, 형식 오류 1회 재시도. 디자인 지식 없음.
 // 요청: {step, prompt, workDir, allowedTools, schema?, maxUsd, reserveUsd?(다음 단계 몫), timeoutMs, maxOutputTokens?, model, effort}
-// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null, filesOpened|null}
+// 응답: {status, reason, output, requestedModel, servedModels, costUsd|null, ms, denials, readFiles|null, filesOpened|null, textReads|null}
 // readFiles: AI가 실제로 끝까지 열어 본 작업 폴더 안 이미지의 상대 이름. 도구 기록을 읽지 못했으면 null이다.
 // filesOpened: 파일 도구가 연 [{tool, path, ok}]. path는 작업 폴더 안 상대 경로이거나 "작업 폴더 밖"이다. 기록이 불완전하면 null이고, 성공·실패 판정에는 쓰지 않는다.
+// textReads: 글 파일 읽기 응답이 실제로 돌려준 줄 [{path, edited, lines: [[줄 번호, 글]]}]. edited는 AI가 그 파일을 고친 뒤의 읽기다. 글이 들어 있어 호출 기록에는 남기지 않는다.
 import path from "node:path";
 
 export const AI_STATUSES = ["OK", "FORMAT_ERROR", "UNKNOWN", "DENIED", "BUDGET", "FAILED"];
@@ -34,16 +35,17 @@ const finiteCost = value => typeof value === "number" && Number.isFinite(value) 
 const openedRecord = rows => (Array.isArray(rows) && rows.every(row => typeof row?.tool === "string" && typeof row.path === "string" && !path.isAbsolute(row.path) && !row.path.split("/").includes("..") && typeof row.ok === "boolean")
   ? rows.map(row => ({ tool: row.tool, path: row.path, ok: row.ok })) : null);
 
-/** 예산을 확인하고 한 번만 부른다. 부르지 못했으면 called=false다. */
-export async function callOnce({ adapter, budget, request, onRecord = () => {} }) {
+/** 예산을 확인하고 한 번만 부른다. 부르지 못했으면 called=false다. problem은 넣어 줄 파일이 온전하지 않은 이유이고, 있으면 부르지 않는다. */
+export async function callOnce({ adapter, budget, request, problem = null, onRecord = () => {} }) {
   const entry = {
     step: request.step, attempt: request.attempt ?? 1, runtime: adapter.id, requested_model: request.model, effort: request.effort ?? null,
     served_models: [], cap_usd: request.maxUsd, cost_usd: null, overrun_usd: 0, ms: 0, denials: 0, read_files: null, files_opened: null, status: "NOT_RUN", reason: null,
   };
-  const refuse = reason => {
+  const refuse = (reason, status = "BUDGET") => {
     onRecord(Object.assign(entry, { reason }));
-    return { called: false, status: "BUDGET", reason };
+    return { called: false, status, reason };
   };
+  if (problem) return refuse(problem, "INPUT");
   if (budget.remainingUsd() < budgetFor(request.maxUsd)) return refuse("budget_insufficient");
   if (budget.remainingUsd() < budgetFor(request.maxUsd, request.reserveUsd ?? 0)) return refuse("budget_reserved_for_next_step");
   const remainingMs = budget.remainingMs();
@@ -75,13 +77,16 @@ export async function callOnce({ adapter, budget, request, onRecord = () => {} }
 /**
  * 형식 오류만 새 작업 폴더에서 1회 다시 부른다.
  * prepare()는 새 workDir을 만들고, accept(result, workDir, attempt)는 결과를 검사해 값을 돌려주거나 FormatError를 던진다.
+ * inspect(workDir)는 부르기 직전에 넣어 줄 파일을 확인해 문제의 이유나 null을 돌려준다. 문제가 있으면 그 시도는 부르지 않고 INPUT으로 끝난다.
+ * observe(result, workDir, attempt)는 실제로 부른 시도마다, 실패했어도 한 번 불린다.
  */
-export async function callWithFormatRetry({ adapter, budget, request, prepare, accept, onRecord = () => {} }) {
+export async function callWithFormatRetry({ adapter, budget, request, prepare, accept, inspect = () => null, observe = () => {}, onRecord = () => {} }) {
   let last;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const workDir = prepare(attempt);
     let entry = null;
-    last = await callOnce({ adapter, budget, request: { ...request, workDir, attempt }, onRecord: value => { entry = value; onRecord(value); } });
+    last = await callOnce({ adapter, budget, request: { ...request, workDir, attempt }, problem: inspect(workDir), onRecord: value => { entry = value; onRecord(value); } });
+    if (last.called) observe(last, workDir, attempt);
     if (last.status === "OK") {
       try {
         return { status: "OK", value: accept(last, workDir, attempt), attempt };

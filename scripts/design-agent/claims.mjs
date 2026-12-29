@@ -1,7 +1,7 @@
 // 디자인 전용: 제작 AI가 적은 근거(claims.json)를 넣어 준 자료·요청문·화면 글자와 대조한다. 범용 후보: 인용 대조.
 // 코드가 틀렸다고 확정하는 것은 "넣어 준 어디에도 없는 인용"뿐이다. 나머지는 평가 AI가 반드시 답하는 알림으로 넘긴다.
 // 한계: 제작 AI가 적지 않은 추가 기능, 원문은 맞지만 결정과 관계없는 인용은 코드가 잡지 못한다. 평가 AI의 G1·G3 판정에 맡긴다.
-import { PRODUCT_KINDS, VOICE_KIND, sha256 } from "./context.mjs";
+import { EXPERT_KIND, PRODUCT_KINDS, VOICE_KIND, sha256 } from "./context.mjs";
 import { squash } from "./prompts.mjs";
 
 const MAX_ITEMS = 200;
@@ -67,12 +67,13 @@ export function parseClaims(bytes) {
 
 const REQUEST = "요청", FACTS = "제품 사실";
 
-/** 실제로 넣어 준 글만 원문으로 본다. 파일에 있어도 넣지 않은 구역은 AI가 읽을 수 없었다. */
-export const claimSources = ({ documents, request, facts }) => [
+/** 실제로 넣어 준 글만 원문으로 본다. 파일에 있어도 넣지 않은 구역은 AI가 읽을 수 없었다. files는 작업 폴더에 파일로 준 전문 지식이고 제품 사실의 근거가 아니다. */
+export const claimSources = ({ documents, request, facts, files = [] }) => [
   { label: REQUEST, text: request, product: false }, { label: FACTS, text: facts, product: true },
   ...documents.map(doc => ({ label: doc.label, text: doc.text, product: doc.kinds.some(kind => PRODUCT_KINDS.includes(kind)), textOf: doc.textOf })),
+  ...files.map(file => ({ label: file.source, alias: file.name, text: file.text, product: false, textOf: wanted => (wanted(EXPERT_KIND) ? file.text : "") })),
 ];
-const findSource = (sources, name) => sources.find(item => item.label === name.trim())
+const findSource = (sources, name) => sources.find(item => item.alias && name.includes(item.alias)) ?? sources.find(item => item.label === name.trim())
   ?? sources.find(item => item.label.includes(":") && (name.includes(item.label) || item.label.slice(item.label.indexOf(":") + 1) === name.trim()));
 
 /** 구조안의 인용이 요청문(request)이나 넣어 준 자료(source)에 실제로 있는지. */
