@@ -105,6 +105,7 @@ function verdictLines({ status, run, runDir }) {
     `제품 자료: ${unusable ? `확인하지 못함(${unusable})` : gapSummary(run, evaluated ? done.context_answers : undefined, runDir)}`,
     ...missedRulesLine(run, undefined, run.final_version && !["INVALIDATED", "FAILED"].includes(status) ? undefined : ""),
     ...missedRulesLine({ expert_rules: run.evaluation_rules }, "평가 기준 빠짐", "이 기준 없이 평가함"),
+    ...fileUseLines(run),
     ...contentLines(run, of, { unusable, evaluated, partial }),
   ];
 }
@@ -197,8 +198,19 @@ const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 �
 const typeName = type => (type.copy ? "문구 수정" : TYPE[type.value]);
 const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${typeName(type)}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
 
+/** 파일로 준 전문 지식을 실제로 열었는지. 단계마다 마지막 시도만 앞쪽에 적는다. 반영됐는지는 판정하지 않는다. 이 기록이 없던 실행에는 나오지 않는다. */
+const READ_LABEL = { full: "전체 읽음", partial: "일부만 읽음", not_read: "읽지 않음", unknown: "알 수 없음" };
+const lastFileUses = run => [...new Map((Array.isArray(run?.expert_file_use) ? run.expert_file_use : []).map(use => [`${use?.step}|${use?.version}`, use])).values()].filter(use => Array.isArray(use?.files));
+const useName = use => `${use.step === "revise" ? "수정" : "제작"} ${use.version}판`;
+const fileUseLines = run => lastFileUses(run).map(use => {
+  const count = read => use.files.filter(file => file.read === read).length;
+  return count("full") === use.files.length ? `전문 지식 파일(${useName(use)}): ${use.files.length}개 모두 원문 전체를 연 기록이 있음. 결과에 반영됐는지는 확인 안 함`
+    : `전문 지식 미확인(${useName(use)}): 파일 ${use.files.length}개 중 ${Object.entries(READ_LABEL).map(([read, label]) => `${label} ${count(read)}개`).join(", ")}. 결과에 반영됐는지는 확인 안 함`;
+});
+const fileDetailLines = run => (Array.isArray(run?.expert_file_use) ? run.expert_file_use : []).filter(use => Array.isArray(use?.files)).map(use => `전문 지식 파일(${useName(use)} ${use.attempt}회차): ${use.files.map(file => `${file.name} ${READ_LABEL[file.read] ?? "알 수 없음"}${file.after === "same" ? "" : file.after === "missing" ? "(AI가 지움)" : "(AI가 고침)"}`).join(", ")}`);
+
 /** 전문 기준(움직임·접근성·표기): 넣음 / 해당 없음(조건) / 없음(이유). 이 기록이 없던 이전 실행에는 나오지 않는다. */
-const expertLines = rules => (Array.isArray(rules) ? rules.map(rule => `전문 기준: ${rule.label} ${rule.status === "PASS" ? `넣음(정본 ${rule.sha?.slice(0, 8) ?? "?"}, ${rule.chars ?? 0}자)` : rule.status === "SKIPPED" ? `해당 없음(${rule.reason})` : `없음(${rule.reason})`}`) : []);
+const expertLines = rules => (Array.isArray(rules) ? rules.map(rule => `전문 기준: ${rule.label} ${rule.status === "PASS" ? `${rule.via === "file" ? "파일로 제공함" : "넣음"}(정본 ${rule.sha?.slice(0, 8) ?? "?"}, ${rule.chars ?? 0}자)` : rule.status === "SKIPPED" ? `해당 없음(${rule.reason})` : `없음(${rule.reason})`}`) : []);
 /** 강약·표현 강도 기준을 실제로 넣었는지 보여 준다. 이 확인이 없던 이전 기록에는 나오지 않는다. */
 const requiredLines = rules => (Array.isArray(rules) ? rules.filter(rule => rule.status === "NOT_RUN").map(rule => `필수 아닌 규칙 빠짐: ${rule.label}(${rule.reason})`) : []);
 const expressionLines = rules => (Array.isArray(rules) ? rules.map(rule => `판단 기준: ${rule.label} ${rule.status === "PASS" ? `넣음${rule.reason ? `(${rule.reason})` : ""}` : `없음(${rule.reason})`}`) : []);
@@ -353,7 +365,7 @@ function summarize({ status, run, runDir, reasons = [], record = run, kind }) {
       lines.push(`AI 호출 ${run.ai_calls.filter(call => call.status !== "NOT_RUN").length}회, 비용 ${Number(run.cost_usd ?? 0).toFixed(3)}달러${run.cost_has_estimate ? "(모르는 비용은 상한으로 계산)" : ""}`);
       for (const call of run.ai_calls) lines.push(`  ${call.step} ${call.attempt}회차: ${call.status}${call.reason ? ` (${call.reason})` : ""}, 요청 ${call.requested_model}, 실제 ${call.served_models.join(", ") || "모름"}, ${call.cost_usd ?? "모름"}달러, ${(call.ms / 1000).toFixed(1)}초${openedNote(call.files_opened)}`);
     }
-    lines.push(...expressionLines(run.expression_rules), ...requiredLines(run.required_rules), ...expertLines(run.expert_rules));
+    lines.push(...expressionLines(run.expression_rules), ...requiredLines(run.required_rules), ...expertLines(run.expert_rules), ...fileDetailLines(run));
     if (run.review_lenses) lines.push(`렌더 검토 관점: ${run.review_lenses.status === "PASS" ? `${run.review_lenses.count}개를 ${run.review_lenses.given_as_questions ? "제작·수정에는 질문으로, 평가에는 검토 기준으로" : "평가에"} 넣음(관점마다 따로 답한 기록은 없음)` : `평가에 넣지 못함(${run.review_lenses.reason})`}`);
     if (run.experience) lines.push(`과거 사례: ${run.experience.selected.map(item => `${item.file}@${item.sha?.slice(0, 8)}${item.basis ? `(${CASE_BASIS[item.basis]})` : ""}`).join(", ") || `0건(${run.experience.reason})`}`);
     if (run.screen_pattern?.status === "PASS") lines.push(`화면 기본 구성: ${run.screen_pattern.sections.map(row => row.id).join(", ")} 절을 전달함(고른 이유: ${{ setting: "화면 설정의 pattern", signal: "원본의 입력칸·폼", request: "요청문이 가리킨 화면" }[run.screen_pattern.by]})`);

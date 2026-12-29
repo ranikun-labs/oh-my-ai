@@ -94,8 +94,35 @@ function openedFiles(events, workDir) {
   return [...asked.values()].some(Boolean) ? null : [...rows.values()];
 }
 
+/**
+ * 글 파일 읽기 응답에 실제로 담긴 줄만 모은다. 요청한 범위나 성공 표시는 읽은 증거가 아니다.
+ * 고친 뒤의 읽기는 edited로 표시한다. 고친 결과를 아직 모르면 고친 것으로 본다. 도구 기록을 믿을 수 없으면 null이다.
+ */
+function readTexts(events, workDir) {
+  if (openedFiles(events, workDir) === null) return null;
+  const asked = new Map(), edited = new Set(), rows = [];
+  for (const event of events) {
+    if (!["assistant", "user"].includes(event?.type) || !Array.isArray(event.message?.content)) continue;
+    for (const block of event.message.content) {
+      if (block?.type === "tool_use" && FILE_TOOLS.includes(block.name) && typeof block.input?.file_path === "string" && block.input.file_path !== "") {
+        asked.set(block.id, { read: block.name === "Read", own: !event.parent_tool_use_id, path: placeOf(block.input.file_path, workDir), done: false });
+      } else if (block?.type === "tool_result" && asked.has(block.tool_use_id)) {
+        const use = asked.get(block.tool_use_id);
+        use.done = true;
+        if (block.is_error === true) continue;
+        if (!use.read) { edited.add(use.path); continue; }
+        if (!use.own) continue;
+        const text = typeof block.content === "string" ? block.content : Array.isArray(block.content) ? block.content.filter(item => item?.type === "text" && typeof item.text === "string").map(item => item.text).join("\n") : "";
+        const lines = text.split("\n").flatMap(line => { const match = line.replace(/\r$/, "").match(/^\s*(\d+)(?:\u2192|\t)(.*)$/); return match ? [[Number(match[1]), match[2]]] : []; });
+        rows.push({ path: use.path, edited: edited.has(use.path) || [...asked.values()].some(item => !item.read && !item.done && item.path === use.path), lines });
+      }
+    }
+  }
+  return rows;
+}
+
 export function classify(run, { schema, workDir }) {
-  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, readFiles: null, filesOpened: null, treeConfirmed: run.treeConfirmed };
+  const base = { output: null, servedModels: [], costUsd: null, ms: run.ms, denials: 0, readFiles: null, filesOpened: null, textReads: null, treeConfirmed: run.treeConfirmed };
   if (run.spawnError) return { ...base, status: "FAILED", reason: `spawn:${run.spawnError}`, costUsd: 0 };
   // 시간 초과는 결과가 출력됐더라도 성공으로 보지 않는다.
   if (run.timedOut) return { ...base, status: "UNKNOWN", reason: "timeout" };
@@ -109,6 +136,7 @@ export function classify(run, { schema, workDir }) {
     denials: Array.isArray(result.permission_denials) ? result.permission_denials.length : 0,
     readFiles: readImages(events, workDir),
     filesOpened: openedFiles(events, workDir),
+    textReads: readTexts(events, workDir),
   };
   const as = (status, reason, output = null) => ({ ...seen, status, reason, output });
   if (result.subtype === "error_max_budget_usd") return as("BUDGET", "call_budget_exceeded");
