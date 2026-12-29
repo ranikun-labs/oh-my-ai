@@ -2,8 +2,10 @@
 // 실제 AWS·네트워크를 쓰지 않는다. 이벤트 객체로 createLambdaHandler를 직접 부른다. 값은 이 파일의 고정 테스트 값뿐이다.
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
+import { readdir, readFile } from "node:fs/promises";
 import { createLambdaHandler } from "../src/lambda.mjs";
-import { OPENAI_CHALLENGE_PATH, readOpenAiChallenge } from "../src/openai-apps-challenge.mjs";
+import { createRequestGuard } from "../src/request-guard.mjs";
+import { OPENAI_CHALLENGE_ENV, OPENAI_CHALLENGE_PATH, readOpenAiChallenge } from "../src/openai-apps-challenge.mjs";
 
 const TOKEN = "test-only-rpl605-token-0123456789";
 const HOST = "lambda-pilot.example.test";
@@ -212,6 +214,26 @@ describe("OAuth 모드(운영 구성)에서의 확인 경로", () => {
     const res = await run(event({ method: "POST", rawPath: "/mcp", body: LIST_BODY, authorization: null }));
     assert.equal(res.statusCode, 401);
     assert.equal(res.body.includes(CHALLENGE), false);
+  });
+});
+
+// OAuth 서버(oauth/)는 확인 값을 읽지도 열지도 않는다. 공용 검사기(request-guard)에 값을 넘기지 않으면 경로는 404다.
+describe("OAuth 서버 구성에서는 확인 경로가 열리지 않는다", () => {
+  test("공용 검사기에 확인 값을 넘기지 않으면 확인 경로는 404이고 /mcp 판정은 그대로다", () => {
+    const guard = createRequestGuard({ allowedHosts: [HOST], externalAuth: true });
+    const verdict = guard.check({ host: HOST, path: OPENAI_CHALLENGE_PATH, method: "GET" });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.status, 404);
+  });
+
+  test("OAuth 서버 소스는 확인 환경변수와 확인 모듈을 참조하지 않는다", async () => {
+    const dir = new URL("../oauth/", import.meta.url);
+    const files = (await readdir(dir)).filter(name => name.endsWith(".mjs"));
+    for (const name of files) {
+      const text = await readFile(new URL(name, dir), "utf8");
+      assert.equal(text.includes(OPENAI_CHALLENGE_ENV), false, name);
+      assert.equal(text.includes("openai-apps-challenge"), false, name);
+    }
   });
 });
 
