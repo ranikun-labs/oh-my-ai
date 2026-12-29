@@ -74,7 +74,7 @@ Claude 앱 / Claude Code / Codex
 
 ### 3.2 로컬과 원격 도구의 공통 규칙
 
-같은 기능은 판정 코드와 계약을 공유하고, 실행 환경별 연결부(로컬 훅·CLI, 원격 MCP 도구)만 나눈다. 개발 업무용 절차 6개의 정본은 Local Skill이고 `contracts/harness-procedures.v1.json`은 그 요약이다. 일상 질문용 5개는 이 JSON이 정본이다. 6개의 원본에서 요약이 참조하는 절이 바뀌면 다시 확인하게 하는 시험은 제안 단계이며 아직 없다. 이용자 문서는 문서 허브 하나를 웹과 MCP가 함께 쓰는 방향이다. 허브 계약은 발효 전이며, MCP 문서 도구는 기본으로 꺼져 있다. 자동 전체 업로드, 별도 Knowledge 서버, 개념별 새 DB는 도입하지 않는다.
+같은 기능은 판정 코드와 계약을 공유하고, 실행 환경별 연결부(로컬 훅·CLI, 원격 MCP 도구)만 나눈다. 개발 업무용 절차 6개의 정본은 로컬 저장소에 있다. 5개는 Local Skill이고 `contracts/harness-procedures.v1.json`은 그 요약이다. 나머지 1개(`runtime_support`)는 `capabilities/runtime-capabilities.json`이 정본이다. 일상 질문용 5개는 `contracts/harness-procedures.v1.json`이 정본이다. Skill 5개의 원본에서 요약이 참조하는 절이 바뀌면 다시 확인하게 하는 시험은 제안 단계이며 아직 없다. 이용자 문서는 문서 허브 하나를 웹과 MCP가 함께 쓰는 방향이다. 허브 계약은 발효 전이며, MCP 문서 도구는 기본으로 꺼져 있다. 자동 전체 업로드, 별도 Knowledge 서버, 개념별 새 DB는 도입하지 않는다.
 
 ## 4. 확인한 외부 사실 (2026-12-04)
 
