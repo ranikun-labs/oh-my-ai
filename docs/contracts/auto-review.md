@@ -55,8 +55,26 @@
 - 추론 강도: 코드에 고정하지 않는다. Environment 변수 `AI_REVIEW_EFFORT`(low·medium·high, 앞뒤 공백 제거)로 받고, 미설정·공백이면 medium이다. 허용 밖 값(xhigh·max·대문자·오타)은 토큰 교환과 호출 0회로 NOT_RUN이며 입력 원문은 사유·코멘트에 싣지 않는다.
 - 모델: 코드에 고정하지 않는다. Environment secret `AI_REVIEW_MODEL`(형식 `claude-…`)로만 받고, 미설정·형식 오류면 호출 없이 NOT_RUN(사유 "모델 미설정(AI_REVIEW_MODEL)")이다. 라벨 `ai-review-deep`이면 `AI_REVIEW_DEEP_MODEL`을 같은 방식으로 받는다(위 라벨별 검수 깊이 참고). 모델 선택은 비공개 정책 몫이다.
 - 같은 HEAD 재호출 방지: 코멘트 첫 줄에 숨은 마커 `<!-- auto-review-advisory head=<SHA> -->`를 넣고, 워크플로가 API 호출 전에 같은 HEAD 마커가 있는 `github-actions[bot]` 코멘트를 찾으면 건너뛴다(NOT_RUN 코멘트는 호출이 없었으므로 제외). 표시(마커) 코멘트가 남아 있는 HEAD에서만 재호출을 막는다. RPL-541: 표시는 유료 호출 전에 먼저 남긴다. 같은 마커와 `- 상태: STARTED`(호출 결과가 아직 없다는 설명 포함) 코멘트를 만들고 그 id를 결과 기록 step에 넘긴다. 표시를 만들지 못하면(작성 실패·id 없음) step이 실패하고 호출 step은 실행되지 않는다(`continue-on-error` 없음). 결과 기록 step은 새 코멘트를 만들지 않고 같은 코멘트를 결과로 고친다(PATCH). 결과가 NOT_RUN이면 중복 확인 규칙대로 재실행이 가능하고, 그 밖의 결과(COMPLETED·INCONCLUSIVE·ERROR·BLOCKED)와 STARTED는 같은 HEAD 재호출을 막는다. 결과 파일이 없거나 고치기에 실패하면 표시를 지우지 않고 STARTED를 남긴다(안전한 쪽). 중복 확인이 조회에 실패하면 진행하지 않고 실패로 끝난다. 남는 알려진 한계: (1) 호출 전에 job이 취소되거나 시간 초과되면 STARTED가 남아, 사람이 그 코멘트를 지워야 같은 HEAD를 다시 실행할 수 있다. (2) 봇 코멘트를 사람이 지우면 같은 HEAD에서 유료 호출이 다시 나갈 수 있다. 호출은 가드를 모두 통과한 뒤에만 HEAD당 1회 일어나고, 재시도는 없다. 그 밖의 경우(가드 차단·설정 없음)는 NOT_RUN 또는 BLOCKED로 호출 0회다. 워크플로 변경은 보호 파일이라 병합은 Owner 승인 후에만 한다.
-- 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL).
+- 보호 경로가 하나라도 있으면 호출하지 않는다(BLOCKED → MANUAL). 라벨 경로에서는 위 허용 목록(`ADVISORY_ALLOWED_PATHS`)의 정확한 파일만 예외다.
 - 종료 코드: 결과 status가 ERROR이면 스크립트 종료 코드가 0이 아니다(job 실패로 보인다). NOT_RUN·BLOCKED는 0이다. 단, WIF 교환 실패는 NOT_RUN이지만 종료 코드 1이다(`exchange_failed: true`, `exitCodeFor`와 일치). 설정 없음·모델 미설정·가드 차단은 종료 코드 0이다. 코멘트 step은 `if: always()`라 실패해도 남는다.
+
+### 검수 선택표 (라벨을 붙이기 전에 사람이 고르는 기준)
+
+PR을 올릴 때 위에서부터 보고 처음 맞는 줄을 고른다. 애매하면 로컬 독립 검수다.
+
+| 순서 | PR | 선택 | 부르는 이름 |
+| --- | --- | --- | --- |
+| 1 | 인증·권한·객체 소유권·DB·Migration·데이터 손실, high·gate·expert 등급, 보호 경로 포함 | 로컬 독립 검수(`/agent-review`) | LOCAL DEEP |
+| 2 | 다른 코드·계약·문서와 대조해야 판단할 수 있음 | 로컬 독립 검수(`/agent-review`) | LOCAL DEEP |
+| 3 | low 등급이고 변경 코드만 봐도 판단할 수 있음 | 라벨 `ai-review` | CI LIGHT |
+| 4 | standard 등급이고 변경 코드만 봐도 판단할 수 있음 | 라벨 `ai-review-deep` | CI DEEP |
+
+- 부르는 이름은 설명용이다. 새 등급이나 모드가 아니며 코드가 읽지 않는다. 등급의 정본은 `config/review-policy.json`이다. `ai-review-deep`은 로컬 독립 검수를 뜻하지 않는다.
+- 이 표는 사람과 Main이 고르는 기준이다. 워크플로와 병합 가드는 위험 등급을 읽지 않는다. 파일 경로에 드러나지 않는 고위험 변경(예: 계정 삭제, 소유권 확인)은 자동으로 막히지 않으므로 라벨을 붙이기 전에 1번 줄을 먼저 확인한다.
+- 라벨은 선택이다. 붙이지 않으면 CI AI 검수는 실행되지 않는다. CI AI 검수를 받았어도 필수 독립 검수는 그대로 필요하다.
+- CI 검수가 INCONCLUSIVE·ERROR·BLOCKED로 끝나거나, 같은 HEAD에서 더 깊은 검수가 필요해지거나, 위험 등급이 올라가면 다시 호출하지 않고 로컬 독립 검수로 넘긴다.
+- 새 커밋이 올라가면 표를 다시 본다. CI 검수를 다시 받으려면 라벨을 뗐다가 다시 붙인다.
+- 이 워크플로는 oh-my-ai의 기본 브랜치 대상 PR에서만 실행된다. 다른 저장소와 다른 대상 브랜치는 로컬 독립 검수를 쓴다.
 
 ## 2. 검수 모드
 
