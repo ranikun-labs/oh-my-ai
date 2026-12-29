@@ -91,6 +91,36 @@ requireLine(skill, "internal-only boundary", /내부 개발용/);
 requireLine(skill, "no user-feedback copy into Knowledge/Jira/Git", /이용자 원문과 개인정보.*옮기지 않는다/);
 requireLine(skill, "private decision only in approved private place", /승인된 비공개 위치/);
 
+// 4e. 핵심 의미 규칙. 문장 전체 일치 대신 핵심어 정규식으로 본다(뜻이 같은 수정에 덜 깨지게).
+const SEMANTIC = [
+  { label: "중복 미확인이면 저장 제안 금지", re: /중복.*확인하지 못.*저장.*제안하지 않/ },
+  { label: "호출은 저장 승인이 아님", re: /호출.*저장 승인이 아니다/ },
+  { label: "내용이 바뀌면 다시 승인", re: /내용이 바뀌면.*다시.*(승인|받)/ },
+  { label: "근거 없으면 후보 금지", re: /근거가 없으면.*후보를 만들지 않/ },
+  { label: "비밀값 미기록(부정 포함)", re: /비밀값.*(적지|쓰지|넣지) 않는다/ },
+  { label: "기존 항목에 덧붙임 + §4", re: /기존 항목.*덧붙.*§4|§4.*기존 항목.*덧붙/ },
+];
+function semanticFailures(text) {
+  const lines = text.split(/\r?\n/);
+  return SEMANTIC.filter(rule => !lines.some(line => rule.re.test(line))).map(rule => rule.label);
+}
+for (const label of semanticFailures(skill)) problems.push(`semantic rule missing: ${label}`);
+
+// 4f. 변형 시험: 규칙 문장 하나씩 메모리 안에서만 뺀 변형은 모두 해당 규칙에서 실패해야 한다(파일은 바꾸지 않는다).
+const MUTANTS = [
+  { label: "중복 미확인이면 저장 제안 금지", from: "저장을 제안하지 않는다.", to: "저장을 제안한다." },
+  { label: "호출은 저장 승인이 아님", from: "저장 승인이 아니다.", to: "저장 승인이다." },
+  { label: "내용이 바뀌면 다시 승인", from: "내용이 바뀌면 다시 받는다.", to: "" },
+  { label: "근거 없으면 후보 금지", from: "근거가 없으면 후보를 만들지 않는다", to: "근거가 없어도 후보를 만든다" },
+  { label: "비밀값 미기록(부정 포함)", from: "저장 대상에도 적지 않는다.", to: "저장 대상에도 적는다." },
+  { label: "기존 항목에 덧붙임 + §4", from: "기존 항목에 출처를 덧붙이는 안을 제안한다(정본 §4, §10).", to: "새 항목을 만드는 안을 제안한다." },
+];
+for (const m of MUTANTS) {
+  if (!skill.includes(m.from)) { problems.push(`mutant anchor missing: ${m.label}`); continue; }
+  const failed = semanticFailures(skill.replace(m.from, m.to));
+  if (!failed.includes(m.label)) problems.push(`mutant not caught by rule: ${m.label}`);
+}
+
 // 5. 노출 링크: 두 곳 모두 상대 심링크이고, 실제 경로가 skills/report 이며, 정본을 거쳐 읽을 수 있어야 한다
 const realSkill = fs.existsSync(skillDir) ? fs.realpathSync(skillDir) : "";
 for (const rel of [".claude/skills/report", ".agents/skills/report"]) {
