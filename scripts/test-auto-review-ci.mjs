@@ -504,13 +504,14 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   const uses = code.split("\n").filter((l) => /^\s*-?\s*uses:/.test(l));
   assert.ok(uses.length >= 2, "uses 줄 확인 불가");
   for (const l of uses) assert.match(l, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, l);
-  // 장기 API Key 는 워크플로 어디에도 없다. secret 참조는 0회다.
-  assert.equal((code.match(/secrets\./g) ?? []).length, 0);
+  // 장기 API Key 는 워크플로 어디에도 없다. secret 참조는 WIF 식별자 4개(검수 step env)뿐이다(RPL-541 로그 가림).
+  assert.equal((code.match(/secrets\./g) ?? []).length, 4);
   assert.ok(!code.includes("ANTHROPIC_API_KEY"));
-  // WIF 변수 4개는 검수 step 에만 있다.
+  // WIF 식별자 4개는 검수 step 에만 있고 secrets 에서만 온다(vars 로 읽으면 공개 로그에 그대로 나온다).
   const steps = code.split(/\n      - /);
   for (const v of ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"]) {
-    assert.match(code, new RegExp(`${v}: \\$\\{\\{ vars\\.${v} \\}\\}`));
+    assert.match(code, new RegExp(`^ {10}${v}: \\$\\{\\{ secrets\\.${v} \\}\\}$`, "m"));
+    assert.ok(!code.includes(`vars.${v}`), `${v} 를 vars 에서 읽는다`);
     const hit = steps.filter((s) => s.includes(v));
     assert.equal(hit.length, 1, v);
     assert.ok(hit[0].includes("auto-review-ci.mjs"), v);
@@ -1714,6 +1715,29 @@ await t("RPL-541 MINOR-2: 트리거는 labeled 뿐이라 라벨을 떼거나 바
   const doc = readFileSync(fileURLToPath(new URL("../docs/contracts/auto-review.md", import.meta.url)), "utf8");
   assert.match(doc, /한 PR에는 라벨을 하나만/);
   assert.match(doc, /STARTED/);
+});
+
+// ---- RPL-541 WIF 식별자 가림(Writer 수정): 4개는 secrets 에서만 오고, 검수 호출 step 에만 있다 ----
+await t("RPL-541 로그 가림: WIF 식별자 4개는 호출 step env 의 secrets 에서만 오고, secrets 참조는 그 4개뿐이다", () => {
+  const WIF4 = ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"];
+  const refs = wfCode.match(/secrets\.[A-Za-z_]+/g) ?? [];
+  assert.deepEqual([...refs].sort(), WIF4.map((v) => `secrets.${v}`).sort());
+  for (const v of WIF4) assert.ok(!wfCode.includes(`vars.${v}`), v);
+  for (const v of WIF4) assert.equal(callStep.env[v], `\${{ secrets.${v} }}`, v);
+  for (const s of steps) if (s !== callStep) for (const v of WIF4) assert.ok(!(s.env && s.env[v]), `${v} 가 다른 step 에 있다`);
+  assert.ok(!/ANTHROPIC_[A-Z_]*\s*:\s*\$\{\{\s*vars\./.test(wfCode));
+  // 워크플로·job 수준 env 에는 secrets 가 없다(job 은 하나, 최상위 env 블록 없음).
+  assert.ok(!/^env:/m.test(wfCode), "최상위 env 가 있다");
+  assert.ok(!/^    env:/m.test(wfCode), "job 수준 env 가 있다");
+});
+
+await t("RPL-541 로그 가림: WIF 필수 식별자가 secrets 에서 빈 값이면 토큰 교환·호출 0회, NOT_RUN 이다(vars 로 대체하지 않는다)", async () => {
+  for (const v of ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"]) {
+    const h = harness(okResponse(["src/foo.mjs"]));
+    const r = await h.run({ ...WIF_ENV, [v]: "" });
+    assert.equal(r.status, "NOT_RUN", v);
+    assert.equal(h.calls.length, 0, v);
+  }
 });
 
 console.log(`OK ${passed} tests`);
