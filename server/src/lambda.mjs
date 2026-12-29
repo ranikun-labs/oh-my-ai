@@ -24,6 +24,7 @@ import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
 import { logRefusal, mcpReasonCode, MCP_TOKEN_EVENT } from "../oauth/refusal-log.mjs";
 import { logHubFailure, logHubPrepareFailure, readDocumentHubConfig } from "./document-hub-switch.mjs";
+import { readOpenAiChallenge } from "./openai-apps-challenge.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -73,14 +74,14 @@ function isValidPrmUrl(raw) {
 }
 
 /** 설정이 안전하면 검사기를, 아니면 null을 돌려준다. 어떤 설정값도 밖으로 내보내지 않는다. */
-function buildGuard(env, requestLimit, oauthMode, servesProtectedResource) {
+function buildGuard(env, requestLimit, oauthMode, servesProtectedResource, openaiChallenge) {
   const hosts = parseAllowedHosts(env[ALLOWED_HOSTS_ENV]);
   const nonLoopbackHosts = hosts.filter(name => !LOOPBACK_HOSTNAMES.has(name.toLowerCase()));
   if (nonLoopbackHosts.length === 0) return null;
   if (oauthMode) {
     // OAuth 모드: 토큰 검사는 verifyAccess가 맡는다. 고정 토큰은 읽지 않는다.
     try {
-      return createRequestGuard({ allowedHosts: hosts, externalAuth: true, requestLimit, servesProtectedResource });
+      return createRequestGuard({ allowedHosts: hosts, externalAuth: true, requestLimit, servesProtectedResource, openaiChallenge });
     } catch {
       return null;
     }
@@ -88,7 +89,7 @@ function buildGuard(env, requestLimit, oauthMode, servesProtectedResource) {
   const token = env[TOKEN_ENV];
   if (typeof token !== "string" || token.length === 0) return null;
   try {
-    return createRequestGuard({ allowedHosts: hosts, pilotToken: token, requestLimit });
+    return createRequestGuard({ allowedHosts: hosts, pilotToken: token, requestLimit, openaiChallenge });
   } catch {
     return null; // 잘못된 항목(포트·경로 포함 등)도 fail closed
   }
@@ -130,6 +131,15 @@ async function authorizeOAuth(headers, oauth, sourceIp) {
 
 /** 검증기 모듈을 준비하지 못했다(설정·패키지 문제). 저장소 오류(503)와 달리 서버 설정 오류(500)로 닫는다. */
 class VerifierUnavailableError extends Error {}
+
+/** OpenAI 소유 확인 응답(RPL-605). text/plain 그대로 돌려준다. HEAD는 본문 없이 같은 헤더만 준다. 값은 로그에 넣지 않는다. */
+function openAiChallengeResponse(value, method) {
+  return {
+    statusCode: 200,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    body: method === "HEAD" ? "" : value,
+  };
+}
 
 /** 한 번만 실행하고 결과를 재사용한다. 실패는 남기지 않아 다음 요청이 다시 시도한다. */
 function once(load) {
@@ -211,6 +221,7 @@ async function handleEvent(event, context, guard, serverOptions, oauth, prmBody,
   });
   if (!verdict.ok) return rpcError(verdict.status, verdict.code, verdict.message, verdict.headers);
   if (verdict.protectedResource === true) return protectedResourceResponse(prmBody);
+  if (typeof verdict.openaiChallenge === "string") return openAiChallengeResponse(verdict.openaiChallenge, http.method);
 
   let requestOptions = serverOptions;
   if (oauth !== null) {
@@ -290,7 +301,9 @@ export function createLambdaHandler(env = {}, options = {}) {
   }
   // PRM 문서(RFC 9728)는 OAuth 모드에서 OAUTH_RESOURCE_ID·OAUTH_ISSUER가 올바를 때만 낸다. 그 밖에는 well-known 경로가 404다.
   const prmBody = oauthMode ? protectedResourceBodyFromEnv(env) : null;
-  const guard = buildGuard(env, options.requestLimit, oauthMode, prmBody !== null);
+  // OpenAI 소유 확인 값(RPL-605). 형식이 틀리거나 없으면 null이고, 그 경로만 404가 된다. 기동은 실패하지 않는다.
+  const openaiChallenge = readOpenAiChallenge(env);
+  const guard = buildGuard(env, options.requestLimit, oauthMode, prmBody !== null, openaiChallenge);
   if (guard === null) {
     // fail closed: 설정이 안전하지 않으면 모든 이벤트에 고정 500을 준다.
     return misconfigured;
