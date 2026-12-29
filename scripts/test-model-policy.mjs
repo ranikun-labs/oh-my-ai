@@ -1126,7 +1126,7 @@ check("FX-MP-042 install-approved does not weaken apply: apply with piped stdin 
 
 check("FX-MP-043 cloud-setup-model-policy.sh: skip (exit 0) when repo missing, no trusted source, or fetch fails; installs when all pass", () => {
   const cloudScript = path.join(root, "scripts", "cloud-setup-model-policy.sh");
-  const runCloud = (env) => spawnSync("bash", [cloudScript], { encoding: "utf8", env: { PATH: process.env.PATH, ...FIXTURE_GIT_ENV, ...env } });
+  const runCloud = (env) => spawnSync("bash", [cloudScript], { encoding: "utf8", env: { PATH: process.env.PATH, TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...env } });
   const iso = installIso("cloud-missing");
   const missing = runCloud({ HOME: iso.env.HOME, XDG_CONFIG_HOME: iso.env.XDG_CONFIG_HOME, [TRUSTED_ENV]: ENV_SOURCE, AI_INSTRUCTIONS_DIR: path.join(sandbox, "cloud-missing", "nope") });
   assert.equal(missing.status, 0, missing.stdout + missing.stderr);
@@ -1882,7 +1882,7 @@ check("FX-MP-080 RPL-142: ohmyai models default reaches the same command", () =>
 // ---------- RPL-502: cloud setup reads the approved commit, not the user's checkout ----------
 const CLOUD_FILES = ["scripts/cloud-setup-model-policy.sh", "scripts/model-policy.mjs", "scripts/lib/model-policy.mjs", "scripts/lib/remote-redaction.mjs"];
 const runCloudSetup = (iso, extra = {}, script = path.join(root, CLOUD_FILES[0])) =>
-  spawnSync("bash", [script], { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
+  spawnSync("bash", [script], { encoding: "utf8", env: { TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...iso.env, ...extra } });
 const approve = fx => ({ [APPROVED_ENV]: git(fx.repo, ["rev-parse", "refs/remotes/origin/dev"]) });
 const checkoutState = repo => [["rev-parse", "HEAD"], ["symbolic-ref", "HEAD"], ["status", "--porcelain"], ["diff", "--cached", "--name-only"],
   ["worktree", "list", "--porcelain"], ["for-each-ref", "refs/heads"]].map(args => git(repo, args));
@@ -1985,7 +1985,7 @@ check("FX-MP-084 RPL-502: concurrent cloud setups on one repo end with the appro
   const iso = installIso("cloud-concurrent");
   const script = path.join(root, CLOUD_FILES[0]);
   const r = spawnSync("bash", ["-c", "for i in 1 2 3 4; do bash \"$0\" & done; wait", script],
-    { encoding: "utf8", env: { ...FIXTURE_GIT_ENV, ...iso.env, ...approve(fx), AI_INSTRUCTIONS_DIR: fx.repo } });
+    { encoding: "utf8", env: { TMPDIR: os.tmpdir(), ...FIXTURE_GIT_ENV, ...iso.env, ...approve(fx), AI_INSTRUCTIONS_DIR: fx.repo } });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(fs.readFileSync(iso.defaultFile, "utf8"), fx.text);
   assert.deepEqual(checkoutState(fx.repo), before);
