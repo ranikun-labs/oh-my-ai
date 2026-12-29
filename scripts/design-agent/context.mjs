@@ -669,11 +669,22 @@ const MOTION = { path: "docs/rules/motion.md" };
 export const EXPERT_RULES = [
   { id: "accessibility", label: "접근성 기준", path: "docs/06-qa-checklist.md", rows: true, when: () => true, whenLabel: null },
   { id: "loading-layout", label: "불러오는 화면의 배치", ...MOTION, heading: "### 1.11 ", contains: "불러오는 화면", when: facts => facts.loading, whenLabel: "화면 상태에 loading이 없고 뜻이 진행 중인 상태도 없음" },
-  { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
-  { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-reduced", label: "감소 모드", ...MOTION, heading: "### 1.2 ", contains: "감소 모드", when: facts => facts.motionCode || facts.motionAsked || facts.intro, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
+  { id: "motion-forbidden", label: "움직임 금지", ...MOTION, heading: "### 1.3 ", contains: "금지", when: facts => facts.motionCode || facts.motionAsked || facts.intro, whenLabel: "움직임 코드가 없고 요청문에 움직임 언급도 없음" },
   { id: "motion-timing", label: "시간과 이징", ...MOTION, heading: "### 1.1 ", contains: "시간과 이징", when: facts => facts.motionCode || facts.motionAsked, whenLabel: "움직임 코드가 없고 요청문에도 움직임 언급이 없음" },
   { id: "number-format", label: "숫자·금액·날짜 표기", path: "docs/04-guidelines.md", heading: "## 3. ", contains: "숫자", when: facts => facts.numbers, whenLabel: "설정에 숫자 칸이 적혀 있지 않고 요청문에도 숫자·금액·날짜 표기 언급이 없음" },
 ];
+// 소개 화면(surface "intro")의 새 화면·재설계에만 더한다. 정본 절 위치는 실제 문서 제목으로 확인했다.
+const DECORATION = { path: "docs/rules/decoration.md" };
+export const INTRO_RULES = [
+  { id: "intro-motion", label: "소개 화면 쓰임새(움직임)", ...MOTION, heading: "### 1.12 ", contains: "소개 화면", when: () => true, whenLabel: null },
+  { id: "intro-motion-pattern", label: "움직임 패턴 고르기", ...MOTION, heading: "### 1.13 ", contains: "움직임 패턴", when: () => true, whenLabel: null },
+  { id: "intro-layout", label: "전폭·구성 패턴 고르기", path: "docs/rules/responsive-layout.md", heading: "### 1.1 ", contains: "구성 패턴", when: () => true, whenLabel: null },
+  { id: "intro-decoration-count", label: "장식 개수와 자리", ...DECORATION, heading: "### 1.1 ", contains: "장식 개수", when: () => true, whenLabel: null },
+  { id: "intro-decoration-face", label: "브랜드 표현 면", ...DECORATION, heading: "### 1.2 ", contains: "브랜드 표현 면", when: () => true, whenLabel: null },
+];
+/** 소개 화면의 새 화면·재설계인지. 부분 수정과 문구 수정은 아니다. */
+export const isIntroBuild = context => context.screen?.surface === "intro" && context.requestType?.value === "redesign";
 // 낱말 경계로 잡아 promotion·emotion·공개 전환 같은 말에 걸리지 않게 한다.
 export const MOTION_CODE = /\btransition\b|\banimation\b|\banimate-[\w-]+|@keyframes|\bframer-motion\b|<motion\.|\bmotion-(?:safe|reduce)\b|\bmotion\/react\b/i;
 // 한국어 "모션"은 앞 글자가 한글이면 프로모션·이모션이므로 걸리지 않게 한다.
@@ -684,7 +695,7 @@ const NUMBER_ASK = /숫자|금액|날짜|시각|시간 표기|표기|통화/;
 export function expertFacts({ bundle, context, request }) {
   const code = bundle.documents(["screen", "shell"]).some(doc => MOTION_CODE.test(doc.text));
   return {
-    motionCode: code, motionAsked: MOTION_ASK.test(request),
+    motionCode: code, motionAsked: MOTION_ASK.test(request), intro: isIntroBuild(context),
     loading: context.screen.states.includes("loading") || context.content.states.some(item => item.outcome === "progress"),
     numbers: (context.screen.dataFields ?? []).some(item => ["number", "amount", "date"].includes(item.kind)) || NUMBER_ASK.test(request),
   };
@@ -776,7 +787,9 @@ function addRequiredRules({ config, context, request, type }) {
 /** 조건에 맞는 전문 기준을 넣는다. 조건이 안 맞으면 SKIPPED와 조건을 남긴다. */
 export function addExpertRules({ config, context, request }) {
   const facts = expertFacts({ bundle: context.bundle, context, request });
-  return EXPERT_RULES.map(rule => {
+  // 소개 화면이 아니면 목록을 그대로 쓴다. 그래서 업무 화면의 기록 행은 예전과 같다.
+  const rules = facts.intro ? [...EXPERT_RULES, ...INTRO_RULES] : EXPERT_RULES;
+  return rules.map(rule => {
     if (!rule.when(facts)) return { id: rule.id, label: rule.label, status: "SKIPPED", reason: rule.whenLabel, sha: null };
     const row = addSection({ config, context, request, kind: EXPERT_KIND, rule, extra: true });
     return { id: row.id, label: row.label, status: row.status === "PASS" ? "PASS" : "NOT_RUN", reason: row.reason, sha: row.sha ?? null, ...(row.chars !== undefined ? { chars: row.chars } : {}) };
@@ -1253,6 +1266,7 @@ export const CRAFT_CHAR_LIMIT = 1800;
 export const CRAFT_TITLES = {
   common: "공통 판단", hierarchy: "위계와 배치·글자와 정보 밀도", finish: "마감: 정렬과 아이콘과 모서리",
   finishLate: "마감: 글자를 담는 상자와 불리한 내용", motion: "움직임과 상태 전환", trim: "덜어 내기", fix: "고치는 순서",
+  intro: "소개 화면",
 };
 
 /** craft.md를 제목별 본문으로 나눈다. 읽지 못하면 null이고 제작을 막지 않는다(기록에 이유를 남긴다). */
@@ -1280,21 +1294,34 @@ export function readCraft(file = CRAFT_FILE) {
  * - 수정이고 개선 목표가 있음: 고치는 순서와 글자·불리한 내용 마감.
  * 평가 호출에는 이 함수를 쓰지 않는다.
  */
-export function craftPlan({ mode, requestType, motion = false, goal = false }) {
+export function craftPlan({ mode, requestType, motion = false, goal = false, intro = false, file = null }) {
   if (requestType === "partial") return { keys: [], reason: "partial" };
   const keys = [];
   if (mode === "produce") keys.push("common", "hierarchy", "finish", "finishLate", "trim");
   if (mode === "revise" && goal) keys.push("fix", "finishLate");
   if (motion && (mode === "produce" || goal)) keys.push("motion");
+  // 소개 화면 절은 먼저 전부 더해 본다. 상한을 넘으면 덜 필요한 finishLate 하나와 바꾼다(글자 수는 실제 블록으로 잰다).
+  let replaced = null;
+  if (mode === "produce" && intro) {
+    const full = keys.flatMap(key => (key === "finishLate" ? ["finishLate", "intro"] : [key]));
+    const fits = file?.status !== "PASS" || craftText({ plan: { keys: full }, file }).length <= CRAFT_CHAR_LIMIT;
+    if (fits) keys.splice(0, keys.length, ...full);
+    else { keys.splice(0, keys.length, ...keys.map(key => (key === "finishLate" ? "intro" : key))); replaced = "finishLate"; }
+  }
   const reason = keys.length === 0 ? (mode === "revise" ? "no_goal" : "none") : mode;
-  return { keys: [...new Set(keys)], reason };
+  return { keys: [...new Set(keys)], reason, replaced };
+}
+
+/** 고른 절을 글로 만든다. 상한 검사는 하지 않는다(상한을 재는 쪽이 판단한다). */
+function craftText(craft) {
+  const parts = craft.plan.keys.map(key => `## ${CRAFT_TITLES[key]}\n${craft.file.sections.get(CRAFT_TITLES[key])}`);
+  return ["<전문 제작 판단>", "아래는 금지 목록이 아니라 만들거나 고치면서 답할 질문이다. 정본과 부딪치면 정본이 우선이다. 답은 적어 내지 않는다.", ...parts, "</전문 제작 판단>"].join("\n\n");
 }
 
 /** 고른 절을 한 블록으로 만든다. 상한을 넘으면 몰래 자르지 않고 멈춘다(코드 오류). */
 export function craftBlock(craft) {
   if (!craft || craft.plan.keys.length === 0 || craft.file?.status !== "PASS") return "";
-  const parts = craft.plan.keys.map(key => `## ${CRAFT_TITLES[key]}\n${craft.file.sections.get(CRAFT_TITLES[key])}`);
-  const text = ["<전문 제작 판단>", "아래는 금지 목록이 아니라 만들거나 고치면서 답할 질문이다. 정본과 부딪치면 정본이 우선이다. 답은 적어 내지 않는다.", ...parts, "</전문 제작 판단>"].join("\n\n");
+  const text = craftText(craft);
   if (text.length > CRAFT_CHAR_LIMIT) throw new Error(`craft_block_over_limit:${text.length}`);
   return text;
 }
@@ -1303,7 +1330,7 @@ export function craftBlock(craft) {
 export function craftRecord(craft, { step, version }) {
   const chars = craftBlock(craft).length;
   return {
-    step, version, mode: craft.mode, reason: craft.plan.reason, keys: craft.plan.keys, chars,
+    step, version, mode: craft.mode, reason: craft.plan.reason, keys: craft.plan.keys, replaced: craft.plan.replaced ?? null, chars,
     file: craft.file.status === "PASS" ? { path: "skills/design/references/craft.md", sha256: craft.file.sha256, status: "PASS" } : { status: craft.file.status, reason: craft.file.reason },
     sections: craft.plan.keys.map(key => ({ id: key, sha256: sha256(craft.file.sections?.get(CRAFT_TITLES[key]) ?? ""), chars: (craft.file.sections?.get(CRAFT_TITLES[key]) ?? "").length })),
   };

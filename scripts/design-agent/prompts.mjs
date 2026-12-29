@@ -1,11 +1,11 @@
 // 디자인 전용: 제작·수정·평가 요청문과 평가 답의 형식. 특정 실행 환경 이름을 쓰지 않는다.
 import { FormatError, UnverifiedError } from "./ai-step.mjs";
 import { contractBlock, dataBlock, decisionDefect } from "./content.mjs";
-import { COPY_KIND, INTRO_KIND, VOICE_KIND, EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, lensQuestions, sha256 } from "./context.mjs";
+import { COPY_KIND, INTRO_KIND, VOICE_KIND, EXPERT_KIND, EXPRESSION_KIND, PATTERN_CHECK_KIND, PATTERN_KIND, PRODUCT_KINDS, REQUIRED_KIND, collectGapAnswers, colorTable, isIntroBuild, lensQuestions, sha256 } from "./context.mjs";
 import { WHOLE, answerDefects, collectAnswers, mentions, withoutFileNames } from "./deliverables.mjs";
 import { ANSWER_REQUIRED } from "./measure.mjs";
 import { copyBlock, copyDefects, copyEvaluateBlock, copyRecord, judgeCopy } from "./copy.mjs";
-import { PLAN_ITEMS, PLAN_RULES, planCopyRules, QUALITY, QUALITY_RULES, answerRecord, judgePlan, judgeQuality, planDefects, planEvaluateBlock, qualityDefects, revisePlanBlock } from "./plan.mjs";
+import { PLAN_ITEMS, PLAN_RULES, planCopyRules, QUALITY, qualityRulesFor, answerRecord, judgePlan, judgeQuality, planDefects, planEvaluateBlock, qualityDefects, revisePlanBlock } from "./plan.mjs";
 
 const KIND_LABEL = {
   [COPY_KIND]: "UX 문구 규칙", [INTRO_KIND]: "소개 문구 절차(후보, 필수 아님)", [VOICE_KIND]: "제품 말투·용어", [PATTERN_KIND]: "화면 기본 구성", [PATTERN_CHECK_KIND]: "화면 기본 구성 확인", nav: "메뉴", shell: "앱 틀", policy: "제품 정책", strategy: "제품 전략", screen: "현재 화면", "design-rule": "디자인 규칙", [EXPRESSION_KIND]: "강약·표현 강도 기준", [REQUIRED_KIND]: "필수 디자인 규칙", [EXPERT_KIND]: "전문 기준(움직임·접근성·표기)", skill: "디자인 절차", case: "과거 사례(참고, 규칙 아님)", "case-adopted": "같은 제품이 이미 채택한 사례(참고, 규칙 아님)", "case-principle": "다른 제품 사례의 원리(참고, 규칙 아님. 화면 구성·문구·색을 옮기지 않음)",
@@ -122,9 +122,11 @@ export const referenceNote = names => (names.length === 0 ? "" : `<참고 화면
 
 export function producePrompt({ context, request, craft = "", external = "", references = "" }) {
   const planned = context.uxPlan?.required === true;
+  // 소개 화면의 새 화면·재설계는 기존 제품 화면을 고치는 역할이 아니라 처음 온 사람에게 제품을 소개하는 역할로 쓴다.
+  const intro = isIntroBuild(context);
   return [
-    "너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 시안을 만든다.",
-    "먼저 사용자 목적과 정보 우선순위를 정하고, 현재 화면의 기능을 빠뜨리지 않으면서 위계·배치·문구를 개선한다.",
+    intro ? "너는 처음 온 사람이 제품을 이해하고 직접 써 보고 싶게 만드는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 소개 시안을 만든다." : "너는 기존 제품의 화면을 개선하는 시니어 프로덕트 디자이너다. 요청에 맞는 완성 HTML 시안을 만든다.",
+    intro ? "먼저 처음 온 사람이 무엇을 할 수 있는지 한눈에 보도록 정하고, 설명보다 제품 장면을 먼저 보여 준다. 현재 화면이 있으면 그 기능과 필요한 정보를 빠뜨리지 않는다." : "먼저 사용자 목적과 정보 우선순위를 정하고, 현재 화면의 기능을 빠뜨리지 않으면서 위계·배치·문구를 개선한다.",
     ...(context.requestType?.value === "partial" ? ["이번 요청은 부분 수정이다. 요청한 곳만 고치고 나머지 구역의 구성·문구·표현은 현재 화면 그대로 둔다."] : []),
     ...(planned ? [PLAN_RULES + planCopyRules(context.copy), ROLE_LIMITS.replace("- index.html, claims.json", "- plan.json, index.html, claims.json"), HTML_RULES.replace("index.html 파일 하나만", "화면은 index.html 파일 하나로만")] : [ROLE_LIMITS, HTML_RULES]), TITLE_RULES, CLAIM_RULES,
     expressionBlock(context, ['- 만들기 전에 화면 목적과 표현 강도를 정한다. 기준은 "강약·표현 강도 기준" 자료다.', "- HTML을 쓰기 전에 현재 화면의 구역을 끝까지 훑고 구성을 정한다: 가장 먼저 볼 것 하나, 구역의 순서, 같은 말을 남길 한 곳, 375에서의 순서. 정한 구성을 화면 끝까지 지킨다.", "- 요청이 필수 규칙과 부딪치면 요청대로 만들고, 부딪친 규칙을 마지막 설명에 적는다."]),
@@ -322,7 +324,7 @@ ${askKeep ? "- keep에는 이 시안을 고치게 될 때 약해지면 안 되�
 ${lenses.map(([name, question, signal]) => `- ${name}: ${question} 흔한 신호: ${signal}`).join("\n")}
 </렌더 검토 관점>`] : []),
     ...copyBlock(context.copy), ...copyEvaluateBlock(context.copy),
-    ...(plan ? [planEvaluateBlock(plan), QUALITY_RULES] : []),
+    ...(plan ? [planEvaluateBlock(plan), qualityRulesFor(context.screen?.surface === "intro")] : []),
     ...(recheck.length > 0 ? [`<고쳐졌는지 확인할 목록>
 앞선 판의 화면을 두고 나온 지적이다. 지금 화면에 대한 결론이 아니다. 고쳐졌다고도 남아 있다고도 미리 보지 말고 이미지에서 하나씩 확인한다. 남아 있으면 지금 화면을 근거로 다시 적고, 고쳐졌으면 적지 않는다. 여기에 없는 문제도 화면 처음부터 끝까지 똑같이 찾는다.
 compared에도 id마다 정확히 한 번 답한다. 다 고쳐졌으면 fixed, 일부만이면 partial, 그대로면 unfixed, 알 수 없으면 unknown이다. 자리나 모양만 바뀌고 지적한 문제가 남아 있으면 fixed가 아니라 partial이다. reason에 지금 화면에서 본 것을 적는다. 답이 없거나 fixed가 아니면 남은 결함이 된다.

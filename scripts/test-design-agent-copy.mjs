@@ -135,7 +135,7 @@ test("전달: 색·배치·문구와 무관한 수정의 요청문과 답 형식
   for (const request of ["색상만 바꿔 주세요", "배치만 바꿔 주세요", "요청 유형: 부분 수정\n아이콘을 바꿔 주세요"]) {
     // 정본과 말투 설정이 있어도, 없는 설정과 요청문이 같아야 한다.
     const must = { output: verdict({ issues: [{ severity: "must", area: "여백", fix: "맞춘다", evidence: ["m375.png"] }] }) }, answers = [good, must, { html: html("<p>고침</p>") }, pass];
-    const [plain, full] = [await runWith(request, rules(() => {}, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); intro(product); }), ...answers)];
+    const [plain, full] = [await runWith(request, rules(intro, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); intro(product); }), ...answers)];
     const same = r => r.ai.calls.map(call => [call.prompt.replace(/(design|product)-\d+/g, "$1-N"), JSON.stringify(call.schema)]);
     assert.deepEqual(same(plain), same(full), request);
     assert.ok(full.ai.calls.every(call => !/<콘텐츠>|<콘텐츠 답>|UX 문구|message\(/.test(call.prompt) && !("content" in (call.schema?.properties ?? {}))));
@@ -159,7 +159,7 @@ test("바이트 비교: 유형을 적지 않으면 어떤 요청이든 문구 �
   const must = { output: verdict({ issues: [{ severity: "must", area: "여백", fix: "맞춘다", evidence: ["m375.png"] }] }) }, answers = [good, must, { html: html("<p>고침</p>") }, pass];
   const all = [...LOOK_REQUESTS, ...UNSURE_REQUESTS, ...WORD_REQUESTS];
   for (const request of all) {
-    const [plain, full] = [await runWith(request, rules(() => {}, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); intro(product); }), ...answers)];
+    const [plain, full] = [await runWith(request, rules(intro, NO_DOCS), ...answers), await runWith(request, rules(product => { voiced(product); intro(product); }), ...answers)];
     const same = r => r.ai.calls.map(call => [call.prompt.replace(/(design|product)-\d+/g, "$1-N"), JSON.stringify(call.schema)]);
     assert.equal(full.ai.calls.length, 4, request);
     assert.deepEqual(same(plain), same(full), request);

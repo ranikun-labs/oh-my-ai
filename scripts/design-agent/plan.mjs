@@ -119,6 +119,10 @@ quality에 다섯 id마다 한 번 답한다. meets, below, unknown 가운데 �
 - structure와 primary_action은 취향이 아니라 실제로 목적을 못 이루거나 찾지 못할 때만 below다. 나머지 셋은 시각 판단이라 below라도 그것만으로 must를 주지 않는다. 읽거나 누를 수 없거나 승인된 계약을 어겼으면 issues에도 must로 적는다. 이런 문제를 should로 낮추지 않는다.
 </품질 답>`;
 
+/** 소개 화면일 때만 finish 설명에 한 줄을 더한다. 항목·점수·호출은 그대로이고, 기본 문구는 바뀌지 않는다. */
+const FINISH_END = "어느 화면에나 쓸 수 있는 틀 수준이면 below다.";
+export const qualityRulesFor = intro => (intro ? QUALITY_RULES.replace(FINISH_END, `${FINISH_END}\n- (소개 화면만) 글과 구분선만 이어지고 제품 모습이 보이지 않으면 finish를 below로 한다.`) : QUALITY_RULES);
+
 /** 답마다 나쁜 쪽부터 본다. 나쁜 답의 근거가 틀렸으면 좋은 답으로 넘어가지 않고 확인하지 못한 것으로 둔다. */
 function pick(answers, id, rank, valid) {
   const rows = (answers ?? []).filter(row => row.id === id).sort((a, b) => rank(a) - rank(b));
