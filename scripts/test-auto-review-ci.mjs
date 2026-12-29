@@ -920,7 +920,9 @@ function runStep(step, { values, ghMode = "ok", resultMd, listFile = "", ctx = c
   for (const [k, raw] of Object.entries(step.env)) {
     env[k] = raw.replace(EXPR, (_, expr) => (expr in table ? table[expr] : strOf(evalExpr(expr, ctx))));
   }
-  Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode, FAKE_GH_LIST: listFile });
+  const summaryFile = join(dir, "step_summary.md");
+  writeFileSync(summaryFile, "");
+  Object.assign(env, { GITHUB_OUTPUT: outFile, GITHUB_STEP_SUMMARY: summaryFile, GITHUB_REPOSITORY: REPO, FAKE_GH_DIR: callsDir, FAKE_GH_MODE: ghMode, FAKE_GH_LIST: listFile });
   const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], { env, encoding: "utf8" });
   const calls = [];
   for (let n = 1; existsSync(join(callsDir, `call-${n}.args`)); n++) {
@@ -932,7 +934,7 @@ function runStep(step, { values, ghMode = "ok", resultMd, listFile = "", ctx = c
     const kv = l.match(/^([\w-]+)=(.*)$/);
     if (kv) outputs[kv[1]] = kv[2];
   }
-  return { code: r.status, stderr: r.stderr, outputs, calls };
+  return { code: r.status, stderr: r.stderr, stdout: r.stdout, summary: readFileSync(summaryFile, "utf8"), outputs, calls };
 }
 const baseValues = {
   "github.token": "FAKE-TOKEN-NOT-REAL",
@@ -1644,6 +1646,74 @@ await t("RPL-541 concurrency: PR 번호 단위 그룹, 라벨 이름 없음, can
   const block = wfCode.match(/\nconcurrency:\n((?:  .*\n)+)/);
   assert.ok(block, "concurrency 블록 없음");
   assert.equal(block[1], "  group: auto-review-advisory-${{ github.event.pull_request.number }}\n  cancel-in-progress: false\n");
+});
+
+// ---- RPL-541 MINOR-1·2 (Writer 수정): 건너뜀 안내, 라벨 한 개 운영 규칙 ----
+const noticeStep = steps.find((s) => s.name === "건너뜀 안내");
+const bot = BOT;
+const listOf = (comments) => {
+  const dir = mkdtempSync(join(tmpdir(), "rpl541-notice-"));
+  const f = join(dir, "c.json");
+  writeFileSync(f, JSON.stringify(comments));
+  return f;
+};
+const botComment = (id, body = `${MARK}\nADVISORY\n\n- 상태: COMPLETED\n`) => ({ id, user: { login: bot }, body });
+
+await t("RPL-541 MINOR-1: 안내 step 은 중복 확인 바로 뒤, skip=true 에서만 돌고, run 에 식이 없으며 호출 step 과 겹치지 않는다", () => {
+  assert.ok(noticeStep, "건너뜀 안내 step 없음");
+  assert.equal(noticeStep.if, "steps.dedupe.outputs.skip == 'true'");
+  assert.equal(steps.indexOf(noticeStep), steps.indexOf(dedupe) + 1, "중복 확인 바로 뒤가 아니다");
+  assert.ok(!/\$\{\{[^}]*\}\}/.test(noticeStep.run), "run 안에 ${{ }} 직접 삽입 금지");
+  assert.equal(noticeStep.env.HIT_ID, "${{ steps.dedupe.outputs.hit_id }}");
+  assert.ok(!/continue-on-error/.test(wfCode));
+  assert.equal(callStep.if, "steps.dedupe.outputs.skip != 'true'", "호출 step 조건이 바뀌었다");
+  assert.ok(!/gh api|auto-review-ci/.test(noticeStep.run), "안내 step 이 API 나 검수 스크립트를 부른다");
+});
+
+await t("RPL-541 MINOR-1: 중복 확인이 여러 기존 코멘트를 찾으면 마지막 id 를 hit_id 로 넘기고, 없으면 빈 값이다", () => {
+  const two = runStep(dedupe, { values: baseValues, ghMode: "list_json", listFile: listOf([botComment(100), botComment(101)]) });
+  assert.equal(two.code, 0, two.stderr);
+  assert.equal(two.outputs.skip, "true");
+  assert.equal(two.outputs.hit_id, "101");
+  const none = runStep(dedupe, { values: baseValues, ghMode: "list_json", listFile: listOf([]) });
+  assert.equal(none.outputs.skip, "false");
+  assert.equal(none.outputs.hit_id, "");
+});
+
+await t("RPL-541 MINOR-1: 건너뜀 안내는 ::notice 한 줄과 요약에 유료 호출 0회·HEAD·요청 라벨을 적고 기존 코멘트 링크를 한 개 넣는다(API 호출 0회)", () => {
+  const n = runStep(noticeStep, {
+    values: { ...baseValues, "steps.dedupe.outputs.hit_id": "101", "github.event.label.name": "ai-review-deep" },
+  });
+  assert.equal(n.code, 0, n.stderr);
+  assert.equal(n.calls.length, 0, "안내 step 이 API 를 불렀다");
+  const notice = n.stdout.split("\n").find((l) => l.startsWith("::notice title=AI 검수 건너뜀::"));
+  assert.ok(notice, n.stdout);
+  assert.ok(notice.includes("이번 실행은 AI 검수를 하지 않음(유료 호출 0회)"), notice);
+  assert.ok(notice.includes("#issuecomment-101"), notice);
+  assert.ok(!notice.includes("#issuecomment-100"));
+  assert.ok(n.summary.includes(`- HEAD SHA: ${HEAD}`), n.summary);
+  assert.ok(n.summary.includes("- 요청 라벨: ai-review-deep"), n.summary);
+  assert.ok(n.summary.includes("유료 호출 0회"), n.summary);
+  assert.ok(n.summary.includes("https://github.com/ranikun-labs/oh-my-ai/pull/541#issuecomment-101"), n.summary);
+});
+
+await t("RPL-541 MINOR-1: 숫자가 아닌 hit_id 는 링크에 들어가지 않고, 안내 step 은 정상 종료한다", () => {
+  for (const bad of ["12x;rm", "", "abc", "1 2"]) {
+    const n = runStep(noticeStep, { values: { ...baseValues, "steps.dedupe.outputs.hit_id": bad, "github.event.label.name": "ai-review" } });
+    assert.equal(n.code, 0, `${JSON.stringify(bad)} ${n.stderr}`);
+    assert.ok(!n.stdout.includes("issuecomment-"), `${JSON.stringify(bad)} 링크 생성`);
+    assert.ok(!n.summary.includes("issuecomment-"), `${JSON.stringify(bad)} 요약 링크`);
+    assert.ok(n.summary.includes("유료 호출 0회"), JSON.stringify(bad));
+  }
+});
+
+await t("RPL-541 MINOR-2: 트리거는 labeled 뿐이라 라벨을 떼거나 바꾸는 것으로 진행 중 실행이 취소되지 않고, 문서가 한 PR 한 라벨 규칙을 적는다", () => {
+  assert.match(wfCode, /types: \[labeled\]/);
+  assert.ok(!/unlabeled|synchronize|opened|reopened/.test(wfCode), "labeled 외 트리거가 있다");
+  assert.match(wfCode, /cancel-in-progress: false/);
+  const doc = readFileSync(fileURLToPath(new URL("../docs/contracts/auto-review.md", import.meta.url)), "utf8");
+  assert.match(doc, /한 PR에는 라벨을 하나만/);
+  assert.match(doc, /STARTED/);
 });
 
 console.log(`OK ${passed} tests`);

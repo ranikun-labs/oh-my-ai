@@ -39,7 +39,38 @@ jobs:
         run: |
           marker="<!-- auto-review-advisory head=${HEAD_SHA} -->"
           hits=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"${marker}\")) and ((.body | contains(\"- 상태: NOT_RUN\")) | not)) | .id")
-          if [ -n "$hits" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+          # RPL-541 MINOR-1: 건너뛸 때 기존 표시 코멘트 id(여러 개면 마지막, 숫자만)를 안내 step 에 넘긴다. 판정 조건은 그대로다.
+          if [ -n "$hits" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            last=$(printf '%s\n' "$hits" | tail -n 1)
+            case "$last" in ''|*[!0-9]*) last="" ;; esac
+            echo "hit_id=${last}" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "hit_id=" >> "$GITHUB_OUTPUT"
+          fi
+      # RPL-541 MINOR-1: 같은 HEAD 검수가 이미 있어 건너뛴 실행이 AI 검수를 한 것처럼 보이지 않게 안내만 남긴다(유료 호출 0회, 새 PR 코멘트 없음).
+      # 이 step 은 값을 만들지 않고, 실패해도 호출 step 은 skip 조건 때문에 돌지 않는다.
+      - name: 건너뜀 안내
+        if: steps.dedupe.outputs.skip == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HIT_ID: ${{ steps.dedupe.outputs.hit_id }}
+        run: |
+          case "$HIT_ID" in ''|*[!0-9]*) HIT_ID="" ;; esac
+          link=""
+          if [ -n "$HIT_ID" ]; then link=" 기존 코멘트: https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}#issuecomment-${HIT_ID}"; fi
+          echo "::notice title=AI 검수 건너뜀::이번 실행은 AI 검수를 하지 않음(유료 호출 0회). 같은 HEAD의 검수 표시가 이미 있음. 실제 모델·상태는 그 코멘트를 본다.${link}"
+          {
+            echo "### AI 검수 건너뜀"
+            echo ""
+            echo "- 이번 실행은 AI 검수를 하지 않음(유료 호출 0회)."
+            echo "- 같은 HEAD의 검수 표시가 이미 있음. 실제 모델·상태는 그 코멘트를 본다.${link}"
+            echo "- HEAD SHA: ${HEAD_SHA}"
+            echo "- 요청 라벨: ${LABEL_NAME}"
+          } >> "$GITHUB_STEP_SUMMARY"
       # RPL-541 DELTA: 같은 PR 의 가장 최근 COMPLETED 검수 HEAD 를 찾는다(봇이 쓴 코멘트의 첫 줄 마커만, 유료 호출 아님).
       # 조회 실패·없음·형식 오류면 빈 값이고, 호출 step 은 전체 검수로 진행한다. 이 step 은 실패로 끝나지 않는다.
       - name: 이전 검수 HEAD 찾기

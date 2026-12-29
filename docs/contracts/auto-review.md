@@ -8,7 +8,7 @@
 - 기본 경로는 MANUAL(기존 외부 독립 검수)이다. AUTO는 명시 위임이 있을 때만 열린다.
 - 이번 단계에서 하지 않는 것: API Key 등록, 실제 유료 API 호출, GitHub 설정 변경, Required Check 지정, 검수 적격성 정책(`config/review-policy.json`) 변경.
 - 선택형 CI 실증(Owner 2026-12-21, RPL-541 HOLD 해제 범위): `.github/workflows/auto-review-advisory.yml`(PR에 `ai-review` 또는 `ai-review-deep` 라벨을 달 때만, 포크 제외, 기본 브랜치 대상 PR만)과 `scripts/auto-review-ci.mjs`(Messages API 1회, 재시도 0회)가 있다. 결과는 PR 코멘트 advisory뿐이며 영수증을 쓰지 않고 required check가 아니다. 이 코멘트는 병합 가드가 읽는 `Review:` 검수 기록이 아니다.
-- 라벨 경로(CI)의 범위: 이 경로는 §2의 `HARNESS_AUTO_REVIEW`·위임 범위(scope·id·owner)와 §4의 예산·독립성 가드를 쓰지 않는다. 실제로 쓰는 것은 보호 경로 판정, 모델 설정 확인, 입력 상한, WIF 설정 확인, 호출 1회·재시도 0회다. 워크플로는 라벨을 단 사람을 확인하지 않는다. Environment `ai-review`에 승인자가 적용된 뒤에야 Owner 승인이 관문이 된다(현재 미적용). 금액 상한은 코드에 없고 Console 한도에 의존한다(현재 미설정). 실제 교환·호출은 Owner의 Console·환경 설정 전이라 아직 NOT_RUN이다.
+- 라벨 경로(CI)의 범위: 이 경로는 §2의 `HARNESS_AUTO_REVIEW`·위임 범위(scope·id·owner)와 §4의 예산·독립성 가드를 쓰지 않는다. 실제로 쓰는 것은 보호 경로 판정, 모델 설정 확인, 입력 상한, WIF 설정 확인, 호출 1회·재시도 0회다. 워크플로는 라벨을 단 사람을 확인하지 않는다. Owner 승인 관문은 Environment `ai-review`의 승인자 설정이다. 그 설정 상태의 정본은 RPL-541이며, 라벨을 붙이기 전에 화면으로 확인한다(이 문서는 상태를 단정하지 않는다). 승인을 거절하면 job이 실패로 끝나 ERROR 체크가 남고, 그 체크 때문에 pr-finish 병합이 멈출 수 있다. 월 한도는 운영 예산 상한이며, 코드와 워크플로는 금액을 실시간으로 차단하지 않는다(코드가 막는 것은 회당 입력·출력 상한과 호출 1회다). 실제 교환·호출은 이 문서 작성 시점에 NOT_RUN이며, 실제 실행 여부는 RPL-541과 워크플로 실행 기록으로 확인한다.
 - 라벨별 검수 깊이(RPL-541 라벨, 기존 워크플로·스크립트 재사용):
 
   | 라벨 | 용도 | 모델 변수 | 추론 강도 변수 | 강도 기본값 |
@@ -22,11 +22,13 @@
   - 같은 HEAD는 라벨 종류와 무관하게 먼저 실행된 검수 1건만 남는다(STARTED·COMPLETED·ERROR·BLOCKED가 있으면 재호출 0회, NOT_RUN만 재실행 가능). 다른 라벨을 붙여도 다시 호출하지 않는다. 다시 보려면 새 HEAD(새 커밋)가 필요하다.
   - 기준점(DELTA): 이번 요청 모델과 같은 `- 요청 모델:` 줄을 가진 COMPLETED 검수만 이전 검수 HEAD로 쓴다. 모델이 다르거나 요청 모델이 없으면 기준점이 비어 전체 검수다. 가벼운 검수의 변경분만으로 어려운 검수를 하지 않는다.
   - 두 라벨 모두 참고 의견(advisory)이다. 독립 검수(PR 검수 기록 `Review:`)를 대체하지 않는다. 독립 검수가 이미 충분하면 라벨을 붙이지 않는다.
+  - 한 PR에는 라벨을 하나만 붙인다. 이유: 그룹(PR 번호)당 대기 실행은 1개라, 승인 대기 중 다른 라벨(무관한 라벨 포함)을 붙이면 대기열의 검수가 취소될 수 있다. 유료 호출은 늘지 않는다. 바꾸려면 진행 중 실행을 승인하지 말고 끝낸 뒤 라벨을 뗐다 붙인다. 선점(STARTED 표시) 전에 취소되면 표시가 남지 않아 다시 붙일 수 있다. 선점 뒤 취소되면 STARTED가 남아 그 HEAD는 재호출되지 않는다(사람이 그 코멘트를 지워야 다시 실행된다). 라벨을 떼는 것만으로는 진행 중 실행이 취소되지 않는다(트리거가 `labeled`뿐이다).
+  - 같은 HEAD에 검수가 이미 있어 건너뛴 실행은 `건너뜀 안내` step이 실행 요약과 `::notice`에 "AI 검수를 하지 않음(유료 호출 0회)"과 기존 코멘트 링크를 남긴다. 새 PR 코멘트는 만들지 않는다. 실제 모델·상태는 그 기존 코멘트를 본다.
   - 라벨이 붙은 PR은 Environment `ai-review`의 승인 대기나 ERROR 체크 때문에 pr-finish 병합이 멈출 수 있다. 라벨이 없는 PR은 이 워크플로가 실행되지 않으므로 자동 병합·배포 경로에 영향이 없다.
-  - 비용 상한: 월 한도는 Console 설정이며 코드는 금액을 막지 않는다. 코드가 막는 상한은 회당 입력 200,000바이트, 출력 4,096토큰, 호출 1회(재시도 0회)다. 월 최악 비용은 Console 한도와 호출 횟수로 따로 본다.
+  - 비용 상한: 월 한도는 운영 예산 상한이며 Console에서 설정한다. 코드와 워크플로는 금액을 실시간으로 차단하지 않는다(보증하지 않는다). 코드가 막는 상한은 회당 입력 200,000바이트, 출력 4,096토큰, 호출 1회(재시도 0회)다. 월 최악 비용은 호출 횟수와 회당 상한으로 따로 계산한다.
 - 인증 방식: **WIF(Workload Identity Federation)만 쓴다.** 장기 `ANTHROPIC_API_KEY`는 등록하지 않고 워크플로·스크립트 어디에서도 읽지 않는다. 순서는 (1) GitHub OIDC 요청 토큰을 `ACTIONS_ID_TOKEN_REQUEST_URL`에 `audience=https://api.anthropic.com`을 붙여 `Authorization: Bearer <요청 토큰>`으로 GET해 JWT를 받고, (2) `POST https://api.anthropic.com/v1/oauth/token`에 `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`(JWT), `federation_rule_id`, `organization_id`(+ 설정된 경우 `service_account_id`, `workspace_id`)를 보내 단기 access token을 받고, (3) Messages 호출에 `authorization: Bearer <access token>`을 쓴다. 헤더 `anthropic-version`은 `2026-10-21`이다.
 - 실행 기준: 검수 스크립트와 워크플로 정의는 **신뢰된 기본 브랜치의 고정 SHA**(`github.sha`, `pull_request_target`에서 기본 브랜치 최신 커밋)에서만 실행한다. PR head는 git 객체로만 fetch해 diff 입력으로 쓰고 코드를 실행하지 않는다. diff는 `--no-ext-diff --no-textconv`로 계산한다. PR이 기본 브랜치가 아닌 브랜치를 향하면 job 조건에서 제외한다.
-- 변수(Environment `ai-review`의 variables, secret 아님). 필수: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `AI_REVIEW_MODEL`. 선택: `AI_REVIEW_EFFORT`(추론 강도 low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다), `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다), `ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 등록은 다섯 개 모두 권장한다. 다섯 변수는 검수 step의 env에만 전달된다. 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
+- 변수(Environment `ai-review`의 variables, secret 아님). 필수: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `AI_REVIEW_MODEL`. 선택: `AI_REVIEW_EFFORT`(추론 강도 low·medium·high, 미설정·공백이면 medium, 그 밖의 값은 호출 없이 NOT_RUN "추론 강도 설정 오류(AI_REVIEW_EFFORT)"; xhigh·max는 비용 때문에 CI 경로에서 막는다), `ANTHROPIC_SERVICE_ACCOUNT_ID`(공식 문서상 필수 아님, 값이 있을 때만 교환 본문에 넣는다), `ANTHROPIC_WORKSPACE_ID`(규칙이 여러 작업 공간에 열려 있으면 필수, 근거: https://platform.claude.com/docs/en/manage-claude/wif-reference). 등록은 다섯 개 모두 권장한다. WIF 변수 4개(`ANTHROPIC_FEDERATION_RULE_ID`·`ANTHROPIC_ORGANIZATION_ID`·`ANTHROPIC_SERVICE_ACCOUNT_ID`·`ANTHROPIC_WORKSPACE_ID`)는 검수 호출 step의 env에만 전달된다. 모델·강도 값(`AI_REVIEW_MODEL`·`AI_REVIEW_EFFORT`와 deep 쪽 `AI_REVIEW_DEEP_MODEL`·`AI_REVIEW_DEEP_EFFORT`, 기본값 low)은 라벨 식으로 계산해 호출 step에 넘기고, 같은 모델 값을 이전 검수 찾기 step에도 넘긴다(기준점 비교용이며 그 step은 호출하지 않는다). 저장소 ID·Environment·Workflow·이벤트 제한은 federation rule 쪽에서도 제한한다(운영 세션 설정).
 - GitHub 플랫폼 조건: GitHub은 2026-12-02부터 공개 저장소의 `pull_request_target`을 기본 차단한다(근거: https://blog.github.com/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/). 같은 이벤트를 쓰는 다른 워크플로는 동작하지만, 이 워크플로가 허용됐는지는 UNKNOWN이다. 첫 실행 전에 저장소 Actions 설정에서 확인해야 한다.
 - 미검증 항목(완료로 보지 않는다): 실제 연결 규칙(federation rule)의 신뢰 조건, 서비스 계정의 권한 범위, 월간 크레딧 적용 여부는 아직 검증되지 않았다.
 - 실패 처리(유료 호출 0회 경로 포함):
@@ -70,7 +72,7 @@
 | Agent SDK | 도구 호출·추론 설정을 코드로 통제 | 도구 실행 위험·비결정성으로 보류 | 보류 |
 | `claude -p` | 설치가 단순하다 | 추론 강도·실제 적용 모델을 런타임에서 확인하기 어렵다(RPL-544 문제 재발) | 제외 |
 
-현재 채택 상태: 위 표의 `workflow_dispatch`와 API Key 등록 전제는 채택하지 않았다. 현재는 `pull_request_target`의 `labeled` 이벤트(라벨 `ai-review`)와 WIF 인증을 쓰며, 장기 API Key는 등록하지 않는다.
+현재 채택 상태: 위 표의 `workflow_dispatch`와 API Key 등록 전제는 채택하지 않았다. 현재는 `pull_request_target`의 `labeled` 이벤트(라벨 `ai-review`·`ai-review-deep`)와 WIF 인증을 쓰며, 장기 API Key는 등록하지 않는다.
 
 ## 4. 보호 장치 (완료 조건 2, 구현 위치: `scripts/lib/auto-review.mjs`)
 
