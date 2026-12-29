@@ -940,48 +940,30 @@ function introFor(setting, request) {
 }
 // 모양만 가리키는 이름. 고치는 대상이 이것뿐이면 문구를 다루지 않는다.
 const LOOK = /(?<![검탐모])색|컬러|크기|글꼴|폰트|배치|간격|여백|정렬|위치|레이아웃|\b(?:colou?rs?|sizes?|fonts?|layout|spacing|padding|margins?|alignment|position)\b/i;
+const NEW_SCREEN = new RegExp(`${SCREEN}[을를도]?[ \\t]+만들${NOT_DONE}`);
 const REMAKE = new RegExp(`(?:(?:새로|다시)[ \\t]+(?:\\S+게[ \\t]+)?(?:만들|만든|디자인|설계|그려|구성|짜)|재설계|재디자인|리디자인|리뉴얼|(?:디자인|설계)(?:해|하))${NOT_DONE}|(?<!(?:don't|do not|never) )\\b(?:redesign|rebuild|create|build|from scratch)\\b`, "i");
-const SCREEN_ITSELF = /(?:화면|페이지|폼|양식|모달|랜딩)(?: ?(?:디자인|전체))?(을|를|이|가|은|는|도)?(?=\s|$)/g;
-const SCREEN_ITSELF_EN = new RegExp(`(?<!(?:don't|do not|never) )\\b${ACTION} (?:(?!(?:of|on|in|at|for|from|to|and)\\b)[\\w-]+ ){0,4}?(?:page|screen|form|view|modal)s?\\b(?=\\s*(?:$|[,;]|(?:and|so|to|with|for|that|which)\\b))(.*)`, "i");
-// 대상을 적지 않고 "고쳐 줘", "더 쉽게 개선해 줘"처럼 앞 문장의 화면을 받는 말
-const BARE_ACTION = new RegExp(`^\\s*(?:(?:좀|더|전체|\\S+[게로]|\\S+기(?=\\s+\\S+게))\\s+)*${ACTION}`, "i");
-/** 화면을 새로 만들거나 화면 자체를 고치라는 요청인지. 화면 안의 한 부분이나 모양을 고치는 요청은 아니다. */
-function wholeScreen(body) {
-  const sentences = body.split(/[.!?。\n]+/).filter(text => text.trim() !== ""), acting = sentences.filter(text => ACTS.test(text));
-  const clause = text => text.split(/고(?=[\s,])|지만\s|,/), ownObject = text => /[을를]\s/.test(text) || LOOK.test(text);
-  return sentences.some(sentence => {
-    const made = sentence.match(REMAKE);
-    if (made) {
-      const words = clause(sentence.slice(0, made.index)).at(-1).trim().split(/\s+/), objects = words.filter(word => /[을를]$/.test(word));
-      const named = objects.length > 0 ? objects.some(word => !LOOK.test(word)) : !LOOK.test(words.at(-1));
-      if (named && !(/^[a-z]/i.test(made[0]) && LOOK.test(sentence.slice(made.index).split(/\b(?:for|with|that|of|on|in)\b/i)[0]))) return true;
-    }
-    const english = sentence.match(SCREEN_ITSELF_EN);
-    if (english && !LOOK.test(english[0])) return true;
-    return [...sentence.matchAll(SCREEN_ITSELF)].some(match => {
-      const particle = match[1] ?? "", tail = `${particle}${sentence.slice(match.index + match[0].length)}`, rest = clause(tail.slice(particle.length))[0];
-      if (EXCLUDED_AFTER.test(tail) || REFERRED_AFTER.test(tail) || ownObject(rest)) return false;
-      if (particle === "") return BARE_ACTION.test(rest) && !/^\s*새\s/.test(rest);
-      if (ACTS.test(rest)) return true;
-      // 화면이 어떻다고만 적은 문장이면 나머지 문장이 다른 대상을 말하지 않을 때만 화면 자체를 고치라는 뜻으로 본다.
-      const others = sentences.filter(text => text !== sentence);
-      return !ACTS.test(sentence) && !LOOK.test(sentence) && (others.some(text => BARE_ACTION.test(text) && !ownObject(text)) || (acting.length === 0 && !others.some(ownObject)));
-    });
-  });
-}
+/** 화면을 새로 만들거나 재설계하라고 분명히 말했는지. 화면을 고치라는 말에서 얼마나 크게 고칠지는 짐작하지 않는다. */
+const saysNew = body => body.split(/[.!?。\n]+/).some(sentence => {
+  if (NEW_SCREEN.test(sentence)) return true;
+  const made = sentence.match(REMAKE);
+  if (!made) return false;
+  const words = sentence.slice(0, made.index).split(/고(?=[\s,])|지만\s|,/).at(-1).trim().split(/\s+/), objects = words.filter(word => /[을를]$/.test(word));
+  const named = objects.length > 0 ? objects.some(word => !LOOK.test(word)) : !LOOK.test(words.at(-1));
+  return named && !(/^[a-z]/i.test(made[0]) && LOOK.test(sentence.slice(made.index).split(/\b(?:for|with|that|of|on|in)\b/i)[0]));
+});
 /**
- * 문구 규칙과 콘텐츠 평가를 넣을지. 기본은 넣지 않는 것이다. 문구를 고치라는 요청, 화면을 새로 만들거나 화면 자체를 고치라는 요청,
- * 재설계라고 직접 적은 요청에만 넣는다. 모양만 고치는 요청이면 조용히, 대상을 알 수 없으면 안내를 남기고 넣지 않는다.
+ * 문구 규칙과 콘텐츠 평가를 넣을지. 기본은 넣지 않는 것이다. 문구를 고치라는 요청, 화면을 새로 만들거나 재설계하라고 분명히 말한 요청,
+ * 요청문이나 설정에 재설계라고 적은 요청에만 넣는다. 구조안을 받는 넓은 요청에서 넣지 않았으면 요약에 켜는 방법을 알린다.
  */
 export function copyNeed(request, requestType, setting) {
   if (setting !== undefined && typeof setting !== "boolean") block("config_invalid", "화면의 intro는 true 또는 false입니다.");
   const body = request.replace(REQUEST_TYPE_LINE, ""), plan = uxPlanNeed(request, requestType);
   const on = reason => ({ on: true, reason, intro: introFor(setting, request) });
   if (COPY_EDIT.test(body)) return on(plan.required ? "redesign" : "copy_edit");
-  if (plan.required && (["request", "config"].includes(requestType.source) || wholeScreen(body))) return on("redesign");
+  if (plan.required && (["request", "config"].includes(requestType.source) || saysNew(body))) return on("redesign");
   const reason = !plan.required ? plan.reason : LOOK.test(body) ? "layout_only" : "unclear";
   const said = body.match(new RegExp(`(?:${COPY_WORD}|글자만)(.*)`)), kept = said && (new RegExp(`^\\S*\\s*(?:${KEEPS})`).test(said[1]) || EXCLUDED_AFTER.test(said[1]) || /^\S*\s*\S*\s*(?:필요 ?없|없이|말고|제외)/.test(said[1]));
-  return { on: false, reason, ...((said && !kept) || reason === "unclear" ? { notice: '문구를 고치거나 화면을 새로 만드는 요청인지 확실하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 넣으려면 "문구를 고쳐 줘" 또는 "요청 유형: 재설계"처럼 적는다' } : {}) };
+  return { on: false, reason, ...((said && !kept) || plan.required ? { notice: '문구를 고치거나 화면을 새로 만들라는 말이 분명하지 않아 문구 규칙과 콘텐츠 평가를 넣지 않음. 넣으려면 "요청 유형: 재설계"를 적거나 "문구를 고쳐 줘"라고 적는다' } : {}) };
 }
 /**
  * 화면 유형을 정한다. 설정 값이 허용 목록 밖이면 설정 오류로 멈춘다.
