@@ -181,6 +181,8 @@ Unknown original Writer Task/branch/worktree custody blocks writes to that origi
 Do not create Jira, reassign a Writer, or edit another Writer's worktree.
 Before asking the Owner, apply the decision order in `docs/harness/communication-spec.md` §6.2.2.
 During a goal run, do not end the turn with a question while READY work remains or before bounded coverage; bundle the question and continue with the next READY item.
+Ask the same gate once (`docs/harness/communication-spec.md` §6.2.2). While its decision, target, HEAD and conditions are unchanged, do not reprint the question, its options or its explanation in later turns, including turns woken by a Worker or CI result. Leave one line, `결정 대기: <decision name>`, and continue READY work. If something changed, state what changed and ask again.
+When a Stop hook interrupts the turn that first asked, recheck READY once. If none remains, the last message must still carry the question once with the core result, because some views show only the last message; do not add a second copy in a later turn.
 
 ## Existing F4 gates (apply during full continuation)
 
