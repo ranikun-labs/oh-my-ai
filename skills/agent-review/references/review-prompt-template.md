@@ -41,6 +41,7 @@ Preflight: senior 1회 완료
 - Writer의 주장은 믿지 말고 diff로 확인한다.
 
 검수 기준: `skills/senior/SKILL.md`의 Review 모드와 심각도·Finding 처리 규칙을 따른다. MAJOR는 그 정본의 4유형에 해당할 때만 쓴다.
+- 확인 질문(해당하는 변경만): 읽기 실패나 건너뜀이 정상 결과와 구분되는가?
 
 출력 순서
 1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
