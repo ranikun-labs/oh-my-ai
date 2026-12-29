@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { publishUserLocalStateAtomically, resolveUserLocalStateLocation } from "../lib/user-local-state.mjs";
-import { collectGapAnswers, contextCleared, sha256 } from "./context.mjs";
+import { COPY_KIND, INTRO_KIND, VOICE_KIND, collectGapAnswers, contextCleared, copyNeed, sha256 } from "./context.mjs";
 import { defectsDigest, judgeMeasurement, readMeasurement, readRegular } from "./measure.mjs";
 import { claimsRecordValid } from "./claims.mjs";
 import { answerDefects, collectAnswers, deliverableDefects, requestDefects } from "./deliverables.mjs";
@@ -85,6 +85,16 @@ function checkContent(dir, run, version, { screens }) {
     const same = JSON.stringify(judged.map(item => [item.id, item.verdict, item.verified, sha256(item.quote)])) === JSON.stringify(step.content_answers.map(item => [item.id, item.verdict, item.verified, item.quote_sha256]));
     return same && (version !== run.final_version || judged.every(item => item.verified || run.open_defects.some(defect => defect.key === `content|${item.id}`))) ? [] : [`content_v${version}:judgement_changed`];
   } catch { return [`content_v${version}:judgement_unreadable`]; }
+}
+
+/** 적힌 유형과 문구 규칙을 넣었다는 기록이 서로 맞는지. 실제로 넣은 자료 목록(context)과도 견준다. 이 기록이 없던 이전 실행은 보지 않는다. */
+function copyConsistent({ copy, request_type: type, context = [], steps }) {
+  if (!copy) return !type?.copy;
+  const sent = kind => context.filter(item => item.kind === kind && item.injected).length, passed = kind => (copy.sections ?? []).filter(item => item.status === "PASS" && (item.id === "intro") === (kind === INTRO_KIND)).length;
+  if (!type || copy.on !== copyNeed(type).on) return false;
+  // 자료를 모으다 멈춘 실행은 아직 넣은 것이 없다.
+  if (!steps.some(step => step.id === "knowledge" && step.status === "PASS")) return true;
+  return copy.on === Array.isArray(copy.sections) && [COPY_KIND, INTRO_KIND].every(kind => sent(kind) === passed(kind)) && (copy.voice === "given") === (sent(VOICE_KIND) > 0);
 }
 
 /** 콘텐츠를 물은 실행이면 저장된 답과 화면 글(측정한 글, 없으면 시안 파일)로 다시 판정한다. 정본 원문은 기록에 없어 구절이 있었는지만 기록된 결과를 쓴다. 묻지 않던 이전 실행은 그대로 둔다. */
@@ -358,6 +368,7 @@ export function verifyRun(runDir) {
     if (!ruleConflictsKept(dir, run)) reasons.push("rule_conflict_changed");
     if (!outputAnswersKept(dir, run)) reasons.push("output_answer_changed");
     if (["DELIVERED", "DELIVERED_WITH_LIMITS"].includes(run.result) && !(run.content_contract?.open ?? []).every(key => run.open_defects.some(defect => defect.key === key))) reasons.push("content_decision_changed");
+    if (!copyConsistent(run)) reasons.push("copy_type_mismatch");
     if (!planKept(dir, run)) reasons.push("plan_record_changed");
     if (!stoppedRevisionValid(run)) reasons.push("revision_stop_changed");
     if (!selectionKept(dir, run)) reasons.push("selection_changed");

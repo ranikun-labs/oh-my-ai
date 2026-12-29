@@ -26,9 +26,10 @@ const USAGE = `사용법
 저장소 위치가 설정과 다르면 OH_MY_AI_DESIGN_REPOS_ROOT에 저장소들이 있는 폴더의 절대 경로를 적는다(폴더 이름은 설정과 같아야 한다).
 --deliver에는 꼭 받아야 하는 파일을 적는다. 적지 않으면 index.html 하나다. 만들 수 없는 파일(아이콘, PNG, 독립 SVG, 3D 등)이 있으면 AI를 부르기 전에 멈춘다.
 요청 글이 화면이 아닌 결과물도 바라는 것으로 읽히거나 AI가 다른 파일을 냈으면 완료가 아니라 "한계 있음"으로 끝난다.
-요청 글에 "요청 유형: 부분 수정" 또는 "요청 유형: 재설계"를 한 줄로 적는다(설정의 화면 항목 requestType: partial·redesign도 됨). 적지 않으면 재설계로 보고 자료를 넓게 넣는다.
+요청 글에 "요청 유형: 문구 수정", "새 화면", "재설계", "부분 수정"(copy, new, redesign, partial) 가운데 하나를 한 줄로 적는다. 적지 않으면 재설계로 보고 자료를 넓게 넣는다(설정의 화면 항목 requestType: partial·redesign이 있으면 그 범위).
+문구 규칙과 콘텐츠 평가는 요청 글에 문구 수정, 새 화면, 재설계라고 적었을 때만 넣는다. 요청 내용이나 설정의 requestType으로 짐작하지 않는다. 문구 수정의 나머지 자료 범위는 부분 수정과 같다.
 재설계는 HTML보다 먼저 짧은 구조안(plan.json)을 받는다. 부분 수정과 색·문구만 바꾸는 요청에는 받지 않는다. 정하지 않으면 만들 수 없는 제품 결정이 있으면 시안 없이 질문만 남기고 멈춘다.
-설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·states(칸이 보이는 상태)·source. 실제 고객 값은 쓰지 않는다), 제품 voice(제품 말투·용어 정본. 없으면 말투는 후보안), 화면 intro(소개 화면인지 true·false), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
+설정 칸(선택): 화면 blindTest(미노출 시험), 자료 answersFor(그 화면의 답이 담긴 자료), 절차·전략 자료 useFor(쓰는 요청 유형), 화면 stateMeanings(상태의 뜻과 다음 행동), 문구 class(exact·meaning·flexible·decision. 법적·보안 문구는 exact로 적는다. 분류가 없으면 제품 결정 필요로 남을 수 있다), 제품 commonNotices(화면 공통 안내), 화면 commonOmitted(뺀 이유), 화면 dataFields(긴 값·빈 값을 넣어 볼 데이터 칸: field·kind·long·optional·states(칸이 보이는 상태)·source. 실제 고객 값은 쓰지 않는다), 제품 voice(제품 말투·용어 정본. 없으면 말투는 후보안), 화면 surface(task 또는 intro. intro면 문구 규칙을 넣을 때 소개 문구 절차도 후보로 넣음), 화면 caseNames(사례 색인의 "나온 화면"에 적힌 다른 이름).
 1차 범위: 기존 화면의 완성 HTML 시안(STANDARD)만. QUICK·DEEP·분류·재개·승인 대기는 지원하지 않는다.`;
 const EXIT = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
 const LABEL = {
@@ -174,7 +175,8 @@ const TYPE = { redesign: "새 화면·재설계", partial: "부분 수정" }, TY
 const CASE_BASIS = { tag_match: "태그 일치", same_product_default: "같은 제품이 채택한 사례로 기본 제공" };
 const LEFT_OUT = { blind_test: "미노출 시험", not_for_request_type: "이 요청 유형에 쓰지 않음", not_needed_for_partial: "부분 수정에는 넣지 않음" };
 /** 요청 유형에 따라 무엇을 뺐는지 보여 준다. 이 기록이 없던 이전 실행에는 나오지 않는다. */
-const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${TYPE[type.value]}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
+const typeName = type => (type.copy ? "문구 수정" : TYPE[type.value]);
+const choiceLines = (type, omitted, blind) => (type ? [`요청 유형: ${typeName(type)}(${TYPE_SOURCE[type.source]})${blind ? ", 미노출 시험" : ""}`, ...(blind && !(omitted ?? []).some(item => item.reason === "blind_test") ? ["  주의: 답이 담겼다고 표시한 자료(answersFor)가 없어 뺀 것이 없음. 답이 가려졌는지 알 수 없음"] : []), ...(omitted ?? []).map(item => `  뺀 자료: ${item.label} ${item.chars}자(${LEFT_OUT[item.reason]})`)] : []);
 
 /** 전문 기준(움직임·접근성·표기): 넣음 / 해당 없음(조건) / 없음(이유). 이 기록이 없던 이전 실행에는 나오지 않는다. */
 const expertLines = rules => (Array.isArray(rules) ? rules.map(rule => `전문 기준: ${rule.label} ${rule.status === "PASS" ? `넣음(정본 ${rule.sha?.slice(0, 8) ?? "?"}, ${rule.chars ?? 0}자)` : rule.status === "SKIPPED" ? `해당 없음(${rule.reason})` : `없음(${rule.reason})`}`) : []);
@@ -240,12 +242,16 @@ function planLines(run, runDir) {
   return lines;
 }
 
-/** 문구 규칙 전달과 콘텐츠 답. 자동 검사, 필수 콘텐츠 결함, 품질 의견은 서로를 대신하지 않는다. 문구와 관계없는 요청에는 안내가 있을 때만, 이전 기록에는 아무것도 나오지 않는다. */
+/** 문구 규칙 전달과 콘텐츠 답. 자동 검사, 필수 콘텐츠 결함, 품질 의견은 서로를 대신하지 않는다. 넣지 않았으면 이유와 넣는 방법을 한 줄로 알린다. 이전 기록에는 아무것도 나오지 않는다. */
 function copyLines(run) {
   const copy = run?.copy;
-  if (!copy?.on) return copy?.notice ? [`문구 규칙: ${copy.notice}`] : [];
-  const lines = (copy.sections ?? []).map(item => `문구 규칙: ${item.label} ${item.status === "PASS" ? `전달함(${item.chars}자)` : item.status === "SKIPPED" ? `해당 없음(${item.reason})` : `전달 못함(${item.reason})`}`);
-  if (copy.intro?.notice) lines.push(`문구 규칙: ${copy.intro.reason}`);
+  if (!copy) return [];
+  const type = run.request_type, sent = (copy.sections ?? []).filter(item => item.status === "PASS").length, lost = (copy.sections ?? []).some(item => item.status === "NOT_RUN");
+  const how = !copy.on ? "넣지 않음" : !copy.sections ? "넣기 전에 멈춤" : !lost ? "전달함" : sent > 0 ? "일부만 전달함" : "전달 못함";
+  const head = `문구 규칙: ${how}(요청 유형: ${typeName(type)}, ${TYPE_SOURCE[type.source]})${copy.on ? "" : `. ${copy.notice}`}`;
+  if (!copy.on) return [head];
+  const lines = [head, ...(copy.sections ?? []).map(item => `문구 규칙: ${item.label} ${item.status === "PASS" ? `전달함(${item.chars}자)` : item.status === "SKIPPED" ? `해당 없음(${item.reason})` : `전달 못함(${item.reason})`}`)];
+  if (copy.intro?.notice) lines.push(`문구 규칙: ${copy.intro.notice}`);
   if (copy.voice) lines.push(`제품 말투 정본: ${copy.voice === "given" ? "전달함" : "없음. 말투는 후보안이며 제품에 맞는지 판정하지 않음"}`);
   const answers = (Array.isArray(run.steps) ? run.steps : []).find(step => step.id === "evaluate" && step.version === run.final_version)?.copy_answers;
   if (!answers) return lines;
