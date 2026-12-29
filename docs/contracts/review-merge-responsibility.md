@@ -13,7 +13,7 @@ RPL-401 P1에서 검수 증명 체계(영수증·nonce·binding·모델/강도 �
 
 | 모드 | 기본값 | 의미 | 병합 가드 |
 |---|---|---|---|
-| `advisory` | 예 | AI 검수를 권장하고 실행 여부는 선택한다. | 검수 기록을 읽지 않는다(에픽 PR과 보호 대상 PR은 예외, 4·5절). |
+| `advisory` | 예 | AI 검수를 권장하고 실행 여부는 선택한다. | 검수 기록을 읽지 않는다(에픽 PR, 보호 대상 PR, 8절의 PR은 예외). |
 | `required` | 아니오(저장소가 켠다) | AI 독립 검수를 반드시 실행한다. | 같은 HEAD의 검수 기록 4조건을 확인한다(3절). |
 | AUTO | — | 자동 실행 옵션이다. 검수 정책이 아니다. | P1 범위 밖(미구현). |
 
@@ -53,7 +53,7 @@ Knowledge: <후보 n건 | 없음>
 - 통합 브랜치 목록과 등록된 에픽 밖의 base 거부, main 승격 거부(Owner 확인). 거부 문구는 main 승격, 등록되지 않은 브랜치·저장소, 에픽 형식 오류를 구분한다.
 - 통합 브랜치 기본값(`dev`)은 우리 소유 저장소(`ranikun-labs`, `aixion1506`)에만 쓴다. 다른 소유자의 저장소는 정책에 명시 등록되지 않았으면 대상 브랜치와 무관하게 거부하고 확인 창도 띄우지 않는다. 병합 방식은 그 저장소의 담당자가 정한다(RPL-629).
 - 병합 방식 `rebase` 고정(순수 동기화 PR과 에픽 동기화 PR만 예외), 병합 HEAD SHA 고정.
-- Owner 확인 경로(`delta.owner_confirm_paths`·보호 규칙 파일·신뢰 루트)는 모드와 무관하게 같은 HEAD의 신뢰 Owner APPROVED가 필요하다.
+- Owner 확인 경로(`delta.owner_confirm_paths`·보호 규칙 파일·신뢰 루트)는 모드와 무관하게 같은 HEAD의 신뢰 Owner APPROVED가 필요하다. 등록 저장소의 로그인·인증 코드만 8.2절 조건으로 대신한다.
 - 필수 CI 성공, 보호 규칙 스냅샷 승인 검사.
 - 통합 브랜치 대상 일반 PR도 같은 HEAD의 체크가 실패했거나 끝나지 않았거나 조회되지 않으면 병합 가드가 거부한다. 체크가 0개인 PR은 훅에서 막지 않는다(`pr-finish`는 막는다). 훅은 check-runs만 보고, `pr-finish`는 commit status도 본다.
 
@@ -208,3 +208,57 @@ Knowledge: <후보 n건 | 없음>
 - 시간 초과의 원인 해결은 별개이며 RPL-520에서 다룬다. 근거 없이 제한 시간을 늘리지 않는다. 등록이 원인 해결을 대신하지 않는다.
 - 한계: 규칙 조회는 저장소 규칙(ruleset)만 다룬다. 예전 방식의 브랜치 보호만 쓰거나 규칙과 함께 쓰는 저장소는 필수 목록이 빠질 수 있으므로 이 예외를 적용하지 않는다. 훅은 이 설정을 자동으로 알아내지 못하므로 등록 PR에서 확인한다.
 - 한계: 창이 떠 있는 동안 바뀐 체크는 지금처럼 다시 확인하지 않는다.
+
+## 8. 로그인·인증 PR의 dev 병합과 이름 단어 예외 (RPL-674, DEC-223)
+
+목적: 제품의 로그인·인증 PR은 독립 보안 검수 뒤 AI가 dev에 병합할 수 있게 하고, 일반 안내서와 시험 파일은 이름의 단어만으로 Owner 확인 대상이 되지 않게 한다. 그 밖의 승인 경계는 넓히지 않는다.
+
+### 8.1 이름 단어 예외
+
+`auth`·`permission`·`migration`·`secret`이 이름에 들었다는 이유만으로 걸린 파일 중 아래를 뺀다. 목록은 `config/review-policy.json`의 `delta.owner_confirm_name_exceptions`에 있다.
+
+| 종류 | 조건 |
+|---|---|
+| 일반 안내서 | `guide_globs` 안의 `.md` 파일 |
+| 일반 시험 파일 | `test_globs` 안에 있고 이름이 `.test.*`·`.spec.*`·`*Test.java`·`*Test.kt` 모양이다. 이름에 `migration`·`secret`이 든 폴더 안이면 빼지 않는다 |
+
+- 보호 규칙 파일, 신뢰 루트, `owner_confirm_paths`는 먼저 판정하며 이 예외를 받지 않는다. `boundary_paths`에 든 파일(`docs/contracts/**`, `scripts/test-*.mjs` 등)도 받지 않는다.
+- 이름에 계약·정책·거버넌스·ADR·결정·보안·가드·승인·규칙을 뜻하는 단어가 있으면 예외가 없다.
+- 상위 이동(`..`)·절대 경로·빈 구간·역슬래시가 있으면 예외가 없다. 정책 키가 없거나 형식이 틀리면 예외가 전부 꺼진다.
+- 이 저장소(oh-my-ai)의 `server/test/**`는 등록하지 않았다. 검수 기록만으로 인증 시험을 통과시키지 않기로 정한 기존 시험(RPL-533, `scripts/test-owner-ask-merge.mjs`)이 있어, 바꾸려면 Owner가 따로 정한다.
+- 시험 파일 예외를 쓴 PR은 검수 모드와 무관하게 같은 HEAD의 `MERGE_READY` 기록이 있어야 한다(인증 시험을 검수 없이 약화하지 못하게).
+
+### 8.2 로그인·인증 코드 PR
+
+`delta.auth_dev_merge`에 등록된 저장소만 대상이다. 항목은 `repo`, `path_globs`, `dev_auto_publish`(정확히 `false`), `basis`다. 형식이 하나라도 틀리면 등록이 전부 꺼진다. 아래를 모두 만족할 때만 Owner 확인 없이 병합하고, 하나라도 빠지면 지금처럼 Owner 확인이다.
+
+1. 같은 저장소의 작업 브랜치에서 `dev`로 가는 열린 PR이고 rebase 병합이다. main 대상, 에픽, 동기화, 포크는 아니다.
+2. Owner 확인 파일이 모두 `auth` 단어 때문에만 걸렸고 `path_globs` 안이다.
+3. PR의 모든 파일(이름을 바꾸기 전 경로 포함)에 권한·마이그레이션·비밀값·결제·관리자·역할·인가를 뜻하는 이름, 배포 설정, 규칙·계약 파일이 없다. OAuth 동의와 구분이 애매한 `authorization`·`grant`도 Owner 확인이다.
+4. 파일 목록이 완전하다.
+5. 같은 HEAD의 최신 신뢰 기록이 `MERGE_READY`이고 `Scope: security` 줄이 있다.
+6. 같은 HEAD의 체크 런이 1개 이상이고 모두 성공·건너뜀·중립이며, 실제 성공이 1개 이상이다. `pr-finish`도 같다(commit status만으로는 통과하지 않는다).
+
+보안 검수 표시는 보안 관점으로 독립 검수한 Reviewer의 기록에만 넣는다. 3절 형식에 한 줄을 더한다.
+
+```
+Scope: security
+```
+
+### 8.3 등록 상태
+
+| 저장소 | 상태 | 이유 |
+|---|---|---|
+| `ranikun-labs/oh-my-ai-fe` | 등록 | 공개 웹의 Production 브랜치가 `main`이라 dev 병합은 공개되지 않는다(그 저장소 `docs/deploy/cloudflare.md` 6장) |
+| `ranikun-labs/platform-services` | 등록 안 함 | dev push가 Gateway·Core를 DEV에 자동 배포한다(`.github/workflows/dev-ecs-release.yml`). 등록은 Owner가 따로 정한다 |
+| `ranikun-labs/oh-my-ai` | 등록 안 함 | dev push에 연결된 DEV Lambda 자동 배포 워크플로가 있고 저장소 변수로 꺼져 있을 뿐이다. 가드는 그 변수를 읽지 못한다 |
+
+- `oh-my-ai-fe`의 Production 브랜치를 `dev`로 바꾸기 전에(그 저장소 `docs/deploy/cloudflare.md` 11장의 계획) 이 등록을 먼저 지워야 한다. 지우지 않으면 AI의 dev 병합이 곧 공개 화면 변경이 된다.
+- 등록·변경은 Owner가 확인하는 정책 PR로만 한다. 정책은 `origin/dev`에서 읽으므로 이 규칙을 넣는 PR 자신은 혜택을 받지 못한다.
+
+### 8.4 한계
+
+- `dev_auto_publish`는 사람이 적은 값이다. 가드는 배포 서비스의 실제 설정을 확인하지 못한다.
+- 이름으로 판정한다. 권한·결제 로직이 평범한 이름의 파일에 들어 있으면 가드는 모른다. 보안 검수에서 확인한다.
+- `Scope: security`는 검수가 실제로 보안을 봤다는 증명이 아니다(3절과 같은 한계).
+- 되돌리기: `auth_dev_merge`를 빈 배열로 하고 `owner_confirm_name_exceptions`를 지우면 이전 판정으로 돌아간다.
