@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { open, mkdir, readFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { open, link, mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
@@ -41,20 +42,27 @@ async function load(path) {
     throw error; // damaged/corrupt records are never treated as absent
   }
 }
-// A file is immutable once written. 'wx' is the cross-process create-if-absent
-// CAS primitive on a single filesystem; fsync file + directory before receipts.
+// A file is immutable once written. The final name must appear only with complete,
+// fsynced content: write a unique temporary file in the same directory, then
+// link() it to the final name. link() fails with EEXIST instead of overwriting, so
+// it keeps the create-once CAS. No rename fallback (it would overwrite) and no
+// fallback to the old 'wx' path: if link is unsupported, the error propagates (fail closed).
+// The temporary name starts with '.' and ends in '.tmp', so it is never a record name.
 async function writeOnce(directory, path, record) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  let handle;
-  try { handle = await open(path, "wx", 0o600); }
-  catch (error) {
-    if (error?.code === "EEXIST") return false;
-    throw error;
-  }
+  const temporary = join(directory, `.${randomBytes(16).toString("hex")}.tmp`);
+  const handle = await open(temporary, "wx", 0o600);
   try {
-    await handle.writeFile(JSON.stringify(record) + "\n", "utf8");
-    await handle.sync();
-  } finally { await handle.close(); }
+    try {
+      await handle.writeFile(JSON.stringify(record) + "\n", "utf8");
+      await handle.sync();
+    } finally { await handle.close(); }
+    try { await link(temporary, path); }
+    catch (error) {
+      if (error?.code === "EEXIST") return false;
+      throw error;
+    }
+  } finally { await rm(temporary, { force: true }); }
   // Refuse a durability receipt if the filesystem cannot sync the directory.
   const folder = await open(directory, "r");
   try { await folder.sync(); } finally { await folder.close(); }
