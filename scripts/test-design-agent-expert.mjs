@@ -4,10 +4,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { EXPERT_RULES, MOTION_ASK, MOTION_CODE, locateRule, motionFacts } from "./design-agent/context.mjs";
-import { expertRulesValid } from "./design-agent/evidence.mjs";
-import { expertProduceBlock } from "./design-agent/prompts.mjs";
-import { claimed, fakeAi, fresh, go, good, goal, pass, repo, verdict, withRules, REQUEST } from "./fixtures/design-agent/kit.mjs";
+import { verifyRun, expertRulesValid } from "./design-agent/evidence.mjs";
+import { previewContext } from "./design-agent/design-steps.mjs";
+import { askedSchema, expertProduceBlock } from "./design-agent/prompts.mjs";
+import {
+  claimed, cli, EMPHASIS, fakeAi, fakeClaude, fakeVerify, forge, fresh, go, good, goal, html, LEVEL, NO_CLAIMS, pass, planAnswers, planOf, repo, shownBy, verdict, withRules, REQUEST,
+} from "./fixtures/design-agent/kit.mjs";
 
 const CHECKLIST = "| ID | 구분 | 항목 | 방법 | 기준 |\n|---|---|---|---|---|\n| D4 | 장식 | 장식 항목-9001 | 방법 | 기준 |\n| X1 | 접근성 | 텍스트 대비 X1본문-8101 | 렌더 | 미달 0 |\n| X2 | 접근성 | 비텍스트 X2본문-8102 | 토큰 | 미달 0 |\n| M2 | 모드 | 가로 넘침 M2본문-8103 | 측정 | 0 |\n";
 const MOTION = "# 움직임\n## 1. 공통\n### 1.1 시간과 이징\n시간 본문-7101\n### 1.2 감소 모드 (`prefers-reduced-motion`)\n감소 본문-7102\n### 1.3 금지\n금지 본문-7103\n### 1.4 다음\n다음 본문-7104\n### 1.11 불러오는 화면의 배치\n배치 본문-7111\n### 1.12 다음\n다음 본문-7112\n";
@@ -172,4 +176,88 @@ test("준비 저장소를 만드는 commit은 백그라운드 정리(maintenance
   const log = fs.readFileSync(trace, "utf8");
   assert.ok(log.includes("commit"), "추적 기록에 commit 호출이 있어야 한다");
   assert.doesNotMatch(log, /maintenance run|gc --auto/);
+});
+
+// ---- 넣으려 했지만 빠진 디자인 규칙을 앞쪽 한 줄로 알린다(RPL-616). 상태·종료 코드·--json 구조는 바뀌지 않는다. ----
+const EXIT_OF = { DELIVERED: 0, DELIVERED_WITH_LIMITS: 3, INCOMPLETE: 4, BLOCKED: 5, FAILED: 1, INVALIDATED: 1 };
+const RULE_FILES = (decoration = LEVEL) => ({ "docs/06-qa-checklist.md": CHECKLIST, "docs/rules/motion.md": MOTION, "docs/04-guidelines.md": GUIDE, "docs/02-foundation.md": EMPHASIS, "docs/rules/decoration.md": decoration });
+// 표현 강도 절을 3000자로 불린다. 상한을 기본 입력 + 1000자로 낮추면 이 절만 넣지 못한다.
+const BIG_LEVEL = LEVEL.replace("강도 본문-3301", `강도 본문-3301${"가".repeat(3000)}`);
+const MISSED_LINE = "전달 못한 디자인 규칙 1개: 화면 목적별 브랜드 표현 강도(docs/rules/decoration.md §1.3)(글자 수 상한을 넘어 넣지 못함). 이 규칙 없이 만든 결과임";
+const withLimit = (decoration, mutateLimit) => withRules(RULE_FILES(decoration), config => { config.limits.contextChars = mutateLimit; });
+const limitFor = w => previewContext({ configPath: w.configPath, productId: "sample", screenId: "list", request: REQUEST }).input.chars + 1000;
+
+test("전달 못한 규칙 줄: 상한 때문에 표현 강도 절이 빠지면 status·verify에 한 줄로 나오고 상태·종료 코드는 그대로다", async () => {
+  const plain = withRules(RULE_FILES());
+  const limit = limitFor(plain);
+  const r = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
+  assert.deepEqual(r.run.expression_rules.map(row => [row.id, row.status]), [["expression-level", "NOT_RUN"], ["emphasis", "PASS"]]);
+  for (const command of ["status", "verify"]) {
+    const shown = shownBy(command, r.runDir);
+    assert.equal(shown.stderr, "");
+    assert.equal(shown.status, EXIT_OF[fakeVerify(r.runDir).status], "종료 코드는 전과 같다");
+    const lines = shown.stdout.split("\n"), at = lines.findIndex(line => line.startsWith("제품 자료:"));
+    assert.equal(lines[at + 1], MISSED_LINE, `${command}: 제품 자료 줄 바로 아래`);
+    assert.equal(lines.filter(line => line.startsWith("전달 못한 디자인 규칙")).length, 1, "같은 줄은 한 번만");
+  }
+});
+
+test("전달 못한 규칙 줄: 빠진 규칙이 없거나 해당 없음·의도한 제외뿐이면 줄이 없다", async () => {
+  const full = await go(fakeAi(good, pass), { w: withRules(RULE_FILES()) });
+  for (const command of ["status", "verify"]) assert.doesNotMatch(shownBy(command, full.runDir).stdout, /전달 못한 디자인 규칙/);
+  // 부분 수정은 전략 자료를 일부러 뺀다. 그 제외와 해당 없음(SKIPPED) 기준은 세지 않는다.
+  const partial = await go(fakeAi(good, pass), { w: withRules(RULE_FILES()), request: `요청 유형: 부분 수정\n${REQUEST}` });
+  assert.ok(partial.run.omitted_sources.some(item => item.reason === "not_needed_for_partial"), "의도한 제외가 실제로 있다");
+  assert.ok(partial.run.expert_rules.some(row => row.status === "SKIPPED"), "해당 없음 기준이 실제로 있다");
+  for (const command of ["status", "verify"]) assert.doesNotMatch(shownBy(command, partial.runDir).stdout, /전달 못한 디자인 규칙/);
+});
+
+test("전달 못한 규칙 줄: 같은 규칙은 뒤 기록 하나만 세고, 옛 기록·깨진 기록에서 멈추지 않는다", async () => {
+  const r = await go(fakeAi(good, pass), { w: withRules(RULE_FILES()) });
+  forge(r.runDir, run => { run.expert_rules.unshift({ id: "accessibility", label: "접근성 기준", status: "NOT_RUN", reason: "앞 기록" }); });
+  assert.notEqual(verifyRun(r.runDir).status, "INVALIDATED", "앞 기록이 있는 것도 유효한 기록이다");
+  assert.doesNotMatch(shownBy("status", r.runDir).stdout, /전달 못한 디자인 규칙/, "앞 기록의 빠짐은 뒤의 통과로 덮인다");
+  const damaged = [run => { run.expert_rules = "깨짐"; }, run => { run.expression_rules = "깨짐"; run.required_rules = 3; }, run => { delete run.expert_rules; delete run.expression_rules; delete run.required_rules; }];
+  for (const edit of damaged) {
+    const d = await go(fakeAi(good, pass), { w: withRules(RULE_FILES()) });
+    forge(d.runDir, edit);
+    for (const command of ["status", "verify"]) {
+      const shown = shownBy(command, d.runDir);
+      assert.equal(shown.stderr, "", "멈추지 않는다");
+      assert.equal(shown.status, EXIT_OF[verifyRun(d.runDir).status]);
+      assert.ok(shown.stdout.split("\n").length >= 3);
+    }
+  }
+});
+
+test("전달 못한 규칙 줄: --json 출력은 구조와 내용이 그대로이고 줄은 들어가지 않는다", async () => {
+  const limit = limitFor(withRules(RULE_FILES()));
+  const r = await go(fakeAi(good, pass), { w: withLimit(BIG_LEVEL, limit) });
+  const json = spawnSync(process.execPath, [cli, "status", r.runDir, "--json"], { encoding: "utf8" });
+  assert.equal(json.status, EXIT_OF[fakeVerify(r.runDir).status]);
+  const body = JSON.parse(json.stdout);
+  assert.deepEqual(Object.keys(body), ["status", "product_application", "reasons", "run_dir", "kind", "run"]);
+  assert.doesNotMatch(json.stdout, /전달 못한 디자인 규칙/);
+});
+
+test("전달 못한 규칙 줄: run 출력에도 나오고 AI를 부르지 않는 자료 확인에는 받지 못한 자료 아래에 나온다", async () => {
+  const w = withLimit(BIG_LEVEL, limitFor(withRules(RULE_FILES())));
+  const request = fresh("request") + "/r.txt";
+  fs.writeFileSync(request, REQUEST);
+  const context = spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath], { encoding: "utf8" });
+  assert.equal(context.status, 0, context.stderr);
+  const lines = context.stdout.split("\n"), missing = lines.findIndex(line => line.startsWith("받지 못한 자료:")), line = lines.findIndex(item => item.startsWith("전달 못할 디자인 규칙"));
+  assert.ok(line > missing && line < lines.findIndex(item => item.startsWith("넣을 글자 수:")), "받지 못한 자료 블록 안, 글자 수 줄 앞");
+  assert.equal(lines[line], "전달 못할 디자인 규칙 1개: 화면 목적별 브랜드 표현 강도(docs/rules/decoration.md §1.3)(글자 수 상한을 넘어 넣지 못함). 이 규칙 없이 만들게 됨");
+  const clean = spawnSync(process.execPath, [cli, "context", "--product", "sample", "--screen", "list", "--request-file", request, "--config", withRules(RULE_FILES()).configPath], { encoding: "utf8" });
+  assert.doesNotMatch(clean.stdout, /전달 못할 디자인 규칙/);
+
+  const { file } = fakeClaude(`if(process.argv.includes("--json-schema")){fs.readdirSync(".").forEach((name,i)=>{use("t"+i,{file_path:name});got("t"+i)});reply({modelUsage:{"claude-opus-5-6":{}},structured_output:${JSON.stringify(planAnswers({ schema: askedSchema({ words: [], gaps: [], missing: null, withPlan: true }) }, ["m375.png", "d1440.png"], verdict()))}})}else{fs.writeFileSync("plan.json",${JSON.stringify(planOf())});fs.writeFileSync("index.html",${JSON.stringify(html())});fs.writeFileSync("claims.json",${JSON.stringify(NO_CLAIMS)});reply({modelUsage:{"claude-opus-5-6":{}},})}`);
+  const env = { ...process.env, OH_MY_AI_CLAUDE_BIN: file, OH_MY_AI_DESIGN_MODEL: "" };
+  const base = ["--product", "sample", "--screen", "list", "--request-file", request, "--config", w.configPath, "--model", "claude-opus-5-6"];
+  const text = spawnSync(process.execPath, [cli, "run", ...base, "--out", fresh("state")], { encoding: "utf8", env });
+  assert.match(text.stdout, /^전달 못한 디자인 규칙 1개: 화면 목적별 브랜드 표현 강도/m);
+  const json = spawnSync(process.execPath, [cli, "run", ...base, "--out", fresh("state"), "--json"], { encoding: "utf8", env });
+  assert.doesNotMatch(json.stdout, /전달 못한 디자인 규칙/);
+  assert.deepEqual(Object.keys(JSON.parse(json.stdout)), ["status", "product_application", "reasons", "run_dir", "kind", "run"]);
 });
