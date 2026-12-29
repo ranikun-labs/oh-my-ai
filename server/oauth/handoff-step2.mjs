@@ -12,7 +12,7 @@
 // 세대 값은 OAuth 서버 기록에서만 읽는다. 핸드오프와 호출자가 준 값은 권위가 아니다.
 // 실패는 모두 같은 거부(Step2RejectedError)다. 어떤 행도 바뀌지 않는다(한 TransactWrite). 저장소 장애는 StorageUnavailableError(503)다.
 import { continuationTxId, consentKey, authTxKey, clientEpochKey, newConsentVersion, consentTtl, CONSENT_FRESHNESS_SECONDS, CONSENT_REUSE_WINDOW_SECONDS, changedAfterStart, startedAtMsOf, CHANGED_AT_ATTR, clearConsentAbsence, withCarriedGrants } from "./consent-store.mjs";
-import { afterSince, hasDocumentScope } from "./document-scopes.mjs";
+import { afterSince, hasDocumentScope, withoutDocumentScopes } from "./document-scopes.mjs";
 import { cancellationOf, conflictDelay, logGrantHistory, pkFor, readGrantHistory, StorageUnavailableError } from "./dynamo-adapter.mjs";
 
 const STATE_CHANGED = Symbol("state-changed");
@@ -43,10 +43,12 @@ const isStr = (v) => typeof v === "string" && v !== "";
  * @param {string} options.consentTable 동의 테이블(AuthTx, ClientEpoch, Consent#)
  * @param {(uid: string) => string} [options.interactionKey] interaction 행의 pk. 기본은 oidc-provider 어댑터 키 Interaction#uid다.
  *   로그인 콜백이 읽는 행과 같은 키여야 한다(주입 계약). 다르면 2단계는 거부한다(행을 찾지 못한다).
+ * @param {(accountId: string) => boolean} [options.documentAccountAllowed] 문서 허브 허용 계정 판정(RPL-633). 기본은 아무도 허용하지 않는다.
+ *   목록 밖 계정은 동의 행과 인가 트랜잭션에 문서 권한을 뺀 범위만 쓴다. 상호작용 행의 scope 일치 조건은 요청 원문 그대로다.
  * @param {number|null} [options.documentScopesSince] 문서 권한 기준 시각(RPL-633). 켜져 있으면 그 앞의 문서 동의는 재사용하지 않고 이번 동의로 새로 적는다.
  * @param {() => string} options.syncState 시계 판독(clock-sync.mjs). "synced"일 때만 기록한다. 던지거나 다른 값이면 거부한다.
  */
-export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState, documentScopesSince = null }) {
+export function createHandoffStep2({ client, commands, stateTable, consentTable, interactionKey = (uid) => pkFor("Interaction", uid), familyComplete, clock = () => Math.floor(Date.now() / 1000), nowMs = () => Date.now(), syncState, documentScopesSince = null, documentAccountAllowed = () => false }) {
   if (typeof interactionKey !== "function") throw new Error("interaction 키 함수가 없다");
   if (!client || typeof client.send !== "function") throw new Error("DynamoDB 클라이언트 주입이 없다");
   if (typeof stateTable !== "string" || stateTable === "" || typeof consentTable !== "string" || consentTable === "") throw new Error("테이블 이름이 없다");
@@ -100,6 +102,11 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         throw new Step2RejectedError();
       }
 
+      // 두 scope를 이름으로 나눈다. requestScope는 상호작용 행과 맞춰 보는 원문이고, consentScope는 동의 행·재사용 비교·트랜잭션에 쓰는 값이다(목록 밖이면 문서 권한을 뺀다).
+      const requestScope = scope;
+      let allowedDocs = false;
+      try { allowedDocs = documentAccountAllowed(accountId) === true; } catch { allowedDocs = false; }
+      const consentScope = allowedDocs || documentScopesSince === null ? requestScope : withoutDocumentScopes(requestScope);
       let tx;
       let epoch;
       let consent;
@@ -163,14 +170,14 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           UpdateExpression: "SET #acc = :acc, #cid = :cid, #res = :res, #scp = :scp, #cr = :cr, #ca = :ca, #vt = :vt, #ttl = :ttl, #bt = :true, #chg = :now, #cby = :tx",
           ConditionExpression: "attribute_not_exists(#pk)",
           ExpressionAttributeNames: { "#pk": "pk", "#acc": "accountId", "#cid": "clientId", "#res": "resource", "#scp": "scope", "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#ttl": "ttl", "#bt": "backlinkTracked", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
-          ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": scope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
+          ExpressionAttributeValues: { ":acc": accountId, ":cid": clientId, ":res": resource, ":scp": consentScope, ":cr": consentRef, ":ca": consentedAt, ":vt": consentVersion, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
         }, issued.history) });
         ops.push({ ConditionCheck: issued.condition });
         newRow = [ops.length - 2, ops.length - 1];
       } else if (consent.disconnectedAt === undefined && isNum(consent.consentedAt) && consent.consentedAt > now - CONSENT_REUSE_WINDOW_SECONDS
-        && consent.resource === resource && consent.scope === scope && isStr(consent.consentRef) && isStr(consent.consentVersion)
+        && consent.resource === resource && consent.scope === consentScope && isStr(consent.consentRef) && isStr(consent.consentVersion)
         && (mcpRevokedAfter === undefined || consent.consentedAt > mcpRevokedAfter)
-        && (documentScopesSince === null || !hasDocumentScope(scope.split(" ")) || afterSince(consent.consentedAt, documentScopesSince))) {
+        && (documentScopesSince === null || !hasDocumentScope(consentScope.split(" ")) || afterSince(consent.consentedAt, documentScopesSince))) {
         // (A안, RPL-447 B-PQ) 유효한 기존 동의가 있으면 재동의 쓰기와 세대 전환을 생략한다. 기존 Consent#의 세대에 그대로 고정한다.
         // 해제 마커가 없고, 재사용 창(8시간) 안이고, 계정의 MCP 차단 시각보다 뒤이고, resource·scope가 같을 때만이다. 행을 바꾸지 않으므로 다른 사용자에게 영향이 없다.
         bound = { consentRef: consent.consentRef, consentedAt: consent.consentedAt, consentVersion: consent.consentVersion };
@@ -208,7 +215,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
           // 쓰기 조건: 세대(:ov), 단조 증가(f1), 해제 마커보다 새 값(f2). 신선도(f3)는 값끼리의 비교라 조건식으로 쓸 수 없어 위의 판정으로 둔다(record()와 같은 방식).
           ConditionExpression: "#vt = :ov AND (attribute_not_exists(#ca) OR #ca < :ca) AND (attribute_not_exists(#dc) OR #dc < :ca)",
           ExpressionAttributeNames: { "#cr": "consentRef", "#ca": "consentedAt", "#vt": "consentVersion", "#res": "resource", "#scp": "scope", "#ttl": "ttl", "#bt": "backlinkTracked", "#dc": "disconnectedAt", "#chg": CHANGED_AT_ATTR, "#cby": "changedBy" },
-          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": scope, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
+          ExpressionAttributeValues: { ":cr": consentRef, ":ca": consentedAt, ":nv": consentVersion, ":ov": consent.consentVersion, ":res": resource, ":scp": consentScope, ":ttl": consentTtl(consentedAt), ":true": true, ":now": changedAt, ":tx": transactionId },
         }) });
       }
       // 세대 기준 (a): 클라이언트 에폭이 시작 시점과 같은지만 본다. 사용자 범위 재동의는 에폭을 올리지 않으므로 항상 ConditionCheck로 넣는다.
@@ -250,7 +257,7 @@ export function createHandoffStep2({ client, commands, stateTable, consentTable,
         UpdateExpression: "SET #st = :st, #sm = :sm, #ea = :ea, #ex = :ex, #ttl = :ttl, #pc = :pc, #lu = :lu, #ac = :ac, #cl = :cl, #rs = :rs, #sc = :sc",
         ConditionExpression: "attribute_not_exists(#pk)",
         ExpressionAttributeNames: { "#pk": "pk", "#st": "startedAt", "#sm": "startedAtMs", "#ea": "epochAtStart", "#ex": "expiresAt", "#ttl": "ttl", "#pc": "parentCid", "#lu": "loginUid", "#ac": "accountId", "#cl": "clientId", "#rs": "resource", "#sc": "scope" },
-        ExpressionAttributeValues: { ":st": now, ":sm": changedAt, ":ea": curEpoch, ":ex": tx.expiresAt, ":ttl": tx.expiresAt, ":pc": transactionId, ":lu": interactionUid, ":ac": accountId, ":cl": clientId, ":rs": resource, ":sc": scope },
+        ExpressionAttributeValues: { ":st": now, ":sm": changedAt, ":ea": curEpoch, ":ex": tx.expiresAt, ":ttl": tx.expiresAt, ":pc": transactionId, ":lu": interactionUid, ":ac": accountId, ":cl": clientId, ":rs": resource, ":sc": consentScope },
       } });
 
       // (f3) 쓰기 직전 재검사: 판정 때의 시각과 별도로 시계를 다시 읽어 신선도를 본다. 통과하지 못하면 쓰지 않는다(fail-closed).

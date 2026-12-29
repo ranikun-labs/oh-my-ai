@@ -159,7 +159,9 @@ test("기본은 꺼짐이다: 문서 허브 코드는 스위치 뒤에서만 읽
     .filter(f => /^(src|oauth|deploy)\//.test(f) && !f.includes("node_modules") && /\.(mjs|sh|ya?ml|json)$/.test(f));
   assert.ok(files.includes("src/app.mjs") && files.includes("oauth/provider-config.mjs"));
   // 연결하는 파일은 이것뿐이다. 배포 스크립트는 설정을 옮길 뿐 켜지 않는다(test-lambda-pilot-oauth.mjs). 묶음 목록은 아래 시험이 본다.
-  const wired = ["deploy/lambda-pilot.sh", "oauth/document-scopes.mjs", "src/app.mjs", "src/document-hub-switch.mjs", "src/lambda.mjs"];
+  // RPL-633 허용 계정 목록(OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES)은 두 함수가 읽는 판정 설정이다. 도구를 연결하지 않고, 목록 밖은 닫는다.
+  const wired = ["deploy/lambda-pilot.sh", "deploy/oauth-lambda-deploy.sh", "oauth/account-hash-allowlist.mjs", "oauth/assemble.mjs",
+    "oauth/document-hub-accounts.mjs", "oauth/document-scopes.mjs", "oauth/runtime-verifier.mjs", "src/app.mjs", "src/document-hub-switch.mjs", "src/lambda.mjs"];
   const mentions = files.filter(f => /document[-_]?hub|documents:(read|create)/i.test(read(`server/${f}`).replace(/^PACKAGE_PATHS=\([\s\S]*?\)/m, "")));
   assert.deepEqual(mentions.sort(), wired);
   // 정적으로 읽으면 꺼져 있어도 함께 실린다. lambda.mjs가 필요할 때만 읽는다.
@@ -180,9 +182,10 @@ test("배포 묶음: 실행에 필요한 문서 허브 파일은 MCP 서버 묶�
     .map(f => `${dir}/${String(f).split(path.sep).join("/")}`))
     .filter(f => !f.includes("node_modules/") && /document[-_]?hub/i.test(f) && /\.\w+$/.test(f));
   const runtime = ["contracts/document-hub-tools.schema.json", "server/document-hub/lambda-hub.mjs", "server/document-hub/tools.mjs",
-    "server/src/document-hub-switch.mjs"];
+    "server/oauth/document-hub-accounts.mjs", "server/src/document-hub-switch.mjs"];
+  // OAuth 묶음에는 도구가 없고, 허용 계정 판정 파일(RPL-633)만 있다. 판정은 도구 호출 없이 계정 해시만 본다.
   const expected = {
-    "server/deploy/lambda-pilot.sh": runtime, "scripts/deploy/build-package.sh": runtime, "server/deploy/oauth-lambda-deploy.sh": [],
+    "server/deploy/lambda-pilot.sh": runtime, "scripts/deploy/build-package.sh": runtime, "server/deploy/oauth-lambda-deploy.sh": ["server/oauth/document-hub-accounts.mjs"],
   };
   for (const [script, wanted] of Object.entries(expected)) {
     const block = /^PACKAGE_PATHS=\(([\s\S]*?)\)/m.exec(read(script));

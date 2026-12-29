@@ -312,7 +312,9 @@ test("OAUTH_ISSUER(RPL-547): 형식이 틀리면 쓰기 전에 중단하고 값�
 // 문서 허브 설정 (RPL-633, 발효 전, 기본 꺼짐)
 const HUB_FN = "example-document-hub";
 const SINCE = "1700000000";
-const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN };
+// 허용 계정 해시 목록(RPL-633). 형식만 맞는 가짜 값이다. 실제 계정 해시가 아니다.
+const HUB_ACCOUNTS = ["a".repeat(64), "b".repeat(64)].join(",");
+const HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE, OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_FUNCTION: HUB_FN, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: HUB_ACCOUNTS };
 const onFunction = vars => Object.fromEntries(Object.entries(vars).map(([k, v]) => [`FAKE_VAR_${k}`, v]));
 const hubKeys = written => Object.fromEntries(Object.entries(written).filter(([k]) => /DOCUMENT/.test(k)));
 const EXISTING = { fnExists: 1, url: 1 };
@@ -469,12 +471,15 @@ echo "$v"
     return spawnSync("bash", ["-c", snippet], { env, encoding: "utf8" }).stdout;
   };
   const on = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINCE };
-  const lines = (a, b) => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\n`;
+  const lines = (a, b, c = "없음") => `OAUTH_DOCUMENT_SCOPES: ${a}\nOAUTH_DOCUMENT_SCOPES_SINCE: ${b}\nOHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: ${c}\n`;
   assert.equal(compare(on, on), lines("같음", "같음"));
   assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "1700000001" }), lines("같음", "다름"));
   assert.equal(compare(on, {}), lines("다름", "다름"));
   assert.equal(compare({}, {}), lines("없음", "없음"));
   assert.equal(compare(on, { ...on, OAUTH_DOCUMENT_SCOPES_SINCE: "fail" }), lines("같음", "읽지 못함"));
+  const withList = (v) => ({ ...on, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: v });
+  assert.equal(compare(withList("a".repeat(64)), withList("a".repeat(64))), lines("같음", "같음", "같음"));
+  assert.equal(compare(withList("a".repeat(64)), withList("b".repeat(64))), lines("같음", "같음", "다름"));
 });
 
 test("ON 필수값 누락: 값 4개 중 하나가 없으면 AWS 쓰기 전에 중단한다 (플래그 누락은 꺼짐이다)", () => {
@@ -715,8 +720,31 @@ const OFF_HUB = { OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: SINC
 // 꺼진 함수를 켠다. 새 함수는 처음부터 켠다. 두 경우 모두 확인 기록이 필요하다.
 const TURN_ON = [
   ["새 함수", {}, { ...ONE, ...HUB }],
-  ["꺼진 함수", EXISTING, { ...onFunction({ ...ONE, ...OFF_HUB }), OHMYAI_DOCUMENT_HUB_TOOLS: "on" }],
+  ["꺼진 함수", EXISTING, { ...onFunction({ ...ONE, ...OFF_HUB }), OHMYAI_DOCUMENT_HUB_TOOLS: "on", OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: HUB_ACCOUNTS }],
 ];
+
+// 허용 계정 목록 검사(RPL-633). 도구를 켤 때 목록이 없거나 틀리면 AWS를 바꾸기 전에 멈춘다. 로그에는 개수만 적는다.
+test("문서 허브 목록: 도구를 켤 때 목록이 없거나 틀리면 AWS를 바꾸기 전에 멈춘다", () => {
+  const bad = [undefined, "", "all", "a".repeat(64) + ",zz", "A".repeat(64), "a".repeat(63)];
+  for (const value of bad) {
+    const env = { ...ONE, ...HUB, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: value };
+    if (value === undefined) delete env.OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES;
+    const r = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { extraEnv: env });
+    assert.notEqual(r.status, 0, JSON.stringify(value));
+    assert.match(r.out, /중단:.*ACCOUNT_HASHES/, JSON.stringify(value));
+    assert.doesNotMatch(r.calls, WRITE, JSON.stringify(value));
+    assert.equal(r.out.includes(String(value ?? "")) && String(value ?? "").length > 0, false, "값을 출력하지 않는다");
+  }
+});
+
+test("문서 허브 목록: 개수만 적고, 재배포는 함수의 목록을 그대로 둔다", () => {
+  const r = run(setup(), [...DEPLOY, ...NOTICE_ARGS], { extraEnv: { ...ONE, ...HUB } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /문서 허브: 허용 계정 2개/);
+  assert.equal(r.out.includes(HUB_ACCOUNTS), false);
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.written.OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES, HUB_ACCOUNTS);
+});
 
 test("문서 도구 켜기: 확인 기록이 없거나 형식이 틀리면 AWS를 바꾸기 전에 멈춘다", () => {
   const bad = [[], ["--document-notice-date", ""], ["--document-notice-date", "2026-13-01"], ["--document-notice-date", "2026-02-30"],
@@ -986,4 +1014,16 @@ test("RPL-545 읽기 실패: Function URL 조회가 실패하면 통과시키지
 test("RPL-545 읽기 실패: 허용 호스트 환경변수를 읽지 못하면 통과시키지 않고 쓰기 전에 멈춘다", () => {
   const r = run(setup(), DEPLOY_CMD, { fnExists: 1, url: 1, extraEnv: { ...CUSTOM_EXISTING, FAKE_CONF_ERR_KEY: "REMOTE_HARNESS_ALLOWED_HOSTS", FAKE_PERM_SIDS: BOTH_PERMS } });
   assertRefused(r);
+});
+
+test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바뀜', 같으면 '그대로'를 값 없이 알린다 (RPL-633)", () => {
+  const NEW_LIST = ["e".repeat(64)].join(",");
+  const changed = run(setup(), DEPLOY, { ...EXISTING, extraEnv: { ...onFunction({ ...ONE, ...HUB }), OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: NEW_LIST } });
+  assert.equal(changed.status, 0, changed.out);
+  assert.match(changed.out, /허용 계정 목록: 바뀜/);
+  assert.equal(changed.out.includes(NEW_LIST), false, "값을 출력하지 않는다");
+  const kept = run(setup(), DEPLOY, { ...EXISTING, extraEnv: onFunction({ ...ONE, ...HUB }) });
+  assert.equal(kept.status, 0, kept.out);
+  assert.match(kept.out, /허용 계정 목록: 그대로/);
+  assert.equal(kept.out.includes(HUB_ACCOUNTS), false, "값을 출력하지 않는다");
 });

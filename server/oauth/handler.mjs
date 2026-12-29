@@ -32,6 +32,7 @@ export function isRevocationPath(rawUrl) {
  * @param {{client: object, commands: object, tableName: string, accountStatusTable: string}} deps.dynamo
  * @param {{hasExplicitConsent: Function}} deps.consent
  * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, 없으면 꺼짐)
+ * @param {(accountId: string) => boolean} [deps.documentAccountAllowed] 문서 허브 허용 계정 판정(RPL-633, 없으면 아무도 허용하지 않는다)
  * @param {() => number} [deps.now]
  */
 export async function createOAuthService(deps) {
@@ -57,6 +58,6 @@ export async function createOAuthService(deps) {
       const run = () => runInRotationScope(() => providerCallback(req, res));
       return isRevocationPath(req.url) ? runInRevocationScope(run) : run();
     },
-    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", documentScopesSince: deps.documentScopesSince ?? null, now }),
+    verifyAccess: createAccessVerifier({ store: readStore, resourceId: deps.resourceId, requiredScope: "mcp:read", documentScopesSince: deps.documentScopesSince ?? null, documentAccountAllowed: deps.documentAccountAllowed, now }),
   };
 }

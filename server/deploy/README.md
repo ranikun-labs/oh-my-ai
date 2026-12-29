@@ -205,6 +205,7 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
 - 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
 - 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`, `OHMYAI_DOCUMENT_HUB_TOOLS`(둘 다 `on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
   - OAuth 배포는 꺼짐→켜짐과 새 함수 켜기에 `OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD`(공개한 개인정보 안내의 시행일)도 준다. 기준은 UTC 날짜이고 오늘 이전이거나 오늘이어야 한다. 이미 켜진 재배포와 끄기에는 필요 없다. 이 값은 함수 환경에 넣지 않는다.
+  - 허용 계정 목록 `OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES` (RPL-633): 계정 해시의 쉼표 목록이다. 값은 `sha256("devai-document-hub-allow-v1:" + accountId)`의 소문자 16진수 64자이며, 연결 해제 목록(`devai-disconnect-allow-v1:`)과 접두사가 다르다. 문서 권한이나 도구를 켤 때 두 함수(OAuth, MCP) 모두에 같은 값을 준다. 값이 없거나 하나라도 형식이 틀리면 AWS를 바꾸기 전에 멈춘다. `all`은 받지 않는다. 목록 밖 계정은 스위치를 켜도 문서 도구와 권한이 열리지 않는다. 로그에는 값 없이 "허용 계정 N개"만 적는다. 목록에서 뺀 계정은 기존 토큰과 갱신에서도 문서 권한을 잃는다.
   - 시범 배포(lambda-pilot.sh)의 `--document-notice-date YYYY-MM-DD`는 문서 도구를 처음 켜거나 `OHMYAI_DOCUMENT_HUB_FUNCTION`을 바꿀 때 필요하다. 기준은 UTC 날짜이고(한국 시간 날짜와 하루 차이가 날 수 있다), 오늘 이전이거나 오늘이어야 한다. 도구 스위치·문서 권한·OAuth 모드·함수 이름이 모두 같은 재배포는 면제된다.
   - 쓰기 전 거부: 도구만 켜고 권한이나 함수 이름이 없을 때, OAuth가 꺼졌는데 둘 중 하나가 켜져 있을 때, 형식이 틀릴 때, `OAUTH_DOCUMENT_*`·`OHMYAI_DOCUMENT_*` 중 스크립트가 모르는 설정이 있을 때 중단한다.
   - 기준 시각: 꺼짐에서 켤 때 필수이고 OAuth 함수와 같은 값을 준다. 켜진 동안 앞으로 되돌릴 수 없다. 권한을 끄면 함께 지운다.
@@ -216,7 +217,7 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
     ```bash
     # OAUTH_FUNCTION, MCP_FUNCTION에 함수 이름을 넣는다
     doc_var() { aws lambda get-function-configuration --function-name "$1" --query "Environment.Variables.$2" --output text; }
-    for n in OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE; do
+    for n in OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES; do
       a="$(doc_var "$OAUTH_FUNCTION" "$n")" && b="$(doc_var "$MCP_FUNCTION" "$n")" || { echo "$n: 읽지 못함"; continue; }
       if [ "$a" != "$b" ]; then echo "$n: 다름"; elif [ -z "$a" ] || [ "$a" = None ]; then echo "$n: 없음"; else echo "$n: 같음"; fi
     done

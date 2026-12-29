@@ -633,7 +633,12 @@ const RECONSENT_URL = "https://app.example.invalid/reconsent";
 const NEW_RECONSENT_URL = "https://app-new.example.invalid/reconsent";
 
 // 함수 환경(current)을 넣고 배포한 뒤 최종 환경 파일을 돌려준다. 긴 값(주소·ID)은 출력과 호출 인자에 나오면 안 된다.
+// 문서 권한을 켠 시험에는 형식이 맞는 허용 계정 목록을 기본으로 넣는다(RPL-633). 목록이 없을 때의 거부는 아래 전용 시험이 본다. 가짜 해시다.
+const HUB_LIST = ["c".repeat(64), "d".repeat(64)].join(",");
+const withHubList = (o) => (o.OAUTH_DOCUMENT_SCOPES === "on" && !("OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES" in o) ? { ...o, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: HUB_LIST } : o);
 function runWithFunction(current, extraEnv = {}) {
+  current = current === null ? null : withHubList(current ?? {});
+  extraEnv = withHubList(extraEnv);
   const ctx = setup();
   for (const [k, v] of Object.entries(current ?? {})) fs.writeFileSync(path.join(ctx.state, `cur-${k}`), v);
   const r = run(ctx, ["deploy", "--account", ACCOUNT], { fnExists: current === null ? 0 : 1, extraEnv });
@@ -1231,4 +1236,35 @@ test("기존 로그 그룹: 보관 기간이 있든 없든 OAuth 도구는 쓰�
   const has = run(kept, ["deploy", "--account", ACCOUNT], { fnExists: 0, logRetention: "14" });
   assert.equal(has.status, 0, has.stderr);
   assert.doesNotMatch(has.calls, /logs put-retention-policy/);
+});
+
+test("문서 권한 켜기: 허용 계정 목록이 없거나 틀리면 AWS를 바꾸기 전에 멈추고 값을 출력하지 않는다 (RPL-633)", () => {
+  const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
+  const recent = String(Math.floor(Date.now() / 1000) - 60);
+  for (const list of [undefined, "", "all", "c".repeat(64) + ",zz", "C".repeat(64)]) {
+    const input = { [S]: "on", [T]: recent, [N]: "2000-01-01" };
+    if (list !== undefined) input.OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES = list;
+    const direct = run(setup(), ["deploy", "--account", ACCOUNT], { fnExists: 0, extraEnv: input });
+    const out = direct.stderr + direct.stdout;
+    assert.notEqual(direct.status, 0, JSON.stringify(list));
+    assert.match(out, /OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES/, JSON.stringify(list));
+    assert.doesNotMatch(direct.calls, /update-function|create-function|put-retention/, "AWS를 바꾸기 전에 멈춘다");
+    if (list) assert.equal(out.includes(list), false, "값을 출력하지 않는다");
+  }
+});
+
+test("허용 계정 목록: 이미 켜진 함수에서 목록이 바뀌면 '바뀜', 같으면 '그대로'를 값 없이 알린다 (RPL-633)", () => {
+  const [S, T] = ["OAUTH_DOCUMENT_SCOPES", "OAUTH_DOCUMENT_SCOPES_SINCE"];
+  const old = String(Math.floor(Date.now() / 1000) - 9000);
+  const current = { [S]: "on", [T]: old, OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: "c".repeat(64) };
+  const NEW_LIST = "e".repeat(64);
+  const changed = runWithFunction(current, { OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: NEW_LIST });
+  const outChanged = changed.stdout + changed.stderr;
+  assert.equal(changed.status, 0, outChanged);
+  assert.match(outChanged, /허용 계정 목록: 바뀜/);
+  assert.equal(outChanged.includes(NEW_LIST), false, "값을 출력하지 않는다");
+  const kept = runWithFunction(current, {});
+  const outKept = kept.stdout + kept.stderr;
+  assert.equal(kept.status, 0, outKept);
+  assert.match(outKept, /허용 계정 목록: 그대로/);
 });

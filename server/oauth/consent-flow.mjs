@@ -16,6 +16,7 @@ import { changedAfterStart, continuationTxId, isValidConsent } from "./consent-s
 import { normalizeScope } from "./scope-normalize.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { DEFAULT_CLOCK_SKEW_SECONDS, grantConsentScope, issuanceKey, issuanceSnapshotScope, StorageUnavailableError } from "./dynamo-adapter.mjs";
+import { DOCUMENT_SCOPES, withoutDocumentScopes } from "./document-scopes.mjs";
 
 // 재개 트랜잭션에는 정규화된 scope가 있고 요청에는 앱이 보낸 순서 그대로 있다. 같은 집합이면 같은 요청이다.
 const sameScope = (a, b) => a === b || (normalizeScope(a) !== null && normalizeScope(a) === normalizeScope(b));
@@ -35,8 +36,29 @@ const UNAVAILABLE = () => ({ statusCode: 503, headers: { ...NO_STORE, "retry-aft
  * @param {string|null} [deps.reconsentUrl] Identity 재동의 경로(https). 없으면 재동의 필요 시 access_denied로 끝낸다.
  * @param {number|null} [deps.documentScopesSince] 문서 권한 기준 시각(RPL-633, null이면 꺼짐)
  * @param {Function} [deps.loginStart] 로그인 시작(login-start.mjs). 없으면 로그인 프롬프트는 503이다.
+ * @param {(accountId: string) => boolean} [deps.documentAccountAllowed] 문서 허브 허용 계정 판정(RPL-633). 기본은 아무도 허용하지 않는다.
+ *   목록 밖 계정은 요청의 문서 권한을 뺀 범위로만 동의를 판정하고 Grant를 만든다. 그래서 동의 화면 없이 mcp:read 연결이 끝나고 문서 권한은 생기지 않는다.
  */
-export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopesSince = null }) {
+export function createConsentHandler({ provider, base, consentStore, accountStatusOf, now, reconsentUrl = null, loginStart = null, documentScopesSince = null, documentAccountAllowed = () => false }) {
+  const docAllowed = (accountId) => { try { return documentAccountAllowed(accountId) === true; } catch { return false; } };
+  // 스위치가 꺼져 있으면 범위를 건드리지 않는다(꺼짐 동작은 지금과 같다). 켜졌을 때만 목록 밖 계정의 문서 권한을 뺀다.
+  const narrowScope = (accountId, s) => (documentScopesSince !== null && typeof s === "string" && !docAllowed(accountId) ? withoutDocumentScopes(s) : s);
+  // 목록 밖 계정의 interaction 판정 때 무시할 문서 권한 항목을 뺀 누락 목록(prompt.details).
+  const narrowMissing = (accountId, missing) => {
+    if (documentScopesSince === null || docAllowed(accountId) || !missing) return missing;
+    const out = { ...missing };
+    if (Array.isArray(out.missingOIDCScope)) {
+      const kept = out.missingOIDCScope.filter((s) => !DOCUMENT_SCOPES.includes(s));
+      if (kept.length > 0) out.missingOIDCScope = kept; else delete out.missingOIDCScope;
+    }
+    if (out.missingResourceScopes) {
+      const entries = Object.entries(out.missingResourceScopes)
+        .map(([k, list]) => [k, Array.isArray(list) ? list.filter((s) => !DOCUMENT_SCOPES.includes(s)) : list])
+        .filter(([, list]) => !Array.isArray(list) || list.length > 0);
+      if (entries.length > 0) out.missingResourceScopes = Object.fromEntries(entries); else delete out.missingResourceScopes;
+    }
+    return out;
+  };
   if (!provider || typeof base !== "string" || !base.startsWith("/") || base.endsWith("/")) throw new Error("동의 경로 설정이 없다");
   if (!consentStore || typeof consentStore.get !== "function") throw new Error("동의 저장소가 없다");
   if (typeof accountStatusOf !== "function") throw new Error("계정 상태 읽기 주입이 없다");
@@ -61,7 +83,8 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     if (details.prompt?.name !== "consent") return json(503, { error: "LoginUnavailable", error_description: "동의 단계가 아니다." });
     const accountId = details.session?.accountId;
     const clientId = details.params?.client_id;
-    const scope = details.params?.scope;
+    // 요청 범위는 계정을 안 뒤에 좁힌다(목록 밖이면 문서 권한 제외). 아래 판정·Grant·tx 비교가 모두 같은 범위를 쓴다.
+    const scope = narrowScope(accountId, details.params?.scope);
     const resource = details.params?.resource;
     // 인가 트랜잭션 식별자는 서버가 만든 cid다(D6). 없으면 이 요청을 식별할 수 없으니 거부한다.
     let transactionId = details.cid;
@@ -109,7 +132,7 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
     // 재개 트랜잭션은 옛 트랜잭션이 남긴 동의 표식(parentCid)을 자기 쓰기로 본다.
     const changedSinceStart = tx?.bound === undefined && changedAfterStart(record, tx?.startedAtMs, tx?.parentCid ?? transactionId);
     // 재개 트랜잭션은 재인증된 계정·클라이언트·resource·scope에 묶인다. 다른 계정 세션이나 다른 요청 값으로는 열리지 않는다.
-    const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && sameScope(tx.scope, scope));
+    const boundOk = tx?.parentCid === undefined || (tx.accountId === accountId && tx.clientId === clientId && tx.resource === resource && sameScope(narrowScope(accountId, tx.scope), scope));
     const consentOk = accountOk && txOpen && boundOk && identityOk && !changedSinceStart && isValidConsent(record, status, { now: at, accountId, clientId, resource, scope, forReuse: true, documentScopesSince });
     // access_denied는 검증된 redirect_uri와 원래 state로 돌아간다(D3). oidc-provider가 state를 싣는다.
     const accessDenied = async () => {
@@ -184,11 +207,17 @@ export function createConsentHandler({ provider, base, consentStore, accountStat
       if (!grant || grant.accountId !== accountId || grant.clientId !== clientId) return DENIED();
       // 누락분은 prompt.details에 있다. 옛 세대 Grant를 버리고 새 Grant를 만들 때는 prompt.details가 옛 Grant 기준이라 요청 범위 전체를 더한다.
       const requested = { missingOIDCScope: String(scope).split(" "), missingResourceScopes: { [resource]: String(scope).split(" ") } };
-      const missing = stale ? { ...(details.prompt?.details ?? {}), ...requested } : details.prompt?.details ?? {};
+      const missing = narrowMissing(accountId, stale ? { ...(details.prompt?.details ?? {}), ...requested } : details.prompt?.details ?? {});
       if (missing.missingOIDCScope) grant.addOIDCScope(missing.missingOIDCScope.join(" "));
       if (missing.missingOIDCClaims) grant.addOIDCClaims(missing.missingOIDCClaims);
       if (missing.missingResourceScopes) {
         for (const [indicator, list] of Object.entries(missing.missingResourceScopes)) grant.addResourceScope(indicator, list.join(" "));
+      }
+      // 목록 밖 계정이 요청한 문서 권한은 "거절"로 표시한다. 그러지 않으면 oidc-provider가 같은 요청을 다시 동의 단계로 돌린다(RPL-633).
+      const deniedDocs = documentScopesSince === null || docAllowed(accountId) ? [] : DOCUMENT_SCOPES.filter((d) => String(details.params?.scope ?? "").split(/\s+/).includes(d));
+      if (deniedDocs.length > 0) {
+        grant.rejectOIDCScope(deniedDocs.join(" "));
+        grant.rejectResourceScope(resource, deniedDocs.join(" "));
       }
       // 트랜잭션에 고정된 값으로 백링크 조건을 건다. 기록이 그 뒤 바뀌었으면 grant 쓰기 조건이 실패한다(R5-M01).
       // RPL-448 R7 MAJOR-02: 백링크는 예약한 인가 트랜잭션의 만료·닫힘·발급 상태와 고정된 버전을 같은 쓰기에서 다시 확인한다.

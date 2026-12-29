@@ -24,6 +24,7 @@ import { warmUpInInit } from "../oauth/init-warmup.mjs";
 import { readVerifierEnv } from "../oauth/verifier-env.mjs";
 import { logRefusal, mcpReasonCode, MCP_TOKEN_EVENT } from "../oauth/refusal-log.mjs";
 import { logHubFailure, logHubPrepareFailure, readDocumentHubConfig } from "./document-hub-switch.mjs";
+import { documentHubAccountGate } from "../oauth/document-hub-accounts.mjs";
 
 export const TOKEN_ENV = "REMOTE_HARNESS_PILOT_TOKEN";
 export const ALLOWED_HOSTS_ENV = "REMOTE_HARNESS_ALLOWED_HOSTS";
@@ -197,7 +198,7 @@ function protectedResourceResponse(prmBody) {
   return { statusCode: 200, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }, body: prmBody };
 }
 
-async function handleEvent(event, context, guard, serverOptions, oauth, prmBody, mcpRuntime) {
+async function handleEvent(event, context, guard, serverOptions, oauth, prmBody, mcpRuntime, hubAllowed) {
   const headers = event.headers ?? {};
   const http = event.requestContext?.http ?? {};
   const verdict = guard.check({
@@ -250,8 +251,10 @@ async function handleEvent(event, context, guard, serverOptions, oauth, prmBody,
     body: bodyBytes,
   });
 
-  const { Transport, createMcpServer, techHiveGate, documentHub } = await mcpRuntime();
+  const { Transport, createMcpServer, techHiveGate, documentHub: hub } = await mcpRuntime();
+  // 문서 허브는 이 요청의 검증된 계정이 허용 목록에 있을 때만 넘긴다(RPL-633). 목록 밖·계정 없음이면 스위치가 꺼진 것과 같다.
   // 계정(requestOptions.auth)은 이 요청에서만 쓰는 서버에 넣는다. 함께 쓰는 documentHub에는 넣지 않는다.
+  const documentHub = hub !== null && oauth !== null && hubAllowed(requestOptions.auth?.accountId) ? hub : null;
   const server = createMcpServer({ ...requestOptions, techHiveGate, documentHub, remainingMs: remainingMsOf(context) });
   const transport = new Transport({
     sessionIdGenerator: undefined, // stateless: Mcp-Session-Id를 발급하지 않는다
@@ -299,9 +302,11 @@ export function createLambdaHandler(env = {}, options = {}) {
   // options.loadLambdaSdk: 시험용 주입점.
   const documentHubConfig = readDocumentHubConfig(env, { oauthMode });
   const mcpRuntime = once(() => loadMcpRuntime(documentHubConfig, options.loadLambdaSdk));
+  // 허용 목록(RPL-633). 틀리면 아무도 허용하지 않는다. 값 원문은 어디에도 넣지 않는다.
+  const hubAllowed = documentHubAccountGate(env);
   const lambdaHandler = async (event, context) => {
     try {
-      return await handleEvent(event ?? {}, context, guard, serverOptions, oauth, prmBody, mcpRuntime);
+      return await handleEvent(event ?? {}, context, guard, serverOptions, oauth, prmBody, mcpRuntime, hubAllowed);
     } catch {
       // 예외 내용과 요청 본문·토큰은 응답에 넣지 않는다.
       return rpcError(500, -32603, INTERNAL_MESSAGE);

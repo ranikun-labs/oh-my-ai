@@ -33,8 +33,12 @@ const baseEnv = {
   OAUTH_ACCOUNT_STATUS_TABLE: STATUS, OAUTH_CONSENT_TABLE: CONSENT, OAUTH_PROVIDER_JWK_PARAM: "jwk", OAUTH_COOKIE_KEYS_PARAM: "cookie",
   OAUTH_CONSENT_PATH: "/oauth-consent", OAUTH_IDENTITY_LOGIN_URL: LOGIN, OAUTH_HANDOFF_TABLE: HANDOFF,
 };
+// 목록에 있는 계정 해시와 없는 계정 해시(RPL-633). 목록을 바꿔 다시 배포한 상황을 만든다.
+function accountHash(id) { return crypto.createHash("sha256").update(`devai-document-hub-allow-v1:${id}`, "utf8").digest("hex"); }
+const LIST_WITH_ACCOUNT = accountHash(ACCOUNT);
+const LIST_WITHOUT_ACCOUNT = accountHash("someone-else-not-in-test");
 const START = Math.floor(Date.now() / 1000);
-const envOf = (value, since = String(START)) => ({ ...baseEnv, ...(value === undefined ? {} : { [SWITCH]: value }), ...(since === null ? {} : { [SINCE]: since }) });
+const envOf = (value, since = String(START), hub = LIST_WITH_ACCOUNT) => ({ ...baseEnv, ...(hub === null ? {} : { OHMYAI_DOCUMENT_HUB_ACCOUNT_HASHES: hub }), ...(value === undefined ? {} : { [SWITCH]: value }), ...(since === null ? {} : { [SINCE]: since }) });
 const words = (s) => String(s ?? "").split(" ").filter(Boolean).sort();
 const pathOf = (loc) => { const u = new URL(loc, ISSUER); return `${u.pathname}${u.search}`; };
 const paramOf = (loc, name) => { try { return new URL(loc).searchParams.get(name); } catch { return null; } };
@@ -54,8 +58,8 @@ async function world() {
   const syncState = () => "synced";
   const { client } = ddb;
   w.now = now;
-  w.assemble = async (value, since) => {
-    const env = envOf(value, since);
+  w.assemble = async (value, since, hub = LIST_WITH_ACCOUNT) => {
+    const env = envOf(value, since, hub);
     const { handler, consentStore } = await assembleOAuthLambda(env, {
       getParameter: async (n) => values[n], dynamoClient: client, commands, syncState, now, nowMs,
       ...loginDepsFromEnv(env, { client, commands, now, nowMs, syncState }),
@@ -66,7 +70,7 @@ async function world() {
   w.on = await w.assemble("on");
   w.off = await w.assemble(undefined);
   w.consent = () => ddb.rawGet(CONSENT, { pk: consentKey(ACCOUNT, CLIENT) });
-  w.verify = async (value, raw, since) => (await createRuntimeVerifier(envOf(value, since), { loadSdk: async () => ({ client, commands }), now }))(raw);
+  w.verify = async (value, raw, since, hub = LIST_WITH_ACCOUNT) => (await createRuntimeVerifier(envOf(value, since, hub), { loadSdk: async () => ({ client, commands }), now }))(raw);
 
   /** 앱의 연결 시작 → Identity 로그인·동의 화면 앞까지. */
   w.begin = async (handler, scope) => {
@@ -184,6 +188,14 @@ describe("꺼짐: 지금 공개된 연결과 같다", () => {
   test("문서 권한을 함께 요청하면 허용을 눌러도 연결이 생기지 않는다", async () => {
     const w = await world();
     const end = await w.allow(await w.begin(w.off, WIDE));
+    assert.equal(paramOf(end.location, "code"), null);
+    assert.equal(paramOf(end.location, "error"), "access_denied");
+  });
+
+  test("목록 없음·스위치 꺼짐: 문서 권한을 함께 요청해도 지금처럼 access_denied이고 mcp:read 연결도 만들지 않는다", async () => {
+    const w = await world();
+    const off = await w.assemble(undefined, undefined, null);
+    const end = await w.allow(await w.begin(off, WIDE));
     assert.equal(paramOf(end.location, "code"), null);
     assert.equal(paramOf(end.location, "error"), "access_denied");
   });
@@ -503,4 +515,63 @@ describe("다시 끔, 한쪽만 켜짐, 연결 해제", () => {
       assert.ok(words(r.body.scope).every((s) => words(w.consent().scope).includes(s)));
     }
   });
+});
+
+describe("목록 밖 계정과 목록 변경 (RPL-633)", () => {
+  test("목록 밖 계정이 문서 권한을 함께 요청해도 mcp:read만 연결되고, 저장된 동의에도 문서 권한이 없다", async () => {
+    const w = await world();
+    const outside = await w.assemble("on", undefined, LIST_WITHOUT_ACCOUNT);
+    const issued = await w.connect(outside, WIDE);
+    assert.deepEqual(words(issued.scope), [MCP]);
+    assert.deepEqual(words(w.consent().scope), [MCP], "동의 행에 문서 권한을 남기지 않는다");
+  });
+
+  test("목록 밖에서 받은 동의는 나중에 목록에 들어가도 다시 동의하기 전까지 문서 권한이 없다", async () => {
+    const w = await world();
+    const outside = await w.assemble("on", undefined, LIST_WITHOUT_ACCOUNT);
+    const first = await w.connect(outside, MCP);
+    const inside = await w.assemble("on", undefined, LIST_WITH_ACCOUNT);
+    const r = await w.refresh(inside, first.refresh_token);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(words(r.body.scope), [MCP]);
+    const v = await w.verify("on", first.access_token, undefined, LIST_WITH_ACCOUNT);
+    assert.equal(v.ok, true);
+    assert.deepEqual(words(v.scope), [MCP]);
+  });
+
+  test("목록에 있던 계정이 목록에서 빠지면 기존 토큰과 갱신에서 문서 권한을 잃고 mcp:read는 계속된다", async () => {
+    const w = await world();
+    const inside = await w.assemble("on", undefined, LIST_WITH_ACCOUNT);
+    const issued = await w.connect(inside, WIDE);
+    assert.ok(words(issued.scope).includes("documents:read"));
+    const before = await w.verify("on", issued.access_token, undefined, LIST_WITH_ACCOUNT);
+    assert.ok(words(before.scope).includes("documents:read"));
+    const after = await w.verify("on", issued.access_token, undefined, LIST_WITHOUT_ACCOUNT);
+    assert.equal(after.ok, true, "mcp:read 토큰은 계속 통과한다");
+    assert.deepEqual(words(after.scope), [MCP]);
+    const outside = await w.assemble("on", undefined, LIST_WITHOUT_ACCOUNT);
+    const r = await w.refresh(outside, issued.refresh_token);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(words(r.body.scope), [MCP]);
+  });
+
+  test("스위치가 꺼져 있으면 목록이 있어도 목록 안 계정의 문서 권한은 나오지 않는다", async () => {
+    const w = await world();
+    const handler = await w.assemble(undefined, undefined, LIST_WITH_ACCOUNT);
+    const issued = await w.connect(handler, MCP);
+    assert.deepEqual(words(issued.scope), [MCP]);
+    const v = await w.verify(undefined, issued.access_token, undefined, LIST_WITH_ACCOUNT);
+    assert.deepEqual(words(v.scope), [MCP]);
+  });
+  for (const [label, hub] of [["없음", null], ["빈 값", ""], ["깨진 값", `${LIST_WITH_ACCOUNT},zz`], ["all", "all"]]) {
+    test(`허용 목록 ${label}: 스위치가 켜져도 문서 권한 연결이 나오지 않고 mcp:read 연결은 성공한다`, async () => {
+      const w = await world();
+      const handler = await w.assemble("on", undefined, hub);
+      const issued = await w.connect(handler, WIDE);
+      assert.deepEqual(words(issued.scope), [MCP]);
+      const v = await w.verify("on", issued.access_token, undefined, hub);
+      assert.equal(v.ok, true);
+      assert.deepEqual(words(v.scope), [MCP]);
+    });
+  }
 });
