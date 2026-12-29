@@ -12,10 +12,11 @@ import { RECONNECT_GUIDE } from "./user-guide.mjs";
 import { BIND_COOKIE_NAME, bindCookieHeader, bindingHash, matchesStoredBindSecret, newBindSecret, storedBindSecretHash } from "./bind.mjs";
 import { readCookie, LOGIN_INTERACTION_PURPOSE, LOGIN_CALLBACK_PATH, interactionCallbackCookies } from "./identity-bridge.mjs";
 import { normalizeScope } from "./scope-normalize.mjs";
+import { isOfficialClientId } from "./official-clients.mjs";
 
 export const LOGIN_INTERACTION_PREFIX = "LoginInteraction#";
 export const LOGIN_INTERACTION_TTL_SECONDS = 600; // 쿠키 Max-Age와 같다
-const CLIENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // 계약 G3 형식
+const CLIENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/; // 계약 G3 형식. 공식 앱 주소 두 개는 정확히 일치할 때만 함께 받는다(RPL-605)
 const PRINTABLE = /^[\x21-\x7e]+$/;
 const MAX_UID = 128;
 const SAFE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
@@ -72,7 +73,7 @@ export function createLoginStart({ client, commands, tableName, identityLoginUrl
     const scope = normalizeScope(rawScope); // 규칙 위반이면 null → 아래에서 거부(고쳐 받지 않는다)
     const cid = details?.cid;
     if (typeof uid !== "string" || uid === "" || uid.length > MAX_UID || !PRINTABLE.test(uid)) return denied();
-    if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || typeof resource !== "string" || resource === ""
+    if (typeof clientId !== "string" || !(CLIENT_ID_RE.test(clientId) || isOfficialClientId(clientId)) || typeof resource !== "string" || resource === ""
       || typeof scope !== "string" || scope === "" || typeof cid !== "string" || cid === "") {
       return denied();
     }

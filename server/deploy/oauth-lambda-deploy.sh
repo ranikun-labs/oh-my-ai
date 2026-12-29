@@ -93,10 +93,11 @@ OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(h
 OAUTH_REVOKE_RETRY_ENABLED="${OAUTH_REVOKE_RETRY_ENABLED:-}"  # 예약 폐기 재처리 스위치(true|false, RPL-448 M-20). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 스위치(on|off, RPL-633, 발효 전). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES_SINCE="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"  # 문서 권한 기준 시각(epoch 초 10자리). 꺼짐→켜짐이면 필수다. 비면 함수에 있던 값을 유지한다
+OAUTH_OFFICIAL_CLIENT_IDS="${OAUTH_OFFICIAL_CLIENT_IDS:-}"      # 공식 앱 주소를 client_id로 받는 스위치(on|off, RPL-605, 발효 전). 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_NOTICE_DATE="${OAUTH_DOCUMENT_NOTICE_DATE:-}"    # 개인정보 안내 시행일(YYYY-MM-DD, UTC 기준). 꺼짐→켜짐과 새 함수 켜기에 필수다. 함수 환경에는 넣지 않는다
-# 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME·OAUTH_DISCONNECT_ALLOW_ENV_NAME, scheduled-event.mjs의 REVOKE_RETRY_ENV_NAME, document-scopes.mjs의 두 이름, 20개).
+# 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME·OAUTH_DISCONNECT_ALLOW_ENV_NAME, scheduled-event.mjs의 REVOKE_RETRY_ENV_NAME, document-scopes.mjs의 두 이름, 21개).
 # 배포는 함수 환경을 통째로 쓰므로 이 목록의 이름이 환경 파일에서 빠지면 조용히 지워진다. guard_known_names가 막는다.
-SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_RECONSENT_URL OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ENABLED OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES OAUTH_CHATGPT_CLIENT_ID OAUTH_REVOKE_RETRY_ENABLED OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE)
+SERVER_ENV_NAMES=(OAUTH_ISSUER OAUTH_RESOURCE_ID OAUTH_CLIENT_ID OAUTH_TOKEN_TABLE OAUTH_ACCOUNT_STATUS_TABLE OAUTH_CONSENT_TABLE OAUTH_PROVIDER_JWK_PARAM OAUTH_COOKIE_KEYS_PARAM OAUTH_CONSENT_PATH OAUTH_RECONSENT_URL OAUTH_IDENTITY_LOGIN_URL OAUTH_HANDOFF_TABLE OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ENABLED OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES OAUTH_CHATGPT_CLIENT_ID OAUTH_REVOKE_RETRY_ENABLED OAUTH_DOCUMENT_SCOPES OAUTH_DOCUMENT_SCOPES_SINCE OAUTH_OFFICIAL_CLIENT_IDS)
 # 연결 해제 켜기(꺼짐→켜짐)와 허용 계정 변경의 사람 확인 표시. PASS 증명이 아니다. 함수 환경에는 저장하지 않는다.
 # 서버 게이트(assemble.mjs 활성화 게이트, backlink-proof.mjs)는 백링크 점검 PASS 기록과 Owner 승인 뒤에만 켜라고 정한다.
 readonly DISC_ACTIVATION_PHRASE="backlink-pass-owner-approved"
@@ -119,6 +120,7 @@ usage() {
 ChatGPT 끄기: OAUTH_CHATGPT_CLIENT_OFF=true (ID와 함께 주면 중단. 값은 함수 환경에서 빠지고, 깨진 값도 뺄 수 있다)
 문서 권한(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_DOCUMENT_SCOPES(on 또는 off) OAUTH_DOCUMENT_SCOPES_SINCE(epoch 초). 꺼짐→켜짐이면 최근 10분 안의 시각(지금)을 함께 준다. MCP 함수에도 같은 값을 준다.
   꺼짐→켜짐과 새 함수 켜기에는 OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD(공개한 개인정보 안내의 시행일, UTC 기준, 오늘 이전이거나 오늘)도 함께 준다. 이미 켜진 재배포와 끄기에는 필요 없다.
+공식 앱 주소(발효 전, 기본 꺼짐, 주지 않으면 함수에 있던 값을 유지): OAUTH_OFFICIAL_CLIENT_IDS(on 또는 off). 켜기 전에 Identity 고정 표와 화면을 먼저 배포하고 scripts/official-client-check.mjs가 0으로 끝나는지 본다.
 연결 해제(선택, 주지 않으면 함수에 있던 값을 유지): OAUTH_DISCONNECT_ENABLED(true 또는 false) OAUTH_ORIGIN OAUTH_DISCONNECT_RETURN_URL OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES(계정 해시 목록 또는 all). true면 주소 두 개와 허용 계정도 함께 준다.
   꺼짐→켜짐과 허용 계정 변경은 OAUTH_DISCONNECT_ACTIVATION_CONFIRM=backlink-pass-owner-approved 도 함께 줘야 한다(사람 확인 표시, PASS 증명 아님).
   허용 계정이 all이면 문구가 다르다: OAUTH_DISCONNECT_ACTIVATION_CONFIRM=all-accounts-p1-p4-closed-owner-approved
@@ -249,6 +251,10 @@ validate_inputs() {
     ""|true|false) ;;
     *) die "환경변수 OAUTH_REVOKE_RETRY_ENABLED는 정확히 true 또는 false여야 합니다 (값은 출력하지 않음)." ;;
   esac
+  case "$OAUTH_OFFICIAL_CLIENT_IDS" in
+    ""|on|off) ;;
+    *) die "환경변수 OAUTH_OFFICIAL_CLIENT_IDS는 정확히 on 또는 off여야 합니다 (값은 출력하지 않음)." ;;
+  esac
   case "$OAUTH_DOCUMENT_SCOPES" in
     ""|on|off) ;;
     *) die "환경변수 OAUTH_DOCUMENT_SCOPES는 정확히 on 또는 off여야 합니다 (값은 출력하지 않음)." ;;
@@ -366,7 +372,7 @@ DISC_ADDR_INHERITED=0  # 연결 해제 주소를 함수에서 이어받았다(�
 RECON_INHERITED=0      # 재동의 주소를 함수에서 이어받았다(입력 없음)
 RECON_DROPPED=0        # 재동의 주소를 넣지 않기로 했다
 
-snap_of() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' "$@"; }
+snap_of() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' "$@"; }
 
 # 이어받는 함수 값을 한 번만 읽는다. 판정과 쓰기 직전 재확인은 모두 이 첫 읽기를 기준으로 삼는다.
 read_inherited() {
@@ -380,6 +386,7 @@ read_inherited() {
   CUR_RETRY=""
   CUR_DOC=""
   CUR_DOC_SINCE=""
+  CUR_OFFICIAL=""
   if function_exists; then
     CUR_FN=1
     function_env_readable
@@ -392,13 +399,14 @@ read_inherited() {
     CUR_RETRY="$(existing_var OAUTH_REVOKE_RETRY_ENABLED)"
     CUR_DOC="$(existing_var OAUTH_DOCUMENT_SCOPES)"
     CUR_DOC_SINCE="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+    CUR_OFFICIAL="$(existing_var OAUTH_OFFICIAL_CLIENT_IDS)"
   fi
-  SNAP_FIRST="$(snap_of "$CUR_FN" "$CUR_ON" "$CUR_ORIGIN" "$CUR_RETURN" "$CUR_CHATGPT" "$CUR_RECON" "$CUR_ALLOW" "$CUR_RETRY" "$CUR_DOC" "$CUR_DOC_SINCE")"
+  SNAP_FIRST="$(snap_of "$CUR_FN" "$CUR_ON" "$CUR_ORIGIN" "$CUR_RETURN" "$CUR_CHATGPT" "$CUR_RECON" "$CUR_ALLOW" "$CUR_RETRY" "$CUR_DOC" "$CUR_DOC_SINCE" "$CUR_OFFICIAL")"
 }
 
 # 쓰기 직전에 같은 값을 다시 읽는다. 값 자체는 비교에만 쓰고 출력하지 않는다.
 snapshot_fresh() {
-  local f=0 a="" b="" c="" d="" e="" g="" h="" i="" j=""
+  local f=0 a="" b="" c="" d="" e="" g="" h="" i="" j="" k=""
   if function_exists; then
     f=1
     function_env_readable
@@ -411,8 +419,9 @@ snapshot_fresh() {
     h="$(existing_var OAUTH_REVOKE_RETRY_ENABLED)"
     i="$(existing_var OAUTH_DOCUMENT_SCOPES)"
     j="$(existing_var OAUTH_DOCUMENT_SCOPES_SINCE)"
+    k="$(existing_var OAUTH_OFFICIAL_CLIENT_IDS)"
   fi
-  snap_of "$f" "$a" "$b" "$c" "$d" "$e" "$g" "$h" "$i" "$j"
+  snap_of "$f" "$a" "$b" "$c" "$d" "$e" "$g" "$h" "$i" "$j" "$k"
 }
 
 # 쓰기 직전 재확인. 첫 읽기와 다르면 아무것도 바꾸지 않고 중단한다.
@@ -552,6 +561,9 @@ resolve_optional_env() {
   # 예약 폐기 재처리: 서버는 정확히 true만 켜짐으로 본다. 켜짐만 환경 파일에 넣으므로, 꺼짐과 이름 없음은 같다.
   if [ -z "$OAUTH_REVOKE_RETRY_ENABLED" ] && [ "$CUR_RETRY" = true ]; then OAUTH_REVOKE_RETRY_ENABLED=true; fi
   if [ "$OAUTH_REVOKE_RETRY_ENABLED" = true ]; then log "예약 폐기 재처리: 켜짐"; else log "예약 폐기 재처리: 꺼짐"; fi
+  # 공식 앱 주소(RPL-605): 서버는 정확히 on만 켜짐으로 본다. 켜짐만 환경 파일에 넣으므로, 꺼짐과 이름 없음은 같다.
+  if [ -z "$OAUTH_OFFICIAL_CLIENT_IDS" ] && [ "$CUR_OFFICIAL" = on ]; then OAUTH_OFFICIAL_CLIENT_IDS=on; fi
+  if [ "$OAUTH_OFFICIAL_CLIENT_IDS" = on ]; then log "공식 앱 주소: 켜짐"; else log "공식 앱 주소: 꺼짐"; fi
   log_change OAUTH_CHATGPT_CLIENT_ID "$CUR_CHATGPT" "$OAUTH_CHATGPT_CLIENT_ID"
   if [ "$RECON_DROPPED" != 1 ]; then log_change OAUTH_RECONSENT_URL "$CUR_RECON" "$OAUTH_RECONSENT_URL"; fi
 }
@@ -604,6 +616,7 @@ guard_known_names() {
     [ -n "$cur" ] || continue
     if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
     if [ "$n" = OAUTH_REVOKE_RETRY_ENABLED ] && [ "$OAUTH_REVOKE_RETRY_ENABLED" != true ]; then continue; fi
+    if [ "$n" = OAUTH_OFFICIAL_CLIENT_IDS ] && [ "$OAUTH_OFFICIAL_CLIENT_IDS" != on ]; then continue; fi
     if [ "$OAUTH_DOCUMENT_SCOPES" != on ] && { [ "$n" = OAUTH_DOCUMENT_SCOPES ] || [ "$n" = OAUTH_DOCUMENT_SCOPES_SINCE ]; }; then continue; fi
     if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
     if [ "$DISC_ALLOW_DROPPED" = 1 ] && [ "$n" = OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES ]; then continue; fi
@@ -729,6 +742,9 @@ write_env_file() {
       fi
       if [ "$OAUTH_REVOKE_RETRY_ENABLED" = "true" ]; then
         printf ',"OAUTH_REVOKE_RETRY_ENABLED":"true"'
+      fi
+      if [ "$OAUTH_OFFICIAL_CLIENT_IDS" = on ]; then
+        printf ',"OAUTH_OFFICIAL_CLIENT_IDS":"on"'
       fi
       if [ "$OAUTH_DOCUMENT_SCOPES" = on ]; then
         printf ',"OAUTH_DOCUMENT_SCOPES":"on","OAUTH_DOCUMENT_SCOPES_SINCE":"%s"' "$OAUTH_DOCUMENT_SCOPES_SINCE"

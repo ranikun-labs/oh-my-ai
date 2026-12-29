@@ -795,6 +795,20 @@ test("문서 권한 스위치와 기준 시각: 입력이 없으면 유지하고
   ]) assertRefused(runWithFunction(current, input), /OAUTH_DOCUMENT_SCOPES/, JSON.stringify([current, input]));
 });
 
+test("공식 앱 주소 스위치: 입력이 없으면 유지하고, 정확히 on과 off만 받고, 켜짐만 함수 환경에 남는다 (RPL-605)", () => {
+  const S = "OAUTH_OFFICIAL_CLIENT_IDS";
+  for (const [current, input, on] of [
+    [null, {}, false], [{}, {}, false], [{ [S]: "ON" }, {}, false], [{ [S]: "off" }, {}, false],
+    [null, { [S]: "on" }, true], [{}, { [S]: "on" }, true], [{ [S]: "on" }, {}, true], [{ [S]: "on" }, { [S]: "off" }, false],
+  ]) {
+    const r = runWithFunction(current, input);
+    assert.equal(r.status, 0, `${JSON.stringify([current, input])} ${r.stderr}`);
+    assert.equal(r.vars[S], on ? "on" : undefined, JSON.stringify([current, input]));
+    assert.match(r.stderr, on ? /공식 앱 주소: 켜짐/ : /공식 앱 주소: 꺼짐/);
+  }
+  for (const bad of ["true", "ON", "1", "on "]) assertRefused(runWithFunction({}, { [S]: bad }), /OAUTH_OFFICIAL_CLIENT_IDS/, bad);
+});
+
 // 재발 방지 대조: 서버가 읽는 이름(assemble.mjs·env-core.mjs·scheduled-event.mjs·document-scopes.mjs의 따옴표 이름 전부)과 스크립트의 목록·환경 파일 쓰기가 같아야 한다.
 test("서버가 읽는 OAuth 환경변수 이름 전부가 배포 스크립트의 목록과 환경 파일 쓰기에 있다", () => {
   const assembleSrc = ["assemble.mjs", "env-core.mjs", "scheduled-event.mjs", "document-scopes.mjs"].map((f) => fs.readFileSync(path.join(ROOT, "server", "oauth", f), "utf8")).join("\n");
@@ -1154,6 +1168,7 @@ test("ChatGPT 끄기 전체 비교: 연결 해제·재동의·폐기 재처리·
     OAUTH_REVOKE_RETRY_ENABLED: "true",
     OAUTH_DOCUMENT_SCOPES: "on",
     OAUTH_DOCUMENT_SCOPES_SINCE: since,
+    OAUTH_OFFICIAL_CLIENT_IDS: "on",
   };
   const before = runWithFunction(current);
   assert.equal(before.status, 0, before.stderr);

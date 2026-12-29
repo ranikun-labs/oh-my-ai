@@ -13,6 +13,7 @@
 //   OAUTH_PROVIDER_JWK_PARAM   Provider 개인키 Parameter 이름
 //   OAUTH_COOKIE_KEYS_PARAM    쿠키 Keygrip 키 Parameter 이름
 // 선택: OAUTH_DOCUMENT_SCOPES, OAUTH_DOCUMENT_SCOPES_SINCE  문서 권한 스위치와 기준 시각(RPL-633, 발효 전, 기본 꺼짐, document-scopes.mjs).
+// 선택: OAUTH_OFFICIAL_CLIENT_IDS  공식 앱 주소를 client_id로 받는 스위치(RPL-605, 발효 전, 기본 꺼짐, official-clients.mjs).
 import { createOAuthService } from "./handler.mjs";
 import { createOAuthLambdaHandler } from "./lambda-entry.mjs";
 import { CONSENT_REUSE_WINDOW_SECONDS, clientEpochKey, consentKey, createConsentStore, createFamilyCompletion, createGrantBacklink, createGrantSeal, grantIdsOf, isValidConsent } from "./consent-store.mjs";
@@ -20,6 +21,7 @@ import { createDynamoAdapterFactory, createDynamoReadStore, issuanceKey, issuanc
 import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI, MCP_SCOPE } from "./provider-config.mjs";
 import { judgeAccount } from "./account-policy.mjs";
 import { afterSince, documentScopesSince, supportedScopes } from "./document-scopes.mjs";
+import { OFFICIAL_CLIENTS } from "./official-clients.mjs";
 import { createDisconnectService, createFamilyRevoke } from "./disconnect.mjs";
 import { createDisconnectConsume, createDisconnectStart } from "./disconnect-flow.mjs";
 import { parseDisconnectAllowlist } from "./disconnect-allowlist.mjs";
@@ -167,12 +169,15 @@ export async function assembleOAuthLambda(env, deps) {
     const grantBacklink = createGrantBacklink({ client, commands, tableName: cfg.consentTable, accountStatusTable: cfg.accountStatusTable, now, syncState: deps.syncState });
     // Grant 쓰기 뒤 해제 마커 봉인 확인(발급과 해제 경쟁 봉쇄, 계약 (h)·S3). 읽기 실패는 발급을 막는다.
     const grantSeal = createGrantSeal({ client, commands, tableName: cfg.consentTable });
-    // RPL-605: 클라이언트마다 자기 콜백만 허용한다(교차 사용 차단). 두 클라이언트 모두 공개(none)·PKCE(S256)·mcp:read다.
-    // 동의·Grant·해제·계정 판정은 모두 clientId 단위라서 두 클라이언트가 서로의 동의를 재사용하지 않는다.
-    const publicClient = { grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: MCP_SCOPE };
-    // RPL-633: 스위치가 켜지면 문서 권한은 Claude 앱에만 더한다(인증 계약 부록 T.2, 발효 전). ChatGPT 앱은 mcp:read 그대로다.
-    const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient, scope: supportedScopes(cfg.documentScopes).join(" ") }];
+    // RPL-605: 클라이언트마다 자기 콜백만 허용한다(교차 사용 차단). 모든 클라이언트가 공개(none)·PKCE(S256)다.
+    // 동의·Grant·해제·계정 판정은 모두 clientId 단위라서 클라이언트끼리 서로의 동의를 재사용하지 않는다.
+    const publicClient = { grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none",
+      // 모든 앱의 상한이 같다. 문서 권한 스위치가 켜지면 문서 읽기·만들기를 더한다(RPL-633, ChatGPT 포함은 RPL-605 Owner 결정, 인증 계약 부록 T.2, 발효 전).
+      scope: supportedScopes(cfg.documentScopes).join(" ") };
+    const clients = [{ client_id: cfg.clientId, redirect_uris: [CLAUDE_CALLBACK_URI], ...publicClient }];
     if (cfg.chatgptClientId !== null) clients.push({ client_id: cfg.chatgptClientId, redirect_uris: [CHATGPT_CALLBACK_URI], ...publicClient });
+    // RPL-605: 공식 앱 주소 두 개. 외부 문서를 읽지 않고 고정한 값으로만 등록한다.
+    if (cfg.officialClients) for (const c of OFFICIAL_CLIENTS) clients.push({ client_id: c.clientId, redirect_uris: [c.redirectUri], ...publicClient });
     // refresh 발급 조건의 명시 동의 확인. 동의 기록이 #100 판정(isValidConsent)을 통과해야 true다. 읽기 실패는 던져서 발급을 막는다.
     const consent = {
       hasExplicitConsent: async ({ accountId, clientId }) => {
@@ -210,6 +215,7 @@ export async function assembleOAuthLambda(env, deps) {
     const service = await createOAuthService({
       issuer: cfg.issuer,
       documentScopesSince: cfg.documentScopesSince,
+      officialClients: cfg.officialClients,
       clients,
       resourceId: cfg.resourceId,
       getParameter: deps.getParameter,

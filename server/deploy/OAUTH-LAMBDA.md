@@ -327,6 +327,7 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 | `OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES` | `assemble.mjs`, `disconnect-allowlist.mjs` (RPL-447), `oauth-lambda-deploy.sh` | 선택. 연결 해제를 처리할 계정. 계정 해시의 쉼표 목록 또는 단독 `all`. 스위치가 `true`여도 이 값이 없거나, 비었거나, 형식이 틀리거나, `all`과 해시가 섞이면 연결 해제 세 경로만 503이다(로그인·토큰은 그대로). 주지 않으면 함수에 있던 값을 유지한다. 값을 바꾸면 확인 표시가 필요하다(아래 "연결 해제 허용 계정") |
 | `OAUTH_REVOKE_RETRY_ENABLED` | `scheduled-event.mjs`, `lambda-handler.mjs` (RPL-448 M-20), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 예약 폐기 재처리 스위치. 서버는 정확히 `true`만 켜짐으로 본다. 배포 스크립트는 `true` 또는 `false`만 받고, 주지 않으면 함수의 현재 상태를 유지한다. 색인과 §3 B-3 권한을 적용한 뒤에 켠다 |
 | `OAUTH_DOCUMENT_SCOPES`, `OAUTH_DOCUMENT_SCOPES_SINCE` | `document-scopes.mjs` (RPL-633, 발효 전), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. 문서 권한 스위치와 기준 시각(epoch 초, 숫자 10자리). 서버는 스위치가 정확히 `on`이고 기준 시각이 올바르고 지난 시각일 때만 켜짐으로 본다. 기준 시각 이후의 동의만 문서 권한으로 인정한다. 스크립트는 `on`·`off`만 받고, 주지 않으면 함수의 값을 유지한다. 꺼짐→켜짐이면 최근 10분 안의 시각(지금)만 받는다. MCP 함수에는 나중에 배포하더라도 OAuth 함수와 같은 값을 준다. 꺼짐→켜짐이면 `OAUTH_DOCUMENT_NOTICE_DATE`(공개한 개인정보 안내의 시행일, UTC 기준)도 함께 준다. 함수 환경에는 넣지 않는다 |
+| `OAUTH_OFFICIAL_CLIENT_IDS` | `official-clients.mjs`, `env-core.mjs` (RPL-605, 발효 전), `oauth-lambda-deploy.sh` | 선택, 기본 꺼짐. Claude와 ChatGPT의 공식 앱 주소를 `client_id`로 받는 스위치. 서버는 정확히 `on`만 켜짐으로 본다. 스크립트는 `on`·`off`만 받고, 주지 않으면 함수의 값을 유지한다. 아래 "공식 앱 주소 켜기와 끄기"를 따른다 |
 | `OAUTH_CONSENT_PATH` | `assemble.mjs` (RPL-447 G3) | 필수. 상호작용 주소 기준 경로(예: `/oauth/interaction`). 코드 기본값 없음. 빠지면 로그인 단계는 503 |
 | `OAUTH_IDENTITY_LOGIN_URL` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 로그인 주소(https, query·fragment 없음). 코드 기본값 없음. 값은 FE 로그인 경로의 운영 주소를 Owner가 정한다. 빠지거나 형식이 틀리면 로그인 시작은 503 |
 | `OAUTH_HANDOFF_TABLE` | `assemble.mjs` (RPL-447 G3) | 필수. Identity 핸드오프 테이블 이름. Core가 쓰고 OAuth가 1회 소비한다. 빠지면 로그인 콜백과 시작 모두 503 |
@@ -336,6 +337,25 @@ OAuth 함수(`server/oauth/lambda-handler.mjs`)를 MCP 함수와 따로, 기본 
 1. 선행 조건: Identity 동의 클라이언트 표에 `devai-chatgpt`를 등록한다. platform-services 설정 `platform.identity.dev-ai.consent-clients[n].client-id / name / scopes-cap`(DevAiConsentClients.java)이며, 목록이 비어 있으면 동의가 fail-closed로 닫힌다. 이 저장소에서는 바꾸지 않는다.
 2. 그다음 `OAUTH_CHATGPT_CLIENT_ID=devai-chatgpt`를 넣고 배포한다. 순서가 거꾸로면 동의 기록이 생기지 않아 연결이 끝나지 않을 수 있다. 한 번 넣은 뒤의 배포는 이 값을 생략해도 함수에 있던 값이 유지된다.
 3. 기존 ChatGPT 연결은 `devai-claude` 이름의 grant로 남아 있다. 해제 또는 재연결로 정리한다.
+
+**공식 앱 주소 켜기와 끄기 (RPL-605, 발효 전, 기본 꺼짐)**
+
+목적: Claude와 ChatGPT의 공식 디렉터리에서 설치한 앱이 자기 공식 주소를 `client_id`로 보내도 연결되게 한다. 서버는 두 주소를 코드에 고정해 두고(`server/oauth/official-clients.mjs`), 로그인 중에 그 문서를 가져오지 않는다. 기존 `devai-claude`·`devai-chatgpt` 연결은 그대로다.
+
+켜는 순서(앞 단계가 끝나기 전에 다음으로 가지 않는다):
+1. platform-services: 두 주소를 받는 코드를 배포하고 동의 클라이언트 표에 두 행을 넣는다(platform-services `docs/runbooks/dev-ai-auth-config.md`).
+2. 화면(oh-my-ai-fe): 로그인·동의 화면이 두 주소를 받는 버전을 배포한다.
+3. 공식 문서 대조: `node server/deploy/scripts/official-client-check.mjs`. 종료 코드 `0`은 일치, `10`은 고정값과 다름, `20`은 가져오지 못함이다. `0`이 아니면 켜지 않는다. 읽기 전용이고 비밀값이 필요 없어 켠 뒤 주기 확인에도 같은 명령을 쓴다.
+4. OAuth 서버: 코드를 배포하고 `OAUTH_OFFICIAL_CLIENT_IDS=on`을 준다.
+5. 확인: `/.well-known/oauth-authorization-server`에 `client_id_metadata_document_supported: true`와 `token_endpoint_auth_methods_supported: ["none"]`이 보인다. 그다음 실제 앱으로 연결한다.
+
+끄기와 되돌리기:
+- 끄기는 `OAUTH_OFFICIAL_CLIENT_IDS=off`다. 이전 코드로 되돌릴 때는 먼저 끈다. OAuth 서버를 끈 뒤에 화면과 Identity를 되돌린다.
+- 끄거나 이전 코드로 되돌리면 공식 주소로 연결한 이용자의 갱신이 `invalid_client`로 거부된다. 이미 나온 접근 토큰은 최대 30분 동작하고, 그 뒤에는 앱이 다시 연결해야 한다. `devai-claude`·`devai-chatgpt` 연결은 영향이 없다.
+- 끄기는 Grant를 폐기하지 않고, 끈 뒤에는 그 주소의 `/disconnect/start`가 400이다. 완전히 끊으려면 끄기 전에 해제한다. 다시 켜면 폐기하지 않은 갱신 토큰(유휴 30일, 절대 90일 안)이 다시 쓰일 수 있다.
+- 계정 단위 차단과 계정 삭제는 스위치와 상관없이 적용된다.
+
+거절 기록: 등록되지 않은 `client_id`는 `{"event":"oauth_http_refused","route":"authorize","error":"invalid_client"}`, 등록되지 않은 `redirect_uri`는 `"error":"invalid_redirect_uri"`로 남는다. 주소와 식별자는 남기지 않는다.
 
 **ChatGPT 끄기 (RPL-605)**
 - 끄는 법: `OAUTH_CHATGPT_CLIENT_OFF=true`로 배포한다. `OAUTH_CHATGPT_CLIENT_ID`와 함께 주면 중단한다. 함수의 값이 깨졌어도 이 방법으로 뺄 수 있다.
