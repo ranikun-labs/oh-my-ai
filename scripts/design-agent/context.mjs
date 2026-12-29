@@ -913,13 +913,13 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
           text: `${request}\n${context.screenId}\n${screenText}`, requestText: request, blind,
           screens: [context.screenId, ...(context.screen.caseNames ?? [])], ...(type === "partial" ? { limit: 1, principles: false } : { defaults: true }),
         });
-        const kept = [];
+        const kept = [], droppedHere = [];
         for (const item of picked.selected) {
           const source = { repo: config.caseIndex.repo, ref: config.caseIndex.ref, path: path.posix.join(path.posix.dirname(config.caseIndex.path), item.file) };
           const other = item.scope === "other_product", file = bundle.add("case", source, { inject: false });
           const ranges = other ? principleRanges(file.text) : null, chars = ranges ? ranges.reduce((sum, [at]) => sum + linesOf(file.text)[at].length, 0) + 30 : file.text.length;
           const reason = other && ranges === null ? "principle_fields_missing" : measureInput({ context, request, limit: Infinity }).chars + chars > config.limits.contextChars ? "over_char_limit" : null;
-          if (reason) { picked.rejected.push({ file: item.file, reason, chars }); continue; }
+          if (reason) { picked.rejected.push({ file: item.file, reason, chars }); droppedHere.push(reason); continue; }
           // 화면 자료 표(경로·해시·허용 칸)는 그림 선택에만 쓰고 제작 AI 요청문의 글에서는 뺀다. 글자를 줄이고 경로를 노출하지 않는다.
           const withoutAssets = other ? null : caseTextRanges(file.text);
           bundle.add(other ? "case-principle" : item.basis === "same_product_default" ? "case-adopted" : "case", source, other ? { ranges } : { ranges: withoutAssets });
@@ -946,7 +946,9 @@ export function collectKnowledge({ config, context, request, externalRoot }) {
         }
         picked.selected = kept;
         const found = picked.selected.length > 0;
-        experience = { status: found ? "PASS" : "SKIPPED", reason: found ? null : "no_matching_case", ...picked };
+        // 맞는 사례가 있었는데 전부 글자 수 상한으로 빠졌을 때만 상한 이유를 적는다. 그 밖의 이유나 사례가 없는 경우는 그대로 no_matching_case다.
+        const byLimit = !found && droppedHere.length > 0 && droppedHere.every(reason => reason === "over_char_limit");
+        experience = { status: found ? "PASS" : "SKIPPED", reason: found ? null : byLimit ? "over_char_limit" : "no_matching_case", ...picked };
       }
     } catch (error) {
       if (!(error instanceof BlockedError)) throw error;
