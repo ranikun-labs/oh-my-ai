@@ -207,11 +207,10 @@ test("운영 문서 절: 켜는 조건, 순서, 되돌리기, 확인 방법, 결
   for (const k of ["SUCCESS", "SKIPPED", "BLOCKED", "FAILED"]) assert.ok(sec.includes(k), `결과 표시 ${k}`);
   assert.match(sec, /DEV Lambda rollback \(manual\)/);
   assert.match(sec, /dev-lambda-rollback\.yml/);
-  assert.match(sec, /DEV_LAMBDA_RELEASER_ROLE_ARN/);
-  assert.match(sec, /환경 변수/);
-  assert.match(sec, /dev-lambda-devai-oauth/);
-  assert.match(sec, /dev-lambda-devai-mcp/);
-  assert.match(sec, /검토자 유무는 Owner/);
+  assert.match(sec, /dev-lambda-release-devai-oauth/);
+  assert.match(sec, /dev-lambda-release-devai-mcp/);
+  assert.match(sec, /공용 환경 `dev-lambda`/);
+  assert.match(sec, /배포마다 검토자 승인은 없다/);
   assert.match(sec, /스위치를 끈 상태에서 되돌려야/);
   assert.match(sec, /docs\/dev-lambda-release\.md\)/);
   assert.match(sec, /already_deployed/);

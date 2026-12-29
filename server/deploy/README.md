@@ -261,10 +261,11 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 
 1. Owner가 켜기를 승인하고, 실계정 시험이 끝났다고 확인했다.
 2. 두 함수에 별칭 `live`가 있고 공개 API 연결이 `live`를 가리킨다. 지금은 별칭이 없어 재사용 워크플로가 쓰기 전에 멈춘다(platform-infra 문서 12.5절). 이 전환은 AWS 변경이라 Owner 승인 뒤 사람이 한다.
-3. 재사용 워크플로의 호출 역할, 신뢰 정책(환경 이름과 워크플로 커밋 고정), S3 아티팩트 버킷이 준비됐다(platform-infra 문서 5절·7절).
-4. 환경 두 개(`dev-lambda-devai-oauth`, `dev-lambda-devai-mcp`)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다.
-   - 배포 브랜치는 `dev`만 허용한다.
-   - 필수 검토자 유무는 Owner가 정한다.
+3. 고정 커밋 `412c089e`의 공용 워크플로가 쓰는 제품별 역할 `dev-lambda-release-devai-oauth`, `dev-lambda-release-devai-mcp`, S3 아티팩트 버킷, 신뢰 정책(환경 `dev-lambda`와 워크플로 커밋 고정)이 준비됐다(platform-infra 문서 5절·7절).
+4. 공용 환경 `dev-lambda`(저장소당 1개)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다. 이미 있으면 보호 규칙을 덮어쓰지 않는다.
+   - 배포 브랜치는 `dev`만 허용한다(코드도 호출 ref가 `refs/heads/dev`일 때만 진행한다).
+   - 배포마다 검토자 승인은 없다. 스위치(`DEV_LAMBDA_RELEASE_ENABLED`)와 제품별 역할이 경계다.
+   - 새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
 5. 스위치를 켜기 전에 되돌리기 workflow(`dev-lambda-rollback.yml`)를 dev 브랜치에서 한 번 실행한다. 스위치가 꺼져 있으므로 결과는 SKIPPED(되돌리지 않음)여야 한다. 이 결과로 workflow가 실행되는지 확인한다.
 6. 변수는 읽는 작업 위치에 맞춰 넣는다.
    - 저장소 변수(repository): `DEV_LAMBDA_RELEASE_ENABLED`(스위치, 마지막에 `true`). 자동 배포와 되돌리기가 함께 읽는다. 같은 이름을 환경에 두지 않는다.
