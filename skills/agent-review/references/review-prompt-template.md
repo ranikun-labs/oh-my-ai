@@ -5,7 +5,7 @@
 기준(R1·Delta 정의, 심각도, MAJOR 4유형, Finding 판정 CLOSED/OPEN/UNKNOWN, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다.
 판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건은 `instructions/harness.md` 저위험 병합 절과 `skills/dev-main-flow/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
 
-자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}`
+자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}` `{CHANGE_DOMAIN}` `{DOMAIN_SKILL_PATHS}`
 
 필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), 검수 범위.
 
@@ -27,6 +27,7 @@ Preflight: senior 1회 완료
 - Base(전체 SHA와 ref): {BASE}
 - 검수자 id: {REVIEWER_ID}
 - Writer id: {WRITER_ID}
+- 변경 성격: {CHANGE_DOMAIN} (실제로 바뀌는 동작 기준, 예: Backend Auth, DB Migration, Frontend UI, Harness Routing, Knowledge Resolver, ADR 문서. 함께 볼 전문 Skill 경로: {DOMAIN_SKILL_PATHS} 또는 없음)
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
@@ -42,6 +43,7 @@ Preflight: senior 1회 완료
 
 검수 기준: `skills/senior/SKILL.md`의 Review 모드와 심각도·Finding 처리 규칙을 따른다. MAJOR는 그 정본의 4유형에 해당할 때만 쓴다.
 - 확인 질문(해당하는 변경만): 읽기 실패나 건너뜀이 정상 결과와 구분되는가?
+- 변경 성격의 전문 Skill 경로가 적혀 있으면 그 파일을 읽고 관점으로만 쓴다. 심각도 기준은 senior 그대로이고, 변경 성격은 작성자의 설명이므로 diff와 다르면 diff를 따른다. (검수 에이전트에는 Skill 호출 도구가 없어 경로로 읽는다)
 
 출력 순서
 1. 판정: `MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED` 중 하나와 근거 한 줄.
@@ -69,6 +71,7 @@ Preflight: senior 1회 완료
 - Base(전체 SHA와 ref): {BASE}
 - 검수자 id: {REVIEWER_ID}
 - Writer id: {WRITER_ID}
+- 변경 성격: {CHANGE_DOMAIN} (실제로 바뀌는 동작 기준, 예: Backend Auth, DB Migration, Frontend UI, Harness Routing, Knowledge Resolver, ADR 문서. 함께 볼 전문 Skill 경로: {DOMAIN_SKILL_PATHS} 또는 없음)
 - 필수 CI 상태(같은 HEAD): {CHECKS}
 - 검수 범위: {SCOPE}
 
