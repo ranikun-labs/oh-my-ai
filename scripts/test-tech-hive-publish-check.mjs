@@ -587,13 +587,14 @@ function localFor(manifest, { text = {} } = {}) {
   }));
 }
 
-function runVisual({ attachments, body, downloads, render, local } = {}) {
-  const manifest = parseVisualManifest(manifestObj());
+function runVisual({ attachments, body, downloads, downloadsSameAsLocal, render, local, manifestRaw } = {}) {
+  const manifest = parseVisualManifest(manifestRaw ?? manifestObj());
   return checkVisualPublish({
     manifest,
     attachments,
     body,
     downloads,
+    downloadsSameAsLocal,
     local: local ?? localFor(manifest),
     render,
   });
@@ -779,7 +780,7 @@ ok("TH-PC-062 visual: resume names only the failed files and the step to start f
   assert.equal(report.resume.from_step, "attach");
   assert.deepEqual(report.resume.files, ["fig.png"]);
   assert.deepEqual(report.resume.steps_for_these_files, ["attach", "body", "download", "render"]);
-  assert.match(report.resume.note, /미디어 ID가 바뀝니다/);
+  assert.match(report.resume.advice[0].text, /미디어 ID가 바뀌므로/);
   // 앞 단계가 PASS인 파일은 다시 하라고 하지 않는다.
   assert.ok(!report.resume.files.includes("page.html"));
 });
@@ -808,8 +809,8 @@ ok("TH-PC-065 check: a body that drops the approved figure is BLOCK on the visua
   assert.ok(report.missing.some((m) => m.kind === "visual" && m.label === "그림: fig.png"), JSON.stringify(report.missing));
 });
 
-ok("TH-PC-066 check: a body with the figure reference is PASS for the visual unit and lists it as render_unverified", () => {
-  const draft = "## 2. 디자인 시안\n\n![디자인 시안 PNG](fig.png)\n\n구조도는 아래 코드와 같다. 사용자는 세 단계로 이동한다.\n\n```ts\nconst step = 3;\n```\n\n출처 https://example.invalid/source-page\n";
+ok("TH-PC-066 check: a body with the remote figure reference is PASS for the visual unit and lists it as render_unverified", () => {
+  const draft = "## 2. 디자인 시안\n\n![디자인 시안 PNG](https://example.invalid/fig.png)\n\n구조도는 아래 코드와 같다. 사용자는 세 단계로 이동한다.\n\n```ts\nconst step = 3;\n```\n\n출처 https://example.invalid/source-page\n";
   const report = checkPublishDraft(draft, { original: FIG_ORIGINAL });
   assert.equal(report.missing.filter((m) => m.kind === "visual").length, 0, JSON.stringify(report.missing));
   assert.ok(report.render_unverified.some((r) => r.kind === "visual" && r.label === "그림: fig.png"));
@@ -905,6 +906,142 @@ ok("TH-PC-072 CLI visual: COMPLETE exits 0, PARTIAL exits 3, bad manifest exits 
   const json = runCli(["visual", "--manifest", visFile("manifest.json"), "--json"]);
   assert.equal(json.status, 3);
   assert.equal(JSON.parse(json.stdout).verdict, "PARTIAL");
+});
+
+// ── RPL-684 보완(코디네이터 지시): 이름 없는 저장 그림, 로컬 경로, 미디어 ID 없음, 재개 안내, 낡은 증거, 같은 실제 경로, 훅 ──
+const { evaluateHook } = await import(gate);
+const { formatVisualReport } = await import(path.join(root, "scripts", "lib", "tech-hive-publish-check.mjs"));
+const LOCAL_MSG = "로컬 경로 그림은 게시되지 않음. 첨부 예정 표시나 첨부 그림으로 바꾸세요";
+const NAME_UNKNOWN_MSG = "이름을 알 수 없어 개수로 대응. visual 검사로 확인";
+const ORIG_NAMED = "## 2. 디자인 시안\n\n![시안](fig.png)\n\n구조도는 아래 코드와 같다. 사용자는 세 단계로 이동한다.\n\n```ts\nconst step = 3;\n```\n";
+const TAIL = "\n구조도는 아래 코드와 같다. 사용자는 세 단계로 이동한다.\n\n```ts\nconst step = 3;\n```\n\n출처 https://example.invalid/source-page\n";
+const draftWith = (figureLine) => `## 2. 디자인 시안\n\n${figureLine}\n${TAIL}`;
+const STORED_FIGURE = '<figure data-type="media-single"><div data-type="media" data-media-type="file" data-id="11111111-1111-4111-8111-111111111111" data-collection="contentId-900001" data-alt="디자인 시안 PNG (폭 375px)"></div></figure>';
+
+ok("TH-PC-073 check: a stored figure with only an id and description matches an original figure by count; two figures need two (RPL-684)", () => {
+  const one = checkPublishDraft(draftWith(STORED_FIGURE), { original: ORIG_NAMED });
+  assert.equal(one.missing.filter((m) => m.kind === "visual").length, 0, JSON.stringify(one.missing));
+  assert.ok(one.render_unverified.some((r) => r.kind === "visual" && r.detail === NAME_UNKNOWN_MSG));
+  const twoOriginals = `${ORIG_NAMED}\n![구조도](structure.png)\n`;
+  const short = checkPublishDraft(draftWith(STORED_FIGURE), { original: twoOriginals });
+  assert.equal(short.missing.filter((m) => m.kind === "visual").length, 1, "two originals, one stored figure must stay BLOCK");
+  // 이름이 다른 것으로 확인된 그림과는 맞추지 않는다.
+  const other = checkPublishDraft(draftWith("![시안](https://example.invalid/other.png)"), { original: ORIG_NAMED });
+  assert.ok(other.missing.some((m) => m.kind === "visual" && m.label === "그림: fig.png"));
+});
+
+ok("TH-PC-074 check: a local-path or data: figure is not published, so it does not satisfy the original (RPL-684)", () => {
+  for (const line of ["![시안](fig.png)", "<img src=\"./fig.png\">"]) {
+    const report = checkPublishDraft(draftWith(line), { original: ORIG_NAMED });
+    const m = report.missing.find((x) => x.kind === "visual" && x.label === "그림: fig.png");
+    assert.ok(m, line);
+    assert.equal(m.detail, LOCAL_MSG);
+  }
+  const data = checkPublishDraft(draftWith("<img src=\"data:image/png;base64,AAAA\">"), { original: ORIG_NAMED });
+  assert.ok(data.missing.some((x) => x.kind === "visual" && x.label === "그림: fig.png"));
+});
+
+ok("TH-PC-075 visual: a manifest without media IDs is accepted; the body step is NOT_RUN and COMPLETE is impossible (RPL-684)", () => {
+  const raw = manifestObj();
+  delete raw.files[0].media_id;
+  raw.files[1].media_id = null;
+  assert.doesNotThrow(() => parseVisualManifest(raw));
+  const report = runVisual({
+    manifestRaw: raw,
+    attachments: normalizeAttachments(attachmentsFor()),
+    body: fullBody(),
+    downloads: downloadsFor(),
+    render: parseRenderObservations(renderObj()),
+  });
+  assert.equal(fileStep(report, "fig.png", "body").status, "NOT_RUN");
+  assert.equal(fileStep(report, "fig.png", "body").reason, "미디어 ID 없음");
+  assert.equal(fileStep(report, "page.html", "body").status, "NOT_RUN");
+  assert.notEqual(report.verdict, "COMPLETE");
+  const noBody = runVisual({ manifestRaw: raw, attachments: normalizeAttachments(attachmentsFor()), downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(fileStep(noBody, "fig.png", "body").reason, "본문 미제공");
+  // 업로드 전에도 CLI가 준비 단계를 돌려 준다(종료 3, 나머지는 NOT_RUN).
+  const pre = raw;
+  for (const f of pre.files) f.path = visFile(f.name);
+  const cli = runCli(["visual", "--manifest", writeTmp("no-media-id.json", pre)]);
+  assert.equal(cli.status, 3, cli.stdout + cli.stderr);
+  assert.match(cli.stdout, /prepare: PASS/);
+  assert.match(cli.stdout, /body: NOT_RUN/);
+});
+
+ok("TH-PC-076 visual: resume advice follows the attach result per file (NOT_RUN: list again; duplicate: person checks; missing or size: upload now) (RPL-684)", () => {
+  const base = { body: fullBody(), downloads: downloadsFor(), render: parseRenderObservations(renderObj()) };
+  const adviceOf = (report, name) => report.resume.advice.find((a) => a.file === name).text;
+  const incomplete = runVisual({ ...base, attachments: normalizeAttachments({ data: { results: attachmentsFor({}, { names: ["page.html", "diagram.png", "diagram.svg"] }).data.results }, pageInfo: { hasNextPage: true } }) });
+  assert.match(adviceOf(incomplete, "fig.png"), /다시 올리지 마세요/);
+  const dup = runVisual({ ...base, attachments: normalizeAttachments(attachmentsFor({}, { extra: [{ id: "att9", title: "fig.png", status: "current", contentId: "900001", fileSize: localSize("fig.png") }] })) });
+  assert.match(adviceOf(dup, "fig.png"), /사람이 확인/);
+  const size = runVisual({ ...base, attachments: normalizeAttachments(attachmentsFor({ "fig.png": { fileSize: 1 } })) });
+  assert.match(adviceOf(size, "fig.png"), /지금 올리세요/);
+  const missing = runVisual({ ...base, attachments: normalizeAttachments(attachmentsFor({}, { names: ["page.html", "diagram.png", "diagram.svg"] })) });
+  assert.match(adviceOf(missing, "fig.png"), /지금 올리세요/);
+  // 준비 실패는 지금 고치라는 안내를 유지한다.
+  const manifest = parseVisualManifest(manifestObj());
+  const local = localFor(manifest);
+  local.set("fig.png", { size: null, sha256: null, text: null });
+  const prep = runVisual({ ...base, local, attachments: normalizeAttachments(attachmentsFor()) });
+  assert.equal(prep.resume.from_step, "prepare");
+  assert.match(adviceOf(prep, "fig.png"), /지금 고친 뒤/);
+});
+
+ok("TH-PC-077 visual: a render seen before the body's last edit is not evidence; an HTML body reports its edit time as unknown (RPL-684)", () => {
+  const stored = { html: bodyHtml(), id: "900001", updatedAt: "2026-12-30T05:00:00Z" };
+  const stale = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: stored, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(fileStep(stale, "fig.png", "render").reason, "본문 마지막 수정 전 관찰");
+  assert.equal(stale.web_screen_check, "NOT_RUN");
+  assert.equal(stale.verdict, "PARTIAL");
+  const fresh = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: { ...stored, updatedAt: "2026-12-30T04:00:00Z" }, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(stepOf(fresh, "render").status, "PASS");
+  assert.equal(fresh.verdict, "COMPLETE");
+  const html = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: { html: bodyHtml(), id: "900001", updatedAt: null }, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(html.body_time_check, "미확인");
+  assert.match(formatVisualReport(html), /본문 수정 시각 미확인/);
+  assert.equal(html.verdict, "COMPLETE", "the verdict is kept; only the time check is marked unknown");
+});
+
+ok("TH-PC-078 visual: a download that is the same real file as the local original is not download evidence (RPL-684)", () => {
+  const same = runVisual({
+    attachments: normalizeAttachments(attachmentsFor()),
+    body: fullBody(),
+    downloads: downloadsFor(),
+    downloadsSameAsLocal: new Set(["fig.png"]),
+    render: parseRenderObservations(renderObj()),
+  });
+  assert.equal(fileStep(same, "fig.png", "download").status, "NOT_RUN");
+  assert.match(fileStep(same, "fig.png", "download").reason, /같은 경로/);
+  assert.equal(fileStep(same, "page.html", "download").status, "PASS");
+});
+
+ok("TH-PC-079 hook path: a registered figure original lets an update with the stored figure through and denies one without it (RPL-684)", () => {
+  const hookState = fs.mkdtempSync(path.join(tmpDir, "hook-"));
+  const hookEnv = { ...process.env, XDG_STATE_HOME: hookState, HOME: hookState, XDG_CONFIG_HOME: path.join(hookState, "cfg") };
+  const hookOriginal = writeTmp("hook-original.md", ORIG_NAMED + TAIL);
+  const reg = spawnSync(process.execPath, [gate, "register", "--original", hookOriginal, "--content-id", "900001"], { encoding: "utf8", env: hookEnv });
+  assert.equal(reg.status, 0, reg.stderr);
+  const call = (body) => evaluateHook(JSON.stringify({
+    tool_name: "mcp__atlassian__updateConfluenceContent",
+    tool_input: { contentId: "900001", body, contentFormat: "markdown" },
+  }), hookEnv);
+  const withFigure = `## 2. 디자인 시안\n\n${STORED_FIGURE}\n${TAIL}`;
+  const allowed = call(withFigure);
+  assert.notEqual(allowed?.hookSpecificOutput?.permissionDecision, "deny", JSON.stringify(allowed));
+  const denied = call(`## 2. 디자인 시안\n${TAIL}`);
+  assert.equal(denied?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+ok("TH-PC-080 CLI visual: a symlinked download to the local original is NOT_RUN, not PASS (RPL-684)", () => {
+  const inputs = cliInputs();
+  const linkDir = path.join(tmpDir, "links");
+  fs.mkdirSync(linkDir, { recursive: true });
+  for (const name of NAMES) fs.symlinkSync(visFile(name), path.join(linkDir, name));
+  const r = runCli(["visual", "--manifest", visFile("manifest.json"), "--attachments", inputs.attachments, "--body", inputs.body, "--downloads", linkDir, "--render", inputs.render]);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.match(r.stdout, /download: NOT_RUN/);
+  assert.match(r.stdout, /같은 경로/);
 });
 
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);

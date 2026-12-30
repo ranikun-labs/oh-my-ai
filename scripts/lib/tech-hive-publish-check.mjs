@@ -568,7 +568,6 @@ function classifyProse(needles, facts) {
   };
   const approximate = [];
   // 1차: 그대로·정규화 일치를 먼저 확정하고, 대응 초안 문장을 점유한다.
-  // (시각 자료 검사는 아래 checkPublishDraft의 visual 단위에서 따로 한다.)
   for (const needle of needles) {
     const value = normProse(needle);
     if (boundedIncludes(facts.plain, normCell(needle))) {
@@ -829,17 +828,22 @@ export function formatReport(report) {
 }
 
 // ── RPL-684: 시각 자료(그림·원본) 검사 ─────────────────────────────────
-// 그림은 본문에 보이는 이미지(figure media-single, 마크다운 이미지, img, svg, ac:image)만 센다.
-// media-group(파일 카드)은 그림이 아니다. 모든 탐색은 indexOf와 한 태그 안의 짧은 정규식만 쓴다 (RPL-373).
+// 그림은 본문에 보이는 이미지(figure media-single, 원격 URL 마크다운 이미지·img, svg, ac:image)만 센다.
+// media-group(파일 카드)은 그림이 아니다. 로컬 경로와 data: 이미지는 게시된 본문에서 보이지 않으므로 세지 않는다.
+// 모든 탐색은 indexOf·길이 상한이 있는 짧은 정규식만 쓴다 (RPL-373).
 
 const PENDING_VISUAL = "[시각 자료 첨부 예정:";
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|html?)$/i;
+const LOCAL_FIGURE_MESSAGE = "로컬 경로 그림은 게시되지 않음. 첨부 예정 표시나 첨부 그림으로 바꾸세요";
+const NAME_UNKNOWN_MESSAGE = "이름을 알 수 없어 개수로 대응. visual 검사로 확인";
 
 function baseName(ref) {
   if (!ref) return null;
   const clean = String(ref).trim().split(/\s+/)[0].split(/[?#]/)[0];
   return clean.split(/[\\/]/).pop() || null;
 }
+
+const isRemoteRef = (ref) => /^https?:\/\//i.test(String(ref).trim());
 
 function altName(alt) {
   const value = String(alt ?? "").trim();
@@ -857,7 +861,6 @@ function figureSpans(text) {
     .filter((span) => span.full.slice(0, span.full.indexOf(">") + 1).includes('data-type="media-single"'));
 }
 
-// data-type="media" 요소(그림과 파일 카드 공통). at은 text 안의 위치.
 // 앞에서부터 한 번만 훑는다: `<`마다 다음 `>`까지만 본다 (`<[^>]*…>`는 닫는 `>`가 없을 때 O(n²)가 된다).
 function mediaTags(text) {
   const out = [];
@@ -887,28 +890,30 @@ function indexesAll(text, needle) {
   return out;
 }
 
-// 본문(또는 원본 prose)에서 그림 요소를 찾는다. name은 파일 이름을 알 수 있을 때만 채운다.
+// 본문(또는 원본 prose)의 그림 요소. local은 보이지 않는 로컬 경로·data: 이미지다.
 function visualElements(prose) {
   const els = [];
   for (const span of figureSpans(prose)) {
     const media = mediaTags(span.full)[0];
-    if (media) els.push({ kind: "figure", name: altName(media.alt) });
+    if (media) els.push({ kind: "figure", name: altName(media.alt), local: false });
   }
-  // 길이 상한은 선형 시간을 위한 것이다(열린 기호가 많은 입력에서 한 시작점당 스캔을 제한한다).
+  // 길이 상한은 선형 시간을 위한 것이다 (열린 기호가 많은 입력에서 시작점당 스캔을 제한).
   for (const match of prose.matchAll(/!\[([^\]\n]{0,300})\]\(([^)\n]{0,1000})\)/g)) {
-    els.push({ kind: "markdown", name: baseName(match[2]) });
+    const ref = match[2].trim().split(/\s+/)[0] ?? "";
+    els.push({ kind: "markdown", name: baseName(ref), local: !isRemoteRef(ref) });
   }
   for (const match of prose.matchAll(/<img\b[^>]{0,2000}>/gi)) {
-    els.push({ kind: "img", name: baseName(attrOf(match[0], "src")) });
+    const src = attrOf(match[0], "src") ?? "";
+    els.push({ kind: "img", name: baseName(src), local: !isRemoteRef(src) });
   }
-  pairSpans(prose, { open: /<svg\b/gi, close: /<\/svg>/gi, tagEnd: true }).forEach(() => els.push({ kind: "svg", name: null }));
+  pairSpans(prose, { open: /<svg\b/gi, close: /<\/svg>/gi, tagEnd: true }).forEach(() => els.push({ kind: "svg", name: null, local: false }));
   const opens = indexesAll(prose, "<ac:image");
   const closes = indexesAll(prose, "</ac:image>");
   opens.forEach((at, i) => {
     const close = closes[lowerBound(closes, at)] ?? Infinity;
     const end = Math.min(close, opens[i + 1] ?? Infinity, prose.length);
     const file = prose.slice(at, end).match(/ri:filename="([^"]*)"/);
-    els.push({ kind: "acimage", name: file ? baseName(file[1]) : null });
+    els.push({ kind: "acimage", name: file ? baseName(file[1]) : null, local: false });
   });
   return els;
 }
@@ -927,40 +932,39 @@ function pendingVisualNames(text) {
 
 function draftVisuals(prose) {
   const els = visualElements(prose);
-  const pending = pendingVisualNames(prose);
+  const visible = els.filter((el) => !el.local);
   return {
-    count: els.length + pending.length,
-    names: new Set(els.map((el) => el.name).filter(Boolean)),
-    pending: new Set(pending),
+    names: new Set(visible.map((el) => el.name).filter(Boolean)),
+    unknown: visible.filter((el) => !el.name).length,
+    localNames: new Set(els.filter((el) => el.local && el.name).map((el) => el.name)),
+    pending: new Set(pendingVisualNames(prose)),
   };
 }
 
-// 이름이 있는 그림은 이름으로, 없는 그림은 남은 개수로 대응시킨다.
+// 1) 이름이 같은 그림은 이름으로 맞춘다. 2) 이름이 다른 것으로 확인된 그림과는 맞추지 않는다.
+// 3) 남은 원본 그림은 초안의 "이름을 모르는 그림" 개수로만 맞춘다. 로컬 경로 그림은 게시되지 않은 것으로 BLOCK.
 function matchVisualUnits(units, visuals, missing, renderUnverified) {
-  let used = 0;
-  const unnamed = [];
+  const later = [];
   for (const unit of units) {
     if (!unit.name) {
-      unnamed.push(unit);
-      continue;
-    }
-    if (visuals.pending.has(unit.name)) {
+      later.push({ unit, named: false });
+    } else if (visuals.pending.has(unit.name)) {
       renderUnverified.push({ kind: "visual", label: unit.label, detail: "첨부 전" });
-      used += 1;
     } else if (visuals.names.has(unit.name)) {
       renderUnverified.push({ kind: "visual", label: unit.label });
-      used += 1;
+    } else if (visuals.localNames.has(unit.name)) {
+      missing.push({ kind: "visual", label: unit.label, detail: LOCAL_FIGURE_MESSAGE });
     } else {
-      missing.push({ kind: "visual", label: unit.label, detail: "같은 이름의 그림이 초안에 없음" });
+      later.push({ unit, named: true });
     }
   }
-  let spare = visuals.count - used;
-  for (const unit of unnamed) {
-    if (spare > 0) {
-      renderUnverified.push({ kind: "visual", label: unit.label, detail: "이름이 없어 개수로 대응" });
-      spare -= 1;
+  let pool = visuals.unknown;
+  for (const { unit, named } of later) {
+    if (pool > 0) {
+      pool -= 1;
+      renderUnverified.push({ kind: "visual", label: unit.label, detail: named ? NAME_UNKNOWN_MESSAGE : "이름이 없어 개수로 대응" });
     } else {
-      missing.push({ kind: "visual", label: unit.label, detail: "초안에 그림 개수가 부족함" });
+      missing.push({ kind: "visual", label: unit.label, detail: named ? "같은 이름의 그림이 없고 이름을 모르는 그림도 부족함" : "초안에 그림 개수가 부족함" });
     }
   }
 }
@@ -981,13 +985,25 @@ const REF_CATEGORY = {
   source: "이미지·미디어", embed: "이미지·미디어", video: "이미지·미디어", audio: "이미지·미디어",
   iframe: "프레임", use: "참조", css: "CSS 글꼴·이미지",
 };
+const ADVICE = {
+  prepare: "지금 고친 뒤 다시 올리세요. 다시 올리면 미디어 ID가 바뀌므로 본문·다운로드·렌더도 이 파일에 대해 다시 확인하세요.",
+  attachMissing: "지금 올리세요. 다시 올리면 미디어 ID가 바뀌므로 본문·다운로드·렌더도 이 파일에 대해 다시 확인하세요.",
+  attachListAgain: "목록을 끝까지 다시 조회하세요. 다시 올리지 마세요.",
+  attachDuplicate: "같은 이름 첨부가 여러 건입니다. 사람이 확인하세요. 다시 올리지 마세요.",
+  attachSize: "로컬 파일을 준비한 뒤 크기를 비교하세요.",
+  body: "이 그림·원본 카드를 본문에 다시 넣으세요. 미디어 ID는 업로드 응답 값을 쓰세요.",
+  bodyNoId: "업로드 응답의 미디어 ID를 manifest에 기록한 뒤 본문에 넣으세요.",
+  download: "다시 내려받아 해시를 비교하세요.",
+  render: "이 그림이 보이는 표면을 다시 관찰하세요.",
+  renderStale: "본문 수정 뒤에 다시 관찰하세요.",
+};
 
 function validName(name) {
   return typeof name === "string" && name.length > 0 && name.length <= 255 && name === name.trim()
     && name !== "." && !name.includes("..") && !/[\\/\u0000]/.test(name);
 }
 
-// manifest 검사. 잘못되면 VisualInputError(종료 2).
+// manifest 검사. 잘못되면 VisualInputError(종료 2). media_id는 없거나 null이어도 된다(업로드 전).
 export function parseVisualManifest(input) {
   const bad = (why) => {
     throw new VisualInputError(why);
@@ -1000,14 +1016,15 @@ export function parseVisualManifest(input) {
     if (!validName(f.name)) bad(`files[${i}].name이 잘못되었습니다(경로 구분자·..·빈 이름 금지)`);
     if (f.role !== "preview" && f.role !== "source") bad(`files[${i}].role은 preview 또는 source여야 합니다`);
     if (typeof f.path !== "string" || f.path.trim() === "") bad(`files[${i}].path가 없습니다`);
-    if (typeof f.media_id !== "string" || !MEDIA_UUID.test(f.media_id)) bad(`files[${i}].media_id 형식이 잘못되었습니다`);
+    const hasId = f.media_id !== undefined && f.media_id !== null && f.media_id !== "";
+    if (hasId && (typeof f.media_id !== "string" || !MEDIA_UUID.test(f.media_id))) bad(`files[${i}].media_id 형식이 잘못되었습니다`);
     const source = f.source === undefined ? [] : f.source;
     if (!Array.isArray(source) || source.some((s) => typeof s !== "string")) bad(`files[${i}].source는 파일 이름 배열이어야 합니다`);
     return {
       name: f.name,
       role: f.role,
       path: f.path,
-      media_id: f.media_id.toLowerCase(),
+      media_id: hasId ? f.media_id.toLowerCase() : null,
       source,
       source_note: typeof f.source_note === "string" ? f.source_note.trim() : "",
     };
@@ -1100,29 +1117,30 @@ const summarizeRefs = (cats) => {
 /**
  * 단계별 판정. 입력은 CLI가 읽어 넘긴다(이 함수는 I/O를 하지 않는다).
  * manifest: parseVisualManifest 결과. attachments: normalizeAttachments 결과 또는 undefined.
- * body: {html, id} 또는 undefined. downloads: Map(name → sha256 또는 null) 또는 undefined.
+ * body: {html, id, updatedAt} 또는 undefined (updatedAt은 응답 JSON의 수정 시각, HTML이면 null).
+ * downloads: Map(name → sha256 또는 null) 또는 undefined. downloadsSameAsLocal: 로컬 원본과 같은 실제 경로인 이름의 Set.
  * local: Map(name → {size, sha256, text}). render: parseRenderObservations 결과 또는 undefined.
  */
-export function checkVisualPublish({ manifest, attachments, body, downloads, local, render }) {
+export function checkVisualPublish({ manifest, attachments, body, downloads, downloadsSameAsLocal, local, render }) {
   const cid = manifest.content_id;
   const all = manifest.files;
   const previews = all.filter((f) => f.role === "preview");
   const previewNames = previews.map((f) => f.name);
   const applies = (step, f) => (step === "render" ? f.role === "preview" : true);
-  const status = {}; // status[name][step] = {status, reason}
+  const status = {}; // status[name][step] = {status, reason, advice}
   for (const f of all) status[f.name] = {};
-  const rec = (step, name, value, reason = "") => {
-    status[name][step] = { status: value, reason };
+  const rec = (step, name, value, reason = "", advice = "") => {
+    status[name][step] = { status: value, reason, advice };
   };
   const localOf = (name) => local?.get(name) ?? { size: null, sha256: null, text: null };
 
   for (const f of all) {
     const L = localOf(f.name);
-    if (L.size === null) rec("prepare", f.name, "FAIL", "로컬 파일이 없음");
-    else if (L.size === 0) rec("prepare", f.name, "FAIL", "빈 파일");
+    if (L.size === null) rec("prepare", f.name, "FAIL", "로컬 파일이 없음", ADVICE.prepare);
+    else if (L.size === 0) rec("prepare", f.name, "FAIL", "빈 파일", ADVICE.prepare);
     else if (typeof L.text === "string") {
       const refs = externalRefs(L.text);
-      if (refs.length > 0) rec("prepare", f.name, "FAIL", `상대 경로 또는 외부 자원 ${refs.length}건(${summarizeRefs(refs)}). 한 파일로 합쳐 다시 만드세요`);
+      if (refs.length > 0) rec("prepare", f.name, "FAIL", `상대 경로 또는 외부 자원 ${refs.length}건(${summarizeRefs(refs)}). 한 파일로 합쳐 다시 만드세요`, ADVICE.prepare);
       else rec("prepare", f.name, "PASS");
     } else rec("prepare", f.name, "PASS");
   }
@@ -1130,32 +1148,32 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, loc
   for (const f of all) {
     const L = localOf(f.name);
     if (!attachments) {
-      rec("attach", f.name, "NOT_RUN", "첨부 목록 미제공");
+      rec("attach", f.name, "NOT_RUN", "첨부 목록 미제공", ADVICE.attachListAgain);
       continue;
     }
     const hits = attachments.results.filter((a) => a && typeof a === "object" && a.title === f.name);
     if (hits.length >= 2) {
-      rec("attach", f.name, "FAIL", `같은 이름 첨부 ${hits.length}건(중복, 사람이 확인)`);
+      rec("attach", f.name, "FAIL", `같은 이름 첨부 ${hits.length}건(중복, 사람이 확인)`, ADVICE.attachDuplicate);
     } else if (hits.length === 0) {
-      if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 완전하지 않아(다음 페이지) 없음으로 단정하지 않음");
-      else rec("attach", f.name, "FAIL", "첨부 없음");
+      if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 완전하지 않아(다음 페이지) 없음으로 단정하지 않음", ADVICE.attachListAgain);
+      else rec("attach", f.name, "FAIL", "첨부 없음", ADVICE.attachMissing);
     } else {
       const a = hits[0];
       const why = [];
       if (a.status !== "current") why.push("current 상태가 아님");
       if (String(a.contentId) !== cid) why.push("다른 페이지에 붙어 있음");
       if (L.size !== null && Number(a.fileSize) !== L.size) why.push("크기가 로컬 파일과 다름");
-      if (why.length > 0) rec("attach", f.name, "FAIL", why.join(", "));
-      else if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 더 있어 중복 여부를 확인하지 못함");
-      else if (L.size === null) rec("attach", f.name, "NOT_RUN", "로컬 파일이 없어 크기 비교 불가");
+      if (why.length > 0) rec("attach", f.name, "FAIL", why.join(", "), ADVICE.attachMissing);
+      else if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 더 있어 중복 여부를 확인하지 못함", ADVICE.attachListAgain);
+      else if (L.size === null) rec("attach", f.name, "NOT_RUN", "로컬 파일이 없어 크기 비교 불가", ADVICE.attachSize);
       else rec("attach", f.name, "PASS");
     }
   }
 
   if (!body) {
-    for (const f of all) rec("body", f.name, "NOT_RUN", "본문 미제공");
+    for (const f of all) rec("body", f.name, "NOT_RUN", "본문 미제공", ADVICE.body);
   } else if (body.id !== null && body.id !== undefined && String(body.id) !== cid) {
-    for (const f of all) rec("body", f.name, "FAIL", "본문의 페이지 ID가 content_id와 다름");
+    for (const f of all) rec("body", f.name, "FAIL", "본문의 페이지 ID가 content_id와 다름", ADVICE.body);
   } else {
     const html = body.html;
     const pending = pendingVisualNames(html);
@@ -1166,35 +1184,46 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, loc
     const plain = plainText(html);
     for (const f of all) {
       if (pending.includes(f.name)) {
-        rec("body", f.name, "FAIL", "[시각 자료 첨부 예정] 표시가 본문에 남아 있음");
+        rec("body", f.name, "FAIL", "[시각 자료 첨부 예정] 표시가 본문에 남아 있음", ADVICE.body);
       } else if (f.role === "preview") {
-        if (figureMedia.some((m) => m.id === f.media_id && m.collection === collection)) rec("body", f.name, "PASS");
-        else if (cardMedia.some((m) => m.id === f.media_id)) rec("body", f.name, "FAIL", "그림이 그림 칸이 아니라 파일 카드(media-group)로만 있음");
-        else if (figureMedia.some((m) => m.collection === collection)) rec("body", f.name, "FAIL", "본문 미디어 ID가 manifest와 다름(재업로드 후 본문 미갱신 가능)");
-        else rec("body", f.name, "FAIL", "본문에 그림이 없음");
-      } else if (cardMedia.some((m) => m.id === f.media_id && m.collection === collection) || boundedIncludes(plain, normCell(f.name))) {
+        if (!f.media_id) rec("body", f.name, "NOT_RUN", "미디어 ID 없음", ADVICE.bodyNoId);
+        else if (figureMedia.some((m) => m.id === f.media_id && m.collection === collection)) rec("body", f.name, "PASS");
+        else if (cardMedia.some((m) => m.id === f.media_id)) rec("body", f.name, "FAIL", "그림이 그림 칸이 아니라 파일 카드(media-group)로만 있음", ADVICE.body);
+        else if (figureMedia.some((m) => m.collection === collection)) rec("body", f.name, "FAIL", "본문 미디어 ID가 manifest와 다름(재업로드 후 본문 미갱신 가능)", ADVICE.body);
+        else rec("body", f.name, "FAIL", "본문에 그림이 없음", ADVICE.body);
+      } else if (f.media_id && cardMedia.some((m) => m.id === f.media_id && m.collection === collection)) {
         rec("body", f.name, "PASS");
+      } else if (boundedIncludes(plain, normCell(f.name))) {
+        rec("body", f.name, "PASS");
+      } else if (!f.media_id) {
+        rec("body", f.name, "NOT_RUN", "미디어 ID 없음", ADVICE.bodyNoId);
       } else {
-        rec("body", f.name, "FAIL", "원본 파일 카드나 파일 이름이 본문에 없음");
+        rec("body", f.name, "FAIL", "원본 파일 카드나 파일 이름이 본문에 없음", ADVICE.body);
       }
     }
   }
 
   for (const f of all) {
     const L = localOf(f.name);
-    if (!downloads) rec("download", f.name, "NOT_RUN", "다운로드 폴더 미제공");
-    else if (L.sha256 === null) rec("download", f.name, "NOT_RUN", "로컬 파일이 없어 비교 불가");
-    else if (!downloads.has(f.name) || downloads.get(f.name) === null) rec("download", f.name, "NOT_RUN", "내려받은 파일이 없음");
+    if (!downloads) rec("download", f.name, "NOT_RUN", "다운로드 폴더 미제공", ADVICE.download);
+    else if (downloadsSameAsLocal?.has(f.name)) rec("download", f.name, "NOT_RUN", "로컬 원본과 같은 경로라 내려받은 증거가 아님", ADVICE.download);
+    else if (L.sha256 === null) rec("download", f.name, "NOT_RUN", "로컬 파일이 없어 비교 불가", ADVICE.download);
+    else if (!downloads.has(f.name) || downloads.get(f.name) === null) rec("download", f.name, "NOT_RUN", "내려받은 파일이 없음", ADVICE.download);
     else if (downloads.get(f.name) === L.sha256) rec("download", f.name, "PASS");
-    else rec("download", f.name, "FAIL", "내려받은 파일의 sha256이 로컬 파일과 다름");
+    else rec("download", f.name, "FAIL", "내려받은 파일의 sha256이 로컬 파일과 다름", ADVICE.download);
   }
 
+  // 본문 수정 시각보다 먼저 본 관찰은 현재 본문의 증거가 아니다.
   const observations = render ?? [];
-  const fullSurface = observations.some((o) => previewNames.every((n) => o.visible.includes(n)));
+  const updatedMs = body?.updatedAt ? Date.parse(body.updatedAt) : Number.NaN;
+  const usable = Number.isNaN(updatedMs) ? observations : observations.filter((o) => Date.parse(o.observed_at) >= updatedMs);
+  const staleOnly = observations.length > 0 && usable.length === 0;
+  const fullSurface = usable.some((o) => previewNames.every((n) => o.visible.includes(n)));
   for (const f of previews) {
-    if (observations.length === 0) rec("render", f.name, "NOT_RUN", "렌더 관찰 없음");
+    if (observations.length === 0) rec("render", f.name, "NOT_RUN", "렌더 관찰 없음", ADVICE.render);
+    else if (staleOnly) rec("render", f.name, "NOT_RUN", "본문 마지막 수정 전 관찰", ADVICE.renderStale);
     else if (fullSurface) rec("render", f.name, "PASS");
-    else rec("render", f.name, "FAIL", "한 표면에서도 모든 그림이 보이지 않음");
+    else rec("render", f.name, "FAIL", "한 표면에서도 모든 그림이 보이지 않음", ADVICE.render);
   }
 
   const steps = VISUAL_STEPS.map((step) => {
@@ -1218,31 +1247,32 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, loc
     }
   }
 
+  // 재개: 처음 PASS가 아닌 단계의 파일만. 안내는 파일별 상태에 맞춘다.
   const firstIdx = steps.findIndex((s) => s.status !== "PASS");
   let resume = null;
   if (firstIdx >= 0) {
     const from = steps[firstIdx].step;
-    const files = all.filter((f) => applies(from, f) && status[f.name][from].status !== "PASS").map((f) => f.name);
+    const files = all.filter((f) => applies(from, f) && status[f.name][from].status !== "PASS");
     const rerun = from === "prepare" ? VISUAL_STEPS
       : from === "attach" ? VISUAL_STEPS.slice(1)
         : VISUAL_STEPS.slice(VISUAL_STEPS.indexOf(from));
     resume = {
       content_id: cid,
       from_step: from,
-      files,
+      files: files.map((f) => f.name),
       steps_for_these_files: rerun,
-      note: from === "prepare" || from === "attach"
-        ? "이 파일은 다시 올리면 미디어 ID가 바뀝니다. 본문·다운로드·렌더 확인도 이 파일에 한해 다시 하세요."
-        : "PASS인 파일은 다시 하지 않습니다. 이 파일들만 이 단계부터 다시 하세요.",
+      advice: files.map((f) => ({ file: f.name, text: status[f.name][from].advice || "이 단계부터 이 파일만 다시 확인하세요." })),
     };
   }
 
-  const web = observations.some((o) => o.surface === "web" && previewNames.every((n) => o.visible.includes(n)));
+  const web = usable.some((o) => o.surface === "web" && previewNames.every((n) => o.visible.includes(n)));
+  const bodyTime = !body ? "미제공" : body.updatedAt ? "확인됨" : "미확인";
   return {
     verdict: steps.every((s) => s.status === "PASS") ? "COMPLETE" : "PARTIAL",
     content_id: cid,
     steps,
     findings,
+    body_time_check: bodyTime,
     web_screen_check: web ? "PASS" : "NOT_RUN",
     account_check: "NOT_RUN(이 검사기가 확인하지 않음)",
     file_status: all.map((f) => ({
@@ -1258,12 +1288,13 @@ export function formatVisualReport(report) {
   const out = [
     `Tech Hive 시각 자료 게시 검사: ${report.verdict} (content_id ${report.content_id})`,
     ...report.steps.map((s) => `  - ${s.step}: ${s.status} — ${s.detail}`),
-    `web 화면 확인: ${report.web_screen_check}${report.web_screen_check === "NOT_RUN" ? " (웹 화면 관찰 없음)" : ""}`,
+    `web 화면 확인: ${report.web_screen_check}${report.web_screen_check === "NOT_RUN" ? " (웹 화면 관찰 없음 또는 본문 수정 전 관찰)" : ""}`,
     `다른 계정 권한 확인: ${report.account_check}`,
   ];
+  if (report.body_time_check === "미확인") out.push("본문 수정 시각 미확인: 렌더 관찰과 시각을 비교하지 못했습니다(판정은 유지).");
   if (report.resume) {
     out.push(`재개: 단계 ${report.resume.from_step}, 파일 ${report.resume.files.join(", ") || "없음"}`);
-    out.push(`  ${report.resume.note}`);
+    for (const a of report.resume.advice) out.push(`  - ${a.file}: ${a.text}`);
   }
   return out.join("\n");
 }

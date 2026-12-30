@@ -81,7 +81,8 @@ function readBodyFile(file) {
   const value = parsed?.data?.body?.value ?? parsed?.body?.value;
   if (typeof value !== "string") die("본문 파일: getConfluenceContent 응답에 data.body.value가 없습니다");
   const id = parsed?.data?.id ?? parsed?.id ?? null;
-  return { html: value, id: id === null ? null : String(id) };
+  const updatedAt = parsed?.data?.metadata?.version?.createdAt ?? null;
+  return { html: value, id: id === null ? null : String(id), updatedAt: typeof updatedAt === "string" ? updatedAt : null };
 }
 
 function cmdVisual(args) {
@@ -96,8 +97,10 @@ function cmdVisual(args) {
   }
   const baseDir = path.dirname(path.resolve(manifestPath));
   const local = new Map();
+  const localPaths = new Map();
   for (const f of manifest.files) {
     const full = path.isAbsolute(f.path) ? f.path : path.resolve(baseDir, f.path);
+    localPaths.set(f.name, full);
     let size = null;
     let digest = null;
     let text = null;
@@ -118,11 +121,15 @@ function cmdVisual(args) {
   const bodyPath = option(args, "--body");
   const body = bodyPath ? readBodyFile(bodyPath) : undefined;
   const downloadsDir = option(args, "--downloads");
+  // 내려받은 파일이 로컬 원본과 같은 실제 경로(심볼릭 링크 포함)면 내려받은 증거가 아니다.
+  const downloadsSameAsLocal = new Set();
   const downloads = downloadsDir
     ? new Map(manifest.files.map((f) => {
       const file = path.join(downloadsDir, f.name);
       try {
-        return [f.name, fs.statSync(file).isFile() ? sha256(fs.readFileSync(file)) : null];
+        if (!fs.statSync(file).isFile()) return [f.name, null];
+        if (fs.realpathSync(file) === fs.realpathSync(localPaths.get(f.name))) downloadsSameAsLocal.add(f.name);
+        return [f.name, sha256(fs.readFileSync(file))];
       } catch {
         return [f.name, null];
       }
@@ -130,7 +137,7 @@ function cmdVisual(args) {
     : undefined;
   const renderPath = option(args, "--render");
   const render = renderPath ? normalizeOrDie(() => parseRenderObservations(readJsonFile(renderPath, "렌더 관찰"))) : undefined;
-  const report = checkVisualPublish({ manifest, attachments, body, downloads, local, render });
+  const report = checkVisualPublish({ manifest, attachments, body, downloads, downloadsSameAsLocal, local, render });
   process.stdout.write(args.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : `${formatVisualReport(report)}\n`);
   process.exit(report.verdict === "COMPLETE" ? 0 : 3);
 }
