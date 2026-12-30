@@ -569,7 +569,11 @@ max_supervisor=0; max_macos=0; max_downstream=0
 while [ "$(jobs -pr | wc -l)" -gt 0 ]; do sample_maxima; sleep 0.01; done
 wait
 sample_maxima
-[ "$max_supervisor" -eq 1 ] || fail "measured max_live_supervisor=$max_supervisor (expected 1)"
+# The sampler can finish before a supervisor has written its pid (or after it
+# exited), so "observed live" is not guaranteed. The invariant is: a supervisor
+# did run, and never two were live at the same sample.
+[ -s "$TEMP_ROOT/supervisors" ] || fail "burst started no supervisor"
+[ "$max_supervisor" -le 1 ] || fail "measured max_live_supervisor=$max_supervisor (expected <=1)"
 [ "$max_macos" -le 1 ] || fail "measured max_live_macos_provider=$max_macos (expected <=1)"
 [ "$max_downstream" -le 1 ] || fail "measured max_live_codex_downstream=$max_downstream (expected <=1)"
 printf 'ready_count=%s\nrelease_at=%s\nmax_live_supervisor=%s\nmax_live_macos_provider=%s\nmax_live_codex_downstream=%s\n' "$ready_count" "$release_at" "$max_supervisor" "$max_macos" "$max_downstream"
@@ -589,17 +593,28 @@ seed_settings
 install_approved >/dev/null
 lock_path="$(state_path).dispatch.lock"
 : >"$lock_path"
-"$PYTHON_BIN" - "$lock_path" <<'PY' &
-import fcntl, sys, time
+lock_ready="$TEMP_ROOT/lock-active.ready"
+lock_release="$TEMP_ROOT/lock-active.release"
+# Hold the flock until the test releases it, not for a fixed time: under CI
+# load a fixed 2s hold can expire before the uninstall process even starts.
+"$PYTHON_BIN" - "$lock_path" "$lock_ready" "$lock_release" <<'PY' &
+import fcntl, os, sys, time
 with open(sys.argv[1], 'r+') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    time.sleep(2)
+    open(sys.argv[2], 'w').close()
+    deadline = time.monotonic() + 60
+    while not os.path.exists(sys.argv[3]) and time.monotonic() < deadline:
+        time.sleep(0.02)
 PY
 lock_holder=$!
-sleep 0.1
+# Wait for the holder to actually hold the flock. A fixed sleep races with
+# interpreter startup under CI load (the uninstall then sees no lock).
+for _ in $(seq 1 500); do [ -e "$lock_ready" ] && break; sleep 0.02; done
+[ -e "$lock_ready" ] || fail "lock holder never acquired the dispatcher lock"
 before_manifest="$(manifest)"
 if "$PYTHON_BIN" "$REPO/scripts/completion-notify.py" uninstall >/dev/null; then fail "uninstall ignored an active dispatcher lock"; fi
 [ "$before_manifest" = "$(manifest)" ] || fail "active dispatcher lock allowed uninstall mutation"
+: >"$lock_release"
 wait "$lock_holder"
 "$PYTHON_BIN" "$REPO/scripts/completion-notify.py" uninstall >/dev/null || fail "uninstall did not recover after lock release"
 pass "FX-CN-006b active flock blocks uninstall without mutation"
