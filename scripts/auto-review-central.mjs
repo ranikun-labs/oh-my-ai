@@ -198,10 +198,10 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
       env: runEnv,
       fetchImpl,
       git,
-      pathBlocked: isCentralBlockedPath,
+      pathBlocked: (p) => isCentralBlockedPath(p, depth),
       beforeCall,
     });
-    return { result, exitCode: exitCodeFor(result), dedupeKey: key };
+    return { result, exitCode: exitCodeFor(result), dedupeKey: key, highRiskCount: decision.highRisk.length };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -209,10 +209,11 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
 
 async function main() {
   const token = process.env.GITHUB_TOKEN ?? "";
-  const { result, exitCode } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+  const { result, exitCode, highRiskCount = 0 } = await runCentral({ env: process.env, fetchImpl: fetch, token });
   // 실행 요약에 대상 저장소와 PR 번호를 먼저 보인다(형식이 맞는 값만, 아니면 UNKNOWN).
   const target = `- 대상 저장소·PR: ${result.repo ?? "UNKNOWN"}#${result.pr ?? "UNKNOWN"}`;
-  const md = `${target}\n\n${renderComment(result)}`;
+  const scope = `- 고위험 파일: ${highRiskCount}개. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음`;
+  const md = `${target}\n${scope}\n\n${renderComment(result)}`;
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
   if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
   process.stdout.write(`auto-review-central: ${result.status}\n`);

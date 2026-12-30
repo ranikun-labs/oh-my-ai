@@ -218,7 +218,20 @@ function proseHit(raw, kwEnd, rightLen) {
 
 // 이름 줄 뒤에 값이 없다고 보고 다음 줄을 볼지(이름만 있는 줄, 블록 스칼라, k8s·HCL 이름 줄)
 // "=" 는 뒤에 내용이 있을 때만 키로 본다(= 로 끝난 base64 패딩 줄은 값이다).
-const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*\S)/.test(t);
+// "=" 키 모양은 뒤가 공백·"="가 아닐 때만 본다("abc==" 는 키가 아니라 base64 값이다).
+const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=(?=[^\s=]))/.test(t);
+
+// 정규식 정의의 인자 문자열(re.compile, new RegExp, Regex, Pattern.compile)은 정규식 특수 문자가 2종 이상 들어 있을 때만
+// 이름+값 판정에서 뺀다(본문을 공백으로 바꾼다). 형식 규칙(findSecretKind 의 formatKind)은 원문에 그대로 적용하므로 가려지지 않는다.
+const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
+const REGEX_SPECIAL = ["\\", "[", "(", "*", "?", "+", "|", "^", "$"];
+function blankRegexArgs(line) {
+  return line.replace(REGEX_CALL_RE, (m, _fn, _raw, q, body) => {
+    if (REGEX_SPECIAL.filter((c) => body.includes(c)).length < 2) return m;
+    const openAt = m.indexOf(q);
+    return `${m.slice(0, openAt + 1)}${" ".repeat(body.length)}${q}`;
+  });
+}
 
 function nextLineKind(p, raw) {
   const t = raw.trim();
@@ -289,7 +302,7 @@ function nameKind(text, fileKind, headerFirst = false) {
   };
   let slotRaw = "";
   for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i].replace(INVISIBLE, "");
+    const raw = blankRegexArgs(lines[i].replace(INVISIBLE, ""));
     slotRaw = raw;
     const hit = step("name") ?? step("block");
     if (hit) return hit;

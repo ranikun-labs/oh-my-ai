@@ -557,6 +557,31 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   assert.equal(typeof spacesYaml.ok, "boolean");
 });
 
+// RPL-541 범위 확대 4번: 정규식 정의 인자(특수 문자 2종 이상만 제외)와 base64 == 값(h2)
+{
+  const SV = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw"; // 형태만 맞는 가짜 값(조각 이어 붙임)
+  const PY = "src/lib/pattern.py";
+  const KT = "src/main/Pattern.kt";
+  const rows = [
+    // 차단: 정규식 함수 안의 평범한 비밀값(특수 문자 0종)
+    { block: true, name: "정규식 함수 안 평범한 비밀값(re.compile)", path: PY, patch: `+re.compile("password=${SV}")` },
+    { block: true, name: "정규식 함수 안 평범한 비밀값(new RegExp)", path: "src/lib/p.js", patch: `+const r = new RegExp("token=${SV}");` },
+    { block: true, name: "정규식 함수 안 평범한 비밀값(Pattern.compile)", path: KT, patch: `+val p = Pattern.compile("secret=${SV}")` },
+    // 차단: 특수 문자가 1종뿐(반쪽 정규식은 예외 아님)
+    { block: true, name: "특수 문자 1종(\\)만 있는 정규식 인자", path: PY, patch: String.raw`+re.compile("password=${SV}\d")` },
+    // 통과: 특수 문자 2종 이상인 정규식 정의
+    { block: false, name: "특수 문자 2종 이상 정규식 정의 인자", path: PY, patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` },
+    { block: false, name: "특수 문자 2종 이상 new RegExp 인자", path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("token=(abc)?[a-z]+");` },
+    // h2: password: | 다음 줄이 == 로 끝나는 값은 값이다
+    { block: true, name: "h2 블록 스칼라 다음 == 패딩 값", path: "config/app.yaml", patch: `+  password: |\n+    ${SV}abcd==` },
+  ];
+  for (const row of rows) {
+    const r = checkOutbound({ files: [{ path: row.path, patch: row.patch }], texts: [] });
+    if (row.block) assert.equal(r.ok, false, row.name);
+    else assert.deepEqual(r, { ok: true }, row.name);
+  }
+}
+
 console.log(`\n대표 판정 ${checks}개 통과`);
 if (failures > 0) {
   console.log(`\n${failures}개 실패(차단 놓침 ${missedBlock}, 오탐 ${falseBlock}, 그 밖 대표 판정 실패 포함)`);

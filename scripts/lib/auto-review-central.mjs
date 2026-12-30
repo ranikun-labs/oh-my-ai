@@ -1,10 +1,15 @@
-// RPL-541 중앙 실행: 다른 저장소(Platform)의 PR 1건을 oh-my-ai 워크플로에서 AI 검수하기 전의 순수 판정 함수.
+// RPL-541 중앙 실행: 다른 저장소(Platform) PR 1건을 oh-my-ai 워크플로에서 AI 검수하기 전의 순수 판정 함수.
 // 원칙:
 // - 이 모듈은 네트워크·git·파일을 읽지 않는다. 호출자가 GitHub 공개 API 사실(facts)과 변경 파일 목록을 넘긴다.
 // - 하나라도 어긋나거나 확인 불가면 호출 0회(fail-closed). 판정 사유를 모두 모은 뒤 결정한다.
 // - 대상 저장소 코드는 실행하지 않는다. 이 모듈은 입력 검사만 한다.
-// - 보호 경로는 기존 isProtectedAutoPath(정본)에 더해 대상 저장소용 차단 패턴을 건다. oh-my-ai 허용 목록(ADVISORY_ALLOWED_PATHS)은 적용하지 않는다.
+// - 경로 등급의 정본은 classifyCentralPath 하나다. isCentralBlockedPath·judgeCentralPaths 는 이를 쓴다.
+//   light: 허용 목록(docs/**.md, src/test/**) 안이고 단어 차단과 기존 보호 판정을 통과한 파일만 허용한다(기존 규칙 그대로).
+//   deep: 막음(정규화 실패·비공개 파일·텍스트가 아닌 파일·알 수 없는 확장자) / 고위험(차단 단어·.github/·Terraform·SQL·보호 판정) / 일반(알려진 텍스트).
+//   고위험은 검수를 받되 결과에 "필수 독립 검수와 Owner 확인을 대체하지 않음"을 표시한다.
+// - 특정 저장소·PR·파일 이름은 이 코드에 적지 않는다.
 import { isProtectedAutoPath } from "./auto-review.mjs";
+import { privatePathKind } from "./auto-review-outbound.mjs";
 
 export const CENTRAL_REPOS = Object.freeze([
   "ranikun-labs/platform-services",
@@ -30,28 +35,63 @@ const CENTRAL_BLOCK_RE = new RegExp(
   "i",
 );
 
-// 대상 저장소 차단 판정. true 면 차단이다. 정규화 실패(절대 경로·..·역슬래시·빈 세그먼트)도 차단한다.
-// 허용 목록(설계 전환, RPL-541 R2): 검수 가능한 파일은 docs/ 아래 .md 와 src/test/ 아래 파일뿐이다.
-// 그 밖의 위치(scripts/, .github/, Terraform, src/main 등)와 확장자 없는 파일은 전부 막는다. 대소문자 변형도 막는다(엄격 쪽).
-// 시험 소스는 저장소 어느 깊이의 src/test/ 든 허용한다(모듈 안의 gateway-app/src/test/ 등). 문서는 저장소 루트 docs/ 만 허용한다.
-export const CENTRAL_ALLOWED_RE = /^(docs\/.+\.md|(.+\/)?src\/test\/.+)$/;
-export function isCentralAllowedPath(p) {
-  return typeof p === "string" && CENTRAL_ALLOWED_RE.test(p);
-}
+// 텍스트 확장자(소문자 비교). deep 의 일반 등급 판정에만 쓴다.
+const TEXT_EXT = new Set([
+  "kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "scss", "html", "vue", "svelte",
+  "json", "yml", "yaml", "toml", "properties", "xml", "md", "txt", "sh", "py", "gradle", "graphql", "proto",
+  "go", "rs", "cs", "swift", "scala", "dart", "rb", "php", "ini", "cfg", "conf", "csv",
+]);
+// 확장자 없이도 일반으로 보는 이름(대소문자 그대로 비교).
+const TEXT_NAMES = new Set(["Dockerfile", "Makefile", "gradlew", "CODEOWNERS", ".gitignore", ".editorconfig"]);
+// 텍스트가 아닌 파일(이미지·압축·실행·폰트·미디어). deep 에서 막는다.
+const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|tar|jar|war|ear|class|so|dylib|dll|exe|bin|woff2?|ttf|otf|eot|mp[34]|mov|wav)$/i;
 
-export function isCentralBlockedPath(p) {
-  if (typeof p !== "string" || p === "") return true;
-  if (p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..")) return true;
-  // 허용 목록 밖이면 차단한다(설계 전환: 단어 목록이 아니라 허용 목록이 판정의 기준이다).
-  if (!isCentralAllowedPath(p)) return true;
-  // 허용된 파일에도 단어 차단과 기존 보호 판정을 그대로 건다(더 엄격한 쪽).
-  if (CENTRAL_BLOCK_RE.test(p)) return true;
-  // 기존 보호 판정(정본)도 그대로 적용한다. 판정이 예외를 내면 차단한다.
+const block = (reason) => ({ allowed: false, tier: "막음", reason });
+const normalizationFailed = (p) =>
+  typeof p !== "string" || p === "" || p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..");
+// 기존 보호 판정(정본). 판정이 예외를 내면 보호로 본다.
+function protectedOrThrow(p) {
   try {
     return isProtectedAutoPath(p) === true;
   } catch {
     return true;
   }
+}
+function isKnownText(p) {
+  const base = p.split("/").pop();
+  const ext = /\.([^.]+)$/.exec(base);
+  if (ext && TEXT_EXT.has(ext[1].toLowerCase())) return true;
+  if (TEXT_NAMES.has(base)) return true;
+  // scripts/·bin/ 바로 아래의 확장자 없는 파일(실행 스크립트)은 일반으로 본다.
+  return !base.includes(".") && /^(?:scripts|bin)\//.test(p);
+}
+
+// 허용 목록(light 의 기준). docs/ 아래 .md 와 src/test/ 아래 파일뿐이다.
+export const CENTRAL_ALLOWED_RE = /^(docs\/.+\.md|(.+\/)?src\/test\/.+)$/;
+export function isCentralAllowedPath(p) {
+  return typeof p === "string" && CENTRAL_ALLOWED_RE.test(p);
+}
+
+// 경로 등급 정본. depth 가 deep 이면 3등급, 그 밖(light·없음)은 기존 허용 목록 규칙이다.
+// 반환: { allowed, tier: "막음"|"고위험"|"일반"|"light", reason }
+export function classifyCentralPath(p, depth) {
+  if (normalizationFailed(p)) return block("경로 정규화 실패");
+  if (depth !== "deep") {
+    if (!isCentralAllowedPath(p)) return block("허용 목록 밖");
+    if (CENTRAL_BLOCK_RE.test(p)) return block("차단 단어 포함");
+    if (protectedOrThrow(p)) return block("기존 보호 경로");
+    return { allowed: true, tier: "light", reason: "허용 목록 안" };
+  }
+  if (privatePathKind(p) !== null) return block("비공개 자료 파일");
+  if (BINARY_EXT_RE.test(p)) return block("텍스트가 아닌 파일");
+  if (CENTRAL_BLOCK_RE.test(p) || protectedOrThrow(p)) return { allowed: true, tier: "고위험", reason: "고위험 경로" };
+  if (isKnownText(p)) return { allowed: true, tier: "일반", reason: "알려진 텍스트 파일" };
+  return block("알 수 없는 확장자 또는 형식");
+}
+
+// 차단 판정. depth 를 주지 않으면 light(기존 규칙)다. true 면 차단이다.
+export function isCentralBlockedPath(p, depth) {
+  return !classifyCentralPath(p, depth).allowed;
 }
 
 // 입력 검사. repo 는 허용 목록 문자열과 정확히 같아야 하고, pr 은 양의 정수(숫자 문자열 허용), depth 는 light|deep 이다.
@@ -83,13 +123,21 @@ export function judgeCentralFacts(facts, input) {
   return { ok: reasons.length === 0, reasons };
 }
 
-// 변경 파일 목록 판정. 목록이 비었거나 확인 불가면 막는다.
-export function judgeCentralPaths(paths) {
-  if (!Array.isArray(paths) || paths.length === 0) return { ok: false, blocked: [], reasons: ["변경 파일 확인 불가"] };
-  const blocked = paths.filter((p) => isCentralBlockedPath(p));
+// 변경 파일 목록 판정. 목록이 비었거나 확인 불가면 막는다. deep 이면 고위험 파일 목록을 함께 돌려준다.
+// 막힘 사유에는 등급과 파일 경로를 최대 3개만 쓴다.
+export function judgeCentralPaths(paths, depth) {
+  if (!Array.isArray(paths) || paths.length === 0) return { ok: false, blocked: [], high_risk: [], reasons: ["변경 파일 확인 불가"] };
+  const cls = paths.map((p) => ({ p, c: classifyCentralPath(p, depth) }));
+  const blocked = cls.filter((x) => !x.c.allowed);
+  const high_risk = cls.filter((x) => x.c.allowed && x.c.tier === "고위험").map((x) => x.p);
   return blocked.length === 0
-    ? { ok: true, blocked, reasons: [] }
-    : { ok: false, blocked, reasons: [`차단 경로 포함(BLOCKED, 로컬 독립 검수 사용): ${blocked.slice(0, 3).join(", ")}`] };
+    ? { ok: true, blocked: [], high_risk, reasons: [] }
+    : {
+        ok: false,
+        blocked: blocked.map((x) => x.p),
+        high_risk,
+        reasons: [`차단 경로 포함(BLOCKED, 로컬 독립 검수 사용): ${blocked.slice(0, 3).map((x) => `${x.c.tier} ${x.p}`).join(", ")}`],
+      };
 }
 
 // 중복 호출 방지 키. 외부 저장소에는 표시 댓글을 남기지 않으므로 실행 이름(run-name)에 이 값을 넣고 이전 실행을 조회한다.
@@ -106,13 +154,13 @@ export function centralDedupeKey(input) {
 // 이전 실행 조회가 실패하면 중복 여부를 알 수 없으므로 호출하지 않는다(fail-closed).
 export function decideCentralRun({ repo, pr, depth, head, facts, paths, priorRuns }) {
   const parsed = parseCentralInput({ repo, pr, depth, head });
-  if (!parsed.ok) return { call: false, reasons: parsed.reasons, dedupeKey: null };
+  if (!parsed.ok) return { call: false, reasons: parsed.reasons, dedupeKey: null, highRisk: [] };
   const reasons = [...judgeCentralFacts(facts, parsed.input).reasons];
-  const p = judgeCentralPaths(paths);
+  const p = judgeCentralPaths(paths, depth);
   reasons.push(...p.reasons);
   const key = centralDedupeKey(parsed.input);
   if (priorRuns === null || !Array.isArray(priorRuns)) reasons.push("이전 실행 조회 실패(중복 여부 확인 불가)");
   // 이전 실행이 실패로 끝났어도 유료 호출이 있었는지 단순하게 구분할 수 없으므로 의심스러우면 막는다(한계: NOT_RUN 재실행도 막힌다).
   else if (priorRuns.length > 0) reasons.push("같은 저장소·PR·HEAD의 이전 실행이 있음(중복 호출 방지, 실패 실행 포함)");
-  return { call: reasons.length === 0, reasons, dedupeKey: key };
+  return { call: reasons.length === 0, reasons, dedupeKey: key, highRisk: p.high_risk };
 }
