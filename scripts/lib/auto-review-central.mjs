@@ -8,7 +8,7 @@
 //   deep: 막음(정규화 실패·비공개 파일·텍스트가 아닌 파일·알 수 없는 확장자) / 고위험(차단 단어·.github/·Terraform·SQL·보호 판정) / 일반(알려진 텍스트).
 //   고위험은 검수를 받되 결과에 "필수 독립 검수와 Owner 확인을 대체하지 않음"을 표시한다.
 // - 특정 저장소·PR·파일 이름은 이 코드에 적지 않는다.
-import { isProtectedAutoPath } from "./auto-review.mjs";
+import { isProtectedAutoPath, loadAutoReviewPolicy } from "./auto-review.mjs";
 import { privatePathKind } from "./auto-review-outbound.mjs";
 
 export const CENTRAL_REPOS = Object.freeze([
@@ -49,12 +49,24 @@ const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|tar|jar|wa
 const block = (reason) => ({ allowed: false, tier: "막음", reason });
 const normalizationFailed = (p) =>
   typeof p !== "string" || p === "" || p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === "" || s === "." || s === "..");
-// 기존 보호 판정(정본). 판정이 예외를 내면 보호로 본다.
-function protectedOrThrow(p) {
+// 기존 보호 판정(정본)을 세 가지로 돌려준다. 정책을 못 읽거나, 판정이 예외를 내거나, boolean 이 아니면 "fail"(막음, 보호 판정 실패).
+// deps 는 시험에서 판정 함수와 정책 로더를 바꿔 끼우는 자리다(기본값은 정본).
+const DEFAULT_DEPS = Object.freeze({ judge: isProtectedAutoPath, loadPolicy: loadAutoReviewPolicy });
+export function protectionOf(p, deps = DEFAULT_DEPS) {
+  let policy;
   try {
-    return isProtectedAutoPath(p) === true;
+    policy = deps.loadPolicy();
   } catch {
-    return true;
+    return "fail";
+  }
+  // 정책이 없으면 isProtectedAutoPath 는 모든 경로를 보호로 돌려준다. 그 상태를 허용으로 해석하지 않도록 먼저 막는다.
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) return "fail";
+  try {
+    const v = deps.judge(p, policy);
+    if (typeof v !== "boolean") return "fail";
+    return v ? "protected" : "open";
+  } catch {
+    return "fail";
   }
 }
 function isKnownText(p) {
@@ -74,19 +86,23 @@ export function isCentralAllowedPath(p) {
 
 // 경로 등급 정본. depth 가 deep 이면 3등급, 그 밖(light·없음)은 기존 허용 목록 규칙이다.
 // 반환: { allowed, tier: "막음"|"고위험"|"일반"|"light", reason }
-export function classifyCentralPath(p, depth) {
+export function classifyCentralPath(p, depth, deps = DEFAULT_DEPS) {
   if (normalizationFailed(p)) return block("경로 정규화 실패");
   if (depth !== "deep") {
     if (!isCentralAllowedPath(p)) return block("허용 목록 밖");
     if (CENTRAL_BLOCK_RE.test(p)) return block("차단 단어 포함");
-    if (protectedOrThrow(p)) return block("기존 보호 경로");
+    const pr = protectionOf(p, deps);
+    if (pr === "fail") return block("보호 판정 실패");
+    if (pr === "protected") return block("기존 보호 경로");
     return { allowed: true, tier: "light", reason: "허용 목록 안" };
   }
   if (privatePathKind(p) !== null) return block("비공개 자료 파일");
   if (BINARY_EXT_RE.test(p)) return block("텍스트가 아닌 파일");
   // 알 수 없는 형식은 단어가 맞아도 항상 막는다(고위험보다 먼저 본다).
   if (!isKnownText(p)) return block("알 수 없는 확장자 또는 형식");
-  if (CENTRAL_BLOCK_RE.test(p) || protectedOrThrow(p)) return { allowed: true, tier: "고위험", reason: "고위험 경로" };
+  const pr = protectionOf(p, deps);
+  if (pr === "fail") return block("보호 판정 실패");
+  if (CENTRAL_BLOCK_RE.test(p) || pr === "protected") return { allowed: true, tier: "고위험", reason: "고위험 경로" };
   return { allowed: true, tier: "일반", reason: "알려진 텍스트 파일" };
 }
 

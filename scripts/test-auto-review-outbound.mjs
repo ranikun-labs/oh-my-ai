@@ -582,6 +582,59 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   }
 }
 
+// RPL-541 외부 검수 #921 MAJOR: 정규식 인자를 통째로 면제하면 인자 안의 실제 비밀값이 빠진다.
+// 정규식 문법이 확실한 부분만 떼고 남은 글자를 비밀값 판정에 넣는다. 차단 표는 놓치면 실패, 통과 표는 막으면 실패다.
+{
+  const SV = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw"; // 형태만 맞는 가짜 값(조각 이어 붙임)
+  const NODIG = "AbcDefGhiJklMnoPqr"; // 숫자 없이 대소문자가 섞인 가짜 값
+  const FN = [
+    { fn: (b) => `re.compile(r"${b}")`, path: "src/lib/pattern.py" },
+    { fn: (b) => `new RegExp("${b}")`, path: "src/lib/p.js" },
+    { fn: (b) => `Regex("${b}")`, path: "src/main/Pattern.kt" },
+    { fn: (b) => `Pattern.compile("${b}")`, path: "src/main/Pattern.java" },
+  ];
+  const BLOCK_BODIES = [
+    String.raw`password=${SV}$[*`, // 특수 문자 3종 + 값
+    String.raw`password=${SV}\b(?!x)`, // 이스케이프 경계 + 그룹
+    String.raw`password=[${SV}]+[*]`, // 문자 클래스 안의 값
+    String.raw`password=\b${SV}\b`, // \b 로 감싼 값
+    String.raw`password=Qz7Lm3\!Vb9Xk2\$Hd5Pqw`, // 이스케이프로 이어진 값
+    String.raw`password=${NODIG}\$*`, // 숫자 없는 대소문자 값
+    String.raw`password=[${NODIG}]+\d`, // 숫자 없는 값, 문자 클래스 안
+    String.raw`password=^${SV}$*`, // 앞뒤 앵커
+    String.raw`password=Qz7Lm3\.Vb9\*Xk2Hd5Pqw`, // 이스케이프된 메타 문자 사이의 값
+  ];
+  for (const f of FN) {
+    for (const b of BLOCK_BODIES) {
+      const r = checkOutbound({ files: [{ path: f.path, patch: "+" + f.fn(b) }], texts: [] });
+      assert.equal(r.ok, false, `차단 놓침: ${f.path} ${b.slice(0, 12)}`);
+    }
+  }
+  // 같은 줄의 정규식 밖 값과 옛·새 줄에 걸친 값
+  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: `+password = "${SV}"; val r = Regex("\\d+[a-z]{4}")` }], texts: [] }).ok, false, "정규식 밖 값 놓침");
+  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: `-password = Regex("${SV}")\n+password = Regex("${SV}[*")` }], texts: [] }).ok, false, "옛·새 줄 값 놓침");
+  // 통과: 정상 정규식(키워드가 있어도 값이 없는 형태)
+  const PASS_ROWS = [
+    { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` },
+    { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("token=(abc)?[a-z]+");` },
+    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("secret\s*=\s*[A-Za-z0-9_\-]+")` },
+    { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("password\s*[:=]\s*\S+")` },
+    { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"api[_-]?key=\w{20,}")` },
+    { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("password_hash=\$2[aby]\$\d+");` },
+    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("password\s*(?:is|=)\s*\w+")` },
+    { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("^(?=.*[A-Z])(?=.*\d).{8,}$");` },
+    { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password\s*=\s*[\"']([^\"']+)[\"']")` },
+    { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("token[=:]\s*[a-f0-9]{8}-[a-f0-9]{4}")` },
+    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("(?i)password")` },
+    { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password:\s+(\S{12,})")` },
+    { path: "src/main/Pattern.kt", patch: String.raw`+val p = Regex("password_policy=^(?=.*[a-z])(?=.*\d)[A-Za-z\d@$!%*?&]{8,}$")` },
+  ];
+  for (const row of PASS_ROWS) {
+    const r = checkOutbound({ files: [{ path: row.path, patch: row.patch }], texts: [] });
+    assert.deepEqual(r, { ok: true }, `오탐: ${row.patch.slice(0, 40)}`);
+  }
+}
+
 console.log(`\n대표 판정 ${checks}개 통과`);
 if (failures > 0) {
   console.log(`\n${failures}개 실패(차단 놓침 ${missedBlock}, 오탐 ${falseBlock}, 그 밖 대표 판정 실패 포함)`);
