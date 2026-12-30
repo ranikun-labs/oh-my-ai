@@ -1,11 +1,11 @@
 // RPL-541 외부 전송 검사: AI 검수 요청으로 외부에 나가는 모든 내용(patch·PR 제목·본문, 앞으로 추가될 관련 코드·계약)을 보내기 전에 검사한다. 검사에 걸리거나 판정 불가면 유료 호출 전에 막는다(호출 0회).
-// 구조: (1) 줄 정규화 → (2) 키·값 추출(넓게) → (3) 값 판정(좁게, 값 전체 기준). 형식 규칙(가)은 키와 무관하게 항상 적용한다.
-// 원칙:
-// - 순수 함수다. 네트워크·환경 변수·파일을 읽지 않는다. 결과·사유·로그에 비밀값의 원문·일부·길이·줄 내용을 싣지 않는다.
-// - 판정 불가(입력 형식 오류·예외)는 ok:false(kind "판정 불가")다. 절대 ok:true 로 넘기지 않는다.
-// - 패턴 검사만으로 모든 민감정보가 안전하다고 간주하지 않는다(알려진 한계는 PR 본문에 적는다).
-// - 형식 규칙은 이 파일 한 곳에 둔다. 응답 가림(auto-review-request.mjs)도 같은 redact 정규식을 쓴다.
-// - 이 모듈은 다른 모듈을 import 하지 않는다(순환 방지).
+// 방식(문법을 해석하지 않는다): 비밀값 이름이 있는 줄에서 이름 뒤쪽을 따옴표·공백·구분 기호로 나눈 조각을 본다. 조각 하나라도 실제 값처럼 보이면 막는다.
+// - 줄 머리 모양(목록·주석·export·ENV), 타입 표기, 구분자 종류는 판정에 쓰지 않는다.
+// - 설정 파일(확장자를 모르는 파일과 PR 제목·본문 포함)은 따옴표 없는 조각도 본다. 코드 파일(kt·java·ts·js·py·go 등)은 따옴표 안 값만 본다. 코드 파일의 주석 줄은 설정 파일처럼 본다.
+// - 값 전체가 참조인 부분(${{…}}, ${VAR}, ${VAR:-}, ${VAR:?…}, $VAR, {{…}})은 먼저 지운다. ${VAR:V}·${VAR:-V} 는 V 를 남긴다.
+// - 이름 줄에 값이 없으면 뒤 5줄의 value·default·블록 스칼라 줄에 같은 판정을 적용한다.
+// - 형식 규칙(가)은 이름과 무관하게 항상 적용한다. 형식 규칙은 이 파일 한 곳에 둔다(응답 가림과 공유).
+// - 패턴 검사만으로 모든 민감정보가 안전하다고 간주하지 않는다(알려진 한계는 PR 본문에 적는다). 이 모듈은 다른 모듈을 import 하지 않는다.
 
 const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
 const INVISIBLE = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
@@ -13,15 +13,13 @@ const LABEL_MAX = 120;
 const UNKNOWN_PATH = "입력";
 const KIND_ASSIGN = "비밀번호·토큰 값 할당";
 const KIND_PATH = "비공개 자료 파일";
+const PENDING_LIMIT = 5;
 
-// 참조(값 전체가 참조이면 실제 값이 아니다). 기본값이 붙은 ${VAR:-x} 는 참조로 보지 않는다.
+// 값 전체가 참조인 부분만 지운다(조각 나누기 전). ${VAR:V}·${VAR:-V} 는 지우지 않는다.
+const REF_REMOVE = [/\$\{\{[\s\S]*?\}\}/g, /\{\{[\s\S]*?\}\}/g, /\$\{[A-Za-z_][\w.]*\}/g, /\$\{[A-Za-z_]\w*:-\}/g, /\$\{[A-Za-z_]\w*:\?[^}]*\}/g];
+// 참조 조각 판정(조각 전체가 참조일 때만 제외).
 const isRef = (v) =>
-  /^\$[A-Za-z_]\w*$/.test(v) ||
-  /^\$\{[^{}:]*\}$/.test(v) ||
-  /^\$\{\{[\s\S]*\}\}$/.test(v) ||
-  /^<[^<>]*>$/.test(v) ||
-  /^%[^%\s]+%$/.test(v) ||
-  /^\{\{[\s\S]*\}\}$/.test(v);
+  /^\$[A-Za-z_]\w*$/.test(v) || /^\$\{[^{}:]*\}$/.test(v) || /^<[^<>]*>$/.test(v) || /^%[^%\s]+%$/.test(v) || /^\{\{[\s\S]*\}\}$/.test(v);
 
 // 형식 규칙. redact: 응답 가림에 쓰는 기존 정규식(없으면 가림에 쓰지 않는다). detect: 외부 전송 검사 정규식.
 // check: 잡힌 뒤 값을 한 번 더 본다(true 면 비밀값). 새 형식은 모두 redact: null 이라 응답 가림 동작은 바뀌지 않는다.
@@ -34,7 +32,7 @@ export const FORMAT_SECRET_RULES = Object.freeze([
   { kind: "서비스 토큰·키", redact: /xox[baprs]-[A-Za-z0-9-]{8,}/g, detect: /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}/ },
   { kind: "서비스 토큰·키", redact: null, detect: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/ },
   { kind: "서비스 토큰·키", redact: /eyJ[A-Za-z0-9_\-.]{4,}/g, detect: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/ },
-  // 값에 숫자가 있을 때만 실제 값으로 본다(Bearer ${TOKEN}·예시 문구 제외). 숫자 확인은 잡힌 값에서만 해 긴 줄에서 되돌아가기가 생기지 않게 한다.
+  // 값에 숫자가 있을 때만 실제 값으로 본다(Bearer ${TOKEN}·예시 문구 제외).
   { kind: "인증 헤더 값", redact: /Bearer\s+\S+/gi, detect: /Bearer\s{1,3}([A-Za-z0-9._~+\/=-]{16,})/i, check: (m) => /\d/.test(m[1]) },
   { kind: "인증 헤더 값", redact: null, detect: /authorization["']?[ \t]{0,3}[:=][ \t]{0,3}["']?(?:(?:bearer|basic|token)[ \t]{1,3})?([A-Za-z0-9+\/=._~-]{16,})/i, check: (m) => /\d/.test(m[1]) },
   {
@@ -48,158 +46,157 @@ export const FORMAT_SECRET_RULES = Object.freeze([
   { kind: "서비스 토큰·키", redact: null, detect: /(?<![A-Za-z0-9])[sr]k_live_[A-Za-z0-9]{16,}/ },
   { kind: "서비스 토큰·키", redact: null, detect: /(?<![A-Za-z0-9])GOCSPX-[A-Za-z0-9_-]{20,}/ },
   { kind: "서비스 토큰·키", redact: null, detect: /(?<![A-Za-z0-9])xapp-[A-Za-z0-9-]{20,}/ },
+  { kind: "서비스 토큰·키", redact: null, detect: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}/ },
   { kind: "서비스 토큰·키", redact: null, detect: /AccountKey=([A-Za-z0-9+\/=]{20,})/, check: (m) => /\d/.test(m[1]) },
   { kind: "인증 토큰 값", redact: null, detect: /_authToken\s*=\s*([^\s"'`$]{16,})/, check: (m) => /\d/.test(m[1]) },
   { kind: "웹훅 주소", redact: null, detect: /hooks\.slack\.com\/services\/T[A-Za-z0-9]{6,}\/B[A-Za-z0-9]{6,}\/[A-Za-z0-9]{8,}/ },
   { kind: "개인키 블록", redact: null, detect: /LS0tLS1CRUdJTi[A-Za-z0-9+\/=]{8,}/ },
-  { kind: "인증 설정 값", redact: null, detect: /"\.dockerconfigjson"\s*:\s*"([A-Za-z0-9+\/=]{20,})"/, check: (m) => /\d/.test(m[1]) },
+  { kind: "인증 설정 값", redact: null, detect: /\.dockerconfigjson["']?\s*[:=]\s*["']?([A-Za-z0-9+\/=]{20,})/, check: (m) => /\d/.test(m[1]) },
   { kind: "인증 설정 값", redact: null, detect: /"auth"\s*:\s*"([A-Za-z0-9+\/=]{12,})"/, check: (m) => /\d/.test(m[1]) },
 ]);
 
 // 응답 가림용 형식 정규식(기존 순서 유지). auto-review-request.mjs 가 키워드 가림 앞에 쓴다.
 export const FORMAT_REDACT_PATTERNS = Object.freeze(FORMAT_SECRET_RULES.filter((r) => r.redact).map((r) => r.redact));
 
-// 검사용 전역 정규식(matchAll 용). 규칙 정의는 위 한 곳이고 여기서는 플래그만 맞춘다.
 const DETECT_RULES = FORMAT_SECRET_RULES.map((r) => ({
   kind: r.kind,
   check: r.check,
   re: new RegExp(r.detect.source, r.detect.flags.includes("g") ? r.detect.flags : `${r.detect.flags}g`),
 }));
 
-// ---- (1) 줄 정규화: 보이지 않는 문자·CR·diff 접두사(+,-,공백) 한 글자를 뗀다. ----
-const normalizeLine = (line) => line.replace(INVISIBLE, "").replace(/\r$/, "").replace(/^[+\- ]/, "");
-
-// ---- (2) 키·값 추출 ----
-const ASSIGN_KEYWORD = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential/gi;
+// ---- 이름 찾기와 제외 ----
+const NAME_KEYWORD = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential/gi;
 const KEY_LEFT = /[A-Za-z0-9_.\-]*$/;
 const KEY_RIGHT = /^[A-Za-z0-9_.\-]*/;
-// 키 뒤 구분자. 그룹 1 은 닫는 따옴표·이스케이프, 그룹 2 는 연산자다. 순서가 중요하다(긴 것 먼저).
-const SEP = /^\\?(["'`]?)[ \t]{0,40}(=>|:=|:[ \t]*[A-Za-z_][\w.<>\[\]|]{0,40}[ \t]*=|=|\|\||\?\?|:-|:|>)/;
-// 따옴표 없는 값은 앞부분이 설정 줄 모양일 때만 본다(코드의 식별자를 막지 않으려는 기준).
-const CONFIG_PREFIX = /^\s*(?:(?:export|ENV|ARG|set)\s+)?(?:[#;\/]+)?[^\s()]*$/i;
-const DIRECTIVE_PREFIX = /^\s*(?:ENV|ARG|export)\s+$/i;
-const EXAMPLE_WORD = /^(?:example|sample|dummy|placeholder|changeme|your|test|fake|redacted|x{4,})$/i;
-const EXCLUDED_KEY = /(?:name|_arn|_url|_id|_file|_path|ref)$/i;
+const EXCLUDED_KEY = /(?:name|_arn|_url|_file|_path|ref)$/i;
+const VAULT_SECRET_ID = /secret_id$/i;
 const DIGEST_KEY = /(?:sha\d*|digest|checksum)$/i;
-const PENDING_LIMIT = 5;
+const isExcludedKey = (key) =>
+  EXCLUDED_KEY.test(key) || (/_id$/i.test(key) && !VAULT_SECRET_ID.test(key)) || DIGEST_KEY.test(key);
 
-// 값 파싱: 따옴표(같은 종류로만 닫는다)면 그 안 전체, 아니면 공백·따옴표·구분 기호 전까지다.
-function parseValue(rest) {
-  const q = /^\\?(["'`])/.exec(rest);
-  if (q) {
-    const body = rest.slice(q[0].length);
-    const end = body.indexOf(q[1]);
-    if (end < 0) return null;
-    let value = body.slice(0, end);
-    if (value.endsWith("\\")) value = value.slice(0, -1);
-    return { value, quoted: true };
-  }
-  const u = /^[^\s"'`,;()<>{}\[\]]*/.exec(rest)[0];
-  return u === "" ? null : { value: u, quoted: false };
-}
+// 조각 나누기 구분자. "=" 는 조각 안에서 다시 나눈다(뒤의 == 는 base64 끝의 패딩이라 조각 판정에 영향이 없다).
+const DELIM = /[\s"'`,;(){}|<>:]+/;
+const EXAMPLE_WORD = /^(?:example|sample|dummy|placeholder|changeme|your|test|fake|redacted|x{4,})$/i;
 
-// ---- (3) 값 판정: 값 전체 기준으로 좁게. 12자 미만은 판정하지 않는다(한계). ----
+// 조각 하나가 실제 값처럼 보이는지. 따옴표 안이면 quoted=true.
 export function looksRealSecret(value, quoted = false) {
   if (typeof value !== "string" || value.length < 12 || /\s/.test(value)) return false;
-  if (quoted && /['"`]/.test(value)) return true; // 다른 종류 따옴표가 든 값은 비밀로 본다
-  if (value.includes("://")) return false; // URL 값은 URL 규칙에서 본다
+  if (quoted && /['"`]/.test(value)) return true; // 다른 종류 따옴표가 든 값
   if (isRef(value)) return false;
   if (value.split(/[-_. \t]+/).some((w) => EXAMPLE_WORD.test(w))) return false;
   if (!quoted) {
-    if (value.includes(":")) return false; // ARN·호스트:포트 형태
+    if (/^[A-Za-z_]\w*(?:\.\w+|\[\d+\])+$/.test(value)) return false; // 점·인덱스로 이은 참조(var.x, data.x.y)
     if (/^[A-Z0-9]+(?:_[A-Z0-9]+)+$/.test(value)) return false; // 환경 변수 이름형
-    if (/^[A-Za-z_]\w*(?:\.\w+|\[\d+\])+$/.test(value)) return false; // 점·인덱스로 이은 참조(var.x, data.x[0].y)
     return /\d/.test(value) && /[A-Za-z]/.test(value);
   }
   if (/\d/.test(value) && /[A-Za-z]/.test(value)) return true;
   return value.length >= 16 && ((/[a-z]/.test(value) && /[A-Z]/.test(value)) || /[!@#$%^&*+=?]/.test(value));
 }
 
-// 키 이름 제외: Name·_arn·_url·_id·_file·_path·Ref 로 끝나는 키, sha·digest·checksum 으로 끝나는 키는 대입 검사에서 뺀다.
-const isExcludedKey = (key) => EXCLUDED_KEY.test(key) || DIGEST_KEY.test(key);
-
-function evaluate(key, prefix, v) {
-  if (isExcludedKey(key)) return false;
-  if (!v.quoted && !CONFIG_PREFIX.test(prefix)) return false;
-  return looksRealSecret(v.value, v.quoted);
+// 따옴표 안 값들을 꺼낸다(같은 종류로만 닫는다). 꺼낸 자리는 공백으로 바꿔 남은 부분을 돌려준다.
+function takeQuoted(s) {
+  const segs = [];
+  let rest = s;
+  for (const re of [/"([^"\n]*)"/g, /'([^'\n]*)'/g, /`([^`\n]*)`/g]) {
+    rest = rest.replace(re, (_, body) => {
+      segs.push(body);
+      return " ";
+    });
+  }
+  return { segs, rest };
 }
 
-// 키워드 한 번의 결과: { kind } | { pending } | null
-function keywordHit(line, m) {
-  const idx = m.index;
-  const kwEnd = idx + m[0].length;
-  const left = KEY_LEFT.exec(line.slice(Math.max(0, idx - 80), idx))[0];
-  const right = KEY_RIGHT.exec(line.slice(kwEnd, kwEnd + 80))[0];
+// 한 덩어리(따옴표 안 또는 따옴표 밖)를 판정한다. 통째로와 조각 단위 둘 다 본다.
+function judgeChunk(chunk, quoted) {
+  if (quoted) {
+    if (looksRealSecret(chunk, true)) return true;
+    return chunk.split(/[\s,;(){}|<>:=]+/).some((p) => looksRealSecret(p, true));
+  }
+  // 따옴표 밖 조각은 "=" 로도 나눈다(base64 끝의 == 패딩은 나눈 뒤 앞부분만 본다).
+  return chunk.split(/=+/).some((p) => looksRealSecret(p, false));
+}
+
+// 이름 뒤쪽 꼬리(최대 300자)를 판정한다. mode: "config" | "code".
+function judgeTail(tail0, mode) {
+  // 키 자체의 닫는 따옴표(JSON·YAML 키)를 먼저 떼고, 참조를 지운 뒤 ${VAR:V} 의 "${VAR:" 머리를 떼어 V 만 남긴다.
+  let tail = tail0.replace(/^\\?["'`]/, " ");
+  for (const re of REF_REMOVE) tail = tail.replace(re, " ");
+  tail = tail.replace(/\$\{[A-Za-z_]\w*:-?/g, " ");
+  const { segs, rest } = takeQuoted(tail);
+  if (segs.some((seg) => judgeChunk(seg, true))) return true;
+  if (mode === "code") return false;
+  return rest.split(DELIM).some((piece) => piece !== "" && judgeChunk(piece, false));
+}
+
+// 줄 모드: 설정 파일이면 config, 코드 파일이면 code. 코드 파일의 주석 줄은 config.
+function lineMode(raw, fileKind) {
+  if (fileKind !== "code") return "config";
+  const body = raw.replace(/^[+\- ]+/, "").trimStart();
+  return /^(?:\/\/|#|\/\*|\*|--|;)/.test(body) ? "config" : "code";
+}
+
+// 이름 줄 뒤에 값이 없다고 보고 다음 줄을 볼지(이름만 있는 줄, 블록 스칼라, k8s·HCL 이름 줄)
+const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*[:=]/.test(t);
+
+function nextLineKind(p, raw) {
+  const t = raw.trim();
+  if (t === "") return { done: false };
+  if (p.kind === "name") {
+    if (/^(?:-\s*)?name\s*[:=]/i.test(t) || /^variable\s/.test(t) || /^\}/.test(t)) return { done: true, kind: null };
+    const vm = /(?:^|[\s,{])(?:value|default)\s*[:=]\s*(.*)$/i.exec(t);
+    if (vm) return { done: true, kind: judgeTail(` ${vm[1]}`, p.mode) ? KIND_ASSIGN : null };
+    return { done: false };
+  }
+  // block: 이름 줄 다음의 첫 값 줄(블록 스칼라 또는 YAML 다음 줄 값). 다음 키 줄이면 값이 없다.
+  if (isKeyLike(t)) return { done: true, kind: null };
+  return { done: true, kind: judgeTail(` ${t}`, p.mode) ? KIND_ASSIGN : null };
+}
+
+// 이름 줄 판정. 값 조각이 있으면 바로, 없고 값을 다음 줄에 둘 모양이면 pending 을 돌려준다.
+function nameLine(raw, mode, m, kwEnd, right, idx) {
+  const left = KEY_LEFT.exec(raw.slice(Math.max(0, idx - 80), idx))[0];
   const key = left + m[0] + right;
-  const prefix = line.slice(0, idx - left.length);
-  const after = line.slice(kwEnd + right.length, kwEnd + right.length + 300);
-  const sep = SEP.exec(after);
-  if (sep) {
-    const rest = after.slice(sep[0].length).replace(/^[ \t]+/, "");
-    if (rest === "") {
-      // 값이 다음 줄에 있는 YAML 키(password:)는 다음 줄을 본다.
-      return sep[2] === ":" && !isExcludedKey(key) ? { pending: { kind: "yaml", key } } : null;
-    }
-    const v = parseValue(rest);
-    return v && evaluate(key, prefix, v) ? { kind: KIND_ASSIGN } : null;
-  }
-  // ENV·ARG·export 뒤 공백 구분(ENV DB_PASSWORD V)
-  if (DIRECTIVE_PREFIX.test(prefix) && /^[ \t]+\S/.test(after)) {
-    const v = parseValue(after.trimStart());
-    return v && evaluate(key, prefix, v) ? { kind: KIND_ASSIGN } : null;
-  }
-  if (!isExcludedKey(key)) {
-    if (after === "" && /name\s*:\s*$/i.test(prefix)) return { pending: { kind: "k8s", key } }; // k8s env 이름 → 다음 value:
-    if (/^\s*variable\s/.test(line)) return { pending: { kind: "hcl", key } }; // Terraform variable → 다음 default =
-  }
+  if (isExcludedKey(key)) return null;
+  const tail = raw.slice(kwEnd + right.length, kwEnd + right.length + 300);
+  if (judgeTail(tail, mode)) return { kind: KIND_ASSIGN };
+  // 값이 다음 줄에 있을 수 있는 모양: k8s·HCL 이름 줄, variable 블록, 키만 있는 줄(블록 스칼라 포함)
+  const beforeKey = raw.slice(0, idx - left.length);
+  const body = raw.replace(/^[\s+\-]+/, ""); // diff 접두사·들여쓰기를 뗀 줄 머리
+  if (/\bname\s*[:=]\s*["']?$/i.test(beforeKey) || /^variable\s/.test(body)) return { pending: { kind: "name", mode } };
+  if (/^\s*["'`]?\s*[:=]?\s*[|>]?\s*$/.test(tail)) return { pending: { kind: "block", mode } };
   return null;
 }
 
-// 다음 줄(최대 PENDING_LIMIT 줄)에서 값을 찾는다. 다음 name·variable·닫는 줄을 만나면 멈춘다.
-function resolvePending(p, line) {
-  const judge = (v) => (v && evaluate(p.key, "", v) ? KIND_ASSIGN : null);
-  if (p.kind === "k8s") {
-    const m = /^\s*value\s*:\s*(.*)$/.exec(line);
-    if (m) return { done: true, kind: judge(parseValue(m[1].trim())) };
-    return /^\s*(?:-\s*)?name\s*:/.test(line) || /^\s*variable\s/.test(line) ? { done: true, kind: null } : { done: false };
-  }
-  if (p.kind === "hcl") {
-    const m = /^\s*default\s*=\s*(.*)$/.exec(line);
-    if (m) return { done: true, kind: judge(parseValue(m[1].trim())) };
-    return /^\s*\}/.test(line) ? { done: true, kind: null } : { done: false };
-  }
-  // yaml: 빈 줄은 건너뛴다. 다음 키(key:)가 나오면 값이 없다.
-  const t = line.trim();
-  if (t === "") return { done: false };
-  if (/^[A-Za-z_][\w.-]*\s*:/.test(t)) return { done: true, kind: null };
-  return { done: true, kind: judge(parseValue(t)) };
-}
-
-// 본문 한 덩어리에서 대입형 비밀값 종류를 찾는다. 없으면 null.
-function assignmentKind(text) {
-  const lines = text.split("\n").map(normalizeLine);
+// 본문 한 덩어리에서 이름 기반 비밀값 종류를 찾는다. 없으면 null.
+function nameKind(text, fileKind) {
+  const lines = text.split("\n").map((l) => l.replace(/\r$/, ""));
   let pending = null;
-  for (const line of lines) {
+  for (const raw0 of lines) {
+    const raw = raw0.replace(INVISIBLE, "");
     if (pending) {
-      const r = resolvePending(pending, line);
+      const r = nextLineKind(pending, raw);
       if (r.done) {
         if (r.kind) return r.kind;
         pending = null;
       } else {
-        pending.left -= 1;
+        pending.left = (pending.left ?? PENDING_LIMIT) - 1;
         if (pending.left <= 0) pending = null;
       }
     }
-    for (const m of line.matchAll(ASSIGN_KEYWORD)) {
-      const r = keywordHit(line, m);
-      if (r?.kind) return r.kind;
-      if (r?.pending) pending = { ...r.pending, left: PENDING_LIMIT };
+    const mode = lineMode(raw, fileKind);
+    for (const m of raw.matchAll(NAME_KEYWORD)) {
+      const idx = m.index;
+      const kwEnd = idx + m[0].length;
+      const right = KEY_RIGHT.exec(raw.slice(kwEnd, kwEnd + 80))[0];
+      const res = nameLine(raw, mode, m, kwEnd, right, idx);
+      if (res?.kind) return res.kind;
+      if (res?.pending) pending = { ...res.pending, left: PENDING_LIMIT };
     }
   }
   return null;
 }
 
-// 형식 규칙 검사. 기존 형식 규칙과 새 형식 규칙을 같은 방식으로 본다.
+// 형식 규칙 검사.
 function formatKind(text) {
   for (const rule of DETECT_RULES) {
     for (const m of text.matchAll(rule.re)) {
@@ -209,18 +206,24 @@ function formatKind(text) {
   return null;
 }
 
-// 본문에서 비밀값 종류를 찾는다. 원문과 보이지 않는 문자를 지운 본을 모두 본다(m3).
-export function findSecretKind(text) {
+// 본문에서 비밀값 종류를 찾는다. fileKind: "code" 또는 "config"(모르면 설정 파일로 본다). 원문과 보이지 않는 문자를 지운 본을 모두 본다.
+export function findSecretKind(text, fileKind = "config") {
   const stripped = text.replace(INVISIBLE, "");
   const forms = stripped === text ? [text] : [text, stripped];
   for (const t of forms) {
-    const kind = formatKind(t) ?? assignmentKind(t);
+    const kind = formatKind(t) ?? nameKind(t, fileKind);
     if (kind !== null) return kind;
   }
   return null;
 }
 
-// 비공개 자료 경로(다). 이름만 본다. .env.example·.env.sample·.env.template 은 허용하고 내용 검사에 맡긴다.
+const CODE_EXT = new Set(["kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "cs", "swift", "scala", "dart", "rb", "php"]);
+export function fileKindOf(path) {
+  const m = /\.([A-Za-z0-9]+)$/.exec(path);
+  return m && CODE_EXT.has(m[1].toLowerCase()) ? "code" : "config";
+}
+
+// 비공개 자료 경로. 이름만 본다. .env.example·.env.sample·.env.template 은 허용하고 내용 검사에 맡긴다.
 export function privatePathKind(path) {
   const base = path.split(/[\\/]/).pop() ?? path;
   if (/^\.env\.(?:example|sample|template)$/i.test(base)) return null;
@@ -238,7 +241,7 @@ export function privatePathKind(path) {
   return null;
 }
 
-// diff 헤더의 경로(이름 바꾸기 전 경로 포함). 본문 줄이 아니라 헤더 줄만 본다.
+// diff 헤더의 경로(이름 바꾸기 전 경로 포함). 헤더 줄만 본다.
 function headerPaths(patch) {
   const out = [];
   for (const line of patch.split("\n")) {
@@ -252,7 +255,7 @@ function headerPaths(patch) {
 function safeLabel(value) {
   const clipped = [...String(value).slice(0, 1000)].slice(0, 400).join("");
   const s = clipped.replace(INVISIBLE, "").replace(CONTROL, " ").trim();
-  if (findSecretKind(s) !== null) return "[비밀값 형태 포함 경로]";
+  if (findSecretKind(s, "config") !== null) return "[비밀값 형태 포함 경로]";
   const cps = [...s];
   return cps.length > LABEL_MAX ? `${cps.slice(0, LABEL_MAX).join("")}…` : s;
 }
@@ -269,19 +272,18 @@ export function checkOutbound(input) {
     if (!Array.isArray(files) || !Array.isArray(texts)) return unknown();
     for (const f of files) {
       if (!f || typeof f !== "object" || typeof f.path !== "string" || typeof f.patch !== "string") return unknown();
-      // 경로: 새 경로와 diff 헤더의 옛 경로(이름 바꾸기)를 모두 본다.
       for (const p of [f.path, ...headerPaths(f.patch)]) {
         const pathKind = privatePathKind(p);
         if (pathKind !== null) return block(pathKind, p);
-        const pathSecret = findSecretKind(p);
+        const pathSecret = findSecretKind(p, "config");
         if (pathSecret !== null) return block(pathSecret, p);
       }
-      const kind = findSecretKind(f.patch);
+      const kind = findSecretKind(f.patch, fileKindOf(f.path));
       if (kind !== null) return block(kind, f.path);
     }
     for (const t of texts) {
       if (!t || typeof t !== "object" || typeof t.label !== "string" || typeof t.text !== "string") return unknown();
-      const kind = findSecretKind(t.text);
+      const kind = findSecretKind(t.text, "config");
       if (kind !== null) return block(kind, t.label);
     }
     return { ok: true };

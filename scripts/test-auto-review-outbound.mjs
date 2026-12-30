@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // RPL-541: 외부 전송 검사(scripts/lib/auto-review-outbound.mjs) 테스트. 오프라인이다. 네트워크·실제 키·유료 호출을 하지 않는다.
 // 가짜 비밀값은 소스에 완성된 형태로 두지 않고 조각을 이어 만든다. 실패 메시지에도 값은 나오지 않아야 한다.
-// 형태별 표(차단 표·통과 표)를 데이터로 두고 반복 실행한다. 차단 표는 "놓치면 실패", 통과 표는 "막으면 실패"다.
+// 형태별 표를 데이터로 두고 반복 실행한다. 차단 표는 "놓치면 실패", 통과 표는 "막으면 실패"다.
+// 기본 경로는 설정 파일(config/app.yaml)이다. 코드 파일(src/*.kt 등)의 규칙은 path 를 따로 준 행으로 본다.
+// 차단 표의 각 행은 들여쓰기·diff 접두사 조합(PREFIXES)으로 자동 확장해 함께 돌린다.
 import assert from "node:assert/strict";
 import { checkOutbound, outboundReason } from "./lib/auto-review-outbound.mjs";
 import { buildReviewRequest } from "./lib/auto-review-request.mjs";
@@ -21,8 +23,9 @@ const F = {
   url: ["postgres", "://", "dbuser", ":", V, "@db.internal"].join(""),
   authHeader: ["authorization", ": ", V, "1"].join(""),
 };
+const PREFIXES = ["", "+", "-", " ", "+    ", "+      - "];
 
-// ---- 차단 표: 각 항목은 외부 전송 전에 막혀야 한다. patch 는 diff 줄이다. ----
+// ---- 차단 표: 각 항목은 외부 전송 전에 막혀야 한다. patch 는 diff 줄이다(기본 경로 config/app.yaml). ----
 const BLOCK_ROWS = [
   // M1 추출: 접두사·형식
   { name: "M1 diff 삭제 접두사 + 설정 대입", patch: `- DB_PASSWORD=${V}` },
@@ -100,9 +103,49 @@ const BLOCK_ROWS = [
   { name: "기존 properties 대입", patch: `+db.password=${V}` },
   { name: "기존 HCL 대입", patch: `+password = "${V}"` },
   { name: "기존 삭제 줄 토큰", patch: `-const k = "${F.ghp}";` },
+  // R2 추가 행(리뷰 지적). 들여쓰기·접두사는 PREFIXES 가 자동으로 더한다.
+  { name: "R2 목록 대입(들여쓰기 6칸)", patch: `      - DB_PASSWORD=${V}` },
+  { name: "R2 목록 password(들여쓰기 2칸)", patch: `  - password: ${V}` },
+  { name: "R2 주석 대입", patch: `# DB_PASSWORD=${V}` },
+  { name: "R2 기본값 콜론 V", patch: `  password: \${DB_PASSWORD:${V}}` },
+  { name: "R2 기본값 :- V", patch: `  DB_PASSWORD: \${DB_PASSWORD:-${V}}` },
+  { name: "R2 dockerconfigjson 따옴표 없음", patch: `  .dockerconfigjson: eyJhdXRocyI6${V}${V}` },
+  { name: "R2 base64 비밀번호 = 끝", patch: `password: ${V}=` },
+  { name: "R2 base64 비밀번호 == 끝", patch: `password: ${V}==` },
+  { name: "R2 한 줄 name·value 형태", patch: `{ name = "DB_PASSWORD", value = "${V}" }` },
+  { name: "R2 블록 스칼라 | 다음 줄 V", patch: `  password: |\n    ${V}` },
+  { name: "R2 따옴표 붙은 k8s name 다음 value", patch: `- name: "DB_PASSWORD"\n  value: ${V}` },
+  { name: "R2 Vault secret_id", patch: `  secret_id: ${V}` },
+  { name: "R2 SendGrid 키(SG. 형식)", patch: `SENDGRID_API_KEY=SG.${V}.Qz7Lm3Vb9Xk` },
+  { name: "R2 redis 사용자 없는 URL", patch: `redis://:${V}@cache.internal` },
+  { name: "R2 URL 비밀번호 pa$$w0rd9", patch: "postgres://app:pa$$w0rd9@db.internal" },
 ];
 
-// ---- 통과 표: 막으면 안 되는 것(오탐 방지). 형식 규칙(가)은 이 표와 무관하게 항상 적용된다. ----
+// 코드 파일 규칙(따옴표 안 값만). path 를 따로 준다.
+const CODE_BLOCK_ROWS = [
+  { name: "코드 파일 따옴표 대입", path: "src/a.kt", patch: `+val password = "${V}"` },
+  { name: "코드 파일 주석 줄의 설정형 대입", path: "src/a.kt", patch: `+// DB_PASSWORD=${V}` },
+];
+
+// 직접 만든 흔한 형태 10개(차단 표 밖). 결과는 따로 보고한다.
+const SELF_ROWS = [
+  { name: "자가1 CI 환경 변수 GITHUB_TOKEN", patch: `GITHUB_TOKEN: ${V}` },
+  { name: "자가2 ini client_secret", patch: `client_secret = "${V}"` },
+  { name: "자가3 XML apiKey 태그", patch: `<apiKey>${V}</apiKey>` },
+  { name: "자가4 JSON camelCase accessToken", patch: `"accessToken": "${V}"` },
+  { name: "자가5 연결 문자열 Password=", patch: `Server=db;Password=${V};` },
+  { name: "자가6 helm values secret:", patch: `secret: ${V}` },
+  { name: "자가7 CLI 플래그 --password=", patch: `  --password=${V}` },
+  { name: "자가8 셸 export SECRET_KEY", patch: `export SECRET_KEY=${V}` },
+  { name: "자가9 YAML 작은따옴표 apiKey", patch: `apiKey: '${V}'` },
+  { name: "자가10 tfvars 스타일 token =", patch: `token = ${V}` },
+];
+
+const TEXT_BLOCK_ROWS = [
+  { name: "목적 본문의 형식 비밀값", texts: [{ label: "PR 본문", text: `설명\n${F.sk}` }] },
+  { name: "목적 제목의 비밀번호 할당", texts: [{ label: "PR 제목", text: `password: ${V}` }] },
+];
+
 const PASS_ROWS = [
   { name: "m1 임의 참조 점 경로(대괄호)", patch: "+password = random_password.db[0].result" },
   { name: "m1 Terraform 변수 참조", patch: "+password = var.db_password" },
@@ -134,18 +177,34 @@ const PASS_ROWS = [
   { name: "m1 ENV 키만 있고 값 없음", patch: "+ENV DB_PASSWORD" },
   { name: "m1 공개 인증서 블록", patch: `+-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUA${V}\n-----END CERTIFICATE-----` },
   { name: "m1 sk- 가 단어 중간에 든 식별자", patch: "+const label = 'risk-management-tool-2024abc';" },
+  // R2 추가 통과 행
+  { name: "R2 빈 기본값 ${VAR:-}", patch: '+password: "${DB_PASSWORD:-}"' },
+  { name: "R2 필수 표시 ${VAR:?…}", patch: '+password: "${DB_PASSWORD:?required}"' },
+  { name: "R2 kt 함수 호출(코드 파일)", path: "src/a.kt", patch: "+val token = jwtService.issueAccessToken2(user1)" },
+  { name: "R2 kt 길이 비교(코드 파일)", path: "src/a.kt", patch: "+if (token.length > 4096)" },
+  { name: "R2 타입 String", patch: "+password: String" },
+  { name: "R2 secrets 상속", patch: "+secrets: inherit" },
+  { name: "R2 runs-on 줄", patch: "+runs-on: ubuntu-latest" },
+  { name: "R2 AWS 시크릿 참조 점 경로", patch: "+password = aws_secretsmanager_secret_version.db_v2.secret_string" },
 ];
 
-const TEXT_BLOCK_ROWS = [
-  { name: "목적 본문의 형식 비밀값", texts: [{ label: "PR 본문", text: `설명\n${F.sk}` }] },
-  { name: "목적 제목의 비밀번호 할당", texts: [{ label: "PR 제목", text: `password: ${V}` }] },
-];
 const TEXT_PASS_ROWS = [
   { name: "목적 본문의 일반 설명", texts: [{ label: "PR 본문", text: "비밀번호 재설정 흐름을 고침. token: string 타입 정리." }] },
 ];
 
-const rowResult = (row) =>
-  checkOutbound({ files: [{ path: row.path ?? "src/a.mjs", patch: row.patch ?? "+x = 1" }], texts: row.texts ?? [] });
+// 행을 실행한다. 경로·텍스트를 주지 않으면 기본 설정 파일 경로와 빈 목적을 쓴다.
+const rowResult = (row, patchOverride) =>
+  checkOutbound({
+    files: [{ path: row.path ?? "config/app.yaml", patch: patchOverride ?? row.patch ?? "+x = 1" }],
+    texts: row.texts ?? [],
+  });
+
+// 들여쓰기·접두사 조합: 행의 각 줄 앞의 diff 접두사(+)를 떼고, 조합 접두사를 모든 줄에 붙인다.
+const variantsOf = (row) => {
+  if (row.path !== undefined || row.texts !== undefined || row.patch === undefined) return [{ label: row.name, patch: row.patch }];
+  const base = row.patch.split("\n").map((l) => l.replace(/^\+/, ""));
+  return PREFIXES.map((p) => ({ label: `${row.name} [접두사 "${p}"]`, patch: base.map((l) => p + l).join("\n") }));
+};
 
 let failures = 0;
 let missedBlock = 0;
@@ -153,25 +212,30 @@ let falseBlock = 0;
 const missedNames = [];
 const falseNames = [];
 function table(title, rows, expectBlock) {
+  let total = 0;
   for (const row of rows) {
-    const r = rowResult(row);
-    const ok = expectBlock ? r.ok === false : r.ok === true;
-    if (!ok) {
-      failures += 1;
-      if (expectBlock) {
-        missedBlock += 1;
-        missedNames.push(row.name);
-      } else {
-        falseBlock += 1;
-        falseNames.push(row.name);
+    for (const v of variantsOf(row)) {
+      total += 1;
+      const r = rowResult(row, v.patch);
+      const ok = expectBlock ? r.ok === false : r.ok === true;
+      if (!ok) {
+        failures += 1;
+        if (expectBlock) {
+          missedBlock += 1;
+          missedNames.push(v.label);
+        } else {
+          falseBlock += 1;
+          falseNames.push(v.label);
+        }
       }
     }
   }
-  console.log(`${title}: ${rows.length}개`);
+  console.log(`${title}: 행 ${rows.length}개, 조합 포함 ${total}건`);
 }
 
-table("차단 표", [...BLOCK_ROWS, ...TEXT_BLOCK_ROWS.map((r) => ({ ...r, patch: "+x = 1" }))], true);
+table("차단 표", [...BLOCK_ROWS, ...CODE_BLOCK_ROWS, ...TEXT_BLOCK_ROWS.map((r) => ({ ...r, patch: "+x = 1" }))], true);
 table("통과 표", [...PASS_ROWS, ...TEXT_PASS_ROWS.map((r) => ({ ...r, patch: "+x = 1" }))], false);
+table("자가 생성 형태 표", SELF_ROWS, true);
 console.log(`놓친 차단 ${missedBlock}건${missedNames.length ? `: ${missedNames.join(" | ")}` : ""}`);
 console.log(`오탐 차단 ${falseBlock}건${falseNames.length ? `: ${falseNames.join(" | ")}` : ""}`);
 
@@ -275,7 +339,7 @@ await check("CI: 막힌 요청은 인증 교환과 Messages 호출 0회로 끝�
   assert.ok(!JSON.stringify(r).includes(F.sk));
 });
 
-// ---- 큰 입력: 정상 종료 ----
+// ---- 큰 입력: 정상 종료(200KB 한 줄·여러 줄·같은 키워드 반복) ----
 await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에도 정상 종료", () => {
   const big = [
     "token".repeat(40000),
@@ -285,13 +349,15 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     "password=" + "b".repeat(190000),
     ("password = \"" + V + "\"\n").repeat(3000),
     "password\n".repeat(30000),
-    ("token: ").repeat(30000),
+    "token: ".repeat(30000),
+    "password: |\n".repeat(20000),
+    "- name: \"DB_PASSWORD\"\n  value: x\n".repeat(8000),
   ];
   for (const text of big) {
-    const r = checkOutbound({ files: [{ path: "a.mjs", patch: text }], texts: [] });
+    const r = checkOutbound({ files: [{ path: "config/big.yaml", patch: text }], texts: [] });
     assert.equal(typeof r.ok, "boolean");
   }
-  assert.equal(checkOutbound({ files: [{ path: "a.mjs", patch: "a".repeat(200000) }], texts: [] }).ok, true);
+  assert.equal(checkOutbound({ files: [{ path: "config/big.yaml", patch: "a".repeat(200000) }], texts: [] }).ok, true);
 });
 
 console.log(`\n대표 판정 ${checks}개 통과`);
