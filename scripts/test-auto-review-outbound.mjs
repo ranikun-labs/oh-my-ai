@@ -119,6 +119,18 @@ const BLOCK_ROWS = [
   { name: "R2 SendGrid 키(SG. 형식)", patch: `SENDGRID_API_KEY=SG.${V}.Qz7Lm3Vb9Xk` },
   { name: "R2 redis 사용자 없는 URL", patch: `redis://:${V}@cache.internal` },
   { name: "R2 URL 비밀번호 pa$$w0rd9", patch: "postgres://app:pa$$w0rd9@db.internal" },
+  // R3 추가 차단 행(산문·문서·표·울타리·AWS 키·무작위 값)
+  { name: "R3 산문 비밀번호 콜론", path: "docs/guide.md", patch: `+비밀번호: ${V}` },
+  { name: "R3 산문 password is", path: "docs/guide.md", patch: `+The password is ${V} for the tenant.` },
+  { name: "R3 산문 백틱 값", path: "docs/guide.md", patch: "+Set the token to `" + V + "` in the console." },
+  { name: "R3 표 셀 값", path: "docs/guide.md", patch: `+| DB_PASSWORD | ${V} |` },
+  { name: "R3 표 셀 한글 키", path: "docs/guide.md", patch: `+| 비밀번호 | ${V} |` },
+  { name: "R3 울타리 안 대입", path: "docs/guide.md", patch: "+```\n+DB_PASSWORD=" + V + "\n+```" },
+  { name: "R3 AWS 시크릿 키 yaml", patch: "+aws_secret_access_key: wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+  { name: "R3 AWS 시크릿 키 산문", path: "docs/guide.md", patch: "+The AWS secret key is wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY here." },
+  { name: "R3 AWS 시크릿 키 코드", path: "src/a.kt", patch: '+val awsSecret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"' },
+  { name: "R3 소문자·숫자 무작위 값", patch: "+password: k3j9x2m7q4w8z1" },
+  { name: "R3 하이픈 무작위 값", patch: "+token: x7Kq-9mPz-2LvB" },
 ];
 
 // 코드 파일 규칙(따옴표 안 값만). path 를 따로 준다.
@@ -186,6 +198,18 @@ const PASS_ROWS = [
   { name: "R2 secrets 상속", patch: "+secrets: inherit" },
   { name: "R2 runs-on 줄", patch: "+runs-on: ubuntu-latest" },
   { name: "R2 AWS 시크릿 참조 점 경로", patch: "+password = aws_secretsmanager_secret_version.db_v2.secret_string" },
+  // R3 추가 통과 행(가짜 이름)
+  { name: "R3 경로 모양 값", patch: "+token: services/dev-identity-e2e/probe-lib" },
+  { name: "R3 단어열 이름 값", patch: "+secretName: platform-tls-2024" },
+  { name: "R3 이슈 키 값", patch: "+token: RPL-541" },
+  { name: "R3 버전 값", patch: "+token: 2.10.4-rc1" },
+  { name: "R3 대문자 상수 이름 값", patch: "+password = DB_CONNECTION_POOL_SIZE_2" },
+  { name: "R3 산문 키워드 뒤 단어", path: "docs/guide.md", patch: "+The token refresh flow is documented here." },
+  { name: "R3 산문 설명 문장", path: "docs/guide.md", patch: "+Set the password in the settings page first." },
+  { name: "R3 시험 코드 예시 단어", path: "src/test/a.test.ts", patch: '+const password = "example-password-2024";' },
+  { name: "R3 시험 코드 경로 식별자", path: "src/test/a.test.ts", patch: '+const token = "tests/fixtures/dev-identity-e2e";' },
+  { name: "R3 UUID 식별자", patch: "+token: 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R3 다이제스트 참조", patch: "+token: ghcr.io/org/app@9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
 ];
 
 const TEXT_PASS_ROWS = [
@@ -200,8 +224,9 @@ const rowResult = (row, patchOverride) =>
   });
 
 // 들여쓰기·접두사 조합: 행의 각 줄 앞의 diff 접두사(+)를 떼고, 조합 접두사를 모든 줄에 붙인다.
-const variantsOf = (row) => {
-  if (row.path !== undefined || row.texts !== undefined || row.patch === undefined) return [{ label: row.name, patch: row.patch }];
+const variantsOf = (row, combos) => {
+  // 목록·주석·표 형태만 접두사 조합을 만든다. 본문 줄 대신 diff 헤더로 된 행은 헤더 형식이 바뀌므로 단일로 둔다.
+  if (!combos || row.texts !== undefined || row.patch === undefined || row.patch.startsWith("diff --git")) return [{ label: row.name, patch: row.patch }];
   const base = row.patch.split("\n").map((l) => l.replace(/^\+/, ""));
   return PREFIXES.map((p) => ({ label: `${row.name} [접두사 "${p}"]`, patch: base.map((l) => p + l).join("\n") }));
 };
@@ -214,7 +239,7 @@ const falseNames = [];
 function table(title, rows, expectBlock) {
   let total = 0;
   for (const row of rows) {
-    for (const v of variantsOf(row)) {
+    for (const v of variantsOf(row, expectBlock)) {
       total += 1;
       const r = rowResult(row, v.patch);
       const ok = expectBlock ? r.ok === false : r.ok === true;
