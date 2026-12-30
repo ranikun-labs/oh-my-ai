@@ -65,7 +65,7 @@ const DETECT_RULES = FORMAT_SECRET_RULES.map((r) => ({
 }));
 
 // ---- 이름 찾기와 제외 ----
-const NAME_KEYWORD = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential/gi;
+const NAME_KEYWORD = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|비밀번호/gi;
 const KEY_LEFT = /[A-Za-z0-9_.\-]*$/;
 const KEY_RIGHT = /^[A-Za-z0-9_.\-]*/;
 const EXCLUDED_KEY = /(?:name|_arn|_url|_file|_path|ref)$/i;
@@ -78,9 +78,22 @@ const isExcludedKey = (key) =>
 const DELIM = /[\s"'`,;(){}|<>:]+/;
 const EXAMPLE_WORD = /^(?:example|sample|dummy|placeholder|changeme|your|test|fake|redacted|x{4,})$/i;
 
+// 식별자 모양: 하이픈·점·밑줄·슬래시로 이은 단어열이 모두 "소문자만", "대문자만", "숫자만"이거나 4자 이하 짧은 영숫자(e2e 등)다.
+// 파일 경로·저장소 경로·버전·dev-identity-e2e·platform-tls-2024·RPL-541 같은 이름을 제외한다.
+// 한 단어 안에 대소문자·숫자가 섞이면 제외하지 않는다. 특수문자(+ = $ ! @ 등)가 있으면 제외하지 않는다(/가 든 base64 AWS 키 포함).
+const NAME_WORD = /^(?:[a-z]+|[A-Z]+|\d+|(?=.*\d)(?=.*[a-z])[a-z0-9]{1,4})$/;
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isIdentifierLike(value) {
+  if (UUID_SHAPE.test(value)) return true;
+  if (!/^[A-Za-z0-9._\-/]+$/.test(value)) return false;
+  const words = value.split(/[-_./]+/);
+  return words.every((w) => w !== "" && NAME_WORD.test(w));
+}
+
 // 조각 하나가 실제 값처럼 보이는지. 따옴표 안이면 quoted=true.
 export function looksRealSecret(value, quoted = false) {
   if (typeof value !== "string" || value.length < 12 || /\s/.test(value)) return false;
+  if (isIdentifierLike(value)) return false;
   if (quoted && /['"`]/.test(value)) return true; // 다른 종류 따옴표가 든 값
   if (isRef(value)) return false;
   if (value.split(/[-_. \t]+/).some((w) => EXAMPLE_WORD.test(w))) return false;
@@ -121,6 +134,8 @@ function judgeTail(tail0, mode) {
   // 키 자체의 닫는 따옴표(JSON·YAML 키)를 먼저 떼고, 참조를 지운 뒤 ${VAR:V} 의 "${VAR:" 머리를 떼어 V 만 남긴다.
   let tail = tail0.replace(/^\\?["'`]/, " ");
   for (const re of REF_REMOVE) tail = tail.replace(re, " ");
+  // 해시 참조: @ 나 sha256: 뒤의 40·64자 16진수는 다이제스트 식별자다.
+  tail = tail.replace(/(?:@|sha256:)[0-9a-f]{40,64}(?![0-9a-f])/gi, " ");
   tail = tail.replace(/\$\{[A-Za-z_]\w*:-?/g, " ");
   const { segs, rest } = takeQuoted(tail);
   if (segs.some((seg) => judgeChunk(seg, true))) return true;
@@ -128,11 +143,52 @@ function judgeTail(tail0, mode) {
   return rest.split(DELIM).some((piece) => piece !== "" && judgeChunk(piece, false));
 }
 
-// 줄 모드: 설정 파일이면 config, 코드 파일이면 code. 코드 파일의 주석 줄은 config.
-function lineMode(raw, fileKind) {
-  if (fileKind !== "code") return "config";
-  const body = raw.replace(/^[+\- ]+/, "").trimStart();
-  return /^(?:\/\/|#|\/\*|\*|--|;)/.test(body) ? "config" : "code";
+// 줄 모드. config: 설정 엄격(따옴표 없는 조각도 본다). code: 따옴표 안 값만. prose: 문장 줄(이름 바로 뒤 구분자·따옴표·표 셀만 본다).
+function lineMode(raw, fileKind, strict) {
+  if (fileKind === "code") {
+    const body = raw.replace(/^[+\- ]+/, "").trimStart();
+    return /^(?:\/\/|#|\/\*|\*|--|;)/.test(body) ? "config" : "code";
+  }
+  if (fileKind === "prose") {
+    if (strict) return "config";
+    // "키: 값" 또는 "키=값" 줄(목록 기호 포함)은 설정 파일처럼 엄격하게 본다.
+    if (/^[+\- ]*[-*]?\s*[A-Za-z_][\w.\-]*\s*[:=]\s*\S/.test(raw)) return "config";
+    return "prose";
+  }
+  return "config";
+}
+
+// 코드 울타리(```, ~~~)가 짝이 맞는 문서만 문장 모드로 본다. 짝이 안 맞거나 울타리 안의 줄은 엄격하게 본다.
+const FENCE = /^[+\- ]*(?:```|~~~)/;
+function fenceStrict(lines, fileKind) {
+  if (fileKind !== "prose") return lines.map(() => false);
+  const count = lines.filter((l) => FENCE.test(l)).length;
+  if (count % 2 === 1) return lines.map(() => true);
+  let inside = false;
+  return lines.map((l) => {
+    if (FENCE.test(l)) {
+      inside = !inside;
+      return true;
+    }
+    return inside;
+  });
+}
+
+// 문장 줄 판정: 이름 바로 뒤의 구분자(: = => is 은/는, key 허용)에 이어진 첫 값, 따옴표·백틱으로 감싼 값, 표 셀 값만 본다.
+const PROSE_SEP = /^\s*(?:(?:key|keys)\s+)?(?::|=>|=(?!=)|(?:is|은|는)(?=\s))\s*/i;
+function proseHit(raw, kwEnd, rightLen) {
+  const rest = raw.slice(kwEnd + rightLen);
+  const { segs } = takeQuoted(rest);
+  if (segs.some((seg) => judgeChunk(seg, true))) return true;
+  const cell = /^\s*\|([^|]*)\|/.exec(rest);
+  if (cell) {
+    const v = cell[1].trim().split(/\s+/)[0] ?? "";
+    if (v && judgeChunk(v.replace(/[.,;:)\]]+$/, ""), false)) return true;
+  }
+  const sep = PROSE_SEP.exec(rest);
+  if (!sep) return false;
+  const token = rest.slice(sep[0].length).trim().split(/\s+/)[0] ?? "";
+  return token !== "" && judgeChunk(token.replace(/[.,;:)\]]+$/, ""), false);
 }
 
 // 이름 줄 뒤에 값이 없다고 보고 다음 줄을 볼지(이름만 있는 줄, 블록 스칼라, k8s·HCL 이름 줄)
@@ -170,9 +226,10 @@ function nameLine(raw, mode, m, kwEnd, right, idx) {
 // 본문 한 덩어리에서 이름 기반 비밀값 종류를 찾는다. 없으면 null.
 function nameKind(text, fileKind) {
   const lines = text.split("\n").map((l) => l.replace(/\r$/, ""));
+  const strict = fenceStrict(lines, fileKind);
   let pending = null;
-  for (const raw0 of lines) {
-    const raw = raw0.replace(INVISIBLE, "");
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(INVISIBLE, "");
     if (pending) {
       const r = nextLineKind(pending, raw);
       if (r.done) {
@@ -183,11 +240,16 @@ function nameKind(text, fileKind) {
         if (pending.left <= 0) pending = null;
       }
     }
-    const mode = lineMode(raw, fileKind);
+    const mode = lineMode(raw, fileKind, strict[i]);
     for (const m of raw.matchAll(NAME_KEYWORD)) {
       const idx = m.index;
       const kwEnd = idx + m[0].length;
       const right = KEY_RIGHT.exec(raw.slice(kwEnd, kwEnd + 80))[0];
+      if (mode === "prose") {
+        const left = KEY_LEFT.exec(raw.slice(Math.max(0, idx - 80), idx))[0];
+        if (!isExcludedKey(left + m[0] + right) && proseHit(raw, kwEnd, right.length)) return KIND_ASSIGN;
+        continue;
+      }
       const res = nameLine(raw, mode, m, kwEnd, right, idx);
       if (res?.kind) return res.kind;
       if (res?.pending) pending = { ...res.pending, left: PENDING_LIMIT };
@@ -220,7 +282,9 @@ export function findSecretKind(text, fileKind = "config") {
 const CODE_EXT = new Set(["kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "cs", "swift", "scala", "dart", "rb", "php"]);
 export function fileKindOf(path) {
   const m = /\.([A-Za-z0-9]+)$/.exec(path);
-  return m && CODE_EXT.has(m[1].toLowerCase()) ? "code" : "config";
+  if (m && CODE_EXT.has(m[1].toLowerCase())) return "code";
+  if (m && /^(?:md|txt)$/i.test(m[1])) return "prose";
+  return "config";
 }
 
 // 비공개 자료 경로. 이름만 본다. .env.example·.env.sample·.env.template 은 허용하고 내용 검사에 맡긴다.
@@ -283,7 +347,7 @@ export function checkOutbound(input) {
     }
     for (const t of texts) {
       if (!t || typeof t !== "object" || typeof t.label !== "string" || typeof t.text !== "string") return unknown();
-      const kind = findSecretKind(t.text, "config");
+      const kind = findSecretKind(t.text, "prose");
       if (kind !== null) return block(kind, t.label);
     }
     return { ok: true };
