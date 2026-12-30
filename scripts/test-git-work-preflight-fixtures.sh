@@ -122,7 +122,7 @@ function validate(input) {
   const templateFields = [...new Set([...report.matchAll(/^- ([\p{L}][\p{L}\p{N} –-]+):/gmu)].map(([, field]) => field))].sort();
   const runtimeFields = [...new Set([...runtime.matchAll(/report_field '([^']+)'/g)].map(([, field]) => field))].sort();
   assertExact(runtimeFields, templateFields, "Runtime Report and Template field set");
-  for (const text of ["Repository Required", "Canonical Repository Required", "Push Remote Required", "Base Branch Required", "--repository", "--canonical-repository", "--push-remote", "--expected-base-branch", "--execution-policy", "--consumer", "git-work-preflight-tree.mjs", "remote get-url", "ls-remote --heads", "Authoritative Canonical Base", "JSON.parse", "result_policy", "Process Exit Code", "pr list --repo", "headRefName", "baseRefName", "headRefOid", "Exact Canonical Merged PR terminal", "active gate deferred until PR terminal probe", "|| true"]) {
+  for (const text of ["Repository Required", "Canonical Repository Required", "Push Remote Required", "Base Branch Required", "--repository", "--canonical-repository", "--push-remote", "--expected-base-branch", "--execution-policy", "--consumer", "git-work-preflight-tree.mjs", "remote get-url", "ls-remote --heads", "Authoritative Canonical Base", "JSON.parse", "result_policy", "Process Exit Code", "pulls?state=all&per_page=100&head=", "headRefName", "baseRefName", "headRefOid", "Exact Canonical Merged PR terminal", "active gate deferred until PR terminal probe", "|| true"]) {
     invariant(runtime.includes(text), `runtime missing '${text}'`);
   }
   invariant(!runtime.includes("eval "), "runtime must not use eval");
@@ -665,29 +665,53 @@ case "$command" in
 esac
 `;
 const fakeGh = String.raw`#!/usr/bin/env bash
-set -euo pipefail
-if [ "$1" = 'repo' ] && [ "$2" = 'view' ]; then
-  case "$3" in
-    ranikun-labs/oh-my-ai|https://github.com/ranikun-labs/oh-my-ai|https://github.com/ranikun-labs/oh-my-ai.git)
-      printf '%s\n' '{"id":"R_CANONICAL","defaultBranchRef":{"name":"master"},"isFork":false,"parent":null,"nameWithOwner":"ranikun-labs/oh-my-ai","url":"https://github.com/ranikun-labs/oh-my-ai"}'
-      ;;
-    https://github.com/aixion1506/oh-my-ai.git)
-      printf '%s\n' '{"id":"R_CANONICAL","defaultBranchRef":{"name":"master"},"isFork":false,"parent":null,"nameWithOwner":"ranikun-labs/oh-my-ai","url":"https://github.com/ranikun-labs/oh-my-ai"}'
-      ;;
-    https://github.com/contributor/oh-my-ai.git)
-      printf '%s\n' '{"id":"R_FORK","defaultBranchRef":{"name":"master"},"isFork":true,"parent":{"id":"R_CANONICAL","nameWithOwner":"ranikun-labs/oh-my-ai"},"nameWithOwner":"contributor/oh-my-ai","url":"https://github.com/contributor/oh-my-ai"}'
-      ;;
-    https://github.com/unrelated/other.git)
-      printf '%s\n' '{"id":"R_UNRELATED","defaultBranchRef":{"name":"master"},"isFork":false,"parent":null,"nameWithOwner":"unrelated/other","url":"https://github.com/unrelated/other"}'
-      ;;
-    *) exit 1 ;;
+set -eo pipefail
+# RPL-685: only REST GET (gh api) is allowed. Every other gh subcommand fails the fixture.
+# Optional fixture variables are read without braces (this text lives inside a JS template literal).
+[ "$1" = 'api' ] || exit 73
+shift
+host_arg=''
+path=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --hostname) host_arg="$2"; shift 2 ;;
+    *) path="$1"; shift ;;
   esac
+done
+callhost="$host_arg"
+[ -n "$callhost" ] || callhost=github.com
+if [ -n "$PREFLIGHT_GH_CALL_LOG" ]; then printf 'api %s %s\n' "$callhost" "$path" >> "$PREFLIGHT_GH_CALL_LOG"; fi
+[ -z "$host_arg" ] || exit 1
+case "$PREFLIGHT_GH_MODE" in
+  rate-limit) echo 'HTTP 403: API rate limit exceeded for user (token detail hidden)' >&2; exit 1 ;;
+  429) echo 'HTTP 429: Too Many Requests' >&2; exit 1 ;;
+  plain-403) echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1 ;;
+esac
+case "$path" in
+  repos/ranikun-labs/oh-my-ai|repos/aixion1506/oh-my-ai)
+    printf '%s\n' '{"node_id":"R_CANONICAL","full_name":"ranikun-labs/oh-my-ai","fork":false,"default_branch":"master","html_url":"https://github.com/ranikun-labs/oh-my-ai"}'
+    exit 0
+    ;;
+  repos/contributor/oh-my-ai)
+    printf '%s\n' '{"node_id":"R_FORK","full_name":"contributor/oh-my-ai","fork":true,"parent":{"node_id":"R_CANONICAL","full_name":"ranikun-labs/oh-my-ai"},"default_branch":"master","html_url":"https://github.com/contributor/oh-my-ai"}'
+    exit 0
+    ;;
+  repos/unrelated/other)
+    printf '%s\n' '{"node_id":"R_UNRELATED","full_name":"unrelated/other","fork":false,"default_branch":"master","html_url":"https://github.com/unrelated/other"}'
+    exit 0
+    ;;
+  repos/ranikun-labs/oh-my-ai/pulls\?*) ;;
+  *) exit 1 ;;
+esac
+if [ "$PREFLIGHT_GH_MODE" = 'pulls-100' ]; then
+  node -e 'process.stdout.write(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ number: i + 1, state: "closed", merged_at: null, draft: false, head: { ref: "other", sha: "c".repeat(40), repo: { node_id: "R_OTHER" } }, base: { ref: "master" } }))))'
   exit 0
 fi
-case "$PREFLIGHT_SCENARIO" in
+# Scenario PR table (gh-shaped), converted to the REST page shape below. A fork owner query gets no canonical records.
+pr_gh_json="$(case "$PREFLIGHT_SCENARIO" in
   canonical-pr-collision)
-    case " $* " in
-      *' --repo ranikun-labs/oh-my-ai '*) printf '%s\n' '[{"headRefName":"feat/shared-git-preflight","baseRefName":"master","headRefOid":"cccccccccccccccccccccccccccccccccccccccc","headRepository":{"id":"R_CANONICAL"},"isDraft":true,"state":"OPEN"}]' ;;
+    case "$path" in
+      *'head=ranikun-labs%3A'*) printf '%s\n' '[{"headRefName":"feat/shared-git-preflight","baseRefName":"master","headRefOid":"cccccccccccccccccccccccccccccccccccccccc","headRepository":{"id":"R_CANONICAL"},"isDraft":true,"state":"OPEN"}]' ;;
       *) printf '%s\n' '[]' ;;
     esac
     ;;
@@ -703,7 +727,8 @@ case "$PREFLIGHT_SCENARIO" in
   malformed-pr-json) printf '%s\n' '{not-json' ;;
   github-unavailable) exit 1 ;;
   *) printf '%s\n' '[]' ;;
-esac
+esac)"
+printf '%s' "$pr_gh_json" | node -e 'let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { let a; try { a = JSON.parse(s); } catch (_) { process.stdout.write(s); return; } if (!Array.isArray(a)) { process.stdout.write(s); return; } process.stdout.write(JSON.stringify(a.map((r, i) => ({ number: i + 1, state: r.state === "OPEN" ? "open" : "closed", merged_at: r.state === "MERGED" ? "2026-12-01T00:00:00Z" : null, draft: r.isDraft, head: { ref: r.headRefName, sha: r.headRefOid, repo: r.headRepository ? { node_id: r.headRepository.id } : null }, base: { ref: r.baseRefName } })))); });' || printf '%s' "$pr_gh_json"
 `;
 fs.writeFileSync(path.join(fakeBin, "git"), fakeGit, { mode: 0o755 });
 fs.writeFileSync(path.join(fakeBin, "gh"), fakeGh, { mode: 0o755 });
@@ -908,6 +933,44 @@ try {
     }
   }
   if (!scenarioFailed) console.log(`passed: ${fixture.scenarios.length}/${fixture.scenarios.length} isolated git-work-preflight runtime fixtures`);
+
+  // RPL-685 REST budget checks. Each case runs the runtime once with the fake gh in a given mode.
+  // A limit signal stops only this lookup with the GitHub 한도 wording; a plain 403 keeps the old wording.
+  const restArgs = ["--repository", repo, "--canonical-repository", "ranikun-labs/oh-my-ai", "--push-remote", "origin", "--expected-base-branch", "master", "--expected-branch-name", "feat/shared-git-preflight", "--execution-policy", "suggest-only", "--consumer", "manual-review", "--provided-evidence", "repository-naming-rule-verified"];
+  const restCases = [
+    { name: "rate-limit", mode: "rate-limit", scenario: "github-unavailable", expect: "GitHub API rate limit reached (GitHub 한도 소진)" },
+    { name: "http-429", mode: "429", scenario: "github-unavailable", expect: "GitHub API rate limit reached (GitHub 한도 소진)" },
+    { name: "plain-403", mode: "plain-403", scenario: "github-unavailable", absent: "GitHub API rate limit reached" },
+    { name: "pulls-100", mode: "pulls-100", scenario: "github-unavailable", expect: "100 or more records" },
+    { name: "fork-pr-owner-query", mode: "", scenario: "draft-pr-verified-fork", expectCall: "head=contributor%3Afeat%2Fshared-git-preflight" },
+  ];
+  for (const restCase of restCases) {
+    const callLog = path.join(root, `rest-${restCase.name}.gh-calls.log`);
+    const result = spawnSync(runtimePath, restArgs, {
+      encoding: "utf8",
+      env: { ...process.env, HOME: fakeHome, PATH: `${fakeBin}:${process.env.PATH}`, PREFLIGHT_SCENARIO: restCase.scenario, PREFLIGHT_GH_MODE: restCase.mode, PREFLIGHT_GH_CALL_LOG: callLog, PREFLIGHT_REPO: repo, PREFLIGHT_GIT_COMMAND_LOG: path.join(root, `rest-${restCase.name}.git-commands.log`), PREFLIGHT_SYSTEM_GIT: systemGit, PREFLIGHT_STATUS_AA: actualBothAdded, PREFLIGHT_STATUS_DD: actualBothDeleted, PREFLIGHT_CLEAN_REPO: cleanRepo },
+    });
+    try {
+      const calls = fs.existsSync(callLog) ? fs.readFileSync(callLog, "utf8").trim().split("\n") : [];
+      assert.ok(calls.length > 0, `${restCase.name}: at least one REST GET expected`);
+      assert.ok(calls.every(line => line.startsWith("api ")), `${restCase.name}: only gh api REST GET may be used`);
+      assert.ok(!calls.some(line => /graphql/i.test(line)), `${restCase.name}: no GraphQL call`);
+      if (restCase.expect) assert.ok(result.stdout.includes(restCase.expect), `${restCase.name}: expected reason text`);
+      if (restCase.absent) assert.ok(!result.stdout.includes(restCase.absent), `${restCase.name}: plain 403 must not claim the limit`);
+      if (restCase.expectCall) assert.ok(calls.some(line => line.includes(restCase.expectCall)), `${restCase.name}: fork owner PR query missing`);
+      assert.ok(!/HTTP 4\d\d|HTTP 5\d\d|API rate limit exceeded/.test(result.stdout + result.stderr), `${restCase.name}: GitHub error text must not be printed`);
+      if (restCase.name !== "fork-pr-owner-query") assert.equal(result.status, 2, `${restCase.name}: fail-closed exit code`);
+    } catch (error) {
+      fs.writeSync(2, `${error?.stack ?? error}\n[진단] rest-case=${restCase.name} exit=${result.status}\n`);
+      process.exitCode = 1;
+      scenarioFailed = true;
+      break;
+    }
+  }
+  // The script itself must not call the GraphQL-backed gh subcommands any more.
+  const runtimeText = fs.readFileSync(runtimePath, "utf8");
+  assert.ok(!/\bgh\s+(repo|pr|issue)\s/.test(runtimeText) && !/graphql/i.test(runtimeText), "runtime must not call gh repo/pr/issue or the GraphQL API");
+  if (!scenarioFailed) console.log("passed: git-work-preflight REST budget checks (rate limit, 429, plain 403, 100-record refusal, fork owner query, no GraphQL)");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

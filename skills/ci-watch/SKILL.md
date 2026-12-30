@@ -15,6 +15,11 @@ metadata:
 - `git push` 또는 PR 생성 직후.
 - hook 안내(`CI가 시작됐을 수 있습니다…`)가 보일 때. 안내는 추정이므로 PR이 없거나 CI가 없는 브랜치면 건너뛴다.
 
+## GitHub 조회 순서 (RPL-685)
+- 코드·변경분·커밋은 로컬 Git, PR·CI는 `gh api` REST GET으로 읽는다.
+- GraphQL은 REST로 할 수 없는 작업(예: Draft 해제, 검수 대화 닫기)에만 쓴다. `gh pr`·`gh issue`·`gh repo view`는 내부에서 GraphQL을 쓸 수 있으니 조회에 기본으로 쓰지 않는다.
+- 같은 HEAD에서 이미 확인한 결과는 다시 조회하지 않는다. `pr-finish`가 기다리는 PR에 별도 반복 조회를 만들지 않는다. 단, 병합 직전 HEAD·체크 재확인은 생략하지 않는다.
+
 ## 실행
 1. 대상 확인: `<owner/repo>`, PR 번호, HEAD 전체 SHA(40자리 소문자 hex, `git rev-parse HEAD`).
 2. 백그라운드로 실행한다(Bash `run_in_background`). 세션을 막지 않는다.

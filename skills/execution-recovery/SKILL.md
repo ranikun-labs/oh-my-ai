@@ -23,6 +23,9 @@ metadata:
 | 권한·sandbox·정책 거부 | 0회 |
 | command not found·의존성 부재 | 0회 |
 | 원인 불명 | 진단 1회 후 중단 |
+| GitHub API 한도 소진 | 0회 |
+
+GitHub API 한도 소진(HTTP 429, 또는 rate limit 문구가 붙은 403)은 그 조회 작업만 BLOCKED로 두고, 다른 작업은 계속한다. 해제 시각은 응답(`x-ratelimit-reset`·`retry-after`)에 있을 때만 적고, 없으면 UNKNOWN으로 둔다. 해제 뒤에는 HEAD를 다시 확인하고 1회만 재개한다. 다른 계정이나 토큰으로 바꿔 우회하지 않는다.
 
 세션 전달 거부(`elevated_session_untrusted_device`)는 `docs/harness/communication-spec.md` §6.5를 따른다.
 
