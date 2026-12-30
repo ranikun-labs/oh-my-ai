@@ -5,7 +5,7 @@
 기준(R1·Delta 정의, 심각도, MAJOR 4유형, Finding 판정 CLOSED/OPEN/UNKNOWN, 재검수 범위)은 `skills/senior/SKILL.md`가 정본이다.
 판정 어휘(`MERGE_READY` / `CHANGES_REQUIRED` / `BLOCKED`)와 저위험 병합 조건은 `instructions/harness.md` 저위험 병합 절과 `skills/dev-main-flow/SKILL.md`가 정본이다. 이 템플릿은 기준을 복사하지 않고 참조만 한다.
 
-자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}` `{CHANGE_DOMAIN}` `{DOMAIN_SKILL_PATHS}` `{COMPLETION_RULES}` `{CHANGED_FILES}` `{CONTRACTS}` `{PURPOSE}` `{FOCUS_QUESTIONS}` `{COVERED}` `{UNCOVERED}`
+자리표시자: `{PR}` `{HEAD}` `{BASE}` `{PREV_HEAD}` `{PREV_FINDINGS}` `{CHECKS}` `{PREFLIGHT_SUMMARY}` `{SCOPE}` `{REVIEWER_ID}` `{WRITER_ID}` `{CHANGE_DOMAIN}` `{DOMAIN_SKILL_PATHS}` `{COMPLETION_RULES}` `{CHANGED_FILES}` `{CONTRACTS}` `{PURPOSE}` `{FOCUS_QUESTIONS}` `{COVERED}` `{UNCOVERED}` `{PREV_REVIEWER_ID}`
 
 필수 항목(빠지면 디스패치하지 않는다): PR, 고정 HEAD 전체 SHA, Base 전체 SHA와 ref, 검수자 id(`{REVIEWER_ID}`), Writer id(`{WRITER_ID}`), 검수 범위, 변경 성격과 전문 Skill 경로(맞는 Skill이 없으면 `없음`), 검수 완료 조건 블록(`{COMPLETION_RULES}`). 외부 검수는 변경 파일 목록과 관련 계약도 필수다.
 
@@ -119,7 +119,12 @@ Preflight: senior 1회 완료
 
 - 외부 AI는 이 Skill을 자동으로 읽지 않는다. 아래 본문을 모두 채워 그대로 전달한다. 자리표시자가 남으면 전달하지 않는다.
 - 자료 범위: 공개 저장소의 공개 자료가 기본이다. 비공개 코드와 내부 자료는 별도 Owner 승인과 보안 계약이 있을 때만 넣는다. 비밀값, 개인정보, 개인 정책, 미해결 보안 결함의 재현 방법은 항상 넣지 않는다.
-- PR이 여러 개면 본문의 '대상' 절을 PR마다 반복한다.
+- 기본 단위는 PR 1개와 고정 HEAD 1개다. 여러 PR을 함께 보는 검수는 PR끼리 실제로 영향을 주는지 확인해야 할 때만 하고, 그 이유를 요청문에 적는다. 그때는 '대상' 절을 PR마다 반복한다.
+- 미완료면 같은 세션에서 미확인 범위만 이어하기 1회를 요청한다.
+- 이어하기 뒤에도 같은 범위가 남거나 새로 확인한 파일·범위가 없으면 같은 세션에서 반복하지 않고, 다른 독립 검수 세션에 인계한다. 진전은 있는데 다른 범위가 남은 경우에만 이어하기를 한 번 더 할 수 있다. 인계받은 세션도 진전 없이 끝나면 멈추고 미확인 범위를 Owner에게 보고한다. 자동으로 다시 부르지 않는다.
+- 인계할 때 보존할 것: 고정 HEAD와 Base, 이미 확인한 원문과 확인한 검수자 id, 기존 지적, 시험 증거, 미확인 범위, 이전 검수자 id.
+- 여러 세션의 증거를 합쳐도 자동으로 완료나 MERGE_READY가 되지 않는다. 현재 규칙에는 합산을 공식 검수로 인정하는 조항이 없다. 최종 판정은 인계받은 검수자 한 명이 자기 이름으로 내고, 이전 세션 확인분은 "이전 검수자 확인"으로 구분해 적는다. 이어받은 검수자는 판정에 꼭 필요한 이전 확인분만 원문으로 다시 확인한다(전체 재검수 아님). Main은 기록만 하고 합산 판정을 만들지 않는다. 공식 인정은 기존 정책을 따른다.
+- 결과는 정확성(지적이 맞는가), 완결성(대상을 다 봤는가), 실행 효율(이어하기·인계 횟수, Owner 추가 개입 횟수, 비용; 모르면 UNKNOWN)을 따로 적는다. 하나가 좋다고 다른 것을 통과로 보지 않는다.
 - 인정되기 전에는 받은 기록 블록을 PR에 그대로 붙이지 않는다. `skills/agent-review/SKILL.md`의 '인정되지 않은 외부 결과 기록 예'로 바꿔 적는다.
 - 외부 경로의 선택과 인정 조건은 `skills/dev-main-flow/SKILL.md`가 정한다. 결과를 공식 검수 기록으로 쓸 수 있는지는 활성 모델 정책이 정한다. 허용되지 않으면 PR 기록은 `Review: NOT_RUN`으로 두고 결과는 참고로 적는다. 요청문을 만들었다고 검수나 유료 호출이 승인된 것은 아니다.
 
@@ -198,11 +203,13 @@ Writer id: {WRITER_ID}
 변경 파일: {CHANGED_FILES}
 관련 계약: {CONTRACTS}
 이미 있는 검증: {CHECKS} (다시 실행하지 않음)
-이미 확인한 파일: {COVERED}
-지금까지의 지적: {PREV_FINDINGS}
+이전 검수자 id: {PREV_REVIEWER_ID} (같은 세션 이어하기면 "같음")
+이미 확인한 파일 (출처: 이전 검수자 확인): {COVERED}
+지금까지의 지적 (출처 표시): {PREV_FINDINGS}
 남은 범위: {UNCOVERED} (PR이 여러 개면 PR마다 따로 적는다)
 
 확인한 파일과 지적은 그대로 두고 남은 범위만 본다. HEAD가 다르면 멈춘다.
+인계이면(이전 검수자 id가 "같음"이 아닐 때): 새 대화이며 작성에 참여하지 않은 검수자다. 이전 확인분은 그대로 믿지 말고, 판정에 꼭 필요한 부분만 원문으로 확인한다. 최종 판정은 자기 이름으로 낸다. 이전 확인분이 섞이면 그 사실을 판정 근거에 적는다.
 
 검수 완료 조건
 {COMPLETION_RULES}
@@ -217,12 +224,24 @@ Writer id: {WRITER_ID}
 출력 순서 (확인 범위는 누적으로 적는다)
 1. 결과 종류: 최종 | 중단 (중단이면 사유)
 2. 판정: MERGE_READY | CHANGES_REQUIRED | BLOCKED 와 근거 한 줄
-3. Coverage: 완료 | 미완료. 확인 파일 n/전체 n (이전 확인분 포함)
-4. 확인 파일 목록과 미확인 파일·범위와 이유
+3. Coverage: 완료 | 미완료. 직접 확인 n / 이전 검수자 확인 n / 전체 n. 직접 또는 이전 확인이 하나라도 빠지면 미완료
+4. 확인 파일 목록(출처 표시)과 미확인 파일·범위와 이유
 5. 위험 등급: 보고만 | Owner 확인
-6. 지적 전체 목록 (이전 지적 포함, 심각도 BLOCKER·MAJOR·MINOR·NOTE)
-7. 검수 환경: 표시된 모델, 요청 강도와 실제 강도를 따로 적는다. 확인하지 못하면 UNKNOWN
-8. 기록 블록: Review, HEAD, Writer, Reviewer, Findings, Coverage, CI, Knowledge 줄 (첫 검수 본문과 같은 형식)
+6. 지적 전체 목록 (이전 지적 포함, 출처 표시, 심각도 BLOCKER·MAJOR·MINOR·NOTE)
+7. 결과 품질을 따로 적는다: 정확성(지적이 맞는가), 완결성(대상을 다 봤는가), 실행 효율(이어하기·인계 횟수, Owner 추가 개입 횟수, 비용; 모르면 UNKNOWN)
+8. 검수 환경: 표시된 모델, 요청 강도와 실제 강도를 따로 적는다. 확인하지 못하면 UNKNOWN
+9. 기록 블록 (아래 형식 그대로)
+
+```
+Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED
+HEAD: {HEAD}
+Writer: {WRITER_ID}
+Reviewer: {REVIEWER_ID}
+Findings: BLOCKER n / MAJOR n / MINOR n — 핵심 1~3줄
+Coverage: 완료 | 미완료 — 직접 확인 n / 이전 검수자 확인 n / 전체 n, 미확인: <없음 | 파일·범위>
+CI: <run 링크> <결과>
+Knowledge: <후보 n건 | 없음>
+```
 ````
 
 ### 재검수 본문 (수정 후)

@@ -52,6 +52,7 @@ const SAMPLE = {
   HEAD,
   BASE: "fedcba9876543210fedcba9876543210fedcba98 (base ref)",
   PREV_HEAD,
+  PREV_REVIEWER_ID: "같음",
   PREV_FINDINGS: "F1 MAJOR 샘플 지적 (src/a.mjs:10)",
   CHECKS: "샘플 CI 20개 성공",
   PREFLIGHT_SUMMARY: "샘플 사전 점검 요약",
@@ -75,7 +76,7 @@ const external = sectionOf(tpl, "## 외부 검수 요청문", "## Knowledge 후�
 const [firstBody, continueBody, reviewBody] = fourTick(external);
 assert.ok(firstBody && continueBody && reviewBody, "three external bodies expected");
 const first = fill(firstBody, SAMPLE);
-const cont = fill(continueBody, SAMPLE);
+const cont = fill(continueBody, SAMPLE); // 같은 세션 이어하기("같음")
 const re = fill(reviewBody, SAMPLE);
 
 // 1. 채운 결과에 자리표시자가 남지 않는다. R1·Delta·외부 본문 3개 모두.
@@ -100,7 +101,7 @@ for (const b of BULLETS) {
 assert.deepEqual(numbered(r1), seq(7), "R1 output numbering");
 assert.deepEqual(numbered(delta), seq(8), "Delta output numbering");
 assert.deepEqual(numbered(first), seq(10), "external first output numbering");
-assert.deepEqual(numbered(cont), seq(8), "external continue output numbering");
+assert.deepEqual(numbered(cont), seq(9), "external continue output numbering");
 assert.deepEqual(numbered(re), seq(8), "external re-review output numbering");
 for (const [label, t] of [["R1", r1], ["Delta", delta], ["외부 첫 검수", first]]) {
   assert.match(t, /^1\. 결과 종류: 최종 \| 중단/m, `${label}: 결과 종류 must be output item 1`);
@@ -200,4 +201,48 @@ assert.equal(judgeRef([passComment]), null, "control: a real same-HEAD MERGE_REA
 assert.notEqual(judgeRef([refComment]), null, "reference result alone must be refused");
 assert.notEqual(judgeRef([passComment, refComment]), null, "reference result after a pass must still be refused");
 
-console.log(`passed: RPL-541 agent-review template completion gate (${BULLETS.length} items, 5 bodies, 1 two-PR body, 2 record parses, 1 reference refusal, 1 negative)`);
+// 12. 이어하기·인계 본문: (가) 같은 세션, (나) 인계 두 가지로 채운다. 인계 필드가 모두 있고, 기록 블록이 읽히고, 미완료 인계 기록은 거부되며, 필드 하나를 빼면 실패한다.
+const HANDOFF_PREV = "sample-prev-reviewer";
+const sameSession = fill(continueBody, { ...SAMPLE, PREV_REVIEWER_ID: "같음" });
+const handoff = fill(continueBody, { ...SAMPLE, PREV_REVIEWER_ID: HANDOFF_PREV });
+for (const [label, t] of [["같은 세션", sameSession], ["인계", handoff]]) {
+  assert.deepEqual(leftovers(t), [], `${label}: placeholder left after fill`);
+  assert.deepEqual(missingItems(t), [], `${label}: completion item missing`);
+  const rec = parseReviewRecord(recordBlockIn(t).replace("Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED", "Review: NOT_RUN"));
+  assert.equal(rec.Review, "NOT_RUN", `${label}: record Review must read`);
+  assert.equal(rec.HEAD, HEAD, `${label}: record HEAD must read`);
+  assert.equal(rec.Writer, SAMPLE.WRITER_ID, `${label}: record Writer must read`);
+  assert.equal(rec.Reviewer, SAMPLE.REVIEWER_ID, `${label}: record Reviewer must read`);
+  assert.match(recordBlockIn(t), /^Coverage: 완료 \| 미완료 — 직접 확인 n \/ 이전 검수자 확인 n \/ 전체 n/m, `${label}: record Coverage line`);
+}
+assert.match(sameSession, /^이전 검수자 id: 같음/m, "same session must say 같음");
+assert.match(handoff, new RegExp(`^이전 검수자 id: ${HANDOFF_PREV}`, "m"), "handoff must name the previous reviewer id");
+// 인계 필드: 하나라도 빠지면 실패해야 한다.
+const HANDOFF_FIELDS = [
+  `이전 검수자 id: ${HANDOFF_PREV}`,
+  "이전 검수자 확인",
+  "직접 확인 n / 이전 검수자 확인 n / 전체 n",
+  "원문으로 확인",
+  "자기 이름으로",
+  "정확성(지적이 맞는가)",
+  "완결성(대상을 다 봤는가)",
+  "실행 효율(",
+  "이전 확인분이 섞이면",
+];
+assert.deepEqual(HANDOFF_FIELDS.filter((f) => !handoff.includes(f)), [], "handoff body must carry every handoff field");
+const withoutPrev = handoff.replace(`이전 검수자 id: ${HANDOFF_PREV}`, "");
+assert.deepEqual(HANDOFF_FIELDS.filter((f) => !withoutPrev.includes(f)), [`이전 검수자 id: ${HANDOFF_PREV}`], "dropping the previous reviewer id must be detected");
+// 미완료 인계 기록: 참고 판정이 MERGE_READY여도 required 판정에서 거부된다. 정상 MERGE_READY는 통과한다.
+const handoffRef = {
+  body: recordBlockIn(handoff)
+    .replace("Review: MERGE_READY | CHANGES_REQUIRED | BLOCKED", "Review: NOT_RUN")
+    .replace("Coverage: 완료 | 미완료 — 직접 확인 n / 이전 검수자 확인 n / 전체 n, 미확인: <없음 | 파일·범위>", "Coverage: 미완료 — 직접 확인 1 / 이전 검수자 확인 2 / 전체 4, 미확인: 파일 b.mjs")
+    + `\n참고 검수: 외부 AI (표시 모델 샘플) — MERGE_READY\n참고 Coverage: 미완료\n추론 강도: 요청 지정 안 함 / 실제 UNKNOWN`,
+  author_association: "MEMBER",
+};
+assert.ok(handoffRef.body.includes("Coverage: 미완료"), "handoff reference must carry incomplete coverage");
+assert.equal(judgeRef([passComment]), null, "control: MERGE_READY passes");
+assert.notEqual(judgeRef([passComment, handoffRef]), null, "unfinished handoff reference after a pass must be refused");
+assert.notEqual(judgeRef([handoffRef]), null, "unfinished handoff reference alone must be refused");
+
+console.log(`passed: RPL-541 agent-review template completion gate (${BULLETS.length} items, 5 bodies, 1 two-PR body, 2 record parses, 1 reference refusal, 2 handoff variants, 1 handoff refusal, 1 negative)`);
