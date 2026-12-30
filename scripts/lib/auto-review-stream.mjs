@@ -19,6 +19,7 @@ export const STREAM_KIND = Object.freeze({
   TOO_LARGE: "크기 상한 초과",
   MALFORMED: "형식 오류",
   ORDER: "이벤트 순서 오류",
+  KIND_MISMATCH: "이벤트 종류 불일치",
 });
 
 const TOKEN_FIELDS = ["input_tokens", "output_tokens"];
@@ -62,7 +63,14 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
       return STREAM_KIND.MALFORMED;
     }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return STREAM_KIND.MALFORMED;
-    const type = typeof obj.type === "string" ? obj.type : ev;
+    // 이벤트 이름(event 줄, 빈 값 제외)과 JSON type 이 둘 다 있으면 같아야 한다. 다르면 종류 불일치다(모르는 이름도 같다).
+    // type 이 있는데 문자열이 아니거나 비었으면 형식 오류, 둘 다 없으면 형식 오류다.
+    const nameGiven = typeof ev === "string" && ev !== "";
+    const typeGiven = obj.type !== undefined;
+    if (typeGiven && (typeof obj.type !== "string" || obj.type === "")) return STREAM_KIND.MALFORMED;
+    if (!nameGiven && !typeGiven) return STREAM_KIND.MALFORMED;
+    if (nameGiven && typeGiven && ev !== obj.type) return STREAM_KIND.KIND_MISMATCH;
+    const type = typeGiven ? obj.type : ev;
     if (type === "ping") return null;
     if (type === "error") return STREAM_KIND.ERROR_EVENT;
     if (!KNOWN_EVENTS.has(type)) return null; // 모르는 이벤트는 무시한다.
@@ -135,7 +143,10 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line === "") {
       if (dataLines.length === 0) {
+        const name = eventName;
         eventName = null;
+        // data 줄 없이 끝난 알려진 이벤트(ping 제외)는 형식 오류다. 모르는 이벤트와 ping 은 그대로 무시한다.
+        if (typeof name === "string" && name !== "" && KNOWN_EVENTS.has(name)) return STREAM_KIND.MALFORMED;
         return null;
       }
       const ev = eventName;
