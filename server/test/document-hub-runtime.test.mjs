@@ -277,7 +277,7 @@ describe("허브 오류", () => {
     for (const name of NAMES) {
       let signal;
       const hub = { call: (_, options) => { signal = options.signal; return new Promise(() => {}); } };
-      assertError(await run(hub, name, ARGS[name], ALICE, { timeoutMs: 5 }), outageCode(name));
+      assertError(await run(hub, name, ARGS[name], callerFor(name), { timeoutMs: 5 }), outageCode(name));
       assert.equal(signal.aborted, true);
     }
   });

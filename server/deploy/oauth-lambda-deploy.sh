@@ -91,7 +91,7 @@ OAUTH_CHATGPT_CLIENT_OFF="${OAUTH_CHATGPT_CLIENT_OFF:-}"    # RPL-605: ChatGPT �
 CHATGPT_DROPPED=0     # 명시 끄기로 ChatGPT 클라이언트 값을 빼기로 했으면 1
 OAUTH_RECONSENT_URL="${OAUTH_RECONSENT_URL:-}"              # 재동의 주소(https, 선택). 비면 함수에 있던 값을 유지한다
 OAUTH_REVOKE_RETRY_ENABLED="${OAUTH_REVOKE_RETRY_ENABLED:-}"  # 예약 폐기 재처리 스위치(true|false, RPL-448 M-20). 비면 함수의 현재 상태를 유지한다
-OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 스위치(on|off, RPL-633, 발효 전). 비면 함수의 현재 상태를 유지한다
+OAUTH_DOCUMENT_SCOPES="${OAUTH_DOCUMENT_SCOPES:-}"              # 문서 권한 단계(on|crud|off, RPL-633, 발효 전). on은 읽기·만들기, crud는 고치기·지우기까지 더한다. 비면 함수의 현재 상태를 유지한다
 OAUTH_DOCUMENT_SCOPES_SINCE="${OAUTH_DOCUMENT_SCOPES_SINCE:-}"  # 문서 권한 기준 시각(epoch 초 10자리). 꺼짐→켜짐이면 필수다. 비면 함수에 있던 값을 유지한다
 OAUTH_DOCUMENT_NOTICE_DATE="${OAUTH_DOCUMENT_NOTICE_DATE:-}"    # 개인정보 안내 시행일(YYYY-MM-DD, UTC 기준). 꺼짐→켜짐과 새 함수 켜기에 필수다. 함수 환경에는 넣지 않는다
 # 서버가 읽는 환경변수 이름(assemble.mjs의 OAUTH_ENV_NAMES·OAUTH_OPTIONAL_ENV_NAMES·OAUTH_DISCONNECT_ENV_NAME·OAUTH_DISCONNECT_ALLOW_ENV_NAME, scheduled-event.mjs의 REVOKE_RETRY_ENV_NAME, document-scopes.mjs의 두 이름, 20개).
@@ -250,8 +250,8 @@ validate_inputs() {
     *) die "환경변수 OAUTH_REVOKE_RETRY_ENABLED는 정확히 true 또는 false여야 합니다 (값은 출력하지 않음)." ;;
   esac
   case "$OAUTH_DOCUMENT_SCOPES" in
-    ""|on|off) ;;
-    *) die "환경변수 OAUTH_DOCUMENT_SCOPES는 정확히 on 또는 off여야 합니다 (값은 출력하지 않음)." ;;
+    ""|on|crud|off) ;;
+    *) die "환경변수 OAUTH_DOCUMENT_SCOPES는 정확히 on, crud 또는 off여야 합니다 (값은 출력하지 않음)." ;;
   esac
   if [ -n "$OAUTH_DOCUMENT_SCOPES_SINCE" ]; then
     [ "$OAUTH_DOCUMENT_SCOPES" != off ] || die "OAUTH_DOCUMENT_SCOPES=off이면 OAUTH_DOCUMENT_SCOPES_SINCE를 주지 않습니다."
@@ -558,6 +558,8 @@ resolve_optional_env() {
 
 # 기준 시각 형식(서버의 documentScopesSince와 같다): epoch 초 10자리이고 아직 오지 않은 시각이 아니다.
 since_ok() { [[ "$1" =~ ^[1-9][0-9]{9}$ ]] && [ "$1" -le "$(date +%s)" ]; }
+# 문서 권한이 켜진 단계(on 또는 crud)인지. 값이 정확히 맞아야 하며 다른 값은 꺼짐이다.
+doc_on() { [ "$1" = on ] || [ "$1" = crud ]; }
 # 개인정보 안내 시행일 확인 함수(document_notice_ok)는 lambda-pilot.sh와 같은 파일에 둔다 (RPL-633).
 source "$(dirname "${BASH_SOURCE[0]}")/document-notice-check.sh"
 
@@ -565,9 +567,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/document-notice-check.sh"
 # 다시 켤 때 옛 동의가 되살아나지 않도록 꺼짐→켜짐에는 최근 10분 안의 기준 시각만 받고, 켜진 동안 기준 시각을 앞으로 되돌리지 않는다.
 resolve_document_scopes() {
   local on=0
-  if [ "$CUR_DOC" = on ]; then on=1; fi
-  if [ "$on" = 1 ] && [ -z "$OAUTH_DOCUMENT_SCOPES" ]; then OAUTH_DOCUMENT_SCOPES=on; fi
-  if [ "$OAUTH_DOCUMENT_SCOPES" != on ]; then
+  if doc_on "$CUR_DOC"; then on=1; fi
+  if [ "$on" = 1 ] && [ -z "$OAUTH_DOCUMENT_SCOPES" ]; then OAUTH_DOCUMENT_SCOPES="$CUR_DOC"; fi
+  # 켜진 동안 on→crud는 기준 시각을 바꾸지 않는다(같은 값이거나 주지 않는다).
+  if [ "$CUR_DOC" = on ] && [ "$OAUTH_DOCUMENT_SCOPES" = crud ] && [ -n "$OAUTH_DOCUMENT_SCOPES_SINCE" ] && [ "$OAUTH_DOCUMENT_SCOPES_SINCE" != "$CUR_DOC_SINCE" ]; then
+    die "on에서 crud로 바꿀 때는 OAUTH_DOCUMENT_SCOPES_SINCE를 바꾸지 않습니다. 값을 주지 마세요. 아무것도 바꾸지 않았습니다."
+  fi
+  if ! doc_on "$OAUTH_DOCUMENT_SCOPES"; then
     [ -z "$OAUTH_DOCUMENT_SCOPES_SINCE" ] || die "문서 권한이 꺼져 있습니다. 켜려면 OAUTH_DOCUMENT_SCOPES=on을 OAUTH_DOCUMENT_SCOPES_SINCE와 함께 주세요. 아무것도 바꾸지 않았습니다."
     OAUTH_DOCUMENT_SCOPES=""
     log "문서 권한: 꺼짐"
@@ -604,7 +610,7 @@ guard_known_names() {
     [ -n "$cur" ] || continue
     if [ "$n" = OAUTH_DISCONNECT_ENABLED ] && [ "$OAUTH_DISCONNECT_ENABLED" != true ]; then continue; fi
     if [ "$n" = OAUTH_REVOKE_RETRY_ENABLED ] && [ "$OAUTH_REVOKE_RETRY_ENABLED" != true ]; then continue; fi
-    if [ "$OAUTH_DOCUMENT_SCOPES" != on ] && { [ "$n" = OAUTH_DOCUMENT_SCOPES ] || [ "$n" = OAUTH_DOCUMENT_SCOPES_SINCE ]; }; then continue; fi
+    if ! doc_on "$OAUTH_DOCUMENT_SCOPES" && { [ "$n" = OAUTH_DOCUMENT_SCOPES ] || [ "$n" = OAUTH_DOCUMENT_SCOPES_SINCE ]; }; then continue; fi
     if [ "$DISC_ADDR_DROPPED" = 1 ] && { [ "$n" = OAUTH_ORIGIN ] || [ "$n" = OAUTH_DISCONNECT_RETURN_URL ]; }; then continue; fi
     if [ "$DISC_ALLOW_DROPPED" = 1 ] && [ "$n" = OAUTH_DISCONNECT_ALLOWED_ACCOUNT_HASHES ]; then continue; fi
     if [ "$RECON_DROPPED" = 1 ] && [ "$n" = OAUTH_RECONSENT_URL ]; then continue; fi
@@ -730,8 +736,8 @@ write_env_file() {
       if [ "$OAUTH_REVOKE_RETRY_ENABLED" = "true" ]; then
         printf ',"OAUTH_REVOKE_RETRY_ENABLED":"true"'
       fi
-      if [ "$OAUTH_DOCUMENT_SCOPES" = on ]; then
-        printf ',"OAUTH_DOCUMENT_SCOPES":"on","OAUTH_DOCUMENT_SCOPES_SINCE":"%s"' "$OAUTH_DOCUMENT_SCOPES_SINCE"
+      if doc_on "$OAUTH_DOCUMENT_SCOPES"; then
+        printf ',"OAUTH_DOCUMENT_SCOPES":"%s","OAUTH_DOCUMENT_SCOPES_SINCE":"%s"' "$OAUTH_DOCUMENT_SCOPES" "$OAUTH_DOCUMENT_SCOPES_SINCE"
       fi
       printf '}}'
     } > "$ENV_FILE"

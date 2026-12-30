@@ -86,7 +86,11 @@ const OPERATIONS = {
   document_hub_delete: {
     operation: "document.delete", writes: true,
     body: a => ({ documentId: a.document_id, expectedVersion: a.expected_version, expectedTitle: a.expected_title }),
-    output: (r, a) => ({ document_id: a.document_id, deleted: true }),
+    // 허브가 지웠다고 확인해 준 응답만 성공이다. 그 밖의 응답은 결과 모름으로 바꾼다.
+    output: (r, a) => {
+      if (r?.deleted !== true) throw new Error("bad delete reply");
+      return { document_id: a.document_id, deleted: true };
+    },
   },
   document_hub_usage: {
     operation: "usage.get",
