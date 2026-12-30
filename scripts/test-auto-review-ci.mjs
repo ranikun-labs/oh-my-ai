@@ -1398,6 +1398,45 @@ await t("워크플로 실제 경로: CRLF 로 저장된 완료 본문도 마커�
   });
 }
 
+// ---- RPL-541 M-01: 중복 키 응답은 ERROR(호출 1회)이고, 그 결과는 완료로 보이지 않으며 Delta 기준점도 되지 않는다 ----
+await t("M-01 CI: 중복 키 응답(NOT_CHECKED 뒤 CHECKED, \\u 숨김 status)은 ERROR·호출 1회·완료 표시 없음·워크플로 기준점 제외", async () => {
+  const COV_OK = COV_IDS.map((item) => ({ item, status: "CHECKED", note: "확인" }));
+  const base = JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: ["src/foo.mjs"], findings: [], missing_context: [], coverage: COV_OK });
+  const TESTS_OK = '{"item":"tests","status":"CHECKED","note":"확인"}';
+  const swap = (from, to) => {
+    assert.equal(base.split(from).length - 1, 1, `치환 대상이 1번이 아님: ${from}`);
+    const out = base.replace(from, to);
+    JSON.parse(out); // JSON.parse 는 통과한다(중복을 조용히 덮는다).
+    return out;
+  };
+  const cases = [
+    ["NOT_CHECKED 뒤 CHECKED 중복", swap(TESTS_OK, '{"item":"tests","status":"NOT_CHECKED","status":"CHECKED","note":"확인"}')],
+    ["\\u 이스케이프로 숨긴 status 중복", swap(TESTS_OK, '{"item":"tests","status":"NOT_CHECKED","stat\\u0075s":"CHECKED","note":"확인"}')],
+  ];
+  const bad = [];
+  for (const [name, text] of cases) {
+    try {
+      const f = capFetch(okResponse(["src/foo.mjs"], { content: [{ type: "text", text }] }));
+      const r = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: f.fetchImpl, git: fakeGit(["src/foo.mjs"]) });
+      assert.equal(r.status, "ERROR", `status=${r.status}`);
+      assert.equal(r.api_calls, 1, "호출 횟수");
+      assert.equal(r.verdict, null, "판정이 결과에 남음");
+      assert.equal(r.reason, "응답 검증 실패: 판정 내부 객체에 중복 키가 있음", r.reason);
+      const md = renderComment(r);
+      assert.ok(!md.includes("- 상태: COMPLETED") && !md.includes("- verdict: MERGE_READY"), "완료로 표시됨");
+      const dir = mkdtempSync(join(tmpdir(), "rpl541-m01-"));
+      const file = join(dir, "c.json");
+      writeFileSync(file, JSON.stringify([{ id: 10, user: { login: "github-actions[bot]" }, body: md }]));
+      const list = runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: file, ctx: ctxFor("ai-review", { AI_REVIEW_MODEL: REQUEST_MODEL }) });
+      assert.equal(list.code, 0, list.stderr);
+      assert.equal(list.outputs.prev_head, "", "Delta 기준점으로 선택됨");
+    } catch (e) {
+      bad.push(`${name}: ${String(e.message).split("\n")[0]}`);
+    }
+  }
+  assert.deepEqual(bad, [], `실패한 사례 ${bad.length}건`);
+});
+
 // ---- RPL-541 MINOR-1·MINOR-2·NOTE: 합류점 기준, 판정 불가 검수 제외, 범위 미판정 표기 ----
 const mbLines = (md) => md.split("\n").filter((l) => l.startsWith("- 합류점: "));
 const scopeLinesOf = (md) => md.split("\n").filter((l) => l.startsWith("- 검수 범위: "));

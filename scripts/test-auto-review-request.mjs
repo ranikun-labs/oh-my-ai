@@ -1112,6 +1112,63 @@ await check("coverage: 프롬프트는 끝까지 보기·NOT_CHECKED·NOT_APPLIC
   for (const id of COVERAGE_IDS) assert.ok(s.includes(id), `항목 ID 없음: ${id}`);
 });
 
+// ---- RPL-541 M-01: JSON 문자열의 중복 키(객체 안·\u 이스케이프 숨김 포함)는 마지막 값으로 덮이지 않고 ERROR 다 ----
+// 정상 응답을 JSON 문자열로 만든 뒤 문자열 치환으로 중복 키를 끼운다. 치환이 정확히 한 번 일어났는지 단언한다.
+const INNER_DUP = "판정 내부 객체에 중복 키가 있음";
+const swapOnce = (text, from, to) => {
+  const n = text.split(from).length - 1;
+  assert.equal(n, 1, `치환 대상이 ${n}번 나온다: ${from}`);
+  const out = text.replace(from, to);
+  JSON.parse(out); // 중복 키가 있어도 JSON.parse 는 통과해야 한다(그래서 검사가 필요하다).
+  return out;
+};
+const TESTS_OBJ = '{"item":"tests","status":"CHECKED","note":"docs/a.md 확인"}';
+const coveredText = () => JSON.stringify(verdict({ coverage: covAll("CHECKED") }));
+const parseText = (text) => parseReviewResponse(apiResponse(text), ["docs/a.md"]);
+const expectInnerDup = (text) => {
+  const r = parseText(text);
+  assert.equal(r.status, "ERROR", `status: ${r.status} ${r.reason}`);
+  assert.equal(r.reason, INNER_DUP);
+  assert.equal(r.verdict, null);
+};
+
+await check("M-01 사례1: tests 항목 status NOT_CHECKED 뒤 CHECKED 중복(마지막 값이 CHECKED 로 덮임)은 ERROR", () => {
+  expectInnerDup(swapOnce(coveredText(), TESTS_OBJ, '{"item":"tests","status":"NOT_CHECKED","status":"CHECKED","note":"docs/a.md 확인"}'));
+});
+await check("M-01 사례2: coverage 항목 item 중복은 ERROR", () => {
+  expectInnerDup(swapOnce(coveredText(), TESTS_OBJ, '{"item":"tests","item":"tests","status":"CHECKED","note":"docs/a.md 확인"}'));
+});
+await check("M-01 사례3: coverage 항목 note 중복은 ERROR", () => {
+  expectInnerDup(swapOnce(coveredText(), TESTS_OBJ, '{"item":"tests","status":"CHECKED","note":"docs/a.md 확인","note":"다른 근거"}'));
+});
+await check("M-01 사례4: \\u 이스케이프로 숨긴 status 중복(stat\\u0075s)은 ERROR", () => {
+  expectInnerDup(swapOnce(coveredText(), TESTS_OBJ, '{"item":"tests","status":"NOT_CHECKED","stat\\u0075s":"CHECKED","note":"docs/a.md 확인"}'));
+});
+await check("M-01 사례5: 순서를 바꾼 CHECKED 뒤 NOT_CHECKED 중복은 ERROR", () => {
+  expectInnerDup(swapOnce(coveredText(), TESTS_OBJ, '{"item":"tests","status":"CHECKED","status":"NOT_CHECKED","note":"docs/a.md 확인"}'));
+});
+await check("M-01 사례6: findings 항목의 severity 중복(MAJOR 뒤 MINOR)은 ERROR", () => {
+  const text = swapOnce(JSON.stringify(withFindings([finding()], { major: 1 })), '"severity":"MAJOR"', '"severity":"MAJOR","severity":"MINOR"');
+  expectInnerDup(text);
+});
+await check("M-01 사례7: 최상위 키 중복은 기존 사유 문구를 그대로 쓴다", () => {
+  const text = swapOnce(coveredText(), '{"verdict":"MERGE_READY"', '{"verdict":"CHANGES_REQUIRED","verdict":"MERGE_READY"');
+  const r = parseText(text);
+  assert.equal(r.status, "ERROR");
+  assert.equal(r.reason, "판정 최상위 키가 중복됨");
+});
+await check("M-01 정상: 항목마다 같은 키 이름이 있는 것은 정상이고, note 안의 \"status\": 글자·따옴표·중괄호도 키가 아니다", () => {
+  const cov = covAll("CHECKED", { tests: { status: "NOT_APPLICABLE", note: '근거 "status": {"item":"tests","status":"NOT_CHECKED"} 확인' } });
+  const r = parseText(JSON.stringify(verdict({ coverage: cov })));
+  assert.equal(r.status, "OK", `${r.reason}`);
+  assert.equal(r.coverage.not_checked, 0);
+  assert.equal(r.coverage.not_applicable, 1);
+});
+await check("M-01 정상: 다른 객체에 같은 이름의 키가 있는 것은 중복이 아니다(findings 와 coverage 의 status)", () => {
+  const r = parseReviewResponse(apiResponse({ ...withFindings([finding()], { major: 1 }) }), ["docs/a.md"]);
+  assert.equal(r.status, "OK", r.reason);
+});
+
 if (failures > 0) {
   console.log(`FAILED: ${failures}`);
   process.exit(1);
