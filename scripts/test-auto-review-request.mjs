@@ -931,8 +931,8 @@ await check("목적 절 우선: 상한 안에 들어가면 본문을 그대로 �
 });
 
 // 프롬프트 버전 고정: 문구가 바뀌면 PROMPT_VERSION 과 아래 sha256 을 함께 올린다(버전만 두고 문구를 바꾸면 실패).
-const PINNED_PROMPT_VERSION = "auto-review-prompt-v2";
-const PINNED_PROMPT_SHA256 = "a33478b4a72517635596a5b6fcb6827c70020b9c0726dc0487b35b84a2b05364";
+const PINNED_PROMPT_VERSION = "auto-review-prompt-v3";
+const PINNED_PROMPT_SHA256 = "dbed2340be4b4f4620450e4b2985d828ddef816075d415a1997ba19ba5b011b4";
 
 await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이 고정값과 같다", () => {
   const r = buildReviewRequest(baseReq());
@@ -946,7 +946,9 @@ await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이
 
 await check("F1 확인 질문: 병합 판단에 꼭 필요하고 변경분으로 답할 수 없는 것만, 최대 3개, 시험·CI 결과 질문은 제외", () => {
   const sys = buildReviewRequest(baseReq()).request.system;
-  assert.ok(sys.includes("병합 가능 여부 판단에 꼭 필요한데 변경분으로 답할 수 없는 확인 질문만"), "필수 판단 기준 문구 없음");
+  // RPL-541 v3: 확인 질문 범위와 확인 질문이 아닌 필수 맥락 부족의 처리를 나눠 적는다.
+  assert.ok(sys.includes("확인 질문 중에서는 병합 가능 여부 판단에 꼭 필요한데 변경분으로 답할 수 없는 것만 missing_context 에 적는다"), "필수 판단 기준 문구 없음");
+  assert.ok(sys.includes("확인 질문이 아닌 필수 맥락 부족은 앞 규칙대로 적는다"), "확인 질문 외 맥락 부족 처리 문구 없음");
   assert.ok(sys.includes("최대 3개"), "최대 개수 문구 없음");
   assert.ok(sys.includes("비슷한 것은 합친다"), "중복 합치기 문구 없음");
   assert.ok(sys.includes("시험 실행이나 CI 결과를 묻는 질문은 적지 않는다"), "시험·CI 질문 제외 문구 없음");
