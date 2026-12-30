@@ -568,6 +568,7 @@ function classifyProse(needles, facts) {
   };
   const approximate = [];
   // 1차: 그대로·정규화 일치를 먼저 확정하고, 대응 초안 문장을 점유한다.
+  // (시각 자료 검사는 아래 checkPublishDraft의 visual 단위에서 따로 한다.)
   for (const needle of needles) {
     const value = normProse(needle);
     if (boundedIncludes(facts.plain, normCell(needle))) {
@@ -657,6 +658,10 @@ export function extractUnits(text) {
     units.push({ kind: "number", label: token.trim(), needles: [token.trim()], match: "number" });
   }
   for (const url of new Set(source.match(URL_TOKEN) || [])) units.push({ kind: "link", label: url, needles: [url] });
+  // RPL-684: 승인 원본의 그림은 이름이 있으면 이름으로, 없으면 개수로 초안과 맞춘다.
+  for (const el of visualElements(prose)) {
+    units.push({ kind: "visual", label: el.name ? `그림: ${el.name}` : `그림(이름 없음): ${el.kind}`, name: el.name, needles: [] });
+  }
   const sentences = proseSentences(prose);
   if (sentences.length > 0) units.push({ kind: "prose", label: "본문 문장", needles: sentences });
   return units;
@@ -699,6 +704,7 @@ function draftFacts(draft) {
     hasDiagramSource: /```\s*(mermaid|plantuml|dot|graphviz)\b/i.test(raw) || /ac:name="(mermaid[^"]*|plantuml|drawio|gliffy|inc-drawio)"/i.test(raw),
     hasVisual: /<svg[\s>]/i.test(raw) || /ac:name="(drawio|gliffy|inc-drawio|mermaid[^"]*)"/i.test(raw) || /<ac:image[\s>]/i.test(raw),
     hasMath: pairSpans(raw, { open: /\$\$/g, close: /\$\$/g, minBody: 1 }).length > 0 || /ac:name="(mathblock|math|latex[^"]*|mathinline)"/i.test(raw),
+    visuals: draftVisuals(prose),
   };
 }
 
@@ -762,7 +768,12 @@ export function checkPublishDraft(draft, { original } = {}) {
   if (!baseline.structure) missing.push({ kind: "baseline", label: "구조도·표·코드 같은 구조 자료가 없음" });
 
   if (typeof original === "string" && original.trim()) {
+    const visualUnits = [];
     for (const unit of extractUnits(original)) {
+      if (unit.kind === "visual") {
+        visualUnits.push(unit);
+        continue;
+      }
       if (unit.kind === "prose") {
         const { normalized, similar, gone } = classifyProse(unit.needles, facts);
         if (normalized.length > 0) formatChanged.push({ kind: "prose", label: `${unit.label} 표기만 변경(문장부호·공백·강조)`, detail: `${normalized.length}/${unit.needles.length}문장` });
@@ -790,6 +801,7 @@ export function checkPublishDraft(draft, { original } = {}) {
         renderUnverified.push({ kind: "ui", label: unit.label });
       }
     }
+    matchVisualUnits(visualUnits, facts.visuals, missing, renderUnverified);
   }
   return {
     verdict: missing.length === 0 ? "PASS" : "BLOCK",
@@ -813,5 +825,445 @@ export function formatReport(report) {
     ...report.render_unverified.map(line),
   ];
   if (report.missing.length > 20) out.splice(22, 0, `  … 외 ${report.missing.length - 20}건`);
+  return out.join("\n");
+}
+
+// ── RPL-684: 시각 자료(그림·원본) 검사 ─────────────────────────────────
+// 그림은 본문에 보이는 이미지(figure media-single, 마크다운 이미지, img, svg, ac:image)만 센다.
+// media-group(파일 카드)은 그림이 아니다. 모든 탐색은 indexOf와 한 태그 안의 짧은 정규식만 쓴다 (RPL-373).
+
+const PENDING_VISUAL = "[시각 자료 첨부 예정:";
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|html?)$/i;
+
+function baseName(ref) {
+  if (!ref) return null;
+  const clean = String(ref).trim().split(/\s+/)[0].split(/[?#]/)[0];
+  return clean.split(/[\\/]/).pop() || null;
+}
+
+function altName(alt) {
+  const value = String(alt ?? "").trim();
+  return IMAGE_EXT.test(value) ? value : null;
+}
+
+function attrOf(tag, name) {
+  const match = tag.match(new RegExp(`\\s${name}="([^"]*)"`));
+  return match ? match[1] : null;
+}
+
+// 여는 태그가 media-single인 figure만 돌려준다. 파일 카드(media-group)는 제외한다.
+function figureSpans(text) {
+  return pairSpans(text, { open: /<figure\b/gi, close: /<\/figure>/gi, tagEnd: true })
+    .filter((span) => span.full.slice(0, span.full.indexOf(">") + 1).includes('data-type="media-single"'));
+}
+
+// data-type="media" 요소(그림과 파일 카드 공통). at은 text 안의 위치.
+// 앞에서부터 한 번만 훑는다: `<`마다 다음 `>`까지만 본다 (`<[^>]*…>`는 닫는 `>`가 없을 때 O(n²)가 된다).
+function mediaTags(text) {
+  const out = [];
+  let pos = 0;
+  for (;;) {
+    const lt = text.indexOf("<", pos);
+    if (lt === -1) break;
+    const gt = text.indexOf(">", lt + 1);
+    if (gt === -1) break;
+    const tag = text.slice(lt, gt + 1);
+    if (tag.includes('data-type="media"')) {
+      out.push({
+        at: lt,
+        id: attrOf(tag, "data-id")?.toLowerCase() ?? null,
+        collection: attrOf(tag, "data-collection"),
+        alt: attrOf(tag, "data-alt"),
+      });
+    }
+    pos = gt + 1;
+  }
+  return out;
+}
+
+function indexesAll(text, needle) {
+  const out = [];
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + needle.length)) out.push(at);
+  return out;
+}
+
+// 본문(또는 원본 prose)에서 그림 요소를 찾는다. name은 파일 이름을 알 수 있을 때만 채운다.
+function visualElements(prose) {
+  const els = [];
+  for (const span of figureSpans(prose)) {
+    const media = mediaTags(span.full)[0];
+    if (media) els.push({ kind: "figure", name: altName(media.alt) });
+  }
+  // 길이 상한은 선형 시간을 위한 것이다(열린 기호가 많은 입력에서 한 시작점당 스캔을 제한한다).
+  for (const match of prose.matchAll(/!\[([^\]\n]{0,300})\]\(([^)\n]{0,1000})\)/g)) {
+    els.push({ kind: "markdown", name: baseName(match[2]) });
+  }
+  for (const match of prose.matchAll(/<img\b[^>]{0,2000}>/gi)) {
+    els.push({ kind: "img", name: baseName(attrOf(match[0], "src")) });
+  }
+  pairSpans(prose, { open: /<svg\b/gi, close: /<\/svg>/gi, tagEnd: true }).forEach(() => els.push({ kind: "svg", name: null }));
+  const opens = indexesAll(prose, "<ac:image");
+  const closes = indexesAll(prose, "</ac:image>");
+  opens.forEach((at, i) => {
+    const close = closes[lowerBound(closes, at)] ?? Infinity;
+    const end = Math.min(close, opens[i + 1] ?? Infinity, prose.length);
+    const file = prose.slice(at, end).match(/ri:filename="([^"]*)"/);
+    els.push({ kind: "acimage", name: file ? baseName(file[1]) : null });
+  });
+  return els;
+}
+
+// 첨부 예정 표시의 파일 이름 목록.
+function pendingVisualNames(text) {
+  const out = [];
+  let close = -2; // 캐시: 닫는 대괄호 위치(-1은 없음). 같은 위치를 반복해서 찾지 않는다.
+  for (const at of indexesAll(text, PENDING_VISUAL)) {
+    const start = at + PENDING_VISUAL.length;
+    if (close !== -1 && close < start) close = text.indexOf("]", start);
+    out.push((close === -1 ? text.slice(start, start + 200) : text.slice(start, close)).trim());
+  }
+  return out;
+}
+
+function draftVisuals(prose) {
+  const els = visualElements(prose);
+  const pending = pendingVisualNames(prose);
+  return {
+    count: els.length + pending.length,
+    names: new Set(els.map((el) => el.name).filter(Boolean)),
+    pending: new Set(pending),
+  };
+}
+
+// 이름이 있는 그림은 이름으로, 없는 그림은 남은 개수로 대응시킨다.
+function matchVisualUnits(units, visuals, missing, renderUnverified) {
+  let used = 0;
+  const unnamed = [];
+  for (const unit of units) {
+    if (!unit.name) {
+      unnamed.push(unit);
+      continue;
+    }
+    if (visuals.pending.has(unit.name)) {
+      renderUnverified.push({ kind: "visual", label: unit.label, detail: "첨부 전" });
+      used += 1;
+    } else if (visuals.names.has(unit.name)) {
+      renderUnverified.push({ kind: "visual", label: unit.label });
+      used += 1;
+    } else {
+      missing.push({ kind: "visual", label: unit.label, detail: "같은 이름의 그림이 초안에 없음" });
+    }
+  }
+  let spare = visuals.count - used;
+  for (const unit of unnamed) {
+    if (spare > 0) {
+      renderUnverified.push({ kind: "visual", label: unit.label, detail: "이름이 없어 개수로 대응" });
+      spare -= 1;
+    } else {
+      missing.push({ kind: "visual", label: unit.label, detail: "초안에 그림 개수가 부족함" });
+    }
+  }
+}
+
+// ── 시각 자료 게시 판정 (visual 하위 명령) ──────────────────────────────
+
+export class VisualInputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "VisualInputError";
+  }
+}
+
+export const VISUAL_STEPS = ["prepare", "attach", "body", "download", "render"];
+const MEDIA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REF_CATEGORY = {
+  link: "스타일·링크", script: "스크립트", img: "이미지·미디어", image: "이미지·미디어",
+  source: "이미지·미디어", embed: "이미지·미디어", video: "이미지·미디어", audio: "이미지·미디어",
+  iframe: "프레임", use: "참조", css: "CSS 글꼴·이미지",
+};
+
+function validName(name) {
+  return typeof name === "string" && name.length > 0 && name.length <= 255 && name === name.trim()
+    && name !== "." && !name.includes("..") && !/[\\/\u0000]/.test(name);
+}
+
+// manifest 검사. 잘못되면 VisualInputError(종료 2).
+export function parseVisualManifest(input) {
+  const bad = (why) => {
+    throw new VisualInputError(why);
+  };
+  if (!input || typeof input !== "object" || input.schema !== 1) bad("schema는 1이어야 합니다");
+  if (typeof input.content_id !== "string" || !/^\d+$/.test(input.content_id)) bad("content_id는 숫자 문자열이어야 합니다");
+  if (!Array.isArray(input.files) || input.files.length === 0) bad("files가 비어 있습니다");
+  const files = input.files.map((f, i) => {
+    if (!f || typeof f !== "object") bad(`files[${i}]가 객체가 아닙니다`);
+    if (!validName(f.name)) bad(`files[${i}].name이 잘못되었습니다(경로 구분자·..·빈 이름 금지)`);
+    if (f.role !== "preview" && f.role !== "source") bad(`files[${i}].role은 preview 또는 source여야 합니다`);
+    if (typeof f.path !== "string" || f.path.trim() === "") bad(`files[${i}].path가 없습니다`);
+    if (typeof f.media_id !== "string" || !MEDIA_UUID.test(f.media_id)) bad(`files[${i}].media_id 형식이 잘못되었습니다`);
+    const source = f.source === undefined ? [] : f.source;
+    if (!Array.isArray(source) || source.some((s) => typeof s !== "string")) bad(`files[${i}].source는 파일 이름 배열이어야 합니다`);
+    return {
+      name: f.name,
+      role: f.role,
+      path: f.path,
+      media_id: f.media_id.toLowerCase(),
+      source,
+      source_note: typeof f.source_note === "string" ? f.source_note.trim() : "",
+    };
+  });
+  const byName = new Map();
+  for (const f of files) {
+    if (byName.has(f.name)) bad("파일 이름이 중복됩니다");
+    byName.set(f.name, f);
+  }
+  const linked = new Set();
+  for (const f of files.filter((x) => x.role === "preview")) {
+    if (f.source.length === 0 && !f.source_note) bad("preview에 원본(source) 연결 또는 source_note가 없습니다");
+    for (const s of f.source) {
+      const target = byName.get(s);
+      if (!target || target.role !== "source") bad("preview의 source가 원본 파일을 가리키지 않습니다");
+      linked.add(s);
+    }
+  }
+  for (const f of files.filter((x) => x.role === "source")) {
+    if (!linked.has(f.name)) bad("원본이 어떤 그림에도 연결되지 않았습니다");
+  }
+  return { schema: 1, content_id: input.content_id, files };
+}
+
+// 첨부 목록 응답을 {results, incomplete}로 정규화한다. 다음 페이지 표시가 있으면 incomplete다.
+export function normalizeAttachments(raw) {
+  const results = Array.isArray(raw) ? raw
+    : Array.isArray(raw?.data?.results) ? raw.data.results
+      : Array.isArray(raw?.results) ? raw.results : null;
+  if (!results) throw new VisualInputError("첨부 목록 형식이 아닙니다");
+  const present = (v) => v !== undefined && v !== null && v !== false && v !== "";
+  const scopes = [raw, raw?.data].filter((o) => o && typeof o === "object" && !Array.isArray(o));
+  const incomplete = scopes.some((o) => present(o.cursor) || present(o.next) || present(o.nextCursor)
+    || present(o.next_cursor) || present(o._links?.next)
+    || (o.pageInfo && typeof o.pageInfo === "object" && o.pageInfo.hasNextPage !== false));
+  return { results, incomplete };
+}
+
+// 렌더 관찰 결과 검사. 잘못되면 VisualInputError(종료 2).
+export function parseRenderObservations(raw) {
+  const bad = (why) => {
+    throw new VisualInputError(why);
+  };
+  if (!raw || !Array.isArray(raw.observations)) bad("observations 배열이 없습니다");
+  return raw.observations.map((o) => {
+    if (!o || typeof o !== "object") bad("observations 항목이 객체가 아닙니다");
+    if (o.surface !== "pdf" && o.surface !== "web") bad("surface는 pdf 또는 web이어야 합니다");
+    if (!Number.isFinite(Date.parse(o.observed_at))) bad("observed_at이 ISO 시각이 아닙니다");
+    if (!Array.isArray(o.visible) || o.visible.some((v) => typeof v !== "string")) bad("visible은 파일 이름 배열이어야 합니다");
+    return { surface: o.surface, observed_at: o.observed_at, visible: o.visible };
+  });
+}
+
+// HTML·SVG 원본이 읽는 상대 경로·외부 자원. 범주 이름 배열을 돌려준다(값 자체는 내보내지 않는다).
+export function externalRefs(text) {
+  const found = [];
+  const needsBundle = (value) => {
+    const v = String(value ?? "").trim();
+    return v !== "" && !v.startsWith("#") && !/^data:/i.test(v);
+  };
+  const tagRe = /<(link|script|img|source|iframe|image|embed|video|audio|use)\b/gi;
+  const attrRe = /\s(?:xlink:)?(?:href|src)\s*=\s*(["'])(.*?)\1/gi;
+  let match;
+  while ((match = tagRe.exec(text))) {
+    const gt = text.indexOf(">", match.index);
+    if (gt === -1) break;
+    const tag = text.slice(match.index, gt + 1);
+    attrRe.lastIndex = 0;
+    let attr;
+    while ((attr = attrRe.exec(tag))) {
+      if (needsBundle(attr[2])) found.push(REF_CATEGORY[match[1].toLowerCase()]);
+    }
+    tagRe.lastIndex = gt + 1;
+  }
+  for (const m of text.matchAll(/url\(\s*["']?([^"')]{0,2000})["']?\s*\)/gi)) {
+    if (needsBundle(m[1])) found.push(REF_CATEGORY.css);
+  }
+  for (const m of text.matchAll(/@import\s+["']([^"']{0,2000})["']/gi)) {
+    if (needsBundle(m[1])) found.push(REF_CATEGORY.css);
+  }
+  return found;
+}
+
+const summarizeRefs = (cats) => {
+  const counts = {};
+  for (const c of cats) counts[c] = (counts[c] || 0) + 1;
+  return Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(", ");
+};
+
+/**
+ * 단계별 판정. 입력은 CLI가 읽어 넘긴다(이 함수는 I/O를 하지 않는다).
+ * manifest: parseVisualManifest 결과. attachments: normalizeAttachments 결과 또는 undefined.
+ * body: {html, id} 또는 undefined. downloads: Map(name → sha256 또는 null) 또는 undefined.
+ * local: Map(name → {size, sha256, text}). render: parseRenderObservations 결과 또는 undefined.
+ */
+export function checkVisualPublish({ manifest, attachments, body, downloads, local, render }) {
+  const cid = manifest.content_id;
+  const all = manifest.files;
+  const previews = all.filter((f) => f.role === "preview");
+  const previewNames = previews.map((f) => f.name);
+  const applies = (step, f) => (step === "render" ? f.role === "preview" : true);
+  const status = {}; // status[name][step] = {status, reason}
+  for (const f of all) status[f.name] = {};
+  const rec = (step, name, value, reason = "") => {
+    status[name][step] = { status: value, reason };
+  };
+  const localOf = (name) => local?.get(name) ?? { size: null, sha256: null, text: null };
+
+  for (const f of all) {
+    const L = localOf(f.name);
+    if (L.size === null) rec("prepare", f.name, "FAIL", "로컬 파일이 없음");
+    else if (L.size === 0) rec("prepare", f.name, "FAIL", "빈 파일");
+    else if (typeof L.text === "string") {
+      const refs = externalRefs(L.text);
+      if (refs.length > 0) rec("prepare", f.name, "FAIL", `상대 경로 또는 외부 자원 ${refs.length}건(${summarizeRefs(refs)}). 한 파일로 합쳐 다시 만드세요`);
+      else rec("prepare", f.name, "PASS");
+    } else rec("prepare", f.name, "PASS");
+  }
+
+  for (const f of all) {
+    const L = localOf(f.name);
+    if (!attachments) {
+      rec("attach", f.name, "NOT_RUN", "첨부 목록 미제공");
+      continue;
+    }
+    const hits = attachments.results.filter((a) => a && typeof a === "object" && a.title === f.name);
+    if (hits.length >= 2) {
+      rec("attach", f.name, "FAIL", `같은 이름 첨부 ${hits.length}건(중복, 사람이 확인)`);
+    } else if (hits.length === 0) {
+      if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 완전하지 않아(다음 페이지) 없음으로 단정하지 않음");
+      else rec("attach", f.name, "FAIL", "첨부 없음");
+    } else {
+      const a = hits[0];
+      const why = [];
+      if (a.status !== "current") why.push("current 상태가 아님");
+      if (String(a.contentId) !== cid) why.push("다른 페이지에 붙어 있음");
+      if (L.size !== null && Number(a.fileSize) !== L.size) why.push("크기가 로컬 파일과 다름");
+      if (why.length > 0) rec("attach", f.name, "FAIL", why.join(", "));
+      else if (attachments.incomplete) rec("attach", f.name, "NOT_RUN", "목록이 더 있어 중복 여부를 확인하지 못함");
+      else if (L.size === null) rec("attach", f.name, "NOT_RUN", "로컬 파일이 없어 크기 비교 불가");
+      else rec("attach", f.name, "PASS");
+    }
+  }
+
+  if (!body) {
+    for (const f of all) rec("body", f.name, "NOT_RUN", "본문 미제공");
+  } else if (body.id !== null && body.id !== undefined && String(body.id) !== cid) {
+    for (const f of all) rec("body", f.name, "FAIL", "본문의 페이지 ID가 content_id와 다름");
+  } else {
+    const html = body.html;
+    const pending = pendingVisualNames(html);
+    const figures = figureSpans(html);
+    const figureMedia = figures.flatMap((span) => mediaTags(span.full));
+    const cardMedia = mediaTags(html).filter((m) => !figures.some((s) => m.at >= s.start && m.at < s.end));
+    const collection = `contentId-${cid}`;
+    const plain = plainText(html);
+    for (const f of all) {
+      if (pending.includes(f.name)) {
+        rec("body", f.name, "FAIL", "[시각 자료 첨부 예정] 표시가 본문에 남아 있음");
+      } else if (f.role === "preview") {
+        if (figureMedia.some((m) => m.id === f.media_id && m.collection === collection)) rec("body", f.name, "PASS");
+        else if (cardMedia.some((m) => m.id === f.media_id)) rec("body", f.name, "FAIL", "그림이 그림 칸이 아니라 파일 카드(media-group)로만 있음");
+        else if (figureMedia.some((m) => m.collection === collection)) rec("body", f.name, "FAIL", "본문 미디어 ID가 manifest와 다름(재업로드 후 본문 미갱신 가능)");
+        else rec("body", f.name, "FAIL", "본문에 그림이 없음");
+      } else if (cardMedia.some((m) => m.id === f.media_id && m.collection === collection) || boundedIncludes(plain, normCell(f.name))) {
+        rec("body", f.name, "PASS");
+      } else {
+        rec("body", f.name, "FAIL", "원본 파일 카드나 파일 이름이 본문에 없음");
+      }
+    }
+  }
+
+  for (const f of all) {
+    const L = localOf(f.name);
+    if (!downloads) rec("download", f.name, "NOT_RUN", "다운로드 폴더 미제공");
+    else if (L.sha256 === null) rec("download", f.name, "NOT_RUN", "로컬 파일이 없어 비교 불가");
+    else if (!downloads.has(f.name) || downloads.get(f.name) === null) rec("download", f.name, "NOT_RUN", "내려받은 파일이 없음");
+    else if (downloads.get(f.name) === L.sha256) rec("download", f.name, "PASS");
+    else rec("download", f.name, "FAIL", "내려받은 파일의 sha256이 로컬 파일과 다름");
+  }
+
+  const observations = render ?? [];
+  const fullSurface = observations.some((o) => previewNames.every((n) => o.visible.includes(n)));
+  for (const f of previews) {
+    if (observations.length === 0) rec("render", f.name, "NOT_RUN", "렌더 관찰 없음");
+    else if (fullSurface) rec("render", f.name, "PASS");
+    else rec("render", f.name, "FAIL", "한 표면에서도 모든 그림이 보이지 않음");
+  }
+
+  const steps = VISUAL_STEPS.map((step) => {
+    const items = all.filter((f) => applies(step, f)).map((f) => ({ name: f.name, ...status[f.name][step] }));
+    const failed = items.filter((x) => x.status === "FAIL");
+    const notRun = items.filter((x) => x.status === "NOT_RUN");
+    let value = "PASS";
+    if (failed.length > 0) value = "FAIL";
+    else if (notRun.length > 0 || items.length === 0) value = "NOT_RUN";
+    const problems = [...failed, ...notRun];
+    const detail = problems.length === 0 ? "모든 파일 통과" : problems.map((x) => `${x.name}: ${x.reason}`).join("; ");
+    return { step, status: value, detail };
+  });
+
+  const findings = [];
+  for (const step of VISUAL_STEPS) {
+    for (const f of all) {
+      if (!applies(step, f)) continue;
+      const s = status[f.name][step];
+      if (s.status !== "PASS") findings.push({ kind: step, label: f.name, detail: s.reason });
+    }
+  }
+
+  const firstIdx = steps.findIndex((s) => s.status !== "PASS");
+  let resume = null;
+  if (firstIdx >= 0) {
+    const from = steps[firstIdx].step;
+    const files = all.filter((f) => applies(from, f) && status[f.name][from].status !== "PASS").map((f) => f.name);
+    const rerun = from === "prepare" ? VISUAL_STEPS
+      : from === "attach" ? VISUAL_STEPS.slice(1)
+        : VISUAL_STEPS.slice(VISUAL_STEPS.indexOf(from));
+    resume = {
+      content_id: cid,
+      from_step: from,
+      files,
+      steps_for_these_files: rerun,
+      note: from === "prepare" || from === "attach"
+        ? "이 파일은 다시 올리면 미디어 ID가 바뀝니다. 본문·다운로드·렌더 확인도 이 파일에 한해 다시 하세요."
+        : "PASS인 파일은 다시 하지 않습니다. 이 파일들만 이 단계부터 다시 하세요.",
+    };
+  }
+
+  const web = observations.some((o) => o.surface === "web" && previewNames.every((n) => o.visible.includes(n)));
+  return {
+    verdict: steps.every((s) => s.status === "PASS") ? "COMPLETE" : "PARTIAL",
+    content_id: cid,
+    steps,
+    findings,
+    web_screen_check: web ? "PASS" : "NOT_RUN",
+    account_check: "NOT_RUN(이 검사기가 확인하지 않음)",
+    file_status: all.map((f) => ({
+      name: f.name,
+      role: f.role,
+      steps: Object.fromEntries(VISUAL_STEPS.filter((s) => applies(s, f)).map((s) => [s, status[f.name][s].status])),
+    })),
+    resume,
+  };
+}
+
+export function formatVisualReport(report) {
+  const out = [
+    `Tech Hive 시각 자료 게시 검사: ${report.verdict} (content_id ${report.content_id})`,
+    ...report.steps.map((s) => `  - ${s.step}: ${s.status} — ${s.detail}`),
+    `web 화면 확인: ${report.web_screen_check}${report.web_screen_check === "NOT_RUN" ? " (웹 화면 관찰 없음)" : ""}`,
+    `다른 계정 권한 확인: ${report.account_check}`,
+  ];
+  if (report.resume) {
+    out.push(`재개: 단계 ${report.resume.from_step}, 파일 ${report.resume.files.join(", ") || "없음"}`);
+    out.push(`  ${report.resume.note}`);
+  }
   return out.join("\n");
 }
