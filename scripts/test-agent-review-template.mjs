@@ -27,7 +27,7 @@ function completionRules() {
 }
 const RULES = completionRules();
 const BULLETS = RULES.split("\n").filter((l) => l.startsWith("- "));
-assert.equal(BULLETS.length, 7, "completion block must have 7 items");
+assert.equal(BULLETS.length, 8, "completion block must have 8 items (7 existing + 1 evidence item)");
 
 // 외부 요청문 본문: 바깥 펜스가 백틱 4개인 코드 블록.
 const fourTick = (text) => [...text.matchAll(/^````\n([\s\S]*?)\n````$/gm)].map((m) => m[1]);
@@ -246,5 +246,20 @@ assert.ok(handoffRef.body.includes("Coverage: 미완료"), "handoff reference mu
 assert.equal(judgeRef([passComment]), null, "control: MERGE_READY passes");
 assert.notEqual(judgeRef([passComment, handoffRef]), null, "unfinished handoff reference after a pass must be refused");
 assert.notEqual(judgeRef([handoffRef]), null, "unfinished handoff reference alone must be refused");
+
+// 13. 증거 항목: 외부 검수자가 판정 근거를 돌려주도록 요구하고, Main 수신 확인 절차가 SKILL.md에 있다.
+const EVIDENCE = BULLETS.find((b) => b.startsWith("- 증거:"));
+assert.ok(EVIDENCE, "evidence completion item missing");
+for (const needle of ["실제 조회한 Base와 HEAD", "줄 범위", "핵심 근거", "CLOSED·OPEN·UNKNOWN", "직접 실행", "직접 조회", "정적 검토", "작성자 보고", "NOT_RUN", "같은 HEAD에서 직접 조회한 범위", "출처와 범위", "원문 링크와 줄 번호"]) {
+  assert.ok(EVIDENCE.includes(needle), `evidence item missing: ${needle}`);
+}
+for (const needle of ["외부 결과를 받으면 Main은 전체를 다시 검수하지 않는다", "PR·Base·HEAD·Writer·Reviewer 일치", "같은 HEAD의 CI만 확인한다", "HEAD가 다르면 쓰지 않고", "이 확인은 공식 검수 인정이 아니다"]) {
+  assert.ok(skill.includes(needle), `SKILL reception step missing: ${needle}`);
+}
+// 음성 시험: 증거 항목을 뺀 견본은 실패해야 한다. 완료 조건 블록 전체에서만 빼고, 나머지 항목은 그대로 둔다.
+const noEvidence = RULES.replace(EVIDENCE, "");
+assert.equal(noEvidence.split("\n").filter((l) => l.startsWith("- ")).length, BULLETS.length - 1, "evidence item must be removed");
+const r1NoEvidence = fill(sectionOf(tpl, "## R1 (첫 검수", "## Delta R<n>"), { ...SAMPLE, COMPLETION_RULES: noEvidence });
+assert.deepEqual(missingItems(r1NoEvidence), [EVIDENCE], "dropped evidence item must be detected");
 
 console.log(`passed: RPL-541 agent-review template completion gate (${BULLETS.length} items, 5 bodies, 1 two-PR body, 2 record parses, 1 reference refusal, 2 handoff variants, 1 handoff refusal, 1 negative)`);
