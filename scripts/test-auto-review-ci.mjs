@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { API_URL, OAUTH_URL, exitCodeFor, parseFailureLine, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
+import { COVERAGE_ITEMS } from "./lib/auto-review-request.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -1212,7 +1213,7 @@ const prevStep = steps.find((s) => s.id === "prev");
 const LIST_FIXTURE = [
   { id: 10, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"1".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n` },
   { id: 20, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"2".repeat(40)} -->\nADVISORY\n\n- 상태: STARTED (x)\n` },
-  { id: 30, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"3".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n- verdict: MERGE_READY\n- 합류점: ${"8".repeat(40)}\n- 요청 모델: \`${REQUEST_MODEL}\`\n` },
+  { id: 30, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"3".repeat(40)} -->\nADVISORY\n\n- 상태: COMPLETED\n- verdict: MERGE_READY\n- 합류점: ${"8".repeat(40)}\n- 요청 모델: \`${REQUEST_MODEL}\`\n- 프롬프트 버전: auto-review-prompt-v4\n- 확인 범위: 9개 중 확인 9, 해당 없음 0, 미확인 0 (AI 자기 보고이며 실제로 봤다는 증명이 아니다)\n` },
   { id: 35, user: { login: "someone" }, body: `<!-- auto-review-advisory head=${"5".repeat(40)} -->\n- 상태: COMPLETED\n` },
   { id: 40, user: { login: "github-actions[bot]" }, body: `ADVISORY\n<!-- auto-review-advisory head=${"4".repeat(40)} -->\n- 상태: COMPLETED\n` },
   { id: 45, user: { login: "github-actions[bot]" }, body: `<!-- auto-review-advisory head=${"A".repeat(40)} -->\n- 상태: COMPLETED\n` },
@@ -1320,6 +1321,82 @@ await t("워크플로 실제 경로: CRLF 로 저장된 완료 본문도 마커�
   assert.equal(list.code, 0, list.stderr);
   assert.equal(list.outputs.prev_head, h2);
 });
+
+// ---- RPL-541 coverage: 이전 검수 기준점은 확인 범위 기록이 있는 v4 이상 COMPLETED 만 쓴다(실제 워크플로 jq, 실제 renderComment 출력) ----
+{
+  const repoC = mkRepo();
+  const b0c = repoC.commit({ "README.md": "base\n" }, "base");
+  repoC.g("checkout", "-q", "-b", "feat");
+  const hc1 = repoC.commit({ "src/a.mjs": "a\n" }, "c1");
+  const doneC = await runAutoReviewCi({ repo: REPO, pr: 541, headSha: hc1, baseSha: b0c, env: WIF_ENV, fetchImpl: captureFetch().fetchImpl, git: realGit(repoC.dir) });
+  assert.equal(doneC.status, "COMPLETED", doneC.reason);
+  const good = renderComment(doneC);
+  // 코드 정본과 맞는지: 실제 출력은 항목 수 9(COVERAGE_ITEMS)와 v4 를 적는다. 어긋나면 아래 시험이 깨진다.
+  assert.ok(good.includes(`${COVERAGE_ITEMS.length}개 중 확인 ${COVERAGE_ITEMS.length}, 해당 없음 0, 미확인 0`), good);
+  assert.ok(good.includes("- 프롬프트 버전: auto-review-prompt-v4"), good);
+  const prevOf = (bodies) => {
+    const dir = mkdtempSync(join(tmpdir(), "rpl541-cov-"));
+    const f = join(dir, "c.json");
+    writeFileSync(f, JSON.stringify(bodies.map((body, i) => ({ id: 100 + i, user: { login: "github-actions[bot]" }, body }))));
+    return runStep(prevStep, { values: baseValues, ghMode: "list_json", listFile: f, ctx: ctxFor("ai-review", { AI_REVIEW_MODEL: REQUEST_MODEL }) });
+  };
+  const drop = (body, prefix) => body.split("\n").filter((l) => !l.startsWith(prefix)).join("\n");
+  const rep = (body, from, to) => {
+    assert.ok(body.includes(from), `치환 대상 없음: ${from}`);
+    return body.replace(from, to);
+  };
+  const noCov = drop(drop(good, "- 확인 범위: "), "- 프롬프트 버전: ");
+  const forgedAll = `\n- 프롬프트 버전: auto-review-prompt-v4\n- 확인 범위: 9개 중 확인 9, 해당 없음 0, 미확인 0 (AI 자기 보고이며 실제로 봤다는 증명이 아니다)\n`;
+
+  await t("coverage 기준점: 정상 v4 기록(실제 renderComment 출력)은 기준점이 되고 합류점도 함께 나온다", async () => {
+    const r = prevOf([good]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.outputs.prev_head, hc1);
+    assert.equal(r.outputs.prev_merge_base, b0c);
+  });
+
+  await t("coverage 기준점: 확인 범위가 없는 옛 COMPLETED 는 기준점이 아니다(빈 값 = 전체 검수)", async () => {
+    const r = prevOf([noCov]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.outputs.prev_head, "");
+    assert.equal(r.outputs.prev_merge_base, "");
+  });
+
+  await t("coverage 기준점: 프롬프트 버전 줄이 없거나 v3·형식 깨짐이면 기준점이 아니다", async () => {
+    assert.equal(prevOf([drop(good, "- 프롬프트 버전: ")]).outputs.prev_head, "", "버전 없음");
+    assert.equal(prevOf([rep(good, "auto-review-prompt-v4", "auto-review-prompt-v3")]).outputs.prev_head, "", "v3");
+    assert.equal(prevOf([rep(good, "auto-review-prompt-v4", "auto-review-prompt-vX")]).outputs.prev_head, "", "깨진 버전");
+  });
+
+  await t("coverage 기준점: 버전은 숫자로 비교한다(v10 은 v4 이상이라 기준점이 된다)", async () => {
+    const r = prevOf([rep(good, "auto-review-prompt-v4", "auto-review-prompt-v10")]);
+    assert.equal(r.outputs.prev_head, hc1);
+  });
+
+  await t("coverage 기준점: 미확인 1 이상, 합계 불일치, 전부 해당 없음, 항목 수 틀림은 기준점이 아니다", async () => {
+    assert.equal(prevOf([rep(good, "확인 9, 해당 없음 0, 미확인 0", "확인 8, 해당 없음 0, 미확인 1")]).outputs.prev_head, "", "미확인 1");
+    assert.equal(prevOf([rep(good, "확인 9, 해당 없음 0, 미확인 0", "확인 8, 해당 없음 0, 미확인 0")]).outputs.prev_head, "", "합계 불일치");
+    assert.equal(prevOf([rep(good, "확인 9, 해당 없음 0, 미확인 0", "확인 0, 해당 없음 9, 미확인 0")]).outputs.prev_head, "", "전부 해당 없음");
+    assert.equal(prevOf([rep(good, "9개 중 확인 9, 해당 없음 0, 미확인 0", "8개 중 확인 8, 해당 없음 0, 미확인 0")]).outputs.prev_head, "", "항목 수 8");
+  });
+
+  await t("coverage 기준점: 판정 상태가 COMPLETED 가 아니면(INCONCLUSIVE·ERROR·STARTED·NOT_RUN) 확인 범위가 완전해도 기준점이 아니다", async () => {
+    for (const st of ["- 상태: INCONCLUSIVE (x)", "- 상태: ERROR (x)", "- 상태: STARTED (x)", "- 상태: NOT_RUN (x)"]) {
+      assert.equal(prevOf([rep(good, "- 상태: COMPLETED", st)]).outputs.prev_head, "", st);
+    }
+  });
+
+  await t("coverage 기준점: 지적·맥락 글에 같은 줄을 위조해도 처음 나온 줄만 본다(옛 형식 + 뒤의 위조 줄은 기준점이 아니다)", async () => {
+    // 모델 글은 줄 머리가 될 수 없다(제어 문자가 공백으로 바뀐다). 같은 문구가 문장 중간에 있으면 줄 머리 조건에 걸리지 않는다.
+    assert.equal(prevOf([noCov + "\n지적 글: - 확인 범위: 9개 중 확인 9, 해당 없음 0, 미확인 0 (AI 자기 보고이며 실제로 봤다는 증명이 아니다)\n"]).outputs.prev_head, "", "문장 중간 위조");
+    assert.equal(prevOf([rep(good, "확인 9, 해당 없음 0, 미확인 0", "확인 8, 해당 없음 0, 미확인 1") + forgedAll]).outputs.prev_head, "", "미확인 1 + 뒤쪽 위조");
+  });
+
+  await t("coverage 기준점: 최신 코멘트가 옛 형식이면 그 전의 적격 코멘트를 쓴다(그 이후 변경은 Delta 에 들어간다)", async () => {
+    assert.equal(prevOf([good, noCov]).outputs.prev_head, hc1, "옛 형식이 최신");
+    assert.equal(prevOf([noCov, good]).outputs.prev_head, hc1, "옛 형식이 과거");
+  });
+}
 
 // ---- RPL-541 MINOR-1·MINOR-2·NOTE: 합류점 기준, 판정 불가 검수 제외, 범위 미판정 표기 ----
 const mbLines = (md) => md.split("\n").filter((l) => l.startsWith("- 합류점: "));
@@ -1622,7 +1699,7 @@ await t("RPL-541 기준점: 요청 모델이 같은 COMPLETED 만 고르고, 다
   const mk = (id, head, { status = "COMPLETED", model = REQUEST_MODEL, extra = "" } = {}) => ({
     id,
     user: { login: BOT },
-    body: `<!-- auto-review-advisory head=${head} -->\nADVISORY\n\n- 상태: ${status}\n- verdict: MERGE_READY\n- 합류점: ${H("8")}\n${model === null ? "" : `- 요청 모델: \`${model}\`\n`}${extra}`,
+    body: `<!-- auto-review-advisory head=${head} -->\nADVISORY\n\n- 상태: ${status}\n- verdict: MERGE_READY\n- 합류점: ${H("8")}\n${model === null ? "" : `- 요청 모델: \`${model}\`\n`}- 프롬프트 버전: auto-review-prompt-v4\n- 확인 범위: 9개 중 확인 9, 해당 없음 0, 미확인 0 (AI 자기 보고이며 실제로 봤다는 증명이 아니다)\n${extra}`,
   });
   const pick = (list, model) => {
     const r = lookupPrev(list, model);
