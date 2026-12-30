@@ -932,7 +932,7 @@ await check("목적 절 우선: 상한 안에 들어가면 본문을 그대로 �
 
 // 프롬프트 버전 고정: 문구가 바뀌면 PROMPT_VERSION 과 아래 sha256 을 함께 올린다(버전만 두고 문구를 바꾸면 실패).
 const PINNED_PROMPT_VERSION = "auto-review-prompt-v2";
-const PINNED_PROMPT_SHA256 = "8cb7d4d1c49aa8fde90e9d62980fba3325c11b849e70e15cdee3736cafafe013";
+const PINNED_PROMPT_SHA256 = "a33478b4a72517635596a5b6fcb6827c70020b9c0726dc0487b35b84a2b05364";
 
 await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이 고정값과 같다", () => {
   const r = buildReviewRequest(baseReq());
@@ -940,6 +940,46 @@ await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이
   assert.equal(r.meta.promptVersion, PINNED_PROMPT_VERSION);
   const sha = createHash("sha256").update(r.request.system, "utf8").digest("hex");
   assert.equal(sha, PINNED_PROMPT_SHA256, "프롬프트 문구가 바뀌었다: PROMPT_VERSION 을 올리고 고정 sha256 을 함께 갱신한다");
+});
+
+// ---- RPL-541 PR 917 MINOR 보강(F1·F2·F3·F5) ----
+
+await check("F1 확인 질문: 병합 판단에 꼭 필요하고 변경분으로 답할 수 없는 것만, 최대 3개, 시험·CI 결과 질문은 제외", () => {
+  const sys = buildReviewRequest(baseReq()).request.system;
+  assert.ok(sys.includes("병합 가능 여부 판단에 꼭 필요한데 변경분으로 답할 수 없는 확인 질문만"), "필수 판단 기준 문구 없음");
+  assert.ok(sys.includes("최대 3개"), "최대 개수 문구 없음");
+  assert.ok(sys.includes("비슷한 것은 합친다"), "중복 합치기 문구 없음");
+  assert.ok(sys.includes("시험 실행이나 CI 결과를 묻는 질문은 적지 않는다"), "시험·CI 질문 제외 문구 없음");
+});
+
+await check("F2 절 하위 제목: '## 완료 조건' 안의 '###' 하위 제목은 우선 구간에 남고, 같거나 높은 단계 제목에서 끝난다", () => {
+  const body = "본".repeat(3000) + "\n\n## 완료 조건\n- A\n\n### 세부\n- B-MARK\n\n## 기타\n- C-OUT\n";
+  const c = clipPurpose({ title: "t", body });
+  assert.ok(c.body.includes("B-MARK"), "하위 제목 아래 항목이 우선 구간에서 빠졌다");
+  assert.ok(c.body.indexOf("B-MARK") < c.body.indexOf("본"), "하위 항목이 본문보다 앞에 오지 않았다");
+});
+
+await check("F3 펜스 길이: 4백틱 안의 3백틱은 닫히지 않아 그 안의 제목은 절이 아니다", () => {
+  const body = "본".repeat(3000) + "\n````\n```\n## 완료 조건\n- FENCE4-MARK\n```\n````\n";
+  const c = clipPurpose({ title: "t", body });
+  assert.equal(c.body, "본".repeat(1365));
+});
+
+await check("F3 펜스 문자: 3백틱 안의 ~~~ 는 닫히지 않아 그 안의 제목은 절이 아니다", () => {
+  const body = "본".repeat(3000) + "\n```\n~~~\n## 완료 조건\n- TILDE-MARK\n```\n";
+  const c = clipPurpose({ title: "t", body });
+  assert.equal(c.body, "본".repeat(1365));
+});
+
+await check("F5 정본 대조: BLOCKER·MAJOR(거짓 성공 풀이 포함)·MINOR·NOTE 핵심 문구를 실제 정본 줄에서 읽어 프롬프트와 비교한다", () => {
+  const sys = buildReviewRequest(baseReq()).request.system;
+  const minorPhrase = seniorSeverityLine("MINOR").split(": ")[1].split(".")[0].trim();
+  assert.ok(sys.includes(minorPhrase), `MINOR 문구 불일치: ${minorPhrase}`);
+  const notePhrase = seniorSeverityLine("NOTE").split(": ")[1].split(".")[0].trim();
+  assert.ok(sys.includes(notePhrase), `NOTE 핵심 문구 누락: ${notePhrase}`);
+  const blockerPhrase = seniorSeverityLine("BLOCKER").split(": ")[1].split("(")[0].replace(/\s*$/, "").trim();
+  assert.ok(sys.includes(blockerPhrase), `BLOCKER 정의 불일치: ${blockerPhrase}`);
+  assert.ok(sys.includes("거짓 성공(일어나지 않은 일을 성공·PASS로 보고)"), "MAJOR 거짓 성공 풀이 누락");
 });
 
 if (failures > 0) {
