@@ -200,7 +200,7 @@ function fenceStrict(lines, fileKind) {
 }
 
 // 문장 줄 판정: 이름 바로 뒤의 구분자(: = => is 은/는, key 허용)에 이어진 첫 값, 따옴표·백틱으로 감싼 값, 표 셀 값만 본다.
-const PROSE_SEP = /^\s*\*{0,2}\s*(?:(?:key|keys)\s+)?(?::\*{0,2}|=>|=(?!=)|(?:is|은|는)(?=\s))\s*\*{0,2}\s*/i;
+const PROSE_SEP = /^\s{0,8}\*{0,2}\s{0,8}(?:(?:key|keys)\s{1,8})?(?::\*{0,2}|=>|=(?!=)|(?:is|은|는)(?=\s))\s{0,8}\*{0,2}\s{0,8}/i;
 function proseHit(raw, kwEnd, rightLen) {
   const rest = raw.slice(kwEnd + rightLen);
   const { segs } = takeQuoted(rest);
@@ -223,7 +223,8 @@ function nextLineKind(p, raw) {
   const t = raw.trim();
   if (t === "") return { done: false };
   if (p.kind === "name") {
-    if (/^(?:-\s*)?name\s*[:=]/i.test(t) || /^variable\s/.test(t) || /^\}/.test(t)) return { done: true, kind: null };
+    // 닫는 } 는 열 0에 있을 때만 변수 블록의 끝이다(validation 같은 안쪽 블록의 들여쓴 } 는 끝이 아니다).
+    if (/^(?:-\s*)?name\s*[:=]/i.test(t) || /^variable\s/.test(t) || /^[+-]?\}/.test(raw)) return { done: true, kind: null };
     const vm = /(?:^|[\s,{"'])(?:value|default)["']?\s*[:=]\s*(.*)$/i.exec(t);
     if (vm) return { done: true, kind: judgeTail(` ${vm[1]}`, p.mode) ? KIND_ASSIGN : null };
     return { done: false };
@@ -247,8 +248,12 @@ function nameLine(raw, mode, m, kwEnd, right, idx) {
   if (mode === "code") {
     return /(?:[=:(+])\s*$/.test(raw.trimEnd()) ? { pending: { kind: "block", mode } } : null;
   }
-  if (/\bname["']?\s*[:=]\s*["']?$/i.test(beforeKey) || /^variable\s/.test(body)) return { pending: { kind: "name", mode } };
+  // variable 블록은 닫는 } 까지(최대 30줄) 기다린다. 그 사이 줄이 대기를 덮어쓰지 않는다(nameKind 참고).
+  if (/^variable\s/.test(body)) return { pending: { kind: "name", mode, left: 30 } };
+  if (/\bname["']?\s*[:=]\s*["']?$/i.test(beforeKey)) return { pending: { kind: "name", mode } };
   if (/^\s*["'`]?\s*[:=]?\s*(?:[|>][-+]?)?\s*$/.test(tail)) return { pending: { kind: "block", mode } };
+  // .tf 식: 구분자(= ( 등)로 끝난 줄은 다음 한 줄만 값으로 본다(coalesce( 다음 줄의 "V").
+  if (mode === "hcl" && /(?:[=:(+])\s*$/.test(raw.trimEnd())) return { pending: { kind: "block", mode, left: 1 } };
   return null;
 }
 
@@ -293,7 +298,11 @@ function nameKind(text, fileKind) {
       }
       const res = nameLine(raw, mode, m, kwEnd, right, idx);
       if (res?.kind) return res.kind;
-      if (res?.pending) pending = { ...res.pending, left: res.pending.mode === "code" ? 1 : PENDING_LIMIT };
+      if (res?.pending) {
+        // 살아 있는 name 대기(variable 블록 등)는 block 대기가 덮어쓰지 못한다.
+        if (pending && pending.kind === "name" && pending.left > 0 && res.pending.kind === "block") continue;
+        pending = { ...res.pending, left: res.pending.left ?? (res.pending.mode === "code" ? 1 : PENDING_LIMIT) };
+      }
       // (HCL 은 config 와 같은 5줄 대기를 쓰고, 값은 따옴표 안만 본다.)
     }
   }

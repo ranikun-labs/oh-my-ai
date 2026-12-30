@@ -151,6 +151,13 @@ const BLOCK_ROWS = [
   { name: "R5 yml 블록 스칼라 >-", path: "deploy/app.yml", patch: "+  Password: >-\n+    " + V },
   { name: "R5 md 강조 Password", path: "docs/guide.md", patch: "+**Password:** " + V },
   { name: "R5 json 여러 줄 name value", path: "config/app.json", patch: '+  "name": "DB_PASSWORD",\n+  "value": "' + V + '"' },
+  // R6 추가 차단 행(variable 블록 전체, k8s 주석 끼움, coalesce 식 다음 줄)
+  { name: "R6 tf variable 표준 순서", path: "infra/variables.tf", patch: 'variable "db_password" {\n  description = "The database password"\n  type        = string\n  default     = "' + V + '"\n}' },
+  { name: "R6 tf variable sensitive·validation 뒤 default", path: "infra/variables.tf", patch: 'variable "db_password" {\n  sensitive = true\n  validation {\n    condition     = length(var.db_password) > 8\n    error_message = "too short"\n  }\n  default = "' + V + '"\n}' },
+  { name: "R6 tf variable description 이름 포함", path: "infra/variables.tf", patch: 'variable "api_token" {\n  description = "Token for the billing API"\n  default = "' + V + '"\n}' },
+  { name: "R6 tf variable default 뒤 description", path: "infra/variables.tf", patch: 'variable "db_password" {\n  default = "' + V + '"\n  description = "x"\n}' },
+  { name: "R6 yml k8s 이름 주석 뒤 value", path: "deploy/app.yml", patch: "- name: DB_PASSWORD\n  # rotated monthly\n  value: " + V },
+  { name: "R6 tf coalesce 식 다음 줄 값", path: "infra/main.tf", patch: 'password = coalesce(\n  "' + V + '"\n)' },
 ];
 
 // 코드 파일 규칙(따옴표 안 값만). path 를 따로 준다.
@@ -231,6 +238,10 @@ const PASS_ROWS = [
   { name: "R3 다이제스트 참조", patch: "+token: ghcr.io/org/app@9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
   // R4 추가 통과 행
   { name: "R4 tf 참조 식", path: "infra/main.tf", patch: "+  password = var.db_password" },
+  // R6 추가 통과 행
+  { name: "R6 tf default null", path: "infra/variables.tf", patch: 'variable "db_password" {\n  default = null\n}' },
+  { name: "R6 tf default 빈 문자열", path: "infra/variables.tf", patch: 'variable "db_password" {\n  default = ""\n}' },
+  { name: "R6 tf 다음 variable 일반 default", path: "infra/variables.tf", patch: 'variable "db_password" {\n  description = "x"\n}\nvariable "region" {\n  default = "ap-northeast-2"\n}' },
   { name: "R4 tf 삼항·비교 식", path: "infra/main.tf", patch: '+  token = var.enabled ? aws_ssm.x[0].value : "none-set-2024"' },
   { name: "R4 코드 대입 다음 줄 참조", path: "src/a.kt", patch: "+val password =\n+    jwtService.issueAccessToken2(user1)" },
   { name: "R4 # 키 이름 단어열", patch: "+token: USER#123" },
@@ -423,6 +434,8 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   // 공백만 긴 한 줄(.md)과 여러 줄 대기 입력도 정상 종료해야 한다.
   const spaces = checkOutbound({ files: [{ path: "docs/big.md", patch: "+" + " ".repeat(200000) + "x" }], texts: [] });
   assert.equal(typeof spaces.ok, "boolean");
+  const spacesName = checkOutbound({ files: [{ path: "docs/big.md", patch: "+password" + " ".repeat(200000) + "x" }], texts: [] });
+  assert.equal(typeof spacesName.ok, "boolean");
   const spacesYaml = checkOutbound({ files: [{ path: "config/big.yaml", patch: "+ " + " ".repeat(200000) + "password:" }], texts: [] });
   assert.equal(typeof spacesYaml.ok, "boolean");
 });
