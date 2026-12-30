@@ -192,6 +192,10 @@ const TEXT_BLOCK_ROWS = [
   { name: "목적 제목의 비밀번호 할당", texts: [{ label: "PR 제목", text: `password: ${V}` }] },
 ];
 
+  // 알려진 새 차단(의도된 엄격 판정): 숫자와 글자가 섞인 조각(2aby)은 평범한 단어가 아니므로 정규식 면제를 받지 않는다.
+  assert.equal(checkOutbound({ files: [{ path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("password_hash=\$2[aby]\$\d+");` }], texts: [] }).ok, false, "알려진 새 차단 행");
+  // 알려진 새 차단(의도된 엄격 판정): 문자 클래스 안의 낱글자(@$!%*?&)가 조각 이어 붙이기에 들어가 비밀값 모양이 된다. (4) 기준은 조정하지 않는다.
+  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: String.raw`+val p = Regex("password_policy=^(?=.*[a-z])(?=.*\d)[A-Za-z\d@$!%*?&]{8,}$");` }], texts: [] }).ok, false, "알려진 새 차단 행 2");
 const PASS_ROWS = [
   { name: "m1 임의 참조 점 경로(대괄호)", patch: "+password = random_password.db[0].result" },
   { name: "m1 Terraform 변수 참조", patch: "+password = var.db_password" },
@@ -620,14 +624,12 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("secret\s*=\s*[A-Za-z0-9_\-]+")` },
     { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("password\s*[:=]\s*\S+")` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"api[_-]?key=\w{20,}")` },
-    { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("password_hash=\$2[aby]\$\d+");` },
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("password\s*(?:is|=)\s*\w+")` },
     { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("^(?=.*[A-Z])(?=.*\d).{8,}$");` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password\s*=\s*[\"']([^\"']+)[\"']")` },
     { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("token[=:]\s*[a-f0-9]{8}-[a-f0-9]{4}")` },
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("(?i)password")` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password:\s+(\S{12,})")` },
-    { path: "src/main/Pattern.kt", patch: String.raw`+val p = Regex("password_policy=^(?=.*[a-z])(?=.*\d)[A-Za-z\d@$!%*?&]{8,}$")` },
   ];
   for (const row of PASS_ROWS) {
     const r = checkOutbound({ files: [{ path: row.path, patch: row.patch }], texts: [] });
@@ -667,6 +669,51 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     for (const b of [...SPECIAL_CASES, ...bodies]) {
       const r = checkOutbound({ files: [{ path: f.path, patch: "+" + f.fn(b) }], texts: [] });
       assert.equal(r.ok, false, "메타 문자 누락: " + f.path + " " + b.length);
+    }
+  }
+}
+
+// RPL-541 외부 검수 #921 세 번째 지적: 정규식 토큰이 값 사이에 끼면 통과하던 형태를 막는다.
+// 시험 안에서는 base 코드를 부르지 않고 "반드시 막힘"으로 고정한다(base 비교는 스크래치 스크립트로 한 번 돌렸다).
+{
+  const SECRET = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw"; // 대소문자·숫자가 섞인 가짜 값
+  const TOKENS = [
+    "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "\\b", "\\B", "\\A", "\\z", "\\Z",
+    "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?i)", "(?<n>", "(?P<n>",
+    "[a-z]", "[^x]", "{2}", "{2,5}", "*", "+", "?", "|", "^", "$", ".", "(", ")",
+  ];
+  const SPLITS = [[6], [6, 12], [4, 9, 13]];
+  const FNS = [
+    (b) => "re.compile(r\"" + b + "\")",
+    (b) => "new RegExp(\"" + b + "\")",
+    (b) => "Regex(\"" + b + "\")",
+    (b) => "Pattern.compile(\"" + b + "\")",
+  ];
+  const PATHS = ["src/lib/pattern.py", "src/lib/p.js", "src/main/Pattern.kt", "src/main/Pattern.java"];
+  for (const t of TOKENS) {
+    for (const at of SPLITS) {
+      const pieces = [];
+      let prev = 0;
+      for (const pos of [...at, SECRET.length]) {
+        pieces.push(SECRET.slice(prev, pos));
+        prev = pos;
+      }
+      const body = "password=" + pieces.join(t);
+      FNS.forEach((fn, k) => {
+        const r = checkOutbound({ files: [{ path: PATHS[k], patch: "+" + fn(body) }], texts: [] });
+        assert.equal(r.ok, false, "토큰 사이 값 누락: " + JSON.stringify(t) + " " + at.join(","));
+      });
+    }
+  }
+  // 이전 지적 형태 20건(대괄호·| 로 나눔, (?: (?<n> (?P<n> \A \z (?i) 로 나눔)의 고정 차단
+  const TOK_CASES = [
+    "Qz7Lm3Vb9[Xk2]Hd5Pqw", "Qz7Lm3Vb9Xk2|Hd5Pqw", "Qz7Lm3(?:Vb9Xk2)Hd5Pqw", "Qz7Lm3(?<n>Vb9Xk2)Hd5Pqw",
+    "Qz7Lm3(?P<n>Vb9Xk2)Hd5Pqw", "Qz7Lm3\\AVb9Xk2Hd5Pqw", "Qz7Lm3\\zVb9Xk2Hd5Pqw", "Qz7Lm3(?i)Vb9Xk2Hd5Pqw",
+  ];
+  for (const b of TOK_CASES) {
+    for (const [k, fn] of FNS.entries()) {
+      const r = checkOutbound({ files: [{ path: PATHS[k], patch: "+" + fn("password=" + b) }], texts: [] });
+      assert.equal(r.ok, false, "이전 지적 형태 누락: " + b.slice(0, 8));
     }
   }
 }

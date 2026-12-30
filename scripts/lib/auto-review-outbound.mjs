@@ -221,98 +221,132 @@ function proseHit(raw, kwEnd, rightLen) {
 // "=" 키 모양은 뒤가 공백·"="가 아닐 때만 본다("abc==" 는 키가 아니라 base64 값이다).
 const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*[^\s=])/.test(t);
 
-// 정규식 정의의 인자 문자열(re.compile, new RegExp, Regex, Pattern.compile)은 이름+값 판정에서 원문 그대로 보지 않고,
-// 정규식 문법이 확실한 부분만 떼어 낸 남은 글자(residual)로 판정한다. 확실한 문법(이스케이프 클래스 \\w\\d\\s\\b 등, 문자 클래스 [...], (? 그룹)이
-// 없거나 특수 문자가 2종 미만이면 원문을 그대로 판정한다(면제하지 않는다). 형식 규칙(findSecretKind 의 formatKind)은 원문에 그대로 적용한다.
+// 정규식 정의의 인자 문자열(re.compile, new RegExp, Regex, Pattern.compile)은 기본적으로 원문 그대로 판정한다(차단 동작 유지).
+// 아래 네 조건을 모두 만족하는 인자만 이름+값 판정에서 뺀다. (1) 확실한 정규식 문법이 하나 이상 있다, (2) 인자 전체를 빠짐없이 토큰으로 나눌 수 있다
+// (모르는 이스케이프·닫히지 않은 괄호나 대괄호·잘못된 수량자는 불가), (3) 글자로 남는 조각이 모두 평범한 단어다
+// (소문자만·대문자만·첫 글자만 대문자, 숫자만 4자리 이하), (4) 조각을 토큰 없이 모두 이어 붙인 것도 비밀값으로 보이지 않는다.
+// 형식 규칙(원문)과 같은 줄의 다른 값 검사는 그대로다.
 const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
-const REGEX_SPECIAL = ["\\", "[", "(", "*", "?", "+", "|", "^", "$"];
-const REGEX_CERTAIN = /\\[wWdDsSbB]|\[|\(\?/;
-const QUOTE_RE = /["'`]/g;
-// 정규식 본문에서 남은 글자를 꺼낸다. 이스케이프 클래스·그룹·수량자·앵커는 나눔 자리로 두고, 이스케이프된 글자·문자 클래스 안의 글자는 되살린다.
-// 문자 클래스 안의 범위(a-z)나 이스케이프 클래스가 있으면 따로 나눈다(클래스 모양이라 값이 아니다).
-function regexResidual(body) {
-  let out = "";
-  for (let i = 0; i < body.length; ) {
+const REGEX_CERTAIN = /\\[wWdDsSbBAzZ]|\[|\(\?/;
+const RX_CLASS_ESC = /[wWdDsSbBAzZ]/;
+const RX_PLAIN_FRAGMENT = /^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+|[0-9]{1,4})$/;
+// 인자 본문을 토큰으로 나눈다. 실패하면 null(면제하지 않는다). 조각은 글자·숫자가 끊기는 곳까지, 정규식 토큰은 이어 붙이는 쪽으로 투명하게 본다.
+function tokenizeRegexBody(body) {
+  const frags = [];
+  let cur = "";
+  let joined = "";
+  let depth = 0;
+  const lit = (ch) => {
+    joined += ch;
+    if (/[A-Za-z0-9]/.test(ch)) cur += ch;
+    else if (cur !== "") {
+      frags.push(cur);
+      cur = "";
+    }
+  };
+  let i = 0;
+  while (i < body.length) {
     const c = body[i];
     if (c === "\\") {
-      const n = body[i + 1] ?? "";
-      out += /[wWdDsSbBAzZ]/.test(n) ? " " : n;
-      i += 2;
+      const n = body[i + 1];
+      if (n === undefined || /[A-Za-z0-9]/.test(n) && !RX_CLASS_ESC.test(n)) return null; // 모르는 이스케이프(\x41, \u0041, \k, \1)
+      if (RX_CLASS_ESC.test(n)) i += 2;
+      else {
+        lit(n);
+        i += 2;
+      }
+      continue;
+    }
+    if (c === "(") {
+      if (body[i + 1] === "?") {
+        const named = /^\(\?P?<([A-Za-z_]\w*)>/.exec(body.slice(i));
+        if (named) {
+          // 그룹 이름은 값이 들어갈 수 있는 글자이므로 조각에 넣는다(토큰으로 버리지 않는다).
+          for (const ch of named[1]) lit(ch);
+          depth += 1;
+          i += named[0].length;
+          continue;
+        }
+        const m = /^\(\?(?:<=|<!|[:=!]|i:|i\))/.exec(body.slice(i));
+        if (!m) return null;
+        if (!m[0].endsWith(")")) depth += 1; // (?i) 플래그는 닫는 괄호가 없다
+        i += m[0].length;
+        continue;
+      }
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (c === ")") {
+      depth -= 1;
+      if (depth < 0) return null;
+      i += 1;
       continue;
     }
     if (c === "[") {
       let j = i + 1;
       if (body[j] === "^") j += 1;
+      if (body[j] === "]") return null; // 빈 문자 클래스는 판정하지 않는다
       let k = j;
       while (k < body.length && body[k] !== "]") k += body[k] === "\\" ? 2 : 1;
-      const inner = body.slice(j, k);
-      const classShape = /\w-\w|\\[wWdDsSbB]/.test(inner);
-      out += classShape ? ` ${regexResidual(inner)} ` : regexResidual(inner);
+      if (k >= body.length) return null; // 닫히지 않은 문자 클래스
+      const content = body.slice(j, k);
+      let p = 0;
+      while (p < content.length) {
+        const ch = content[p];
+        if (ch === "\\") {
+          const n = content[p + 1];
+          if (n === undefined || (/[A-Za-z0-9]/.test(n) && !RX_CLASS_ESC.test(n))) return null;
+          if (RX_CLASS_ESC.test(n)) p += 2;
+          else {
+            lit(n);
+            p += 2;
+          }
+          continue;
+        }
+        if (content[p + 1] === "-" && p + 2 < content.length) {
+          p += content[p + 2] === "\\" ? 4 : 3; // 범위(a-z, 0-9)는 값이 아닌 클래스 모양이다
+          continue;
+        }
+        lit(ch);
+        p += 1;
+      }
       i = k + 1;
       continue;
     }
-    if (c === "(" && body[i + 1] === "?") {
-      const m = /^\(\?(?:P?<[A-Za-z_]\w*>|<=|<!|[:=!])/.exec(body.slice(i));
-      out += " ";
-      i += m ? m[0].length : 2;
+    if (c === "{") {
+      const m = /^\{\d+(?:,\d*)?\}/.exec(body.slice(i));
+      if (!m) return null;
+      i += m[0].length;
       continue;
     }
-    if ("()|^$*+?{}.".includes(c)) {
-      out += " ";
+    if (c === "}" || c === "]") return null;
+    if ("*+?|^$.".includes(c)) {
       i += 1;
       continue;
     }
-    out += c;
+    lit(c);
     i += 1;
   }
-  return out;
+  if (depth !== 0) return null;
+  if (cur !== "") frags.push(cur);
+  return { frags, joined };
 }
-// (나) 메타 문자를 지우고 이어 붙인 본. 나눔 자리는 이스케이프 클래스, 범위가 든 문자 클래스, (? 그룹 머리뿐이다.
-// 실제 비밀번호의 메타 문자는 값의 일부일 수 있으므로 (가)와 따로 판정한다.
-function regexJoined(body) {
-  let out = "";
-  for (let i = 0; i < body.length; ) {
-    const c = body[i];
-    if (c === "\\") {
-      const n = body[i + 1] ?? "";
-      out += /[wWdDsSbBAzZ]/.test(n) ? " " : n;
-      i += 2;
-      continue;
-    }
-    if (c === "[") {
-      let j = i + 1;
-      if (body[j] === "^") j += 1;
-      let k = j;
-      while (k < body.length && body[k] !== "]") k += body[k] === "\\" ? 2 : 1;
-      const inner = body.slice(j, k);
-      out += /\w-\w|\\[wWdDsSbB]/.test(inner) ? ` ${regexJoined(inner)} ` : regexJoined(inner);
-      i = k + 1;
-      continue;
-    }
-    if (c === "(" && body[i + 1] === "?") {
-      const m = /^\(\?(?:P?<[A-Za-z_]\w*>|<=|<!|[:=!])/.exec(body.slice(i));
-      out += " ";
-      i += m ? m[0].length : 2;
-      continue;
-    }
-    if ("()|^$*+?{}.".includes(c)) {
-      i += 1;
-      continue;
-    }
-    out += c;
-    i += 1;
-  }
-  return out;
+// 면제 여부. true 면 이름+값 판정에서 뺀다. 조건 하나라도 어긋나면 false(원문 판정).
+function regexArgExempt(body) {
+  if (!REGEX_CERTAIN.test(body)) return false;
+  const t = tokenizeRegexBody(body);
+  if (t === null) return false;
+  if (!t.frags.every((f) => RX_PLAIN_FRAGMENT.test(f))) return false;
+  if (looksRealSecret(t.joined, true)) return false;
+  if (t.frags.some((f) => looksRealSecret(f, true))) return false;
+  return true;
 }
 function blankRegexArgs(line) {
   return line.replace(REGEX_CALL_RE, (m, _fn, _raw, q, body) => {
-    const specials = REGEX_SPECIAL.filter((c) => body.includes(c)).length;
-    if (specials < 2 || !REGEX_CERTAIN.test(body)) return m;
+    if (!regexArgExempt(body)) return m;
     const openAt = m.indexOf(q);
-    const a = regexResidual(body).replace(QUOTE_RE, " ");
-    const b = regexJoined(body).replace(QUOTE_RE, " ");
-    // (가)와 (나)를 각각 따옴표 쌍으로 나눠 넣는다. 두 본은 서로 이어지지 않고, 줄의 다른 글자는 그대로 판정된다.
-    return `${m.slice(0, openAt + 1)}${a}${q} ${q}${b}${q}`;
+    return `${m.slice(0, openAt + 1)}${" ".repeat(body.length)}${q}`;
   });
 }
 
