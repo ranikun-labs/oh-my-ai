@@ -308,7 +308,7 @@ describe("켜짐: 동의 기록보다 넓은 토큰이 나오지 않는다", () 
 
   test("동의 판정: 요청한 권한이 모두 기록에 있어야 하고, 꺼짐이면 문서 권한은 인정하지 않는다", () => {
     const rec = (scope) => ({ accountId: "a", clientId: "c", resource: RESOURCE, consentedAt: 100, scope });
-    const ok = (saved, scope, on, since = 99) => isValidConsent(rec(saved), {}, { now: 110, accountId: "a", clientId: "c", resource: RESOURCE, scope, documentScopesSince: on ? since : null });
+    const ok = (saved, scope, on, since = 99) => isValidConsent(rec(saved), {}, { now: 110, accountId: "a", clientId: "c", resource: RESOURCE, scope, documentScopesSince: on ? since : null, documentScopes: on ? "on" : false });
     assert.equal(ok(WIDE_SAVED, WIDE, true), true);
     assert.equal(ok(WIDE_SAVED, MCP, true), true);
     assert.equal(ok(MCP, WIDE, true), false);

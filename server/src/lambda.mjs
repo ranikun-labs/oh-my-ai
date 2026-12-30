@@ -162,14 +162,14 @@ async function loadMcpRuntime(documentHubConfig, loadLambdaSdk) {
 }
 
 /** 문서 허브 도구(RPL-633). 준비하지 못하면 이 도구들만 빼고 나머지는 그대로 쓴다. 이용자 정보는 여기에 두지 않는다. */
-async function loadDocumentHub({ functionName }, loadLambdaSdk) {
+async function loadDocumentHub({ functionName, crud }, loadLambdaSdk) {
   try {
-    const [{ createDocumentHubHandlers, DOCUMENT_HUB_TOOL_DEFINITIONS }, { createLambdaHub }] = await Promise.all([
+    const [{ createDocumentHubHandlers, documentHubToolDefinitions }, { createLambdaHub }] = await Promise.all([
       import("../document-hub/tools.mjs"),
       import("../document-hub/lambda-hub.mjs"),
     ]);
     const hub = await createLambdaHub({ functionName, loadLambdaSdk });
-    return { definitions: DOCUMENT_HUB_TOOL_DEFINITIONS, handlers: createDocumentHubHandlers({ hub, onHubFailure: logHubFailure }) };
+    return { definitions: documentHubToolDefinitions({ crud }), handlers: createDocumentHubHandlers({ hub, onHubFailure: logHubFailure }) };
   } catch {
     logHubPrepareFailure();
     return null;
