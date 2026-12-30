@@ -745,7 +745,7 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     const body = "CorrectHorse" + range + "BatteryStaple";
     assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+passwordRegex = Regex(\"" + body + "\")" }], texts: [] }).ok, false, "범위 우회 누락: " + range);
   }
-  // 정규식 변수 이름은 면제(이름 조건 통과), 정상 범위는 면제 유지
+  // 정규식 변수 이름만으로는 면제하지 않는다(단어 값 차단). 예약어 조각만 있는 정규식은 정규식 변수 이름 조건을 통과하면 면제 유지
   assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }).ok, false, "정규식 변수 이름만으로는 면제하지 않음(base 와 같이 막힘)");
   assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, true, "SECRETS_INHERIT_RE 예약어 면제(base 오탐 정정)");
 }
