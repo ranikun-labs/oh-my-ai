@@ -7,6 +7,12 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runCentral } from "./auto-review-central.mjs";
+import * as request from "./lib/auto-review-request.mjs";
+
+// 요청 모듈이 COVERAGE_ITEMS 를 내보내면 모든 항목을 CHECKED 로 채운 coverage 를 넣는다. 없으면 넣지 않는다(병합 순서와 무관).
+const COVERAGE = Array.isArray(request.COVERAGE_ITEMS)
+  ? request.COVERAGE_ITEMS.map((c) => ({ item: typeof c === "string" ? c : c.id, status: "CHECKED", note: "시험 근거" }))
+  : null;
 
 const REPO = "ranikun-labs/platform-services";
 const OMA = "ranikun-labs/oh-my-ai";
@@ -46,7 +52,7 @@ function makeFetch(target, file, prev) {
     }
     if (u.endsWith("/v1/messages")) {
       counts.messages += 1;
-      const text = JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: [file], findings: [], missing_context: [] });
+      const text = JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: [file], findings: [], missing_context: [], ...(COVERAGE ? { coverage: COVERAGE } : {}) });
       return json({ model: "claude-observed", stop_reason: "end_turn", content: [{ type: "text", text }], usage: { input_tokens: 1, output_tokens: 1 } });
     }
     if (u.includes(`/repos/${OMA}/actions/workflows/`)) {
