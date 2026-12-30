@@ -492,7 +492,7 @@ await t("P3 워크플로 정적 단언: 기본 브랜치 조건, 고정 SHA chec
   assert.match(code, /\n    permissions:\n      contents: read\n      pull-requests: write\n      id-token: write\n/);
   assert.equal((code.match(/^permissions:/gm) ?? []).length, 1);
   assert.equal((code.match(/id-token: write/g) ?? []).length, 1);
-  assert.match(code, /timeout-minutes: 10/);
+  assert.match(code, /timeout-minutes: 20/); // RPL-541 deep output cap: 긴 스트리밍 응답(15분 제한)을 기다리도록 20분으로 올렸다.
   // 자격 증명 비보존, 같은 HEAD 재호출 방지, 모델·WIF 설정은 Environment 변수에서만.
   assert.match(code, /persist-credentials: false/);
   assert.match(code, /id: dedupe/);

@@ -22,7 +22,7 @@ jobs:
     # WIF 식별자 4개와 모델 이름 2개는 Environment `ai-review` 의 secrets 에, 추론 강도(AI_REVIEW_EFFORT·AI_REVIEW_DEEP_EFFORT, 선택)는 variables 에 둔다. 장기 API Key 는 등록하지 않는다. 보호 설정은 운영 세션(RPL-400) 몫이다.
     environment: ai-review
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     # id-token: write 는 GitHub OIDC 요청 토큰 발급용이다. job 단위라 이 job 의 모든 step 에 노출된다(알려진 한계, 문서 §1).
     permissions:
       contents: read
@@ -146,6 +146,8 @@ jobs:
           # 모델 이름은 secrets 에서 읽는다(로그 가림). 가벼운 모델로 조용히 바뀌지 않고 스크립트가 "모델 미설정"으로 NOT_RUN(호출 0회)이 되게 한다. 강도 기본값은 deep 이면 low, 가벼운 쪽은 스크립트 기본(medium).
           AI_REVIEW_MODEL: ${{ github.event.label.name == 'ai-review-deep' && (secrets.AI_REVIEW_DEEP_MODEL || 'UNSET') || secrets.AI_REVIEW_MODEL }}
           AI_REVIEW_EFFORT: ${{ github.event.label.name == 'ai-review-deep' && (vars.AI_REVIEW_DEEP_EFFORT || 'low') || vars.AI_REVIEW_EFFORT }}
+          # RPL-541 deep output cap: 어려운 검수 라벨이면 vars 의 상한(없으면 16000), 가벼운 검수 라벨은 4096 고정. 허용 값 밖이면 스크립트가 호출 0회로 NOT_RUN 한다.
+          AI_REVIEW_MAX_TOKENS: ${{ github.event.label.name == 'ai-review-deep' && (vars.AI_REVIEW_DEEP_MAX_TOKENS || '16000') || '4096' }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

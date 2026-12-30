@@ -30,6 +30,14 @@ on:
         options:
           - deep
           - light
+      max_output:
+        description: "deep 출력 상한 토큰(light 는 4096 고정). 같은 HEAD 는 상한과 관계없이 한 번만 호출된다."
+        type: choice
+        required: true
+        default: "16000"
+        options:
+          - "16000"
+          - "32000"
 
 # 실행 이름은 중복 확인 키다(scripts/lib/auto-review-central.mjs 의 centralDedupeKey 와 같은 형식). 입력은 식이 아니라 이 이름 문자열에만 들어간다.
 run-name: "central:${{ inputs.repo }}#${{ inputs.pr }}@${{ inputs.head }}:${{ inputs.depth }}"
@@ -48,7 +56,7 @@ jobs:
     if: github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
     environment: ai-review
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     # id-token: write 는 GitHub OIDC 요청 토큰 발급용이다(job 단위라 모든 step 이 볼 수 있다, 알려진 한계).
     # actions: read 는 같은 키의 이전 실행 조회(중복 호출 방지)용이다. 그 밖의 쓰기 권한은 없다.
     permissions:
@@ -78,6 +86,8 @@ jobs:
           # 라벨 워크플로와 같은 규칙: deep 모델이 비면 UNSET 이 되어 스크립트가 호출 0회로 NOT_RUN 한다(가벼운 모델로 조용히 바뀌지 않는다).
           AI_REVIEW_MODEL: ${{ inputs.depth == 'deep' && (secrets.AI_REVIEW_DEEP_MODEL || 'UNSET') || secrets.AI_REVIEW_MODEL }}
           AI_REVIEW_EFFORT: ${{ inputs.depth == 'deep' && (vars.AI_REVIEW_DEEP_EFFORT || 'low') || vars.AI_REVIEW_EFFORT }}
+          # RPL-541 deep output cap: deep 이면 입력한 상한(16000·32000), light 는 4096 고정. 허용 값 밖이면 스크립트가 호출 0회로 NOT_RUN 한다.
+          AI_REVIEW_MAX_TOKENS: ${{ inputs.depth == 'deep' && inputs.max_output || '4096' }}
           # 중앙 전용 연결 식별자. 라벨 워크플로의 식별자와 섞지 않는다(규칙이 달라서). 비어 있으면 호출 0회로 NOT_RUN.
           ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_CENTRAL_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
