@@ -229,6 +229,7 @@ const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*[^\s=])/.test(t);
 const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
 const REGEX_CERTAIN = /\\[wWdDsSbBAzZ]|\[|\(\?/;
 const RX_CLASS_ESC = /[wWdDsSbBAzZ]/;
+const RX_RANGE_OK = /^(?:[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9])$/;
 const RX_PLAIN_FRAGMENT = /^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+|[0-9]{1,4})$/;
 // 인자 본문을 토큰으로 나눈다. 실패하면 null(면제하지 않는다). 조각은 글자·숫자가 끊기는 곳까지, 정규식 토큰은 이어 붙이는 쪽으로 투명하게 본다.
 function tokenizeRegexBody(body) {
@@ -305,7 +306,9 @@ function tokenizeRegexBody(body) {
           continue;
         }
         if (content[p + 1] === "-" && p + 2 < content.length) {
-          p += content[p + 2] === "\\" ? 4 : 3; // 범위(a-z, 0-9)는 값이 아닌 클래스 모양이다
+          // 범위는 소문자-소문자, 대문자-대문자, 숫자-숫자의 오름차순만 클래스 모양으로 본다. 그 밖(X-9, m-Q 등)은 면제하지 않는다.
+          if (content[p + 2] === "\\" || !RX_RANGE_OK.test(content.slice(p, p + 3))) return null;
+          p += 3;
           continue;
         }
         lit(ch);
@@ -342,9 +345,26 @@ function regexArgExempt(body) {
   if (t.frags.some((f) => looksRealSecret(f, true))) return false;
   return true;
 }
-function blankRegexArgs(line) {
+// 정규식 변수 이름: 끝이 RE·REGEX·REGEXP·RX·PATTERN(대소문자 무관)이고 그 앞이 _ 또는 소문자·숫자(camelCase 경계)다.
+function isRegexVarName(id) {
+  const m = /(RE|REGEXP|REGEX|RX|PATTERN)$/i.exec(id);
+  if (!m || m.index === 0) return false;
+  const before = id[m.index - 1];
+  return before === "_" || /[a-z0-9]/.test(before);
+}
+const KW_IN_TEXT = new RegExp(NAME_KEYWORD.source, "i");
+const NAME_ONLY_TAIL = new RegExp("(?:" + NAME_KEYWORD.source + ")[\\s\"'`:=+\\-]*$", "i");
+// prevNameOnly: 바로 앞 줄이 자격 증명 이름만 있는 줄이면(값은 다음 줄) 이 줄의 정규식 인자는 면제하지 않는다.
+function blankRegexArgs(line, prevNameOnly = false) {
+  if (prevNameOnly) return line;
   return line.replace(REGEX_CALL_RE, (m, _fn, _raw, q, body) => {
     if (!regexArgExempt(body)) return m;
+    // 호출 앞부분에 자격 증명 이름이 있으면, 그 이름이 정규식 변수 이름일 때만 면제한다.
+    const prefix = line.slice(0, line.indexOf(m));
+    if (KW_IN_TEXT.test(prefix)) {
+      const idm = /([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=|=>)?\s*$/.exec(prefix);
+      if (!idm || !isRegexVarName(idm[1])) return m;
+    }
     const openAt = m.indexOf(q);
     return `${m.slice(0, openAt + 1)}${" ".repeat(body.length)}${q}`;
   });
@@ -419,7 +439,7 @@ function nameKind(text, fileKind, headerFirst = false) {
   };
   let slotRaw = "";
   for (let i = 0; i < lines.length; i++) {
-    const raw = blankRegexArgs(lines[i].replace(INVISIBLE, ""));
+    const raw = blankRegexArgs(lines[i].replace(INVISIBLE, ""), i > 0 && NAME_ONLY_TAIL.test(lines[i - 1]));
     slotRaw = raw;
     const hit = step("name") ?? step("block");
     if (hit) return hit;
