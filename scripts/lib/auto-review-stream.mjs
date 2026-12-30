@@ -3,7 +3,7 @@
 // - 결과 모양은 {model, stop_reason, content:[{type:"text", text}|{type}], usage} 다. 이 모양을 parseReviewResponse 에 그대로 넘긴다.
 // - thinking 내용은 저장하지 않는다(블록 종류만 남기고 글은 버린다). 추론 토큰 수만 usage.output_tokens_details.thinking_tokens 로 받는다.
 // - 이벤트 순서를 검사한다: message_start 가 먼저 한 번, 블록은 message_delta 전에만 열고 닫고, message_delta 는 모든 블록이 닫힌 뒤,
-//   message_stop 은 블록이 모두 닫히고 문자열 stop_reason 을 받은 뒤 한 번. 어기면 ERROR(이벤트 순서 오류)다.
+//   message_stop 은 블록이 모두 닫히고 message_delta 에서 문자열 stop_reason 을 받은 뒤 한 번(message_start 의 값만으로는 안 된다). 어기면 ERROR(이벤트 순서 오류)다.
 // - ping·주석·빈 줄·모르는 이벤트는 무시한다. 알려진 이벤트의 필드가 없거나 형식이 틀리면 형식 오류다(조용히 넘기지 않는다).
 // - error 이벤트, message_stop 없는 종료, 읽기 실패·시간 초과, 크기 상한 초과는 실패(ok:false)다.
 // - 실패 결과에도 그때까지 받은 모델·종료 사유·토큰 수(partial)를 돌려준다. 부분 답 텍스트는 돌려주지 않는다.
@@ -39,7 +39,7 @@ function mergeUsage(usage, u) {
 
 // body: 웹 ReadableStream(getReader 가 있는 객체). 예외를 던지지 않고 구조화된 실패를 돌려준다.
 export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {}) {
-  const st = { started: false, stopped: false, msgDelta: false, model: null, stop_reason: null, usage: {}, blocks: new Map() };
+  const st = { started: false, stopped: false, msgDelta: false, msgDeltaStop: false, model: null, stop_reason: null, usage: {}, blocks: new Map() };
   const partial = () => ({ model: st.model, stop_reason: st.stop_reason, usage: { ...st.usage } });
   const fail = (kind) => ({ ok: false, kind, partial: partial() });
   const allClosed = () => [...st.blocks.values()].every((b) => b.closed);
@@ -145,6 +145,7 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
         if (typeof sr === "string") {
           const bad = setStopReason(sr);
           if (bad) return bad;
+          st.msgDeltaStop = true;
         }
         mergeUsage(st.usage, obj.usage);
         st.msgDelta = true;
@@ -152,7 +153,8 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
       }
       case "message_stop": {
         if (!st.started || !allClosed()) return STREAM_KIND.ORDER;
-        if (typeof st.stop_reason !== "string") return STREAM_KIND.ORDER; // 문자열 stop_reason 을 받기 전 종료는 순서 오류다.
+        // message_start 의 stop_reason 은 뒤의 값과 충돌하는지만 본다. message_stop 은 message_delta 에서 문자열 stop_reason 을 받은 뒤에만 허용한다.
+        if (!st.msgDeltaStop) return STREAM_KIND.ORDER;
         st.stopped = true;
         return null;
       }
