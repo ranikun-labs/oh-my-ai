@@ -2,10 +2,13 @@
 // RPL-541: AUTO 검수 요청 생성·응답 검증·실패 분류·정책 로드 테스트(오프라인).
 // 가짜 응답 객체만 쓴다. 네트워크·API Key·실제 모델 호출을 하지 않는다.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildReviewRequest, clipPurpose, parseReviewResponse, classifyApiFailure, neutralizeText } from "./lib/auto-review-request.mjs";
+import * as requestModule from "./lib/auto-review-request.mjs";
 import { loadAutoReviewPolicy, DEFAULT_REVIEW_POLICY_PATH } from "./lib/auto-review.mjs";
 
 const HEAD = "a".repeat(40);
@@ -868,6 +871,75 @@ await check("정책 로드: JSON 형식이 틀리면 null(내용을 노출하지
 await check("응답 검증: 보이지 않는 문자·백틱만 있는 맥락 항목은 ERROR(표시 정리 뒤 빈 항목)", () => {
   assert.equal(parseReviewResponse(apiResponse(verdict({ verdict: "BLOCKED", missing_context: ["\u200b", "`"] })), ["docs/a.md"]).status, "ERROR");
   assert.equal(parseReviewResponse(apiResponse(verdict({ verdict: "BLOCKED", missing_context: ["\u200b", "정상 맥락"] })), ["docs/a.md"]).status, "ERROR");
+});
+
+// ---- RPL-541 품질: 심각도 정합·완료 조건 절 우선·프롬프트 버전 ----
+
+// /senior 정본(skills/senior/SKILL.md "심각도·Finding 처리 규칙")을 실제로 읽어 검수 프롬프트와 대조한다.
+const SENIOR_SKILL_PATH = fileURLToPath(new URL("../skills/senior/SKILL.md", import.meta.url));
+const seniorSeverityLine = (name) => {
+  const line = readFileSync(SENIOR_SKILL_PATH, "utf8").split("\n").find((l) => l.startsWith(`- **${name}**`));
+  assert.ok(line, `정본에 ${name} 줄이 없다`);
+  return line;
+};
+
+await check("심각도 정합: BLOCKER 예시·MAJOR 4범주·MINOR·NOTE 처리가 senior 정본과 같은 뜻으로 프롬프트에 있다", () => {
+  const sys = buildReviewRequest(baseReq()).request.system;
+  const examples = /\(예: ([^)]*)\)/.exec(seniorSeverityLine("BLOCKER"))?.[1];
+  assert.ok(examples, "정본 BLOCKER 예시를 찾지 못했다");
+  for (const ex of examples.split(",").map((s) => s.trim())) assert.ok(sys.includes(ex), `BLOCKER 예시 누락: ${ex}`);
+  assert.ok(sys.includes("진행·병합 자체가 불가능"), "BLOCKER 정의 누락");
+  const cats = seniorSeverityLine("MAJOR").split("해당.")[1].split("(")[0].replace(/\.\s*$/, "").trim().split(" / ");
+  assert.equal(cats.length, 4, "정본 MAJOR 범주 수가 4가 아니다");
+  for (const c of cats) assert.ok(sys.includes(c), `MAJOR 범주 누락: ${c}`);
+  assert.ok(sys.includes("그 밖의 실제 결함"), "MINOR 정의 누락");
+  assert.ok(sys.includes("선택적 개선은 보고하지 않는다"), "NOTE 처리 문구 누락");
+});
+
+await check("목적 절 우선: 상한으로 자를 때 '완료 조건' 절이 본문 앞에 남는다", () => {
+  const body = "본".repeat(3000) + "\n\n## 완료 조건\n- 조건A-MARK\n";
+  const c = clipPurpose({ title: "제목", body });
+  assert.equal(c.truncated, true);
+  assert.ok(c.body.includes("## 완료 조건"), "완료 조건 절이 잘렸다");
+  assert.ok(c.body.includes("조건A-MARK"), "완료 조건 항목이 잘렸다");
+  assert.ok(Buffer.byteLength(c.title + c.body, "utf8") <= 4096, "상한을 넘었다");
+});
+
+await check("목적 절 우선: '### 확인 질문' 과 '검수 기준' 제목도 같은 규칙으로 앞에 남는다", () => {
+  const body = "본".repeat(3000) + "\n\n### 확인 질문\n- Q1-MARK\n\n## 검수 기준\n- 기준-MARK\n";
+  const c = clipPurpose({ title: "제목", body });
+  assert.ok(c.body.includes("Q1-MARK"), "확인 질문이 잘렸다");
+  assert.ok(c.body.includes("기준-MARK"), "검수 기준이 잘렸다");
+});
+
+await check("목적 절 우선: 코드 펜스 안의 제목은 절로 보지 않아 결과가 기존과 같다", () => {
+  const body = "본".repeat(3000) + "\n```\n## 완료 조건\n- 펜스-MARK\n```\n";
+  const c = clipPurpose({ title: "t", body });
+  assert.equal(c.body, "본".repeat(1365));
+});
+
+await check("목적 절 우선: 절이 없으면 앞에서부터 상한까지 자르는 기존 결과와 같다", () => {
+  const c = clipPurpose({ title: "제목", body: "본".repeat(3000) });
+  assert.equal(c.body, "본".repeat(1363));
+});
+
+await check("목적 절 우선: 상한 안에 들어가면 본문을 그대로 둔다(재배치 없음)", () => {
+  const body = "앞 내용\n\n## 완료 조건\n- a";
+  const c = clipPurpose({ title: "t", body });
+  assert.equal(c.truncated, false);
+  assert.equal(c.body, body);
+});
+
+// 프롬프트 버전 고정: 문구가 바뀌면 PROMPT_VERSION 과 아래 sha256 을 함께 올린다(버전만 두고 문구를 바꾸면 실패).
+const PINNED_PROMPT_VERSION = "auto-review-prompt-v2";
+const PINNED_PROMPT_SHA256 = "8cb7d4d1c49aa8fde90e9d62980fba3325c11b849e70e15cdee3736cafafe013";
+
+await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이 고정값과 같다", () => {
+  const r = buildReviewRequest(baseReq());
+  assert.equal(requestModule.PROMPT_VERSION, PINNED_PROMPT_VERSION);
+  assert.equal(r.meta.promptVersion, PINNED_PROMPT_VERSION);
+  const sha = createHash("sha256").update(r.request.system, "utf8").digest("hex");
+  assert.equal(sha, PINNED_PROMPT_SHA256, "프롬프트 문구가 바뀌었다: PROMPT_VERSION 을 올리고 고정 sha256 을 함께 갱신한다");
 });
 
 if (failures > 0) {
