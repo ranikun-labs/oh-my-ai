@@ -2,10 +2,15 @@
 // 원칙:
 // - 결과 모양은 {model, stop_reason, content:[{type:"text", text}|{type}], usage} 다. 이 모양을 parseReviewResponse 에 그대로 넘긴다.
 // - thinking 내용은 저장하지 않는다(블록 종류만 남기고 글은 버린다). 추론 토큰 수만 usage.output_tokens_details.thinking_tokens 로 받는다.
-// - ping·주석·모르는 이벤트는 무시한다. error 이벤트, message_stop 없는 종료, 읽기 실패·시간 초과, 크기 상한 초과는 실패(ok:false)다.
+// - 이벤트 순서를 검사한다: message_start 가 먼저 한 번, 블록은 message_delta 전에만 열고 닫고, message_delta 는 모든 블록이 닫힌 뒤,
+//   message_stop 은 블록이 모두 닫히고 문자열 stop_reason 을 받은 뒤 한 번. 어기면 ERROR(이벤트 순서 오류)다.
+// - ping·주석·빈 줄·모르는 이벤트는 무시한다. 알려진 이벤트의 필드가 없거나 형식이 틀리면 형식 오류다(조용히 넘기지 않는다).
+// - error 이벤트, message_stop 없는 종료, 읽기 실패·시간 초과, 크기 상한 초과는 실패(ok:false)다.
 // - 실패 결과에도 그때까지 받은 모델·종료 사유·토큰 수(partial)를 돌려준다. 부분 답 텍스트는 돌려주지 않는다.
 // - 오류 사유에는 응답 원문·토큰 값을 넣지 않는다. 고정 종류 이름만 준다.
 export const STREAM_MAX_BYTES = 8 * 1024 * 1024;
+// 블록 index 상한. 이 값을 넘는 index 는 형식 오류다. index 가 순서대로 오지 않는 것만으로는 막지 않는다.
+export const STREAM_MAX_INDEX = 1000;
 export const STREAM_KIND = Object.freeze({
   ERROR_EVENT: "오류 이벤트",
   NO_MESSAGE_STOP: "message_stop 없음",
@@ -13,10 +18,13 @@ export const STREAM_KIND = Object.freeze({
   TIMED_OUT: "시간 초과",
   TOO_LARGE: "크기 상한 초과",
   MALFORMED: "형식 오류",
+  ORDER: "이벤트 순서 오류",
 });
 
 const TOKEN_FIELDS = ["input_tokens", "output_tokens"];
+const KNOWN_EVENTS = new Set(["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "error"]);
 const isInt = (v) => Number.isInteger(v) && v >= 0;
+const validIndex = (v) => Number.isInteger(v) && v >= 0 && v <= STREAM_MAX_INDEX;
 
 // usage 는 원래 모양(input_tokens·output_tokens·output_tokens_details.thinking_tokens)으로 누적한다. message_delta 의 값은 누적값이라 덮어쓴다.
 function mergeUsage(usage, u) {
@@ -26,19 +34,26 @@ function mergeUsage(usage, u) {
   if (isInt(thinking)) usage.output_tokens_details = { thinking_tokens: thinking };
 }
 
-// body: 웹 ReadableStream(getReader 가 있는 객체). 예외를 던지지 않는다.
+// body: 웹 ReadableStream(getReader 가 있는 객체). 예외를 던지지 않고 구조화된 실패를 돌려준다.
 export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {}) {
-  const st = { model: null, stop_reason: null, usage: {}, blocks: [], done: false };
+  const st = { started: false, stopped: false, msgDelta: false, model: null, stop_reason: null, usage: {}, blocks: new Map() };
   const partial = () => ({ model: st.model, stop_reason: st.stop_reason, usage: { ...st.usage } });
   const fail = (kind) => ({ ok: false, kind, partial: partial() });
+  const allClosed = () => [...st.blocks.values()].every((b) => b.closed);
   if (!body || typeof body.getReader !== "function") return fail(STREAM_KIND.DISCONNECTED);
-  const reader = body.getReader();
+  let reader;
+  try {
+    reader = body.getReader();
+  } catch {
+    return fail(STREAM_KIND.DISCONNECTED);
+  }
   const decoder = new TextDecoder("utf-8");
   let bytes = 0;
   let buf = "";
   let eventName = null;
   let dataLines = [];
 
+  // 알려진 이벤트 하나를 상태 기계에 넣는다. 실패 종류를 돌려주거나 null 이다.
   const dispatch = (ev, data) => {
     let obj;
     try {
@@ -46,35 +61,72 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
     } catch {
       return STREAM_KIND.MALFORMED;
     }
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return STREAM_KIND.MALFORMED;
     const type = typeof obj.type === "string" ? obj.type : ev;
+    if (type === "ping") return null;
+    if (type === "error") return STREAM_KIND.ERROR_EVENT;
+    if (!KNOWN_EVENTS.has(type)) return null; // 모르는 이벤트는 무시한다.
+    if (st.stopped) return STREAM_KIND.ORDER; // message_stop 뒤의 알려진 이벤트는 순서 오류다.
     switch (type) {
-      case "message_start":
-        if (typeof obj.message?.model === "string" && obj.message.model.trim() !== "") st.model = obj.message.model;
-        mergeUsage(st.usage, obj.message?.usage);
+      case "message_start": {
+        if (st.started) return STREAM_KIND.ORDER;
+        if (!obj.message || typeof obj.message !== "object") return STREAM_KIND.MALFORMED;
+        st.started = true;
+        if (typeof obj.message.model === "string" && obj.message.model.trim() !== "") st.model = obj.message.model;
+        mergeUsage(st.usage, obj.message.usage);
         return null;
+      }
       case "content_block_start": {
+        if (!st.started || st.msgDelta) return STREAM_KIND.ORDER;
+        if (!validIndex(obj.index)) return STREAM_KIND.MALFORMED;
         const cb = obj.content_block;
-        if (!isInt(obj.index) || !cb || typeof cb.type !== "string") return null;
-        st.blocks[obj.index] = { type: cb.type, text: cb.type === "text" && typeof cb.text === "string" ? cb.text : "" };
+        if (!cb || typeof cb !== "object" || typeof cb.type !== "string") return STREAM_KIND.MALFORMED;
+        if (st.blocks.has(obj.index)) return STREAM_KIND.ORDER; // 같은 index 를 두 번 시작할 수 없다.
+        st.blocks.set(obj.index, { type: cb.type, text: cb.type === "text" && typeof cb.text === "string" ? cb.text : "", closed: false });
         return null;
       }
       case "content_block_delta": {
-        const b = st.blocks[obj.index];
-        if (b && b.type === "text" && obj.delta?.type === "text_delta" && typeof obj.delta.text === "string") b.text += obj.delta.text;
+        if (!st.started) return STREAM_KIND.ORDER;
+        if (!validIndex(obj.index)) return STREAM_KIND.MALFORMED;
+        if (!obj.delta || typeof obj.delta !== "object" || typeof obj.delta.type !== "string") return STREAM_KIND.MALFORMED;
+        const b = st.blocks.get(obj.index);
+        if (!b || b.closed) return STREAM_KIND.ORDER; // 시작 안 한 block 이나 닫힌 block 에는 delta 를 받을 수 없다.
+        if (obj.delta.type === "text_delta") {
+          if (typeof obj.delta.text !== "string") return STREAM_KIND.MALFORMED;
+          if (b.type !== "text") return STREAM_KIND.ORDER; // text 가 아닌 block 에 text_delta 가 오면 순서 오류다.
+          b.text += obj.delta.text;
+        }
+        // 모르는 delta 종류(thinking_delta, signature_delta 등)는 무시한다.
         return null;
       }
-      case "message_delta":
-        if (typeof obj.delta?.stop_reason === "string" || obj.delta?.stop_reason === null) st.stop_reason = obj.delta.stop_reason;
+      case "content_block_stop": {
+        if (!st.started) return STREAM_KIND.ORDER;
+        if (!validIndex(obj.index)) return STREAM_KIND.MALFORMED;
+        const b = st.blocks.get(obj.index);
+        if (!b || b.closed) return STREAM_KIND.ORDER;
+        b.closed = true;
+        return null;
+      }
+      case "message_delta": {
+        if (!st.started) return STREAM_KIND.ORDER;
+        if (!obj.delta || typeof obj.delta !== "object") return STREAM_KIND.MALFORMED;
+        const sr = obj.delta.stop_reason;
+        if (sr !== undefined && sr !== null && typeof sr !== "string") return STREAM_KIND.MALFORMED;
+        if (obj.usage !== undefined && (obj.usage === null || typeof obj.usage !== "object")) return STREAM_KIND.MALFORMED;
+        if (!allClosed()) return STREAM_KIND.ORDER; // 열린 block 이 있으면 message_delta 를 받을 수 없다.
+        if (sr !== undefined) st.stop_reason = sr;
         mergeUsage(st.usage, obj.usage);
+        st.msgDelta = true;
         return null;
-      case "message_stop":
-        st.done = true;
+      }
+      case "message_stop": {
+        if (!st.started || !allClosed()) return STREAM_KIND.ORDER;
+        if (typeof st.stop_reason !== "string") return STREAM_KIND.ORDER; // 문자열 stop_reason 을 받기 전 종료는 순서 오류다.
+        st.stopped = true;
         return null;
-      case "error":
-        return STREAM_KIND.ERROR_EVENT;
+      }
       default:
-        return null; // ping, content_block_stop, 모르는 이벤트는 무시한다.
+        return null;
     }
   };
 
@@ -123,33 +175,37 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
 
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
+      const r = await reader.read();
+      if (!r || typeof r !== "object") throw new TypeError("read 결과 형식 오류");
+      if (r.done) break;
+      if (!(r.value instanceof Uint8Array)) throw new TypeError("read 값 형식 오류");
+      bytes += r.value.byteLength;
       if (bytes > maxBytes) {
         stopReading();
         return fail(STREAM_KIND.TOO_LARGE);
       }
-      const bad = feed(decoder.decode(value, { stream: true }));
+      const bad = feed(decoder.decode(r.value, { stream: true }));
       if (bad) {
         stopReading();
         return fail(bad);
       }
     }
+    // 끝까지 받은 뒤 남은 글자와 줄을 처리한다(마지막 빈 줄이 없어도 쌓인 이벤트는 보낸다).
+    const tail = feed(decoder.decode());
+    if (tail) return fail(tail);
+    if (buf !== "") {
+      const rest = onLine(buf);
+      buf = "";
+      if (rest) return fail(rest);
+    }
+    const flushed = onLine("");
+    if (flushed) return fail(flushed);
   } catch (e) {
     return fail(e?.name === "TimeoutError" || e?.name === "AbortError" ? STREAM_KIND.TIMED_OUT : STREAM_KIND.DISCONNECTED);
   }
-  // 끝까지 받은 뒤 남은 글자와 줄을 처리한다(마지막 빈 줄이 없어도 쌓인 이벤트는 보낸다).
-  const tail = feed(decoder.decode());
-  if (tail) return fail(tail);
-  if (buf !== "") {
-    const rest = onLine(buf);
-    buf = "";
-    if (rest) return fail(rest);
-  }
-  const flushed = onLine("");
-  if (flushed) return fail(flushed);
-  if (!st.done) return fail(STREAM_KIND.NO_MESSAGE_STOP);
-  const content = st.blocks.filter((b) => b).map((b) => (b.type === "text" ? { type: "text", text: b.text } : { type: b.type }));
+  if (!st.stopped) return fail(STREAM_KIND.NO_MESSAGE_STOP);
+  const content = [...st.blocks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, b]) => (b.type === "text" ? { type: "text", text: b.text } : { type: b.type }));
   return { ok: true, message: { model: st.model, stop_reason: st.stop_reason, content, usage: { ...st.usage } } };
 }
