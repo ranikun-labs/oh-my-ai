@@ -605,7 +605,8 @@ const fileStep = (report, name, step) => ({
   status: report.file_status.find((f) => f.name === name).steps[step],
   reason: report.findings.find((x) => x.kind === step && x.label === name)?.detail ?? "",
 });
-const fullBody = () => ({ html: bodyHtml(), id: "900001" });
+// 현재 본문의 수정 시각(getConfluenceContent 응답의 createdAt). 관찰 04:42보다 앞이다.
+const fullBody = () => ({ html: bodyHtml(), id: "900001", updatedAt: "2026-12-30T04:00:00Z" });
 const fullRender = () => renderObj().observations;
 
 ok("TH-PC-050 visual: all five steps PASS gives COMPLETE; account NOT_RUN stays printed", () => {
@@ -644,10 +645,17 @@ ok("TH-PC-051 visual: a PDF-only observation keeps web NOT_RUN even when every f
 ok("TH-PC-052 visual: no render observation is NOT_RUN and a partial one is FAIL", () => {
   const base = { attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor() };
   assert.equal(stepOf(runVisual({ ...base }), "render").status, "NOT_RUN");
+  // 기록 없음은 FAIL이 아니다. 확인 안 된 그림만 NOT_RUN으로 남는다(MINOR 1).
   const partial = runVisual({ ...base, render: parseRenderObservations({ observations: [{ surface: "pdf", observed_at: "2026-12-30T04:42:00Z", visible: ["fig.png"] }] }) });
-  assert.equal(stepOf(partial, "render").status, "FAIL");
-  assert.equal(fileStep(partial, "diagram.png", "render").status, "FAIL");
-  assert.equal(fileStep(partial, "fig.png", "render").status, "FAIL");
+  assert.equal(stepOf(partial, "render").status, "NOT_RUN");
+  assert.equal(fileStep(partial, "fig.png", "render").status, "PASS");
+  assert.equal(fileStep(partial, "diagram.png", "render").status, "NOT_RUN");
+  assert.match(fileStep(partial, "diagram.png", "render").reason, /pdf 표면에 기록 없음/);
+  // 보이지 않음으로 명시된 그림은 FAIL이다.
+  const denied = runVisual({ ...base, render: parseRenderObservations({ observations: [{ surface: "pdf", observed_at: "2026-12-30T04:42:00Z", visible: ["fig.png"], not_visible: ["diagram.png"] }] }) });
+  assert.equal(stepOf(denied, "render").status, "FAIL");
+  assert.equal(fileStep(denied, "diagram.png", "render").status, "FAIL");
+  assert.match(fileStep(denied, "diagram.png", "render").reason, /pdf 표면에서 보이지 않음/);
 });
 
 ok("TH-PC-053 visual: missing attachment, duplicate, size mismatch, other page and incomplete list are judged separately", () => {
@@ -699,10 +707,15 @@ ok("TH-PC-056 visual: a source without its media-group card or file name in the 
   noCard.html = noCard.html.replace(/<div data-type="media-group"><div data-type="media" data-media-type="file" data-id="22222222[^]*?<\/div><\/div>/, "");
   const report = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: noCard, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
   assert.equal(fileStep(report, "page.html", "body").status, "FAIL");
-  // 파일 이름이 본문 글자로 적혀 있으면 원본 카드가 없어도 통과한다.
+  // 파일 이름이 본문 글자로만 적혀 있으면 열 수 있는 카드나 링크가 없으므로 FAIL이다(MAJOR 2).
   const named = { html: `${noCard.html}<p>원본 파일: page.html</p>`, id: "900001" };
   const named2 = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: named, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
-  assert.equal(fileStep(named2, "page.html", "body").status, "PASS");
+  assert.equal(fileStep(named2, "page.html", "body").status, "FAIL");
+  assert.match(fileStep(named2, "page.html", "body").reason, /파일 이름만 적혀 있고 열 수 있는 카드나 링크가 없음/);
+  // 이 페이지의 첨부를 가리키는 실제 링크는 PASS다.
+  const linked = { html: `${noCard.html}<p><a href="/wiki/download/attachments/900001/page.html">page.html</a></p>`, id: "900001" };
+  const linked2 = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: linked, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(fileStep(linked2, "page.html", "body").status, "PASS");
 });
 
 ok("TH-PC-057 visual: the attach-pending marker in the body is FAIL for that file and PARTIAL overall", () => {
@@ -848,12 +861,16 @@ ok("TH-PC-070 visual scanners stay linear on unclosed image and marker openers (
     "marker without close": "[시각 자료 첨부 예정:".repeat(12000),
     "url() openers": "url(".repeat(40000),
     "tag openers without >": "<figure data-type=\"media\"".repeat(9000),
+    "link-heavy body": "<a href=\"/wiki/download/attachments/900001/x.png\">x</a>".repeat(8000),
+    "unclosed anchors": "<a href=\"/wiki/download/attachments/900001/x\">".repeat(20000),
+    "unclosed comments": "<!--".repeat(30000),
   };
   for (const [name, doc] of Object.entries(inputs)) {
     const t0 = performance.now();
     checkPublishDraft(doc, { original: doc });
     checkPublishDraft(doc, { original: `${doc}\n## 제목 ##` });
     externalRefs(doc);
+    runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: { html: doc, id: "900001", updatedAt: "2026-12-30T04:00:00Z" }, downloads: downloadsFor() });
     const ms = performance.now() - t0;
     assert.ok(ms < 1500, `${name}: ${ms.toFixed(0)}ms`);
   }
@@ -878,7 +895,8 @@ function runCli(args) {
 }
 const cliInputs = () => ({
   attachments: writeTmp("attachments.json", attachmentsFor()),
-  body: writeTmp("body.html", bodyHtml()),
+  // 응답 JSON 형식: 수정 시각(createdAt)이 있어야 렌더 관찰을 현재 본문에 붙일 수 있다.
+  body: writeTmp("body.json", { data: { id: "900001", body: { value: bodyHtml() }, metadata: { version: { createdAt: "2026-12-30T04:00:00Z" } } } }),
   downloads: (() => {
     const dir = path.join(tmpDir, "downloads");
     fs.mkdirSync(dir, { recursive: true });
@@ -1000,7 +1018,9 @@ ok("TH-PC-077 visual: a render seen before the body's last edit is not evidence;
   const html = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: { html: bodyHtml(), id: "900001", updatedAt: null }, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
   assert.equal(html.body_time_check, "미확인");
   assert.match(formatVisualReport(html), /본문 수정 시각 미확인/);
-  assert.equal(html.verdict, "COMPLETE", "the verdict is kept; only the time check is marked unknown");
+  // 수정 시각을 모르면 관찰을 현재 본문에 붙일 수 없으므로 렌더는 NOT_RUN, 전체는 PARTIAL이다(MAJOR 1).
+  assert.equal(html.verdict, "PARTIAL");
+  assert.equal(fileStep(html, "fig.png", "render").status, "NOT_RUN");
 });
 
 ok("TH-PC-078 visual: a download that is the same real file as the local original is not download evidence (RPL-684)", () => {
@@ -1071,6 +1091,169 @@ ok("TH-PC-082 CLI visual: a leftover marker for a file outside the manifest exit
   assert.equal(r.status, 3, r.stdout + r.stderr);
   assert.match(r.stdout, /body: FAIL/);
   assert.match(r.stdout, /manifest 밖 표시 other\.png/);
+});
+
+// PR 925 외부 검수 지적 4건(RPL-684). MAJOR 1: 본문 수정 시각을 확인하지 못하면 관찰을 쓰지 않는다.
+ok("TH-PC-083 visual: a body without a readable edit time treats every observation as unusable; PARTIAL with the reason and advice (RPL-684 MAJOR 1)", () => {
+  const timeless = { html: bodyHtml(), id: "900001" };
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: timeless, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(r.verdict, "PARTIAL");
+  assert.equal(r.body_time_check, "미확인");
+  assert.equal(r.web_screen_check, "NOT_RUN");
+  assert.notEqual(r.pdf_check, "PASS");
+  assert.equal(fileStep(r, "fig.png", "render").status, "NOT_RUN");
+  assert.equal(fileStep(r, "fig.png", "render").reason, "본문 수정 시각을 확인하지 못해 현재 본문의 관찰인지 알 수 없음");
+  assert.equal(r.resume.advice.find((a) => a.file === "fig.png").text, "getConfluenceContent 응답 JSON을 --body로 주세요. 본문 수정 시각(metadata.version.createdAt)이 있어야 관찰을 현재 본문과 비교할 수 있습니다.");
+});
+
+ok("TH-PC-084 visual: an unreadable edit time string is 미확인 and gives PARTIAL, not COMPLETE (RPL-684 MAJOR 1)", () => {
+  const bad = { html: bodyHtml(), id: "900001", updatedAt: "not-a-date" };
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: bad, downloads: downloadsFor(), render: parseRenderObservations(renderObj()) });
+  assert.equal(r.body_time_check, "미확인");
+  assert.equal(r.verdict, "PARTIAL");
+});
+
+ok("TH-PC-085 visual: the same old observation is COMPLETE only with a timed body the observation came after (RPL-684 MAJOR 1 contrast)", () => {
+  const base = { attachments: normalizeAttachments(attachmentsFor()), downloads: downloadsFor(), render: parseRenderObservations(renderObj()) };
+  assert.equal(runVisual({ ...base, body: fullBody() }).verdict, "COMPLETE");
+  const late = { html: bodyHtml(), id: "900001", updatedAt: "2026-12-30T05:00:00Z" };
+  const lateR = runVisual({ ...base, body: late });
+  assert.equal(lateR.verdict, "PARTIAL");
+  assert.equal(fileStep(lateR, "fig.png", "render").status, "NOT_RUN");
+});
+
+ok("TH-PC-086 CLI visual: a body file without a readable edit time exits 3 and prints the reason (RPL-684 MAJOR 1)", () => {
+  const inputs = cliInputs();
+  const bodyFile = writeTmp("body-timeless.json", { data: { id: "900001", body: { value: bodyHtml() } } });
+  const r = runCli(["visual", "--manifest", visFile("manifest.json"), "--attachments", inputs.attachments, "--body", bodyFile, "--downloads", inputs.downloads, "--render", inputs.render]);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.match(r.stdout, /본문 수정 시각을 확인하지 못해 현재 본문의 관찰인지 알 수 없음/);
+  assert.match(r.stdout, /본문 수정 시각 미확인/);
+});
+
+// MAJOR 2: 파일 이름이 글자로만 있으면 통과하지 않는다. 이 페이지 첨부를 가리키는 실제 링크만 통과한다.
+const linkPreview = { name: "a&b 그림.png", role: "preview", path: "link-fig.png", media_id: "66666666-6666-4666-8666-666666666666", source: ["a&b 메모.md"] };
+const linkManifest = { schema: 1, content_id: "900001", files: [linkPreview, { name: "a&b 메모.md", role: "source", path: "link-source.md", media_id: "55555555-5555-4555-8555-555555555555" }] };
+const linkLocal = () => new Map([["a&b 메모.md", { size: 10, sha256: "abc", text: null }]]);
+function linkBodyStep(anchorHtml) {
+  const r = runVisual({
+    manifestRaw: linkManifest,
+    attachments: { results: [{ id: "a1", title: "a&b 메모.md", status: "current", contentId: "900001", fileSize: 10 }] },
+    body: { html: `<p>${anchorHtml ?? "본문 a&amp;b 메모.md"}</p>`, id: "900001", updatedAt: "2026-12-30T04:00:00Z" },
+    downloads: new Map([["a&b 메모.md", "abc"]]),
+    local: linkLocal(),
+  });
+  return fileStep(r, "a&b 메모.md", "body");
+}
+const goodPath = "/wiki/download/attachments/900001/" + encodeURIComponent("a&b 메모.md");
+const goodHref = goodPath.replace(/&/g, "&amp;");
+
+ok("TH-PC-087 body: a file name written only as text is FAIL with the no-card-or-link reason (RPL-684 MAJOR 2)", () => {
+  const s = linkBodyStep(null);
+  assert.equal(s.status, "FAIL");
+  assert.equal(s.reason, "파일 이름만 적혀 있고 열 수 있는 카드나 링크가 없음");
+});
+
+ok("TH-PC-088 body: links that do not point at this page's attachment are FAIL (other page, other file, other host, scheme, empty text, comment, broken %) (RPL-684 MAJOR 2)", () => {
+  const cases = {
+    "other page": `<a href="/wiki/download/attachments/777777/${encodeURIComponent("a&amp;b 메모.md")}">a&amp;b 메모.md</a>`,
+    "other file": `<a href="/wiki/download/attachments/900001/other.png">a&amp;b 메모.md</a>`,
+    "lookalike host": `<a href="https://evil-atlassian.net${goodHref}">x</a>`,
+    "suffix host": `<a href="https://atlassian.net.example.com${goodHref}">x</a>`,
+    "http scheme": `<a href="http://a.atlassian.net${goodHref}">x</a>`,
+    "javascript scheme": `<a href="javascript:alert(1)">a&amp;b 메모.md</a>`,
+    "empty link text": `<a href="${goodHref}"></a>`,
+    "link inside a comment": `<!-- <a href="${goodHref}">a&amp;b 메모.md</a> -->`,
+    "broken percent encoding": `<a href="/wiki/download/attachments/900001/%E0%A4%A">a&amp;b 메모.md</a>`,
+  };
+  for (const [label, html] of Object.entries(cases)) {
+    const s = linkBodyStep(html);
+    assert.equal(s.status, "FAIL", `${label}: ${s.status} ${s.reason}`);
+  }
+});
+
+ok("TH-PC-089 body: a real link to this page's attachment passes, including a relative path and an https *.atlassian.net link with a query (RPL-684 MAJOR 2 contrast)", () => {
+  assert.equal(linkBodyStep(`<a href="${goodHref}">a&amp;b 메모.md</a>`).status, "PASS");
+  assert.equal(linkBodyStep(`<a href="https://site.atlassian.net${goodHref}?x=1">a&amp;b 메모.md</a>`).status, "PASS");
+});
+
+ok("TH-PC-090 body: a link with a file name but no media id is NOT_RUN by the existing media id contract (RPL-684 MAJOR 2)", () => {
+  const r = runVisual({
+    manifestRaw: { schema: 1, content_id: "900001", files: [{ ...linkPreview, media_id: "66666666-6666-4666-8666-666666666666" }, { name: "a&b 메모.md", role: "source", path: "link-source.md" }] },
+    attachments: { results: [{ id: "a1", title: "a&b 메모.md", status: "current", contentId: "900001", fileSize: 10 }] },
+    body: { html: `<p><a href="${goodHref}">a&amp;b 메모.md</a></p>`, id: "900001", updatedAt: "2026-12-30T04:00:00Z" },
+    downloads: new Map([["a&b 메모.md", "abc"]]),
+    local: linkLocal(),
+  });
+  assert.equal(fileStep(r, "a&b 메모.md", "body").status, "NOT_RUN");
+});
+
+// MINOR 1: 그림별 상태(보임 / 보이지 않음 / 기록 없음)와 표면별 합치기.
+const obsRow = (surface, observed_at, visible, not_visible) => ({ surface, observed_at, visible, ...(not_visible ? { not_visible } : {}) });
+const renderOf = (observations) => parseRenderObservations({ observations });
+
+ok("TH-PC-091 render: not_visible must be an array with no name in visible of the same observation, else input error (RPL-684 MINOR 1)", () => {
+  assert.throws(() => renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"], "diagram.png")]), (e) => e.name === "VisualInputError");
+  assert.throws(() => renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"], ["fig.png"])]), (e) => e.name === "VisualInputError");
+  assert.deepEqual(renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"])])[0].not_visible, []);
+});
+
+ok("TH-PC-092 render: pdf and web records are not mixed; a 1 and 1 split uses pdf and leaves the other figure NOT_RUN (RPL-684 MINOR 1)", () => {
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"]), obsRow("web", "2026-12-30T04:43:00Z", ["diagram.png"])]) });
+  assert.equal(r.verdict, "PARTIAL");
+  assert.equal(fileStep(r, "fig.png", "render").status, "PASS");
+  assert.equal(fileStep(r, "diagram.png", "render").status, "NOT_RUN");
+  assert.match(fileStep(r, "diagram.png", "render").reason, /pdf 표면에 기록 없음/);
+});
+
+ok("TH-PC-093 render: one surface showing every figure is PASS even when the other surface has nothing (RPL-684 MINOR 1)", () => {
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("web", "2026-12-30T04:42:00Z", ["fig.png", "diagram.png"])]) });
+  assert.equal(stepOf(r, "render").status, "PASS");
+  assert.equal(r.verdict, "COMPLETE");
+  assert.equal(r.web_screen_check, "PASS");
+  assert.equal(r.pdf_check, "NOT_RUN");
+});
+
+ok("TH-PC-094 render: a figure explicitly not visible on either surface is FAIL even when the other surface shows all figures (RPL-684 MINOR 1)", () => {
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png", "diagram.png"]), obsRow("web", "2026-12-30T04:43:00Z", ["fig.png"], ["diagram.png"])]) });
+  assert.equal(fileStep(r, "diagram.png", "render").status, "FAIL");
+  assert.match(fileStep(r, "diagram.png", "render").reason, /web 표면에서 보이지 않음/);
+  assert.equal(stepOf(r, "render").status, "FAIL");
+  assert.equal(r.verdict, "PARTIAL");
+});
+
+ok("TH-PC-095 render: the latest explicit record per figure wins; at the same time not_visible wins (RPL-684 MINOR 1)", () => {
+  const later = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"]), obsRow("pdf", "2026-12-30T04:50:00Z", [], ["fig.png"])]) });
+  assert.equal(fileStep(later, "fig.png", "render").status, "FAIL");
+  const tie = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"]), obsRow("pdf", "2026-12-30T04:42:00Z", [], ["fig.png"])]) });
+  assert.equal(fileStep(tie, "fig.png", "render").status, "FAIL");
+});
+
+ok("TH-PC-096 render: resume lists only the figures not yet confirmed (RPL-684 MINOR 1)", () => {
+  const r = runVisual({ attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor(),
+    render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"])]) });
+  assert.equal(r.resume.from_step, "render");
+  assert.deepEqual(r.resume.files, ["diagram.png"]);
+});
+
+// MINOR 2: pdf_check와 범위 문구.
+ok("TH-PC-097 pdf_check follows the web rule (all visible PASS, explicitly hidden FAIL, else NOT_RUN); COMPLETE prints the scope line and JSON has scope (RPL-684 MINOR 2)", () => {
+  const base = { attachments: normalizeAttachments(attachmentsFor()), body: fullBody(), downloads: downloadsFor() };
+  const all = runVisual({ ...base, render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png", "diagram.png"])]) });
+  assert.equal(all.pdf_check, "PASS");
+  assert.equal(all.verdict, "COMPLETE");
+  assert.match(formatVisualReport(all), /완료 범위: 파일·첨부·본문·다운로드와 PDF 또는 웹 한 화면의 그림 표시까지입니다\. 모든 브라우저와 다른 계정 권한은 확인하지 않았습니다\./);
+  assert.match(all.scope, /다른 계정 권한은 확인하지 않았습니다/);
+  const hidden = runVisual({ ...base, render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"], ["diagram.png"])]) });
+  assert.equal(hidden.pdf_check, "FAIL");
+  const none = runVisual({ ...base, render: renderOf([obsRow("pdf", "2026-12-30T04:42:00Z", ["fig.png"])]) });
+  assert.equal(none.pdf_check, "NOT_RUN");
+  assert.doesNotMatch(formatVisualReport(none), /완료 범위/);
 });
 
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);

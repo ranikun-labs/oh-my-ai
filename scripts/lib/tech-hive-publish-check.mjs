@@ -1002,7 +1002,79 @@ const ADVICE = {
   download: "다시 내려받아 해시를 비교하세요.",
   render: "이 그림이 보이는 표면을 다시 관찰하세요.",
   renderStale: "본문 수정 뒤에 다시 관찰하세요.",
+  renderTime: "getConfluenceContent 응답 JSON을 --body로 주세요. 본문 수정 시각(metadata.version.createdAt)이 있어야 관찰을 현재 본문과 비교할 수 있습니다.",
 };
+
+// 본문 HTML 주석(<!-- -->) 제거. 닫히지 않은 주석은 끝까지 주석으로 본다. indexOf만 쓰므로 선형이다.
+function stripHtmlComments(html) {
+  let out = "";
+  let pos = 0;
+  for (;;) {
+    const open = html.indexOf("<!--", pos);
+    if (open < 0) return out + html.slice(pos);
+    out += `${html.slice(pos, open)} `;
+    const close = html.indexOf("-->", open + 4);
+    if (close < 0) return out;
+    pos = close + 3;
+  }
+}
+
+const ENTITY_NAMES = { amp: "&", quot: "\"", apos: "'", lt: "<", gt: ">" };
+function decodeEntities(s) {
+  return s.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]{2,8});/gi, (all, body) => {
+    if (body[0] === "#") {
+      const cp = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : all;
+    }
+    return ENTITY_NAMES[body.toLowerCase()] ?? all;
+  });
+}
+
+// href가 이 페이지(cid)의 첨부(name)를 가리키는지. 네트워크 조회 없이 문자열·URL 구문만 본다.
+// 허용: 상대 경로, 또는 https://*.atlassian.net. 경로는 정확히 /wiki/download/attachments/<cid>/<name>.
+function hrefPointsHere(raw, cid, name) {
+  const h = decodeEntities(raw).trim();
+  let u;
+  try {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(h) || h.startsWith("//")) {
+      u = new URL(h.startsWith("//") ? `https:${h}` : h);
+      if (u.protocol !== "https:" || !u.hostname.endsWith(".atlassian.net") || u.username || u.password) return false;
+    } else {
+      u = new URL(h, "https://relative.invalid");
+    }
+  } catch {
+    return false;
+  }
+  const parts = u.pathname.split("/");
+  if (parts.length !== 6 || parts[1] !== "wiki" || parts[2] !== "download" || parts[3] !== "attachments" || parts[4] !== cid) return false;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(parts[5]);
+  } catch {
+    return false; // 깨진 % 인코딩은 던지지 않고 링크로 인정하지 않는다
+  }
+  return decoded === name;
+}
+
+// 본문에 이 페이지 첨부를 가리키는 실제 <a href>가 있는지. 주석 안 링크와 빈 링크 글자는 제외한다.
+function hasAttachmentLink(html, cid, name) {
+  const src = stripHtmlComments(html);
+  const anchor = /<a\s/gi;
+  let m;
+  while ((m = anchor.exec(src))) {
+    const chunk = src.slice(m.index, m.index + 4000);
+    const head = /^<a\s[^>]{0,2000}>/i.exec(chunk);
+    if (!head) continue;
+    const href = /\bhref\s{0,5}=\s{0,5}(?:"([^"]{0,2000})"|'([^']{0,2000})')/i.exec(head[0]);
+    if (!href) continue;
+    const after = chunk.slice(head[0].length);
+    const end = /<\/a\s{0,10}>/i.exec(after);
+    if (!end) continue;
+    if (stripTags(after.slice(0, end.index)).trim() === "") continue;
+    if (hrefPointsHere(href[1] ?? href[2], cid, name)) return true;
+  }
+  return false;
+}
 
 function validName(name) {
   return typeof name === "string" && name.length > 0 && name.length <= 255 && name === name.trim()
@@ -1080,7 +1152,10 @@ export function parseRenderObservations(raw) {
     if (o.surface !== "pdf" && o.surface !== "web") bad("surface는 pdf 또는 web이어야 합니다");
     if (!Number.isFinite(Date.parse(o.observed_at))) bad("observed_at이 ISO 시각이 아닙니다");
     if (!Array.isArray(o.visible) || o.visible.some((v) => typeof v !== "string")) bad("visible은 파일 이름 배열이어야 합니다");
-    return { surface: o.surface, observed_at: o.observed_at, visible: o.visible };
+    const notVisible = o.not_visible === undefined ? [] : o.not_visible;
+    if (!Array.isArray(notVisible) || notVisible.some((v) => typeof v !== "string")) bad("not_visible은 파일 이름 배열이어야 합니다");
+    if (notVisible.some((v) => o.visible.includes(v))) bad("같은 관찰에서 한 그림이 visible과 not_visible에 동시에 있습니다");
+    return { surface: o.surface, observed_at: o.observed_at, visible: o.visible, not_visible: notVisible };
   });
 }
 
@@ -1127,6 +1202,27 @@ const summarizeRefs = (cats) => {
  * downloads: Map(name → sha256 또는 null) 또는 undefined. downloadsSameAsLocal: 로컬 원본과 같은 실제 경로인 이름의 Set.
  * local: Map(name → {size, sha256, text}). render: parseRenderObservations 결과 또는 undefined.
  */
+const SCOPE_TEXT = "파일·첨부·본문·다운로드와 PDF 또는 웹 한 화면의 그림 표시까지입니다. 모든 브라우저와 다른 계정 권한은 확인하지 않았습니다.";
+const SURFACES = ["pdf", "web"];
+
+// 표면별 그림의 최신 명시 기록을 합친다. 같은 시각이면 not_visible이 이긴다(visible을 먼저 적용하고 not_visible을 나중에 적용).
+function surfaceStates(obs, names) {
+  const wanted = new Set(names);
+  const latest = new Map(SURFACES.map((s) => [s, new Map()]));
+  for (const s of SURFACES) {
+    const events = [];
+    for (const o of obs) {
+      if (o.surface !== s) continue;
+      const t = Date.parse(o.observed_at);
+      for (const n of o.visible) if (wanted.has(n)) events.push({ t, n, state: "visible", order: 0 });
+      for (const n of o.not_visible) if (wanted.has(n)) events.push({ t, n, state: "not_visible", order: 1 });
+    }
+    events.sort((a, b) => a.t - b.t || a.order - b.order);
+    for (const e of events) latest.get(s).set(e.n, e.state);
+  }
+  return { SURFACES, latest };
+}
+
 export function checkVisualPublish({ manifest, attachments, body, downloads, downloadsSameAsLocal, local, render }) {
   const cid = manifest.content_id;
   const all = manifest.files;
@@ -1208,10 +1304,14 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
         else rec("body", f.name, "FAIL", "본문에 그림이 없음", ADVICE.body);
       } else if (f.media_id && cardMedia.some((m) => m.id === f.media_id && m.collection === collection)) {
         rec("body", f.name, "PASS");
-      } else if (boundedIncludes(plain, normCell(f.name))) {
-        rec("body", f.name, "PASS");
+      } else if (hasAttachmentLink(html, cid, f.name)) {
+        // 파일 이름이 글자로만 있으면 통과하지 않는다. 이 페이지 첨부를 가리키는 실제 링크만 인정한다(MAJOR 2).
+        if (f.media_id) rec("body", f.name, "PASS");
+        else rec("body", f.name, "NOT_RUN", "미디어 ID 없음", ADVICE.bodyNoId);
       } else if (!f.media_id) {
         rec("body", f.name, "NOT_RUN", "미디어 ID 없음", ADVICE.bodyNoId);
+      } else if (boundedIncludes(plain, normCell(f.name))) {
+        rec("body", f.name, "FAIL", "파일 이름만 적혀 있고 열 수 있는 카드나 링크가 없음", ADVICE.body);
       } else {
         rec("body", f.name, "FAIL", "원본 파일 카드나 파일 이름이 본문에 없음", ADVICE.body);
       }
@@ -1229,17 +1329,37 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
   }
 
   // 본문 수정 시각보다 먼저 본 관찰은 현재 본문의 증거가 아니다.
+  // 수정 시각을 확인하지 못하면 관찰을 현재 본문과 비교할 수 없으므로 유효 관찰은 0개다(MAJOR 1).
   const observations = render ?? [];
-  const updatedMs = body?.updatedAt ? Date.parse(body.updatedAt) : Number.NaN;
-  const usable = Number.isNaN(updatedMs) ? observations : observations.filter((o) => Date.parse(o.observed_at) >= updatedMs);
-  const staleOnly = observations.length > 0 && usable.length === 0;
-  const fullSurface = usable.some((o) => previewNames.every((n) => o.visible.includes(n)));
+  const bodyTimeOk = Boolean(body) && typeof body.updatedAt === "string" && Number.isFinite(Date.parse(body.updatedAt));
+  const updatedMs = bodyTimeOk ? Date.parse(body.updatedAt) : Number.NaN;
+  const usable = bodyTimeOk ? observations.filter((o) => Date.parse(o.observed_at) >= updatedMs) : [];
+  const staleOnly = bodyTimeOk && observations.length > 0 && usable.length === 0;
+  const { latest, SURFACES: surfaces } = surfaceStates(usable, previewNames);
+  const stateOf = (s, n) => latest.get(s)?.get(n) ?? null;
+  const surfaceFull = (s) => previewNames.every((n) => stateOf(s, n) === "visible");
+  const surfaceHidden = (s, n) => stateOf(s, n) === "not_visible";
+  const visibleCount = (s) => previewNames.filter((n) => stateOf(s, n) === "visible").length;
+  // 한 표면에서 모든 그림이 보이면 그 표면으로 PASS. 아니면 확인이 가장 많은 표면 하나만 본다(동점은 pdf). 표면을 섞지 않는다.
+  const fullName = surfaces.find((s) => surfaceFull(s));
+  const chosen = fullName ?? [...surfaces].sort((a, b) => visibleCount(b) - visibleCount(a))[0];
   for (const f of previews) {
+    const hiddenOn = surfaces.find((s) => surfaceHidden(s, f.name));
     if (observations.length === 0) rec("render", f.name, "NOT_RUN", "렌더 관찰 없음", ADVICE.render);
+    else if (!bodyTimeOk) rec("render", f.name, "NOT_RUN", "본문 수정 시각을 확인하지 못해 현재 본문의 관찰인지 알 수 없음", ADVICE.renderTime);
     else if (staleOnly) rec("render", f.name, "NOT_RUN", "본문 마지막 수정 전 관찰", ADVICE.renderStale);
-    else if (fullSurface) rec("render", f.name, "PASS");
-    else rec("render", f.name, "FAIL", "한 표면에서도 모든 그림이 보이지 않음", ADVICE.render);
+    else if (hiddenOn) rec("render", f.name, "FAIL", `${hiddenOn} 표면에서 보이지 않음`, ADVICE.render);
+    else if (fullName) rec("render", f.name, "PASS");
+    else if (stateOf(chosen, f.name) === "visible") rec("render", f.name, "PASS");
+    else rec("render", f.name, "NOT_RUN", `${chosen} 표면에 기록 없음`, ADVICE.render);
   }
+  // 표면별 한 화면 확인. 모든 그림이 보이면 PASS, 명시적으로 안 보이면 FAIL, 그 밖은 NOT_RUN(강제 실패 아님).
+  const surfaceCheck = (s) => {
+    if (!bodyTimeOk || usable.length === 0) return "NOT_RUN";
+    if (surfaceFull(s)) return "PASS";
+    if (previewNames.some((n) => surfaceHidden(s, n))) return "FAIL";
+    return "NOT_RUN";
+  };
 
   const steps = VISUAL_STEPS.map((step) => {
     const items = all.filter((f) => applies(step, f)).map((f) => ({ name: f.name, ...status[f.name][step] }));
@@ -1289,16 +1409,18 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
     };
   }
 
-  const web = usable.some((o) => o.surface === "web" && previewNames.every((n) => o.visible.includes(n)));
-  const bodyTime = !body ? "미제공" : body.updatedAt ? "확인됨" : "미확인";
+  const bodyTime = !body ? "미제공" : bodyTimeOk ? "확인됨" : "미확인";
+  const verdict = steps.every((s) => s.status === "PASS") ? "COMPLETE" : "PARTIAL";
   return {
-    verdict: steps.every((s) => s.status === "PASS") ? "COMPLETE" : "PARTIAL",
+    verdict,
     content_id: cid,
     steps,
     findings,
     body_time_check: bodyTime,
-    web_screen_check: web ? "PASS" : "NOT_RUN",
+    pdf_check: surfaceCheck("pdf"),
+    web_screen_check: surfaceCheck("web"),
     account_check: "NOT_RUN(이 검사기가 확인하지 않음)",
+    scope: SCOPE_TEXT,
     file_status: all.map((f) => ({
       name: f.name,
       role: f.role,
@@ -1312,10 +1434,12 @@ export function formatVisualReport(report) {
   const out = [
     `Tech Hive 시각 자료 게시 검사: ${report.verdict} (content_id ${report.content_id})`,
     ...report.steps.map((s) => `  - ${s.step}: ${s.status} — ${s.detail}`),
+    `pdf 화면 확인: ${report.pdf_check}${report.pdf_check === "NOT_RUN" ? " (pdf 관찰 없음 또는 본문 수정 전 관찰)" : ""}`,
     `web 화면 확인: ${report.web_screen_check}${report.web_screen_check === "NOT_RUN" ? " (웹 화면 관찰 없음 또는 본문 수정 전 관찰)" : ""}`,
     `다른 계정 권한 확인: ${report.account_check}`,
   ];
-  if (report.body_time_check === "미확인") out.push("본문 수정 시각 미확인: 렌더 관찰과 시각을 비교하지 못했습니다(판정은 유지).");
+  if (report.verdict === "COMPLETE") out.push(`완료 범위: ${SCOPE_TEXT}`);
+  if (report.body_time_check === "미확인") out.push("본문 수정 시각 미확인: 렌더 관찰을 현재 본문과 비교할 수 없어 그림 표시는 확인되지 않은 것으로 봅니다.");
   if (report.resume) {
     const unlisted = report.resume.unlisted_markers?.length ? `, manifest 밖 표시 ${report.resume.unlisted_markers.join(", ")}` : "";
     out.push(`재개: 단계 ${report.resume.from_step}, 파일 ${report.resume.files.join(", ") || "없음"}${unlisted}`);
