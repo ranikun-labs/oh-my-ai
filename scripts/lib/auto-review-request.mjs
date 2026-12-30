@@ -309,29 +309,40 @@ function normalizeFindings(list, changedSet) {
 
 // 응답 검증(엄격). 응답 본문은 텍스트 블록 1개여야 하고, 판정 JSON 은 정해진 필드만 가져야 한다.
 // 오류 사유에는 응답 본문을 넣지 않는다.
-// 판정 JSON 원문의 최상위 키 목록(디코드 후). JSON.parse 는 중복 키를 마지막 값으로 덮어쓰므로 따로 센다.
-// 문자열 안의 따옴표·이스케이프를 건너뛰고, 깊이 1에서 "키:" 형태만 모은다. 입력은 이미 JSON.parse 가 통과한 텍스트다.
-function topLevelKeys(text) {
-  const keys = [];
-  let depth = 0;
+// 판정 JSON 원문의 중복 키를 찾는다. JSON.parse 는 중복 키를 마지막 값으로 덮어쓰므로(예: status 뒤 CHECKED 가 NOT_CHECKED 를 가림) 따로 본다.
+// 문자열(따옴표·이스케이프 포함)은 건너뛰고, 객체 한 개마다 키 집합을 따로 둔다(다른 객체의 같은 이름 키는 정상). 배열은 키가 없다.
+// 키는 JSON.parse 로 디코드한 뒤 비교하므로 \u 이스케이프로 숨긴 중복도 잡는다. 입력은 이미 JSON.parse 가 통과한 텍스트다.
+// 반환: topDup = 최상위 객체 안의 중복, innerDup = 그 밖의 객체 안의 중복.
+function scanDuplicateKeys(text) {
+  const stack = []; // 열린 컨테이너. 객체는 { isObject: true, keys: Set }, 배열은 { isObject: false }.
+  let topDup = false;
+  let innerDup = false;
   let i = 0;
   while (i < text.length) {
     const c = text[i];
     if (c === '"') {
       let j = i + 1;
       while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      const rawKey = text.slice(i + 1, j);
       let k = j + 1;
       while (k < text.length && /\s/.test(text[k])) k += 1;
-      if (depth === 1 && text[k] === ":") keys.push(JSON.parse(`"${rawKey}"`));
+      const top = stack[stack.length - 1];
+      if (top && top.isObject && text[k] === ":") {
+        const key = JSON.parse(text.slice(i, j + 1));
+        if (top.keys.has(key)) {
+          if (stack.length === 1) topDup = true;
+          else innerDup = true;
+        }
+        top.keys.add(key);
+      }
       i = j + 1;
       continue;
     }
-    if (c === "{" || c === "[") depth += 1;
-    else if (c === "}" || c === "]") depth -= 1;
+    if (c === "{") stack.push({ isObject: true, keys: new Set() });
+    else if (c === "[") stack.push({ isObject: false });
+    else if (c === "}" || c === "]") stack.pop();
     i += 1;
   }
-  return keys;
+  return { topDup, innerDup };
 }
 
 // RPL-541 coverage: 확인 범위 한 항목의 표시용 note. 무력화 뒤 코드 포인트 상한으로 자른다(잘리면 …).
@@ -386,8 +397,10 @@ export function parseReviewResponse(responseJson, changedPaths) {
     return parseError("판정 JSON 파싱 실패");
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) return parseError("판정이 JSON 객체가 아님");
-  const keyList = topLevelKeys(raw);
-  if (new Set(keyList).size !== keyList.length) return parseError("판정 최상위 키가 중복됨");
+  // RPL-541 M-01: 최상위와 내부 객체의 중복 키는 모두 ERROR 다. 사유에는 키 이름·응답 원문을 넣지 않는다.
+  const dup = scanDuplicateKeys(raw);
+  if (dup.topDup) return parseError("판정 최상위 키가 중복됨");
+  if (dup.innerDup) return parseError("판정 내부 객체에 중복 키가 있음");
   const keys = Object.keys(body);
   if (keys.length !== VERDICT_KEYS.length || !VERDICT_KEYS.every((k) => keys.includes(k))) return parseError("판정 필드 집합이 정확히 맞지 않음");
   if (!VERDICTS.includes(body.verdict)) return parseError("알 수 없는 verdict 값");
