@@ -361,6 +361,62 @@ export function privatePathKind(path) {
 }
 
 // diff 헤더의 경로(이름 바꾸기 전 경로 포함). 헤더 줄만 본다.
+// diff 를 새 쪽·옛 쪽 hunk 조각으로 나눈다. 헤더 줄(diff --git, index, rename, 파일 헤더 ---/+++)은 버린다.
+// 접두사 한 글자는 뗀다. 접두사 없는 줄(시험 입력 등)은 양쪽에 그대로 둔다.
+const DIFF_META = /^(?:index |similarity |rename |copy |new file mode|deleted file mode|old mode|new mode)/;
+const FILE_HEADER = /^(?:--- (?:a\/|b\/|\/dev\/null)|\+\+\+ (?:a\/|b\/|\/dev\/null))/;
+function diffSides(patch) {
+  const out = { neu: [], old: [] };
+  let cur = { neu: [], old: [] };
+  let inHunk = false;
+  const flush = () => {
+    if (cur.neu.length) out.neu.push(cur.neu.join("\n"));
+    if (cur.old.length) out.old.push(cur.old.join("\n"));
+    cur = { neu: [], old: [] };
+  };
+  for (const raw of patch.split("\n")) {
+    const l = raw.replace(/\r$/, "");
+    if (l.startsWith("@@")) {
+      flush();
+      inHunk = true;
+      continue;
+    }
+    if (l.startsWith("diff --git ")) {
+      flush();
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk && (DIFF_META.test(l) || FILE_HEADER.test(l))) continue;
+    if (l.startsWith("\\")) continue;
+    const c = l[0];
+    if (c === "+") cur.neu.push(l.slice(1));
+    else if (c === "-") cur.old.push(l.slice(1));
+    else if (c === " ") {
+      cur.neu.push(l.slice(1));
+      cur.old.push(l.slice(1));
+    } else {
+      cur.neu.push(l);
+      cur.old.push(l);
+    }
+  }
+  flush();
+  return out;
+}
+
+// 원문 형식 규칙 + 새 쪽·옛 쪽 이름 판정. 키워드 과밀 가드는 원문 기준으로 한다.
+function findPatchKind(patch, fileKind) {
+  const stripped = patch.replace(INVISIBLE, "");
+  if ((stripped.match(NAME_KEYWORD) ?? []).length > MAX_KEYWORD_HITS) throw new Error("keyword density over limit");
+  const fmt = formatKind(patch) ?? (stripped === patch ? null : formatKind(stripped));
+  if (fmt !== null) return fmt;
+  const sides = diffSides(stripped);
+  for (const chunk of [...sides.neu, ...sides.old]) {
+    const k = nameKind(chunk, fileKind);
+    if (k !== null) return k;
+  }
+  return null;
+}
+
 function headerPaths(patch) {
   const out = [];
   for (const line of patch.split("\n")) {
@@ -397,7 +453,9 @@ export function checkOutbound(input) {
         const pathSecret = findSecretKind(p, "config");
         if (pathSecret !== null) return block(pathSecret, p);
       }
-      const kind = findSecretKind(f.patch, fileKindOf(f.path));
+      // 형식 규칙은 원문 전체에 적용한다. 이름 판정은 새 쪽(+ 제외)과 옛 쪽(- 제외)을 따로, hunk 단위로 한다.
+      // 그래서 옛 임시값이 새 실제 값의 대기를 끝내지 못하고, 문맥 줄 ' }' 가 블록 끝으로 잘못 쓰이지 않는다.
+      const kind = findPatchKind(f.patch, fileKindOf(f.path));
       if (kind !== null) return block(kind, f.path);
     }
     for (const t of texts) {

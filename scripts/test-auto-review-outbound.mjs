@@ -312,6 +312,71 @@ table("자가 생성 형태 표", SELF_ROWS, true);
 console.log(`놓친 차단 ${missedBlock}건${missedNames.length ? `: ${missedNames.join(" | ")}` : ""}`);
 console.log(`오탐 차단 ${falseBlock}건${falseNames.length ? `: ${falseNames.join(" | ")}` : ""}`);
 
+// ---- 생성 시험: 차단·통과 행을 실제 git diff 모양으로 만들어 돌린다(표가 아니라 생성). ----
+// 모양: 새 파일 전체 추가, 임시값→V 수정(옛 값 changeme·""·null), V 삭제, V가 문맥 줄에만 있음.
+// diff 헤더로만 된 행(rename from)은 본문 줄 모양이 없어 생성 대상이 아니다(헤더 판정은 별도 행으로 시험한다).
+const genRows = [...BLOCK_ROWS, ...CODE_BLOCK_ROWS].filter((r) => r.texts === undefined && r.patch !== undefined && !r.patch.startsWith("diff --git"));
+const genPass = PASS_ROWS.filter((r) => r.texts === undefined && r.patch !== undefined);
+const genPathOf = (row) => row.path ?? (needsRealPath(row) ? realPathFor(row) : "config/app.yaml");
+const genBaseLines = (row) => String(row.patch).split("\n").map((l) => l.replace(/^[+-]/, ""));
+const genDiff = (path, tags, lines) =>
+  ["diff --git a/" + path + " b/" + path, "index 1111111..2222222 100644", "--- a/" + path, "+++ b/" + path, "@@ -1," + lines.length + " +1," + lines.length + " @@"]
+    .concat(lines.map((l, i) => tags[i] + l))
+    .join("\n");
+const genShapes = (row, expectBlock) => {
+  const path = genPathOf(row);
+  const lines = genBaseLines(row);
+  const k = lines.findIndex((l) => l.includes(V));
+  const out = [];
+  out.push({ shape: "새 파일 전체 추가", patch: ["diff --git a/" + path + " b/" + path, "new file mode 100644", "--- /dev/null", "+++ b/" + path, "@@ -0,0 +1," + lines.length + " @@"].concat(lines.map((l) => "+" + l)).join("\n") });
+  out.push({ shape: "V가 문맥 줄에만 있음", patch: genDiff(path, lines.map(() => " "), lines) });
+  if (k < 0) return { path, out, reason: "V 없는 행: 삭제·교체 모양 없음" };
+  out.push({ shape: "V 삭제", patch: genDiff(path, lines.map((_, i) => (i === k ? "-" : " ")), lines) });
+  if (expectBlock) {
+    for (const old of ["changeme", "", "null"]) {
+      const oldLine = lines[k].split(V).join(old);
+      const body = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (i === k) body.push(["-", oldLine], ["+", lines[k]]);
+        else body.push([" ", lines[i]]);
+      }
+      out.push({
+        shape: "임시값(" + (old === "" ? "빈 문자열" : old) + ")→V 수정",
+        patch: ["diff --git a/" + path + " b/" + path, "index 1111111..2222222 100644", "--- a/" + path, "+++ b/" + path, "@@ -1," + lines.length + " +1," + (lines.length + 1) + " @@"]
+          .concat(body.map(([t, l]) => t + l))
+          .join("\n"),
+      });
+    }
+  }
+  return { path, out, reason: null };
+};
+const genMiss = [];
+let genTotal = 0;
+let genSkipped = [];
+for (const row of genRows) {
+  const g = genShapes(row, true);
+  if (g.reason) genSkipped.push(row.name + " (" + g.reason + ")");
+  for (const s of g.out) {
+    genTotal += 1;
+    const r = checkOutbound({ files: [{ path: g.path, patch: s.patch }], texts: [] });
+    if (r.ok !== false) genMiss.push(row.name + " | " + s.shape);
+  }
+}
+let genFalse = [];
+let genPassTotal = 0;
+for (const row of genPass) {
+  const g = genShapes(row, false);
+  for (const s of g.out) {
+    genPassTotal += 1;
+    const r = checkOutbound({ files: [{ path: g.path, patch: s.patch }], texts: [] });
+    if (r.ok !== true) genFalse.push(row.name + " | " + s.shape);
+  }
+}
+console.log(`생성 차단 시험: ${genTotal}건, 놓침 ${genMiss.length}건${genMiss.length ? ": " + [...new Set(genMiss)].slice(0, 30).join(" / ") : ""}`);
+console.log(`생성 통과 시험: ${genPassTotal}건, 오탐 ${genFalse.length}건${genFalse.length ? ": " + genFalse.slice(0, 10).join(" / ") : ""}`);
+if (genSkipped.length) console.log(`생성 제외(이유 명시): ${genSkipped.length}행 — ${[...new Set(genSkipped.map((s) => s.split(" (")[1]))].join(", ")}`);
+failures += genMiss.length + genFalse.length;
+
 // ---- 대표 판정: 기존 계약(판정 불가·사유·목적·CI 0회) ----
 let checks = 0;
 async function check(name, fn) {
