@@ -137,6 +137,20 @@ const BLOCK_ROWS = [
   { name: "R4 코드 다음 줄 값", path: "src/a.kt", patch: '+val password =\n+    "' + V + '"' },
   { name: "R4 소문자 숫자 무작위 하이픈 4덩이", patch: "+token: x7kq-9mpz-2lvb-4tzn" },
   { name: "R4 # 이 든 무작위 비밀번호", patch: "+password: Qz7#Lm3Vb9Xk2" },
+  // R5 추가 차단 행(UUID 값·HCL 이름/값 쌍·따옴표 시작 이름·블록 스칼라·JSON 여러 줄·강조 산문·공백 긴 줄)
+  { name: "R5 UUID 값 token 이름", patch: "+token: 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R5 UUID client_secret", patch: "+client_secret = 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R5 UUID SERVER_TOKEN", patch: "+MYAPP_SERVER_TOKEN=3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R5 UUID HEROKU_API_KEY", patch: "+HEROKU_API_KEY=3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R5 UUID Vault secret_id", patch: "+  secret_id: 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
+  { name: "R5 tf variable default", path: "infra/variables.tf", patch: '+variable "db_password" {\n+  default = "' + V + '"\n+}' },
+  { name: "R5 tf name 다음 value", path: "infra/ecs.tf", patch: '+  name = "DB_PASSWORD"\n+  value = "' + V + '"' },
+  { name: "R5 kt 따옴표 안 시작 이름", path: "src/Config.kt", patch: '+@Value("${db.password:' + V + '}")' },
+  { name: "R5 kt URL 쿼리 password", path: "src/Client.kt", patch: '+val u = "https://x.test/login?user=a&password=' + V + '"' },
+  { name: "R5 yml 블록 스칼라 -", path: "deploy/app.yml", patch: "+  password: |-\n+    " + V },
+  { name: "R5 yml 블록 스칼라 >-", path: "deploy/app.yml", patch: "+  Password: >-\n+    " + V },
+  { name: "R5 md 강조 Password", path: "docs/guide.md", patch: "+**Password:** " + V },
+  { name: "R5 json 여러 줄 name value", path: "config/app.json", patch: '+  "name": "DB_PASSWORD",\n+  "value": "' + V + '"' },
 ];
 
 // 코드 파일 규칙(따옴표 안 값만). path 를 따로 준다.
@@ -214,7 +228,6 @@ const PASS_ROWS = [
   { name: "R3 산문 설명 문장", path: "docs/guide.md", patch: "+Set the password in the settings page first." },
   { name: "R3 시험 코드 예시 단어", path: "src/test/a.test.ts", patch: '+const password = "example-password-2024";' },
   { name: "R3 시험 코드 경로 식별자", path: "src/test/a.test.ts", patch: '+const token = "tests/fixtures/dev-identity-e2e";' },
-  { name: "R3 UUID 식별자", patch: "+token: 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
   { name: "R3 다이제스트 참조", patch: "+token: ghcr.io/org/app@9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
   // R4 추가 통과 행
   { name: "R4 tf 참조 식", path: "infra/main.tf", patch: "+  password = var.db_password" },
@@ -230,9 +243,20 @@ const TEXT_PASS_ROWS = [
 ];
 
 // 행을 실행한다. 경로·텍스트를 주지 않으면 기본 설정 파일 경로와 빈 목적을 쓴다.
-const rowResult = (row, patchOverride) =>
+// 여러 줄·HCL·코드 형태의 차단 행은 기본 설정 파일이 아니라 그 형식의 실제 파일 경로로 돌린다.
+const FORMAT_ROW = /여러 줄|다음 줄|블록|HCL|코드|k8s|\|\||\?\?|R5 /;
+const realPathFor = (row) => {
+  const p = row.patch ?? "";
+  if (/variable "|default\s*=|name\s*=\s*"|resource "/.test(p)) return "infra/variables.tf";
+  if (/@Value|val password|val token|\bval \w+ =/.test(p)) return "src/a.kt";
+  if (/process\.env|\bconst /.test(p)) return "src/a.ts";
+  if (/"name"\s*:/.test(p)) return "config/app.json";
+  return "deploy/app.yml";
+};
+const needsRealPath = (row) => row.path === undefined && (String(row.patch ?? "").includes("\n") || FORMAT_ROW.test(row.name));
+const rowResult = (row, patchOverride, pathOverride) =>
   checkOutbound({
-    files: [{ path: row.path ?? "config/app.yaml", patch: patchOverride ?? row.patch ?? "+x = 1" }],
+    files: [{ path: row.path ?? pathOverride ?? "config/app.yaml", patch: patchOverride ?? row.patch ?? "+x = 1" }],
     texts: row.texts ?? [],
   });
 
@@ -254,7 +278,7 @@ function table(title, rows, expectBlock) {
   for (const row of rows) {
     for (const v of variantsOf(row, expectBlock)) {
       total += 1;
-      const r = rowResult(row, v.patch);
+      const r = rowResult(row, v.patch, expectBlock && needsRealPath(row) ? realPathFor(row) : undefined);
       const ok = expectBlock ? r.ok === false : r.ok === true;
       if (!ok) {
         failures += 1;
@@ -396,6 +420,11 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     assert.equal(typeof r.ok, "boolean");
   }
   assert.equal(checkOutbound({ files: [{ path: "config/big.yaml", patch: "a".repeat(200000) }], texts: [] }).ok, true);
+  // 공백만 긴 한 줄(.md)과 여러 줄 대기 입력도 정상 종료해야 한다.
+  const spaces = checkOutbound({ files: [{ path: "docs/big.md", patch: "+" + " ".repeat(200000) + "x" }], texts: [] });
+  assert.equal(typeof spaces.ok, "boolean");
+  const spacesYaml = checkOutbound({ files: [{ path: "config/big.yaml", patch: "+ " + " ".repeat(200000) + "password:" }], texts: [] });
+  assert.equal(typeof spacesYaml.ok, "boolean");
 });
 
 console.log(`\n대표 판정 ${checks}개 통과`);
