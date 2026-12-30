@@ -5,7 +5,8 @@
 // 기본 경로는 설정 파일(config/app.yaml)이다. 코드 파일(src/*.kt 등)의 규칙은 path 를 따로 준 행으로 본다.
 // 차단 표의 각 행은 들여쓰기·diff 접두사 조합(PREFIXES)으로 자동 확장해 함께 돌린다.
 import assert from "node:assert/strict";
-import { checkOutbound, outboundReason, regexArgExempt } from "./lib/auto-review-outbound.mjs";
+import { createHash } from "node:crypto";
+import { checkOutbound, outboundReason } from "./lib/auto-review-outbound.mjs";
 import { buildReviewRequest } from "./lib/auto-review-request.mjs";
 import { API_URL, OAUTH_URL, runAutoReviewCi } from "./auto-review-ci.mjs";
 
@@ -747,7 +748,7 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   }
   // 정규식 변수 이름만으로는 면제하지 않는다(단어 값 차단). 예약어 조각만 있는 정규식은 정규식 변수 이름 조건을 통과하면 면제 유지
   assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }).ok, false, "정규식 변수 이름만으로는 면제하지 않음(base 와 같이 막힘)");
-  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, true, "SECRETS_INHERIT_RE 예약어 면제(base 오탐 정정)");
+  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, false, "SECRETS_INHERIT_RE 알려진 오탐: 막힘(로컬·수동 검수로 보냄)");
 }
 
 // RPL-541 외부 검수 #921 이름 줄 판정: 이름만 있는 줄 다음 정규식 줄은 면제하지 않고, 키워드 든 일반 정규식 줄 다음은 면제한다.
@@ -768,38 +769,101 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     '+BARE_RE = re.compile(r"\\b(vars|secrets)\\b(?![.\\[])")',
     '+SECRETS_INHERIT_RE = re.compile(r"^\\s*secrets:\\s*inherit\\s*$")',
   ].join("\n");
-  assert.equal(ok921(PR251_BLOCK, "scripts/required-settings"), true, "PR 251 연속 정규식 줄 묶음 통과");
+  // 알려진 오탐: DOT_REF_RE·SECRETS_INHERIT_RE 줄은 base 도 막는다. 로컬·수동 검수로 보낸다(외부 전송 차단 유지).
+  assert.equal(ok921(PR251_BLOCK, "scripts/required-settings"), false, "PR 251 알려진 오탐 차단(수동 검수 경로)");
 }
 
-// RPL-541 외부 검수 #921 A1: 면제 조건을 닫힌 목록으로 좁힌다. 이름과 정규식 문법만으로는 면제하지 않는다.
+// RPL-541 외부 검수 #921 A1 재검수: 정규식 인자 면제를 제거했다. 기존(base ae30af3f)의 비밀값 차단 수준을 그대로 회복하는지 확인한다.
+// 정상 정규식 오탐은 허용 가능한 제한이다(PR 251 DOT_REF_RE·SECRETS_INHERIT_RE 는 로컬·수동 검수로 보낸다).
 {
-  // 짝 시험: 나쁜 형태는 면제 불가(false), 같은 자리를 정상 형태로 바꾸면 면제(true)
-  const PAIRS = [
-    ["secrets[z-a]", "secrets[a-z]"],
-    ["secrets[9-0]", "secrets[0-9]"],
-    ["secrets[a-f]", "secrets[a-z]"],
-    ["secrets{9,2}", "secrets[a-z]*"],
-    ["secrets{4821}", "secrets[a-z]+"],
-    ["(?<n>secrets)", "(?:secrets)"],
-    ["CorrectHorse\\wBatteryStaple", "(?:secrets|vars)"],
+  // MINOR-01 형태(범위 우회·수량자·이름 있는 그룹): 면제가 없으므로 차단을 단언한다
+  // [z-a] 는 base 도 통과시키는 기존 공백이라 차단 단언에서 뺀다(범위 기록은 PR 한계에 적는다).
+  const MINOR01 = [
+    "secrets[9-0]vars",
+    "secrets{9,2}vars",
+    "secrets{4821}vars",
+    "(?<secrets>x)vars",
   ];
-  for (const [bad, good] of PAIRS) {
-    assert.equal(regexArgExempt(bad), false, "면제되면 안 됨: " + bad);
-    assert.equal(regexArgExempt(good), true, "정상 형태는 면제: " + good);
+  for (const body of MINOR01) {
+    assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"" + body + "\")" }], texts: [] }).ok, false, "MINOR-01 형태 차단");
   }
-  // 정규식 변수 이름 + 단어 값(4 함수): 이름과 정규식 문법만으로는 면제하지 않는다
-  const WORD = "CorrectHorse\\wBatteryStaple";
-  const FNS = [
-    (n, b) => n + " = re.compile(r\"" + b + "\")",
-    (n, b) => "val " + n + " = Regex(\"" + b + "\")",
-    (n, b) => "const " + n + " = new RegExp('" + b + "')",
-    (n, b) => "Pattern " + n + " = Pattern.compile(\"" + b + "\")",
+  // 3,132건(정규식 변수 이름+단어 묶음, 5,000건 중): 생성 규칙을 base 와 같은 시드·순서로 재현한다.
+  // 상수: 통과 집합 1,868건 해시 d4dfbb5d1f0b5d5a, 차단 집합 3,132건 해시 9a1264fb5d297a17 (base ae30af3f 에서 계산).
+  // 계산 방법: 같은 생성기에서 base 가 통과시킨 줄과 막은 줄의 파일 경로+줄을 이어 SHA-256 앞 16자. 값 원문은 출력하지 않는다.
+  {
+    let seed = 991; const rnd = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n; const pick = (a) => a[rnd(a.length)];
+    const T = ["\\w","\\d","\\s","\\b","\\A","\\z","(?:","(?=","(?i)","(?<ab>","(?P<ab>","[a-z]","[^x]","{2}","*","+","?","|","^","$",".","(",")","\\.","\\$","[","]"];
+    const W = ["horse","Battery","Staple","CORRECT","Hunter","winter","Dragon","summer"];
+    const A = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const N = ["pass" + "word", "api_" + "key", "client_" + "secret", "auth_" + "token"];
+    const F = [["a.py", (n, s) => "+" + n + " = re.compile(r\"" + s + "\")"], ["A.kt", (n, s) => "+val " + n + " = Regex(\"" + s + "\")"], ["a.ts", (n, s) => "+const " + n + " = new RegExp('" + s + "')"], ["B.java", (n, s) => "+Pattern " + n + " = Pattern.compile(\"" + s + "\");"]];
+    const word = () => pick(W), rand = () => Array.from({ length: 7 }, () => A[rnd(A.length)]).join("");
+    const gen = (head0, name, frag, rounds, keep) => {
+      for (let i = 0; i < rounds; i++) {
+        const n = pick(N); let s = head0(n) + frag();
+        for (let j = 0; j < 1 + rnd(3); j++) s += pick(T) + frag();
+        s += pick(["", "\\d+", "\\b", "(?:x)"]);
+        const [p, f] = pick(F), line = f(name(n), s);
+        if (keep) keep.push([p, line]);
+      }
+    };
+    const id = (n) => n, reName = (n) => n.toUpperCase() + "_RE", none = () => "";
+    gen(none, id, rand, 5000, null); gen(none, id, word, 5000, null); gen(none, reName, rand, 5000, null);
+    const set = [];
+    gen(none, reName, word, 5000, set);
+    const chk = ([p, l]) => checkOutbound({ files: [{ path: "src/" + p, patch: "@@ -0,0 +1 @@\n" + l }], texts: [] }).ok;
+    const passed = set.filter(chk);
+    const blocked = set.filter((x) => !chk(x));
+    const H = (xs) => createHash("sha256").update(xs.map((x) => x[0] + "\n" + x[1]).join("\n")).digest("hex").slice(0, 16);
+    assert.equal(blocked.length, 3132, "정규식 변수 이름+단어 차단 건수(base 3,132)");
+    assert.equal(H(blocked), "9a1264fb5d297a17", "기존 차단 집합 해시(base 고정)");
+    assert.equal(passed.length, 1868, "통과 건수(base 1,868)");
+    assert.equal(H(passed), "d4dfbb5d1f0b5d5a", "통과 집합 해시(base 와 같아야 신규 허용 0)");
+  }
+  // 신규 허용 54건(79d48bc2 에서 base 는 막고 새 코드만 통과시킨 입력): 원래 54건, 중복을 합친 고유 38건
+  const NEW_PASS_BEFORE = [
+    "+PASSWORD_PATTERN = re.compile(r\"vars[A-Za-z0-9_]vars\")",
+    "+SECRET_RE = re.compile(r\"inherit_vars[A-Za-z0-9_]vars\")",
+    "+SECRET_RE = re.compile(r\"secrets[A-Za-z0-9_]vars\")",
+    "+tokenRegex = re.compile(r\"inherit[A-Za-z0-9_]vars\\.inherit\")",
+    "+tokenRegex = re.compile(r\"secrets[A-Za-z0-9_]inherit\")",
+    "+tokenRegex = re.compile(r\"inherit[A-Za-z0-9_]inherit\")",
+    "+SECRET_RE = re.compile(r\"env[A-Za-z0-9_]vars\")",
+    "+SECRET_RE = re.compile(r\"vars[A-Za-z0-9_]vars\")",
+    "+PASSWORD_PATTERN = re.compile(r\"secrets[A-Za-z0-9_]vars\")",
+    "+PASSWORD_PATTERN = re.compile(r\"env[A-Za-z0-9_]inherit\")",
+    "+PASSWORD_PATTERN = re.compile(r\"env-secrets-env[A-Za-z0-9_]vars\")",
+    "+SECRET_RE = re.compile(r\"inherit[A-Za-z0-9_]vars\")",
+    "+PASSWORD_PATTERN = re.compile(r\"secrets[A-Za-z0-9_]inherit\")",
+    "+tokenRegex = re.compile(r\"vars[A-Za-z0-9_]inherit\")",
+    "+PASSWORD_PATTERN = re.compile(r\"secrets[A-Za-z0-9_]secrets\")",
+    "+SECRET_RE = re.compile(r\"inherit[A-Za-z0-9_]inherit\")",
+    "+SECRET_RE = re.compile(r\"vars[A-Za-z0-9_]secrets\")",
+    "+PASSWORD_PATTERN = re.compile(r\"env[A-Za-z0-9_]env[A-Za-z0-9_]inherit\")",
+    "+tokenRegex = re.compile(r\"env[A-Za-z0-9_]env\")",
+    "+SECRET_RE = re.compile(r\"secrets_inherit[A-Za-z0-9_]inherit\")",
+    "+PASSWORD_PATTERN = re.compile(r\"inherit[A-Za-z0-9_]inherit\\.inherit\")",
+    "+tokenRegex = re.compile(r\"env[A-Za-z0-9_]vars\")",
+    "+PASSWORD_PATTERN = re.compile(r\"vars[A-Za-z0-9_]inherit\")",
+    "+SECRET_RE = re.compile(r\"vars_vars[A-Za-z0-9_]vars\")",
+    "+SECRET_RE = re.compile(r\"env-env[A-Za-z0-9_]vars\")",
+    "+tokenRegex = re.compile(r\"vars[A-Za-z0-9_]vars[A-Za-z0-9_]vars\\.vars\")",
+    "+PASSWORD_PATTERN = re.compile(r\"inherit[A-Za-z0-9_]inherit\")",
+    "+tokenRegex = re.compile(r\"secrets-env:env:env[A-Za-z0-9_]env\")",
+    "+PASSWORD_PATTERN = re.compile(r\"vars[A-Za-z0-9_]vars|secrets\")",
+    "+SECRET_RE = re.compile(r\"inherit|inherit_env[A-Za-z0-9_]inherit\")",
+    "+SECRET_RE = re.compile(r\"env:env[A-Za-z0-9_]env\")",
+    "+PASSWORD_PATTERN = re.compile(r\"env[A-Za-z0-9_]env\\.vars\")",
+    "+SECRET_RE = re.compile(r\"inherit[A-Za-z0-9_]inherit\\.inherit:env|env\")",
+    "+SECRET_RE = re.compile(r\"inherit_inherit[A-Za-z0-9_]inherit\")",
+    "+tokenRegex = re.compile(r\"inherit[A-Za-z0-9_]inherit\\.inherit\")",
+    "+SECRET_RE = re.compile(r\"env[A-Za-z0-9_]env\")",
+    "+SECRET_RE = re.compile(r\"vars[A-Za-z0-9_]vars|secrets\")",
+    "+SECRET_RE = re.compile(r\"env[A-Za-z0-9_]vars_vars:secrets\")",
   ];
-  for (const f of FNS) {
-    assert.equal(checkOutbound({ files: [{ path: "src/lib/p.txt", patch: "+" + f("secretRe", WORD) }], texts: [] }).ok, false, "정규식 변수 이름 + 단어 값 차단");
+  for (const patch of NEW_PASS_BEFORE) {
+    assert.equal(checkOutbound({ files: [{ path: "src/a.py", patch: "@@ -0,0 +1 @@\n" + patch }], texts: [] }).ok, false, "기존 차단 입력 신규 허용 0");
   }
-  // 이름 있는 그룹 자리의 값도 면제하지 않는다
-  assert.equal(regexArgExempt("(?<CorrectHorse>x)\\wBatteryStaple"), false, "이름 있는 그룹 면제 불가");
 }
 
 console.log(`\n대표 판정 ${checks}개 통과`);
