@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { API_URL, OAUTH_URL, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 import { buildReviewRequest } from "./lib/auto-review-request.mjs";
-import { readSseMessage } from "./lib/auto-review-stream.mjs";
+import { STREAM_KIND, readSseMessage } from "./lib/auto-review-stream.mjs";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -360,6 +360,104 @@ await check("워크플로: 두 job 의 timeout-minutes 는 20 이고 스트리�
 });
 await check("워크플로: 장기 API Key 를 읽지 않는다", () => {
   assert.doesNotMatch(WF_CENTRAL + WF_ADVISORY, /ANTHROPIC_API_KEY/);
+});
+
+// ---- RPL-541 PR 923: SSE 이벤트 순서·형식 위반은 ERROR, 정상 순서는 통과 ----
+const EV = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+const MSTART = EV("message_start", { message: { model: "m", usage: { input_tokens: 1, output_tokens: 0 } } });
+const CBS = (i, type = "text") => EV("content_block_start", { index: i, content_block: { type, text: "" } });
+const CBD = (i, delta) => EV("content_block_delta", { index: i, delta });
+const TDELTA = (t = "x") => ({ type: "text_delta", text: t });
+const CBT = (i) => EV("content_block_stop", { index: i });
+const MDELTA = (sr = "end_turn") => EV("message_delta", { delta: { stop_reason: sr }, usage: { output_tokens: 5 } });
+const MSTOP = EV("message_stop");
+const VIOLATIONS = {
+  "message_start 두 번": [MSTART + MSTART + CBS(0) + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "블록 시작이 message_start 보다 앞": [CBS(0) + MSTART + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "message_delta 뒤 블록 시작": [MSTART + MDELTA() + CBS(0) + CBT(0) + MSTOP, "ORDER"],
+  "같은 index 두 번 시작": [MSTART + CBS(0) + CBS(0) + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "index 음수": [MSTART + CBS(-1) + CBT(-1) + MDELTA() + MSTOP, "MALFORMED"],
+  "index 상한 초과(1001)": [MSTART + CBS(1001) + CBT(1001) + MDELTA() + MSTOP, "MALFORMED"],
+  "시작 안 한 block 에 delta": [MSTART + CBD(0, TDELTA()) + MDELTA() + MSTOP, "ORDER"],
+  "닫힌 block 에 delta": [MSTART + CBS(0) + CBT(0) + CBD(0, TDELTA()) + MDELTA() + MSTOP, "ORDER"],
+  "thinking block 에 text_delta": [MSTART + CBS(0, "thinking") + CBD(0, TDELTA()) + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "시작 안 한 block 닫기": [MSTART + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "block 두 번 닫기": [MSTART + CBS(0) + CBT(0) + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+  "block 열린 채 message_delta": [MSTART + CBS(0) + MDELTA() + CBT(0) + MSTOP, "ORDER"],
+  "stop_reason 없이 message_stop": [MSTART + CBS(0) + CBT(0) + EV("message_delta", { delta: {}, usage: {} }) + MSTOP, "ORDER"],
+  "message_stop 뒤 블록 시작": [MSTART + CBS(0) + CBT(0) + MDELTA() + MSTOP + CBS(1) + CBT(1), "ORDER"],
+  "message_stop 두 번": [MSTART + CBS(0) + CBT(0) + MDELTA() + MSTOP + MSTOP, "ORDER"],
+  "message_stop 뒤 message_delta": [MSTART + CBS(0) + CBT(0) + MDELTA() + MSTOP + MDELTA(), "ORDER"],
+  "content_block 없는 block_start": [MSTART + EV("content_block_start", { index: 0 }) + CBT(0) + MDELTA() + MSTOP, "MALFORMED"],
+  "delta 없는 message_delta": [MSTART + CBS(0) + CBT(0) + EV("message_delta", { usage: { output_tokens: 1 } }) + MSTOP, "MALFORMED"],
+  "data 가 객체가 아님": [MSTART + "event: ping\ndata: 5\n\n" + CBS(0) + CBT(0) + MDELTA() + MSTOP, "MALFORMED"],
+  "message 없는 message_start": [EV("message_start", {}) + CBS(0) + CBT(0) + MDELTA() + MSTOP, "MALFORMED"],
+  "delta 없는 content_block_delta": [MSTART + CBS(0) + EV("content_block_delta", { index: 0 }) + CBT(0) + MDELTA() + MSTOP, "MALFORMED"],
+  "index 없는 content_block_stop": [MSTART + CBS(0) + EV("content_block_stop", {}) + MDELTA() + MSTOP, "MALFORMED"],
+  "text 없는 text_delta": [MSTART + CBS(0) + EV("content_block_delta", { index: 0, delta: { type: "text_delta" } }) + CBT(0) + MDELTA() + MSTOP, "MALFORMED"],
+  "문자열이 아닌 stop_reason": [MSTART + CBS(0) + CBT(0) + EV("message_delta", { delta: { stop_reason: 5 }, usage: {} }) + MSTOP, "MALFORMED"],
+  "message_start 없이 시작": [CBS(0) + CBT(0) + MDELTA() + MSTOP, "ORDER"],
+};
+for (const [name, [text, kind]] of Object.entries(VIOLATIONS)) {
+  await check(`SSE 위반 ERROR: ${name}`, async () => {
+    const got = await readSseMessage(streamOf(oneByteChunks(text)));
+    assert.equal(got.ok, false, name);
+    assert.equal(got.kind, STREAM_KIND[kind], name);
+  });
+}
+
+await check("SSE 정상: 여러 message_delta(누적 usage)와 max_tokens 종료는 순서 오류가 아니다", async () => {
+  const got = await readSseMessage(streamOf(oneByteChunks(MSTART + CBS(0) + CBT(0) + MDELTA(null) + MDELTA("max_tokens") + MSTOP)));
+  assert.equal(got.ok, true);
+  assert.equal(got.message.stop_reason, "max_tokens");
+  assert.equal(got.message.usage.output_tokens, 5);
+});
+
+await check("SSE 정상: thinking + text 블록, ping·모르는 이벤트 섞임, 한 바이트씩 나눔", async () => {
+  const text = ": 주석\n\n" + EV("ping") + MSTART + EV("future_thing", { x: 1 }) + CBS(0, "thinking") + CBD(0, { type: "thinking_delta", thinking: "비밀" }) + CBT(0) + CBS(1) + CBD(1, TDELTA("가나다")) + EV("ping") + CBT(1) + MDELTA() + MSTOP;
+  const got = await readSseMessage(streamOf(oneByteChunks(text)));
+  assert.equal(got.ok, true, got.kind);
+  assert.deepEqual(got.message.content, [{ type: "thinking" }, { type: "text", text: "가나다" }]);
+  assert.equal(JSON.stringify(got.message).includes("비밀"), false);
+});
+
+// reader 획득·read 결과 실패는 구조화된 실패로 돌아온다(함수 밖으로 던지지 않는다).
+await check("reader: getReader 가 던지면 연결 끊김 실패(예외 없음)", async () => {
+  const got = await readSseMessage({ getReader() { throw new TypeError("locked"); } });
+  assert.equal(got.ok, false);
+  assert.equal(got.kind, STREAM_KIND.DISCONNECTED);
+});
+await check("reader: read() 가 값 없는 결과를 주면 연결 끊김 실패", async () => {
+  const got = await readSseMessage({ getReader() { return { read: async () => undefined, cancel: async () => {} }; } });
+  assert.equal(got.kind, STREAM_KIND.DISCONNECTED);
+});
+await check("reader: read() 가 Uint8Array 가 아닌 값을 주면 연결 끊김 실패", async () => {
+  const got = await readSseMessage({ getReader() { return { read: async () => ({ done: false, value: "text" }), cancel: async () => {} }; } });
+  assert.equal(got.kind, STREAM_KIND.DISCONNECTED);
+});
+await check("reader: getReader 실패가 runAutoReviewCi 에서 ERROR 1회 호출·코멘트 렌더링까지 간다", async () => {
+  const r = await run({ AI_REVIEW_MAX_TOKENS: "16000" }, () => ({ ok: true, status: 200, body: { getReader() { throw new TypeError("locked"); } }, json: async () => ({}) }));
+  assert.equal(r.result.status, "ERROR");
+  assert.equal(r.result.api_calls, 1);
+  assert.equal(r.apiCalls.length, 1);
+  assert.match(r.result.reason, /연결 끊김/);
+  assert.match(renderComment(r.result), /^- 상태: ERROR/m);
+});
+await check("기록: 응답 처리 중 예외 경로에도 종료 사유와 추론 토큰을 남긴다", async () => {
+  const payload = {
+    model: "m",
+    stop_reason: "end_turn",
+    usage: { input_tokens: 4, output_tokens: 5, output_tokens_details: { thinking_tokens: 2 } },
+    get content() {
+      throw new Error("시험용 예외");
+    },
+  };
+  const r = await run({}, () => jsonRes(payload));
+  assert.equal(r.result.status, "ERROR");
+  assert.match(r.result.reason, /응답 처리 중 예외/);
+  assert.equal(r.result.stop_reason, "end_turn");
+  assert.equal(r.result.reasoning.thinking_tokens, 2);
+  assert.equal(r.result.reasoning.answer_tokens, 3);
 });
 
 console.log(`\n${passed} 개 시험 통과(워크플로 포함)`);

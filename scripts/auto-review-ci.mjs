@@ -440,7 +440,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       stop_reason: stopOf(payload),
     });
   } catch {
-    return out({ status: "ERROR", reason: "응답 처리 중 예외(원문은 기록하지 않음)", api_calls: 1, usage: readUsage(payload), model: { requested: model, observed: null } });
+    return out({ status: "ERROR", reason: "응답 처리 중 예외(원문은 기록하지 않음)", api_calls: 1, usage: readUsage(payload), reasoning: readReasoning(payload), stop_reason: stopOf(payload), model: { requested: model, observed: null } });
   }
 }
 
