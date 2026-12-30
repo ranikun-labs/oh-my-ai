@@ -49,6 +49,10 @@ export const FINDING_TEXT_MAX = 200;
 export const FINDING_PATH_MAX = 200;
 const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 const THINKING_TYPES = Object.freeze(["thinking", "redacted_thinking"]);
+// RPL-541 deep output cap: 출력 상한 허용 값(문자열). 그 밖의 값은 호출 전에 막는다.
+export const MAX_OUTPUT_ALLOWED = Object.freeze(["4096", "16000", "32000"]);
+// 종료 사유 중 기록하는 값(정해진 목록 밖이면 UNKNOWN).
+export const STOP_REASONS = Object.freeze(["end_turn", "max_tokens", "refusal", "stop_sequence", "tool_use", "pause_turn"]);
 const SPEND_LIMIT_RE = /credit balance is too low|spend limit|spend cap|usage limit|billing/i;
 
 const SYSTEM_PROMPT = [
@@ -128,7 +132,7 @@ export function clipPurpose({ title = "", body = "" } = {}, maxBytes = PURPOSE_M
 // 요청 생성. 입력이 불완전하거나 판정 불가면 blocked(BLOCKED→MANUAL)로 돌려준다. 예외를 던지지 않는다.
 // scope: null(전체) 또는 { kind: "DELTA", prevHead } (이전 검수 HEAD 이후 변경분만 담겼음을 프롬프트에 알린다). 그 밖의 값은 판정 불가로 막는다.
 // purpose: null 이거나 { title, body, truncated } (CI 가 clipPurpose 로 이미 자른 값). 목적은 작성자의 주장으로만 전달한다.
-export function buildReviewRequest({ pr, headSha, files, model, effort = null, maxInputBytes, maxTokens, scope = null, purpose = null } = {}) {
+export function buildReviewRequest({ pr, headSha, files, model, effort = null, maxInputBytes, maxTokens, scope = null, purpose = null, stream = false } = {}) {
   const prNumber = pr && typeof pr === "object" ? pr.number : pr;
   if (!Number.isInteger(prNumber) || prNumber <= 0) return blockedOut("PR 번호 확인 불가");
   if (typeof headSha !== "string" || !FULL_SHA.test(headSha)) return blockedOut("고정 HEAD 형식 오류(소문자 40자 전체 SHA 필요)");
@@ -198,6 +202,8 @@ export function buildReviewRequest({ pr, headSha, files, model, effort = null, m
     messages: [{ role: "user", content: userText }],
   };
   if (effort !== null && effort !== undefined) request.output_config = { effort };
+  // RPL-541 deep output cap: 큰 출력 상한은 스트리밍으로만 받는다(stream 이 true 일 때만 필드를 넣는다. 4096 경로의 요청은 이전과 같다).
+  if (stream === true) request.stream = true;
   const inputBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
   // overLimit: 문맥을 줄이면(CI 가 -U3 로 다시 만든다) 들어갈 수 있는 초과인지 나타내는 명시 필드다. 사유 문자열로 판단하지 않는다.
   if (inputBytes > maxInputBytes) return { blocked: true, overLimit: true, reason: `입력 바이트 상한 초과(${inputBytes} > ${maxInputBytes})` };
