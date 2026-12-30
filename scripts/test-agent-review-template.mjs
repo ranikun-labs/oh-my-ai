@@ -228,6 +228,8 @@ const HANDOFF_FIELDS = [
   "완결성(대상을 다 봤는가)",
   "실행 효율(",
   "이전 확인분이 섞이면",
+  "독립성 미충족",
+  "같은 HEAD에서 원문을 읽은 근거가 있고 판정에 써도 된다고 직접 판단한 것만 센다",
 ];
 assert.deepEqual(HANDOFF_FIELDS.filter((f) => !handoff.includes(f)), [], "handoff body must carry every handoff field");
 const withoutPrev = handoff.replace(`이전 검수자 id: ${HANDOFF_PREV}`, "");
