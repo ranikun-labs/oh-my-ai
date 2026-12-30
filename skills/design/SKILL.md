@@ -194,6 +194,7 @@ metadata:
 <!-- design-agent:produce:end -->
 ### 3.0a 직접 제작 절차 (실행기를 쓰지 않을 때·조건이 맞지 않을 때)
 
+- 맡겨서 만들 때는 `references/delegation.md`를 먼저 읽고, 유지할 것과 바꿀 것을 명세에 적는다.
 - 결과 첫머리에 `제작 경로: 직접 제작`(또는 `실행기 run_id`)과 사유 한 줄을 적는다.
 - Skill 도구가 없는 작업자는 `skills/design/SKILL.md`와 필요한 `references/` 파일을 직접 읽는다. 지시문 요약으로 대신하지 않는다.
 - 필수 지침을 읽고 절 단위로 `전달함 / 열어 봄 / 결과에 쓰임`을 구분해 적는다. 앞 단계로 뒤 단계를 주장하지 않는다.
@@ -278,6 +279,7 @@ metadata:
 
 미리 읽지 않는다. 해당 작업을 시작할 때 그 파일만 읽는다.
 
+- `references/delegation.md`: 제작자에게 맡길 때의 역할, 크기별 흐름, 제작 명세 틀, 결과 확인. 위임 전에 읽는다
 - `references/product-direction.md`: 새 제품·제품 전체·새 화면 유형의 조사와 방향 결정. 작은 변경이면 읽지 않는다
 - `references/ux-writing.md`: 화면 문구·카피 작업
 - `references/graphic.md`: 장식 그래픽·브랜드 그래픽 작업

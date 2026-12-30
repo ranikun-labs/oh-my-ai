@@ -186,7 +186,7 @@ For this Skill's own Source, use `https://github.com/ranikun-labs/oh-my-ai/blob/
 - Handoff: existing handoff-prompt SKILL.md and owning Handoff/Association contracts.
 - Korean results: existing engineering-communication-ko SKILL.md and its advisory checker.
 - Runtime/authority/cost: existing capability and private-policy contracts when available.
-- Design: UI·화면·UX 카피·장식 그래픽·모션 작업이면 [design](../design/SKILL.md).
+- Design: UI·화면·UX 카피·장식 그래픽·모션 작업이면 [design](../design/SKILL.md). 시안만 만드는 일은 Owner 화면 확인이 먼저이고 필수 검수는 제품 구현·공통 계약 변경 때 그대로 받으며, 보안·권한·개인정보·법률 문구를 바꾸는 시안은 예외로 먼저 검수한다(자세한 것은 [위임 참고](../design/references/delegation.md)).
 
 Do not implement a router, scheduler, claim store, handoff transport, report parser,
 or a duplicate dependency body here. Do not copy private policy into this public Skill.

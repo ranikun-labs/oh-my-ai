@@ -1,6 +1,6 @@
 ---
 name: work-assignment
-description: Before starting a development or ops task, or delegating one to an Agent or sub-session, decide the owner session (Dev AI Main, ops improvement, or PR cleanup), the execution form (long independent large work as a sub-session on Opus·Low, otherwise an Agent), and the Jira ticket (a child of an existing parent issue, one child = one PR). Use when work is about to start and these three are not yet set, to prevent duplicate sessions.
+description: Before starting a development or ops task, or delegating one to an Agent or sub-session, decide the owner session (Dev AI Main, ops improvement, PR cleanup, or Design System), the execution form (long independent large work as a sub-session on Opus·Low, otherwise an Agent), and the Jira ticket (a child of an existing parent issue, one child = one PR). Use when work is about to start and these three are not yet set, to prevent duplicate sessions.
 metadata:
   source: born-here
   tier: core
@@ -27,6 +27,7 @@ metadata:
 | Dev AI Main | 개발 기능 구현, 승인된 목표의 진행 총괄 | 사용자에게 보이는 기능·동작을 바꾸는 작업 |
 | 운영개선 | 하네스·도구·반복 업무 자동화, 운영 절차 개선 | 하네스 자체나 반복 작업을 줄이는 작업 |
 | PR 정리 | 열린 PR의 리뷰 반영, CI 실패 정리, merge 준비 | 이미 열린 PR을 마무리하는 작업 |
+| Design System | 디자인 방향, 공통 UI, 시안 제작과 디자인 검수. 제품 코드 구현은 제품 담당 | 화면의 모양·공통 부품·디자인 규칙을 정하거나 바꾸는 작업 |
 
 - 하나만 고른다. 주된 산출물 기준으로 정하고, 두 역할에 걸치면 산출물이 더 큰 쪽을 담당으로 둔다.
 - 어디에도 맞지 않으면 추측하지 말고 Owner에게 묻는다.
@@ -69,7 +70,7 @@ node <oh-my-ai 경로>/scripts/duplicate-work-search.mjs --key <Jira 키> --repo
 착수 전 아래 다섯 줄을 짧게 쓴다. 근거가 없는 칸은 `UNKNOWN`으로 둔다.
 
 ```text
-담당: <Dev AI Main | 운영개선 | PR 정리> — <선택 이유 한 줄>
+담당: <Dev AI Main | 운영개선 | PR 정리 | Design System> — <선택 이유 한 줄>
 실행: <하위 세션(Opus·Low) | Agent> — <정책 확인 결과 또는 이유>
 티켓: <상위 이슈> › <하위 작업> — <목적 한 줄>
 PR: <예정 브랜치 `<type>/RPL-<번호>-<설명>` 또는 UNKNOWN>
