@@ -263,6 +263,10 @@ const DEEP_TABLE = [
   ["keys/server.pem", "막음"],
   ["tools/run", "막음"],
   ["data/x.unknownext", "막음"],
+  ["src/auth/data.xyz", "막음"],
+  ["deploy/blob", "막음"],
+  ["terraform/main.tf", "고위험"],
+  [".github/workflows/x.yml", "고위험"],
 ];
 for (const [p, tier] of DEEP_TABLE) {
   t(`deep 등급 ${tier}: ${p}`, () => {
