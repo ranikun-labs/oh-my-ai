@@ -2,6 +2,7 @@
 // RPL-541 deep output cap: AI_REVIEW_MAX_TOKENS 설정·스트리밍(SSE) 해석·토큰 구분 기록 시험.
 // 가짜 fetch·가짜 git 만 쓴다. 네트워크·실제 토큰·모델 호출 없음.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { API_URL, OAUTH_URL, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
 import { buildReviewRequest } from "./lib/auto-review-request.mjs";
@@ -458,6 +459,47 @@ await check("기록: 응답 처리 중 예외 경로에도 종료 사유와 추�
   assert.equal(r.result.stop_reason, "end_turn");
   assert.equal(r.result.reasoning.thinking_tokens, 2);
   assert.equal(r.result.reasoning.answer_tokens, 3);
+});
+
+// ---- RPL-541 922 통합: 923 이 만든 결과 줄이 922 의 이전 검수 기준점 필터(워크플로의 실제 jq)를 깨지 않는다 ----
+const PREV_FILTER = (() => {
+  const m = /--jq '(\.\[\] \| select\(\.user\.login[^\n]*?)'\) \|\| rows=""/.exec(WF_ADVISORY);
+  assert.ok(m, "prev 기준점 jq 필터를 워크플로에서 찾지 못함");
+  return m[1];
+})();
+const prevRows = (bodies) =>
+  execFileSync("jq", ["-r", PREV_FILTER], {
+    input: JSON.stringify(bodies.map((b, i) => ({ id: i + 1, user: { login: "github-actions[bot]" }, body: b }))),
+    env: { ...process.env, AI_REVIEW_MODEL: "claude-test-model" },
+    encoding: "utf8",
+  }).trim();
+const MB = "c".repeat(40);
+const gitWithBase = (args) => (args[0] === "merge-base" ? `${MB}\n` : fakeGit(args));
+async function runMb(env, apiRes) {
+  const mf = makeFetch(apiRes);
+  const result = await runAutoReviewCi({ repo: REPO, pr: 7, headSha: HEAD, baseSha: BASE, env: { ...WIF_ENV, ...env }, fetchImpl: mf.fetchImpl, git: gitWithBase });
+  return { result, ...mf };
+}
+await check("922 기준점 통합: 스트리밍 COMPLETED 코멘트는 기준점으로 인정되고 새 줄이 형식을 깨지 않는다", async () => {
+  const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => withBytes(sseWire(sseText())));
+  assert.equal(r.result.status, "COMPLETED", r.result.reason);
+  const md = renderComment(r.result);
+  assert.equal(prevRows([md]), `1 ${HEAD} ${MB}`);
+  const errOne = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => withBytes(sseWire(sseText({ stopReason: "max_tokens" }))));
+  assert.equal(prevRows([renderComment(errOne.result), md]), `2 ${HEAD} ${MB}`);
+});
+await check("922 기준점 통합: 출력 상한 잘림·스트림 끊김·순서 오류 ERROR 는 기준점으로 인정되지 않는다", async () => {
+  const cases = [
+    sseWire(sseText({ stopReason: "max_tokens" })),
+    sseWire(sseText({ errorAt: "mid", stop: false, stopReason: undefined })),
+    sseWire(sseText({ stop: false })),
+    MSTART + CBS(0) + MDELTA() + CBT(0) + MSTOP,
+  ];
+  for (const text of cases) {
+    const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => withBytes(text));
+    assert.equal(r.result.status, "ERROR");
+    assert.equal(prevRows([renderComment(r.result)]), "");
+  }
 });
 
 console.log(`\n${passed} 개 시험 통과(워크플로 포함)`);
