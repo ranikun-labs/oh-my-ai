@@ -8,6 +8,8 @@
 // - error 이벤트, message_stop 없는 종료, 읽기 실패·시간 초과, 크기 상한 초과는 실패(ok:false)다.
 // - 실패 결과에도 그때까지 받은 모델·종료 사유·토큰 수(partial)를 돌려준다. 부분 답 텍스트는 돌려주지 않는다.
 // - 오류 사유에는 응답 원문·토큰 값을 넣지 않는다. 고정 종류 이름만 준다.
+// - 종료 사유(stop_reason)는 문자열로 한 번 정해지면 다른 문자열로 바뀌지 않는다(바뀌면 순서 오류). null·누락은 정해진 값을 지우지 않는다.
+// - UTF-8 이 깨지면(글자 중간에서 끝나거나 잘못된 바이트) 형식 오류다. 연결 끊김과 구분한다.
 export const STREAM_MAX_BYTES = 8 * 1024 * 1024;
 // 블록 index 상한. 이 값을 넘는 index 는 형식 오류다. index 가 순서대로 오지 않는 것만으로는 막지 않는다.
 export const STREAM_MAX_INDEX = 1000;
@@ -48,7 +50,21 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
   } catch {
     return fail(STREAM_KIND.DISCONNECTED);
   }
-  const decoder = new TextDecoder("utf-8");
+  // 잘못된 UTF-8 은 fatal 디코더로 잡아 형식 오류로 돌린다(바깥 catch 의 연결 끊김과 구분한다). 글자 중간의 바이트 분할은 stream 옵션으로 허용한다.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decodeSafe = (...args) => {
+    try {
+      return { text: decoder.decode(...args) };
+    } catch {
+      return null;
+    }
+  };
+  // 정해진 종료 사유는 한 번 정해지면 다른 문자열로 바꿀 수 없다. 같은 값 반복은 허용하고, 바뀌면 순서 오류다.
+  const setStopReason = (v) => {
+    if (st.stop_reason !== null && st.stop_reason !== v) return STREAM_KIND.ORDER;
+    st.stop_reason = v;
+    return null;
+  };
   let bytes = 0;
   let buf = "";
   let eventName = null;
@@ -81,6 +97,10 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
         if (!obj.message || typeof obj.message !== "object") return STREAM_KIND.MALFORMED;
         st.started = true;
         if (typeof obj.message.model === "string" && obj.message.model.trim() !== "") st.model = obj.message.model;
+        if (typeof obj.message.stop_reason === "string") {
+          const bad = setStopReason(obj.message.stop_reason);
+          if (bad) return bad;
+        }
         mergeUsage(st.usage, obj.message.usage);
         return null;
       }
@@ -122,7 +142,10 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
         if (sr !== undefined && sr !== null && typeof sr !== "string") return STREAM_KIND.MALFORMED;
         if (obj.usage !== undefined && (obj.usage === null || typeof obj.usage !== "object")) return STREAM_KIND.MALFORMED;
         if (!allClosed()) return STREAM_KIND.ORDER; // 열린 block 이 있으면 message_delta 를 받을 수 없다.
-        if (sr !== undefined) st.stop_reason = sr;
+        if (typeof sr === "string") {
+          const bad = setStopReason(sr);
+          if (bad) return bad;
+        }
         mergeUsage(st.usage, obj.usage);
         st.msgDelta = true;
         return null;
@@ -195,14 +218,21 @@ export async function readSseMessage(body, { maxBytes = STREAM_MAX_BYTES } = {})
         stopReading();
         return fail(STREAM_KIND.TOO_LARGE);
       }
-      const bad = feed(decoder.decode(r.value, { stream: true }));
+      const d = decodeSafe(r.value, { stream: true });
+      if (d === null) {
+        stopReading();
+        return fail(STREAM_KIND.MALFORMED);
+      }
+      const bad = feed(d.text);
       if (bad) {
         stopReading();
         return fail(bad);
       }
     }
-    // 끝까지 받은 뒤 남은 글자와 줄을 처리한다(마지막 빈 줄이 없어도 쌓인 이벤트는 보낸다).
-    const tail = feed(decoder.decode());
+    // 끝까지 받은 뒤 남은 글자와 줄을 처리한다(마지막 빈 줄이 없어도 쌓인 이벤트는 보낸다). 끝에서 글자가 잘렸으면 형식 오류다.
+    const last = decodeSafe();
+    if (last === null) return fail(STREAM_KIND.MALFORMED);
+    const tail = feed(last.text);
     if (tail) return fail(tail);
     if (buf !== "") {
       const rest = onLine(buf);
