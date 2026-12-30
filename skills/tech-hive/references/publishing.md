@@ -13,6 +13,26 @@
 - The check compares content units (headings, table cells, diagram labels, formulas, code, UI blocks, numbers, links, prose sentences), not section presence. Report the result in three groups: actual omission, format-only change, rendering unverified. Restore omissions instead of overriding the gate. After the write, run the same `check` against the read-back stored body; Confluence rendering stays NOT_RUN until viewed.
 - Jira keeps only the compact title, goal, scope, acceptance and a link to the detailed research; do not copy the research body into Jira.
 
+## Visual assets on any Confluence page (RPL-684)
+- Scope: any Confluence publication with figures, such as Tech Hive research, design drafts, product screens or architecture. A document without visuals keeps the existing Markdown or Confluence HTML path; never add figures to force a format.
+- Renderers only: use the existing browser screenshot or Mermaid renderer. Do not use an image-generation model. Keep each HTML source as one file with its styles and fonts inlined: no relative CSS, script, image or font reference (`#` and `data:` are fine).
+- Order: prepare files, then create the approved page or use the existing page ID, then run the command that `createConfluenceAttachment` returns in the approved shell, then record the media ID from the upload response in the manifest, then `updateConfluenceContent` to place each figure and its source card in the body, then re-read the attachment list and the stored body, then download and compare hashes, then view the PDF or web page, then run `node scripts/tech-hive-publish-check.mjs visual --manifest <json> [--attachments <json>] [--body <file>] [--downloads <dir>] [--render <json>] [--json]`.
+- Body marker: while a new page is still waiting for its attachment, the draft may hold `[시각 자료 첨부 예정: <file name>]`. `check` accepts it as "first attach" (render unverified). `visual` fails while it remains, so the marker must be replaced before COMPLETE.
+- Secrets and privacy: the upload or download command, its address and any auth data stay out of files, logs, Jira, Confluence and Git. Check the space permission and the attachment visibility before upload. Do not move private material to a public place.
+- Re-uploading the same name makes a new version with a new media ID. Update the body and re-check download and render for that file.
+- Partial failure: keep the page ID, do not create a new page, and re-run only the steps and files named in `resume`. If a response is unclear, re-read the attachment list before resending. The ledger for page, catalog and Jira links (RPL-197) is unchanged.
+- COMPLETE only when `visual` exits 0. Its output always prints `web 화면 확인` and `다른 계정 권한 확인: NOT_RUN`. Without Node, check the same items by hand: mark the checker NOT_RUN and the final status UNVERIFIED.
+- Runtime support:
+
+| Runtime | Upload, body, download, PDF view | Logged-in web view |
+| --- | --- | --- |
+| Claude Code Cloud | Confirmed in the 2026-12-30 PoC | NOT_RUN |
+| Claude Code Local | UNKNOWN | UNKNOWN |
+| Codex | UNKNOWN | UNKNOWN |
+| ChatGPT Web or any runtime without a shell | Shell upload not supported (the command cannot run); connector-native attachment UNKNOWN | NOT_RUN |
+
+  For an unsupported or unknown runtime, return the draft and the file list, then stop.
+
 ## Mutate only if permitted
 - Check actual connected capabilities for page/catalog reads and intended writes, current permissions and concurrency/version tokens. Follow connector authoring guidance. For existing pages use `../../work-record-sync/SKILL.md` from this reference directory via authorized source resolution, retaining its scoped approval/readback rules. Do not bypass the creation workflow for new records. No global permission or preapproved tool grant is added by this skill.
 - Reread before mutation; if version/identity/approved content materially changes, stop and reconcile. Preserve unrelated body, fields, views, and existing formatting. Use conditional updates when supported. If the connector lacks a safe update or required workflow, return a draft with the exact blocker.

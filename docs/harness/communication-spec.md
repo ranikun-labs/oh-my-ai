@@ -504,6 +504,7 @@ wait_chain: [<보낸 세션 ID>]
   - Jira: 간결(링크 + 요약)
   - Git·Docs: 정본
   - Handoff: 현재 상태
+- 시각 자료가 있는 문서는 그림과 원본이 남았는지까지 확인한다. 절차는 `skills/tech-hive/references/publishing.md`의 "Visual assets on any Confluence page (RPL-684)"다.
 - 게시는 마지막 답만 옮기지 않는다.
 - Owner가 승인한 상세본은 다시 요약하지 않는다.
 - 게시 후 저장본을 다시 조회해 위 내용이 남았는지 확인한다.
