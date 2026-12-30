@@ -5,7 +5,7 @@
 // 기본 경로는 설정 파일(config/app.yaml)이다. 코드 파일(src/*.kt 등)의 규칙은 path 를 따로 준 행으로 본다.
 // 차단 표의 각 행은 들여쓰기·diff 접두사 조합(PREFIXES)으로 자동 확장해 함께 돌린다.
 import assert from "node:assert/strict";
-import { checkOutbound, outboundReason } from "./lib/auto-review-outbound.mjs";
+import { checkOutbound, outboundReason, regexArgExempt } from "./lib/auto-review-outbound.mjs";
 import { buildReviewRequest } from "./lib/auto-review-request.mjs";
 import { API_URL, OAUTH_URL, runAutoReviewCi } from "./auto-review-ci.mjs";
 
@@ -574,7 +574,6 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     // 차단: 특수 문자가 1종뿐(반쪽 정규식은 예외 아님)
     { block: true, name: "특수 문자 1종(\\)만 있는 정규식 인자", path: PY, patch: String.raw`+re.compile("password=${SV}\d")` },
     // 통과: 특수 문자 2종 이상인 정규식 정의
-    { block: false, name: "특수 문자 2종 이상 정규식 정의 인자", path: PY, patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` },
     { block: false, name: "특수 문자 2종 이상 new RegExp 인자", path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("token=(abc)?[a-z]+");` },
     // h2: password: | 다음 줄이 == 로 끝나는 값은 값이다
     { block: true, name: "h2 블록 스칼라 다음 == 패딩 값", path: "config/app.yaml", patch: `+  password: |\n+    ${SV}abcd==` },
@@ -619,18 +618,23 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: `-password = Regex("${SV}")\n+password = Regex("${SV}[*")` }], texts: [] }).ok, false, "옛·새 줄 값 놓침");
   // 통과: 정상 정규식(키워드가 있어도 값이 없는 형태)
   const PASS_ROWS = [
-    { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` },
     { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("token=(abc)?[a-z]+");` },
-    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("secret\s*=\s*[A-Za-z0-9_\-]+")` },
     { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("password\s*[:=]\s*\S+")` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"api[_-]?key=\w{20,}")` },
-    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("password\s*(?:is|=)\s*\w+")` },
     { path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("^(?=.*[A-Z])(?=.*\d).{8,}$");` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password\s*=\s*[\"']([^\"']+)[\"']")` },
-    { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("token[=:]\s*[a-f0-9]{8}-[a-f0-9]{4}")` },
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("(?i)password")` },
+  ];
+  // base도 막힘(수량자 {8}): 기대값 정정. 정상 정규식 PASS 표에서 뺐다.
+  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` }], texts: [] }).ok, false, "base 도 막힘 행");
+  // base 도 막는 정규식 줄(기대값 정정): 이름 면제 조건을 넓힌 것과 무관하게 base 와 같이 막힌다.
+  const KNOWN_BASE_BLOCK = [
+    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("secret\s*=\s*[A-Za-z0-9_\-]+")` },
+    { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("password\s*(?:is|=)\s*\w+")` },
+    { path: "src/main/Pattern.java", patch: String.raw`+Pattern.compile("token[=:]\s*[a-f0-9]{8}-[a-f0-9]{4}")` },
     { path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password:\s+(\S{12,})")` },
   ];
+  for (const row of KNOWN_BASE_BLOCK) assert.equal(checkOutbound({ files: [{ path: row.path, patch: row.patch }], texts: [] }).ok, false, "base 도 막힘: " + row.path);
   for (const row of PASS_ROWS) {
     const r = checkOutbound({ files: [{ path: row.path, patch: row.patch }], texts: [] });
     assert.deepEqual(r, { ok: true }, `오탐: ${row.patch.slice(0, 40)}`);
@@ -742,8 +746,8 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+passwordRegex = Regex(\"" + body + "\")" }], texts: [] }).ok, false, "범위 우회 누락: " + range);
   }
   // 정규식 변수 이름은 면제(이름 조건 통과), 정상 범위는 면제 유지
-  assert.deepEqual(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }), { ok: true }, "정규식 변수 이름 면제");
-  assert.deepEqual(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }), { ok: true }, "SECRETS_INHERIT_RE 면제 유지");
+  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }).ok, false, "정규식 변수 이름만으로는 면제하지 않음(base 와 같이 막힘)");
+  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, true, "SECRETS_INHERIT_RE 예약어 면제(base 오탐 정정)");
 }
 
 // RPL-541 외부 검수 #921 이름 줄 판정: 이름만 있는 줄 다음 정규식 줄은 면제하지 않고, 키워드 든 일반 정규식 줄 다음은 면제한다.
@@ -765,6 +769,37 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
     '+SECRETS_INHERIT_RE = re.compile(r"^\\s*secrets:\\s*inherit\\s*$")',
   ].join("\n");
   assert.equal(ok921(PR251_BLOCK, "scripts/required-settings"), true, "PR 251 연속 정규식 줄 묶음 통과");
+}
+
+// RPL-541 외부 검수 #921 A1: 면제 조건을 닫힌 목록으로 좁힌다. 이름과 정규식 문법만으로는 면제하지 않는다.
+{
+  // 짝 시험: 나쁜 형태는 면제 불가(false), 같은 자리를 정상 형태로 바꾸면 면제(true)
+  const PAIRS = [
+    ["secrets[z-a]", "secrets[a-z]"],
+    ["secrets[9-0]", "secrets[0-9]"],
+    ["secrets[a-f]", "secrets[a-z]"],
+    ["secrets{9,2}", "secrets[a-z]*"],
+    ["secrets{4821}", "secrets[a-z]+"],
+    ["(?<n>secrets)", "(?:secrets)"],
+    ["CorrectHorse\\wBatteryStaple", "(?:secrets|vars)"],
+  ];
+  for (const [bad, good] of PAIRS) {
+    assert.equal(regexArgExempt(bad), false, "면제되면 안 됨: " + bad);
+    assert.equal(regexArgExempt(good), true, "정상 형태는 면제: " + good);
+  }
+  // 정규식 변수 이름 + 단어 값(4 함수): 이름과 정규식 문법만으로는 면제하지 않는다
+  const WORD = "CorrectHorse\\wBatteryStaple";
+  const FNS = [
+    (n, b) => n + " = re.compile(r\"" + b + "\")",
+    (n, b) => "val " + n + " = Regex(\"" + b + "\")",
+    (n, b) => "const " + n + " = new RegExp('" + b + "')",
+    (n, b) => "Pattern " + n + " = Pattern.compile(\"" + b + "\")",
+  ];
+  for (const f of FNS) {
+    assert.equal(checkOutbound({ files: [{ path: "src/lib/p.txt", patch: "+" + f("secretRe", WORD) }], texts: [] }).ok, false, "정규식 변수 이름 + 단어 값 차단");
+  }
+  // 이름 있는 그룹 자리의 값도 면제하지 않는다
+  assert.equal(regexArgExempt("(?<CorrectHorse>x)\\wBatteryStaple"), false, "이름 있는 그룹 면제 불가");
 }
 
 console.log(`\n대표 판정 ${checks}개 통과`);

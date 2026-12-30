@@ -229,15 +229,20 @@ const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*[^\s=])/.test(t);
 const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
 const REGEX_CERTAIN = /\\[wWdDsSbBAzZ]|\[|\(\?/;
 const RX_CLASS_ESC = /[wWdDsSbBAzZ]/;
-const RX_RANGE_OK = /^(?:[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9])$/;
-const RX_PLAIN_FRAGMENT = /^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+|[0-9]{1,4})$/;
+// 문자 클래스 범위는 a-z, A-Z, 0-9 세 가지 전체 범위만 면제 대상이다.
+const RX_RANGE_OK = /^(?:a-z|A-Z|0-9)$/;
+// 면제 가능한 글자 조각은 GitHub Actions 예약어 닫힌 목록(소문자 정확히 일치)뿐이다.
+const RX_RESERVED = new Set(["secrets", "vars", "env", "inherit"]);
 // 인자 본문을 토큰으로 나눈다. 실패하면 null(면제하지 않는다). 조각은 글자·숫자가 끊기는 곳까지, 정규식 토큰은 이어 붙이는 쪽으로 투명하게 본다.
 function tokenizeRegexBody(body) {
   const frags = [];
   let cur = "";
   let joined = "";
   let depth = 0;
+  // 글자가 아닌 리터럴은 공백 : . _ - 만 허용한다. 그 밖이면 면제하지 않는다.
+  let badLit = false;
   const lit = (ch) => {
+    if (!/[A-Za-z0-9]/.test(ch) && !" :._-".includes(ch)) badLit = true;
     joined += ch;
     if (/[A-Za-z0-9]/.test(ch)) cur += ch;
     else if (cur !== "") {
@@ -261,13 +266,7 @@ function tokenizeRegexBody(body) {
     if (c === "(") {
       if (body[i + 1] === "?") {
         const named = /^\(\?P?<([A-Za-z_]\w*)>/.exec(body.slice(i));
-        if (named) {
-          // 그룹 이름은 값이 들어갈 수 있는 글자이므로 조각에 넣는다(토큰으로 버리지 않는다).
-          for (const ch of named[1]) lit(ch);
-          depth += 1;
-          i += named[0].length;
-          continue;
-        }
+        if (named) return null; // 이름 있는 그룹은 면제하지 않는다
         const m = /^\(\?(?:<=|<!|[:=!]|i:|i\))/.exec(body.slice(i));
         if (!m) return null;
         if (!m[0].endsWith(")")) depth += 1; // (?i) 플래그는 닫는 괄호가 없다
@@ -317,30 +316,30 @@ function tokenizeRegexBody(body) {
       i = k + 1;
       continue;
     }
-    if (c === "{") {
-      const m = /^\{\d+(?:,\d*)?\}/.exec(body.slice(i));
-      if (!m) return null;
-      i += m[0].length;
-      continue;
-    }
+    if (c === "{") return null; // 수량자 {n}, {n,m}은 면제하지 않는다
     if (c === "}" || c === "]") return null;
     if ("*+?|^$.".includes(c)) {
+      // 선택지 경계(|)는 조각을 끊는다. 선택지끼리 이어진 글자로 보지 않는다(joined 판정은 그대로 이어 붙인다).
+      if (c === "|" && cur !== "") {
+        frags.push(cur);
+        cur = "";
+      }
       i += 1;
       continue;
     }
     lit(c);
     i += 1;
   }
-  if (depth !== 0) return null;
+  if (badLit || depth !== 0) return null;
   if (cur !== "") frags.push(cur);
   return { frags, joined };
 }
 // 면제 여부. true 면 이름+값 판정에서 뺀다. 조건 하나라도 어긋나면 false(원문 판정).
-function regexArgExempt(body) {
+export function regexArgExempt(body) {
   if (!REGEX_CERTAIN.test(body)) return false;
   const t = tokenizeRegexBody(body);
   if (t === null) return false;
-  if (!t.frags.every((f) => RX_PLAIN_FRAGMENT.test(f))) return false;
+  if (!t.frags.every((f) => RX_RESERVED.has(f))) return false;
   if (looksRealSecret(t.joined, true)) return false;
   if (t.frags.some((f) => looksRealSecret(f, true))) return false;
   return true;
