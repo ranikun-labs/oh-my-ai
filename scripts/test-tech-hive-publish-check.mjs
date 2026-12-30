@@ -17,6 +17,7 @@ const {
   checkVisualPublish,
   externalRefs,
   extractUnits,
+  imgTags,
   normalizeAttachments,
   parseRenderObservations,
   parseVisualManifest,
@@ -1200,6 +1201,30 @@ ok("TH-PC-098 body: only the real href attribute counts; data-href or quoted tex
   assert.equal(linkBodyStep(`<a class="x" href="${goodHref}">a&amp;b 메모.md</a>`).status, "PASS", "href after another double-quoted attribute");
   assert.equal(linkBodyStep(`<a href='${goodHref}' class="x">a&amp;b 메모.md</a>`).status, "PASS", "single-quoted href first");
   assert.equal(linkBodyStep(`<a class='x' data-x=y href='${goodHref}'>a&amp;b 메모.md</a>`).status, "PASS", "unquoted and single-quoted neighbours");
+});
+
+ok("TH-PC-099 imgTags matches the old <img\\b[^>]{0,2000}> regex on boundary inputs: unclosed, 2000-char window, <imgx, uppercase, adjacent tags (RPL-373 linear scan)", () => {
+  const oldMatches = (t) => [...t.matchAll(/<img\b[^>]{0,2000}>/gi)].map((m) => [m.index, m.index + m[0].length]);
+  const cases = [
+    "<img src='a.png'>",
+    "<img",
+    "<img" + "a".repeat(1999) + ">",
+    "<img" + "a".repeat(2000) + ">",
+    "<img" + "a".repeat(2001) + ">",
+    "<img" + "a".repeat(2001) + "<img src='b.png'>",
+    "<imgx src='a'>",
+    "<img-x src=a>",
+    "<IMG SRC=A.PNG>",
+    "<img src=a><img src=b>",
+    "<img src='a'<img>",
+    "<img" + "\n".repeat(10) + ">",
+    "<img".repeat(50),
+    "x<img src=a>y<img",
+  ];
+  for (const t of cases) {
+    const got = imgTags(t).map((x) => [x.at, x.end]);
+    assert.deepEqual(got, oldMatches(t), JSON.stringify(t.slice(0, 40)));
+  }
 });
 
 // MINOR 1: 그림별 상태(보임 / 보이지 않음 / 기록 없음)와 표면별 합치기.

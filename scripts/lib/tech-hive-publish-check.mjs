@@ -891,6 +891,23 @@ function indexesAll(text, needle) {
 }
 
 // 본문(또는 원본 prose)의 그림 요소. local은 보이지 않는 로컬 경로·data: 이미지다.
+// <img\b[^>]{0,2000}> 과 같은 구간({at, end})을 선형으로 찾는다. 다음 '>' 위치를 캐시해,
+// 닫는 '>'가 없는 "<img"마다 2000자씩 다시 읽지 않는다(시작점마다 최대 2000자 스캔 방지).
+export function imgTags(text) {
+  const out = [];
+  const open = /<img\b/gi;
+  let gt = -2; // 캐시: 시작점 이후 첫 '>'의 위치(-1은 없음)
+  let m;
+  while ((m = open.exec(text))) {
+    const from = m.index + m[0].length;
+    if (gt !== -1 && gt < from) gt = text.indexOf(">", from);
+    if (gt === -1 || gt - from > 2000) continue;
+    out.push({ at: m.index, end: gt + 1 });
+    open.lastIndex = gt + 1;
+  }
+  return out;
+}
+
 function visualElements(prose) {
   const els = [];
   for (const span of figureSpans(prose)) {
@@ -902,8 +919,8 @@ function visualElements(prose) {
     const ref = match[2].trim().split(/\s+/)[0] ?? "";
     els.push({ kind: "markdown", name: baseName(ref), local: !isRemoteRef(ref) });
   }
-  for (const match of prose.matchAll(/<img\b[^>]{0,2000}>/gi)) {
-    const src = attrOf(match[0], "src") ?? "";
+  for (const { at, end } of imgTags(prose)) {
+    const src = attrOf(prose.slice(at, end), "src") ?? "";
     els.push({ kind: "img", name: baseName(src), local: !isRemoteRef(src) });
   }
   pairSpans(prose, { open: /<svg\b/gi, close: /<\/svg>/gi, tagEnd: true }).forEach(() => els.push({ kind: "svg", name: null, local: false }));
