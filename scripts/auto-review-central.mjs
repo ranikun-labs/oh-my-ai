@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
-import { CENTRAL_REPOS, centralDedupeKey, centralHeadKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, centralDedupeKey, centralHeadKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const API = "https://api.github.com";
 const CENTRAL_WORKFLOW_FILE = "auto-review-central.yml";
@@ -140,7 +140,13 @@ function fetchTargetObjects({ dir, url, pr, baseSha, headSha }) {
 }
 
 // 전체 실행. 판정이 막히면 호출 0회로 BLOCKED 결과를 돌려준다. 예외를 밖으로 던지지 않는다.
-export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) => `https://github.com/${repo}.git`, workRoot = tmpdir() }) {
+// 고위험 파일 수: 파일 목록을 읽기 전에 막히면 UNKNOWN, 읽은 뒤 막히면 실제 수다(0으로 잘못 보이지 않게 한다).
+export async function runCentral(args) {
+  const holder = { high: "UNKNOWN" };
+  const out = await runCentralCore({ ...args, holder });
+  return { ...out, highRiskCount: holder.high };
+}
+async function runCentralCore({ env, fetchImpl, token, targetUrlFor = (repo) => `https://github.com/${repo}.git`, workRoot = tmpdir(), holder }) {
   const repo = env.REPO;
   const pr = env.PR;
   const head = env.HEAD;
@@ -167,6 +173,7 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
   };
   const facts = await safe(() => readFacts({ fetchImpl, token, repo, pr: input.pr }));
   const paths = await safe(() => readChangedFiles({ fetchImpl, token, repo, pr: input.pr }));
+  if (Array.isArray(paths)) holder.high = judgeCentralPaths(paths, depth).high_risk.length;
   const priorRuns = await safe(() => readPriorRuns({ fetchImpl, token, oma, headKey: centralHeadKey(input), currentRunId: env.GITHUB_RUN_ID }));
   const decision = decideCentralRun({ repo, pr: input.pr, depth, head, facts, paths, priorRuns });
   if (!decision.call) return { result: blockedResult(input, decision.reasons), exitCode: 0, dedupeKey: key };
@@ -201,7 +208,8 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
       pathBlocked: (p) => isCentralBlockedPath(p, depth),
       beforeCall,
     });
-    return { result, exitCode: exitCodeFor(result), dedupeKey: key, highRiskCount: decision.highRisk.length };
+    holder.high = decision.highRisk.length;
+    return { result, exitCode: exitCodeFor(result), dedupeKey: key };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -209,7 +217,7 @@ export async function runCentral({ env, fetchImpl, token, targetUrlFor = (repo) 
 
 async function main() {
   const token = process.env.GITHUB_TOKEN ?? "";
-  const { result, exitCode, highRiskCount = 0 } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+  const { result, exitCode, highRiskCount } = await runCentral({ env: process.env, fetchImpl: fetch, token });
   // 실행 요약에 대상 저장소와 PR 번호를 먼저 보인다(형식이 맞는 값만, 아니면 UNKNOWN).
   const target = `- 대상 저장소·PR: ${result.repo ?? "UNKNOWN"}#${result.pr ?? "UNKNOWN"}`;
   const scope = `- 고위험 파일: ${highRiskCount}개. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음`;

@@ -39,7 +39,7 @@ const CENTRAL_BLOCK_RE = new RegExp(
 const TEXT_EXT = new Set([
   "kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "scss", "html", "vue", "svelte",
   "json", "yml", "yaml", "toml", "properties", "xml", "md", "txt", "sh", "py", "gradle", "graphql", "proto",
-  "go", "rs", "cs", "swift", "scala", "dart", "rb", "php", "ini", "cfg", "conf", "csv",
+  "go", "rs", "cs", "swift", "scala", "dart", "rb", "php", "ini", "cfg", "conf", "csv", "tf", "hcl", "sql",
 ]);
 // 확장자 없이도 일반으로 보는 이름(대소문자 그대로 비교).
 const TEXT_NAMES = new Set(["Dockerfile", "Makefile", "gradlew", "CODEOWNERS", ".gitignore", ".editorconfig"]);
@@ -84,9 +84,10 @@ export function classifyCentralPath(p, depth) {
   }
   if (privatePathKind(p) !== null) return block("비공개 자료 파일");
   if (BINARY_EXT_RE.test(p)) return block("텍스트가 아닌 파일");
+  // 알 수 없는 형식은 단어가 맞아도 항상 막는다(고위험보다 먼저 본다).
+  if (!isKnownText(p)) return block("알 수 없는 확장자 또는 형식");
   if (CENTRAL_BLOCK_RE.test(p) || protectedOrThrow(p)) return { allowed: true, tier: "고위험", reason: "고위험 경로" };
-  if (isKnownText(p)) return { allowed: true, tier: "일반", reason: "알려진 텍스트 파일" };
-  return block("알 수 없는 확장자 또는 형식");
+  return { allowed: true, tier: "일반", reason: "알려진 텍스트 파일" };
 }
 
 // 차단 판정. depth 를 주지 않으면 light(기존 규칙)다. true 면 차단이다.
