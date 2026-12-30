@@ -28,6 +28,11 @@ function baseReq(over = {}) {
   };
 }
 
+// RPL-541 coverage: 검수 항목 고정 ID 9개(시험이 따로 고정한다. 바꾸면 여기와 정본을 함께 고친다).
+const COVERAGE_IDS = ["logic", "contract", "authz", "idempotency", "concurrency", "data", "regression", "deploy_rollback", "tests"];
+// 항목 9개를 같은 상태로 만든다. over 로 항목별 상태·note 를 덮는다.
+const covAll = (status = "CHECKED", over = {}) => COVERAGE_IDS.map((id) => ({ item: id, status, note: "docs/a.md 확인", ...(over[id] ?? {}) }));
+
 const verdict = (over = {}) => ({
   verdict: "MERGE_READY",
   blocker: 0,
@@ -36,6 +41,7 @@ const verdict = (over = {}) => ({
   reviewed_files: ["docs/a.md"],
   findings: [],
   missing_context: [],
+  coverage: covAll("CHECKED"),
   ...over,
 });
 
@@ -931,8 +937,8 @@ await check("목적 절 우선: 상한 안에 들어가면 본문을 그대로 �
 });
 
 // 프롬프트 버전 고정: 문구가 바뀌면 PROMPT_VERSION 과 아래 sha256 을 함께 올린다(버전만 두고 문구를 바꾸면 실패).
-const PINNED_PROMPT_VERSION = "auto-review-prompt-v3";
-const PINNED_PROMPT_SHA256 = "dbed2340be4b4f4620450e4b2985d828ddef816075d415a1997ba19ba5b011b4";
+const PINNED_PROMPT_VERSION = "auto-review-prompt-v4";
+const PINNED_PROMPT_SHA256 = "1a52f6add50e220cd4d741c78cdac990486664fcf3b56ede18066814ab2d299c";
 
 await check("프롬프트 버전: PROMPT_VERSION·요청 meta·문구 sha256 이 고정값과 같다", () => {
   const r = buildReviewRequest(baseReq());
@@ -982,6 +988,128 @@ await check("F5 정본 대조: BLOCKER·MAJOR(거짓 성공 풀이 포함)·MINO
   const blockerPhrase = seniorSeverityLine("BLOCKER").split(": ")[1].split("(")[0].replace(/\s*$/, "").trim();
   assert.ok(sys.includes(blockerPhrase), `BLOCKER 정의 불일치: ${blockerPhrase}`);
   assert.ok(sys.includes("거짓 성공(일어나지 않은 일을 성공·PASS로 보고)"), "MAJOR 거짓 성공 풀이 누락");
+});
+
+// ---- RPL-541 coverage: 판정(verdict)과 확인 범위(coverage)를 나눠 검증한다 ----
+const parseCov = (coverage, over = {}) => parseReviewResponse(apiResponse(verdict({ coverage, ...over })), ["docs/a.md"]);
+
+await check("coverage 사례1: HEAD만 보고 전 항목 NOT_CHECKED 인데 MERGE_READY 면 ERROR", () => {
+  assert.equal(parseCov(covAll("NOT_CHECKED")).status, "ERROR");
+});
+
+await check("coverage 사례1b: 일부만 NOT_CHECKED 인데 MERGE_READY 면 ERROR(모순)", () => {
+  assert.equal(parseCov(covAll("CHECKED", { tests: { status: "NOT_CHECKED", note: "시험 파일 미확인" } })).status, "ERROR");
+});
+
+await check("coverage: 일부 NOT_CHECKED + CHANGES_REQUIRED(MAJOR 1건)은 OK 로 읽고 지적과 미확인 수를 남긴다", () => {
+  const cov = covAll("CHECKED", { concurrency: { status: "NOT_CHECKED", note: "잠금 경로 미확인" } });
+  const r = parseReviewResponse(apiResponse({ ...withFindings([finding()], { major: 1 }), coverage: cov }), ["docs/a.md"]);
+  assert.equal(r.status, "OK");
+  assert.equal(r.verdict, "CHANGES_REQUIRED");
+  assert.equal(r.findings.length, 1);
+  assert.equal(r.coverage.not_checked, 1);
+  assert.equal(r.coverage.checked, 8);
+});
+
+await check("coverage: BLOCKED 는 맥락 부족이 없어도 NOT_CHECKED 가 있으면 허용한다", () => {
+  const r = parseCov(covAll("CHECKED", { data: { status: "NOT_CHECKED", note: "마이그레이션 미확인" } }), { verdict: "BLOCKED" });
+  assert.equal(r.status, "OK");
+  assert.equal(r.coverage.not_checked, 1);
+});
+
+await check("coverage: BLOCKED 인데 맥락 부족도 NOT_CHECKED 도 없으면 ERROR", () => {
+  assert.equal(parseCov(covAll("CHECKED"), { verdict: "BLOCKED" }).status, "ERROR");
+});
+
+await check("coverage 사례2: 출력 상한으로 잘린 응답(max_tokens)은 ERROR 이고 사유가 '잘림'이다", () => {
+  const r = parseReviewResponse({ ...apiResponse(verdict()), stop_reason: "max_tokens" }, ["docs/a.md"]);
+  assert.equal(r.status, "ERROR");
+  assert.ok(r.reason.includes("출력 상한에 닿아 답이 잘림(검수 미완료)"), r.reason);
+});
+
+await check("coverage 사례2b: 거절(refusal)은 ERROR 이고 사유가 '거절'이다", () => {
+  const r = parseReviewResponse({ ...apiResponse(verdict()), stop_reason: "refusal" }, ["docs/a.md"]);
+  assert.equal(r.status, "ERROR");
+  assert.ok(r.reason.includes("모델이 답을 거절함"), r.reason);
+});
+
+await check("coverage: 그 밖의 stop_reason 은 지금 사유 그대로다", () => {
+  const r = parseReviewResponse({ ...apiResponse(verdict()), stop_reason: "pause_turn" }, ["docs/a.md"]);
+  assert.equal(r.status, "ERROR");
+  assert.ok(r.reason.includes("stop_reason 이 end_turn 이 아님"), r.reason);
+});
+
+await check("coverage: 기존 시험 응답(coverage 없음)은 ERROR 다(필드 집합이 정확해야 한다)", () => {
+  const old = verdict();
+  delete old.coverage;
+  assert.equal(parseReviewResponse(apiResponse(old), ["docs/a.md"]).status, "ERROR");
+});
+
+await check("coverage 누락·중복·추가 ID·모르는 상태는 ERROR", () => {
+  assert.equal(parseCov(covAll("CHECKED").slice(1)).status, "ERROR", "누락");
+  assert.equal(parseCov([...covAll("CHECKED").slice(0, 8), { item: "logic", status: "CHECKED", note: "중복" }]).status, "ERROR", "중복(9개지만 logic 두 번, tests 누락)");
+  assert.equal(parseCov([...covAll("CHECKED").slice(1), { item: "perf", status: "CHECKED", note: "추가" }]).status, "ERROR", "추가 ID");
+  assert.equal(parseCov(covAll("CHECKED", { logic: { status: "PASSED" } })).status, "ERROR", "모르는 상태");
+  assert.equal(parseCov(covAll("CHECKED", { logic: { status: "checked" } })).status, "ERROR", "소문자 상태");
+});
+
+await check("coverage: 항목 객체의 필드가 정확히 item·status·note 가 아니면 ERROR", () => {
+  const extra = covAll("CHECKED");
+  extra[0].extra = "x";
+  assert.equal(parseCov(extra).status, "ERROR");
+  const missing = covAll("CHECKED");
+  delete missing[0].note;
+  assert.equal(parseCov(missing).status, "ERROR");
+});
+
+await check("coverage: note 가 정리 후 비어 있으면 ERROR(보이지 않는 문자만 있어도)", () => {
+  assert.equal(parseCov(covAll("CHECKED", { logic: { note: "   " } })).status, "ERROR", "공백");
+  assert.equal(parseCov(covAll("CHECKED", { logic: { note: "\u200B\u200B" } })).status, "ERROR", "보이지 않는 문자");
+  assert.equal(parseCov(covAll("CHECKED", { logic: { note: 3 } })).status, "ERROR", "문자열 아님");
+});
+
+await check("coverage: note 표시 길이는 120자 이하로 자르고 잘린 곳에 …을 붙인다", () => {
+  const r = parseCov(covAll("CHECKED", { logic: { note: "가".repeat(300) } }));
+  assert.equal(r.status, "OK");
+  const shown = r.coverage.items.find((i) => i.item === "logic").note;
+  assert.ok([...shown].length <= 120, `길이 ${[...shown].length}`);
+  assert.ok(shown.endsWith("…"));
+});
+
+await check("coverage: 모든 항목이 NOT_APPLICABLE 이면 통과로 보지 않고 ERROR", () => {
+  assert.equal(parseCov(covAll("NOT_APPLICABLE")).status, "ERROR");
+  assert.equal(parseCov(covAll("NOT_APPLICABLE"), { verdict: "BLOCKED" }).status, "ERROR");
+});
+
+await check("coverage: 해당 없음은 이유와 함께 쓰면 허용한다(일부)", () => {
+  const r = parseCov(covAll("CHECKED", { deploy_rollback: { status: "NOT_APPLICABLE", note: "배포 설정 변경 없음" } }));
+  assert.equal(r.status, "OK");
+  assert.equal(r.coverage.not_applicable, 1);
+});
+
+await check("coverage: note 의 멘션·링크·비밀값 형태는 무력화된다", () => {
+  const r = parseCov(covAll("CHECKED", { authz: { note: "@team 확인 password=HUNTER2 https://x.example" } }));
+  assert.equal(r.status, "OK");
+  const shown = r.coverage.items.find((i) => i.item === "authz").note;
+  assert.ok(!shown.includes("@team"), shown);
+  assert.ok(!shown.includes("HUNTER2"), shown);
+  assert.ok(!shown.includes("https://"), shown);
+});
+
+await check("coverage: 응답 coverage 는 9개 고정 ID 순서와 상관없이 같은 집합이면 받는다", () => {
+  const shuffled = [...covAll("CHECKED")].reverse();
+  const r = parseCov(shuffled);
+  assert.equal(r.status, "OK");
+  assert.equal(r.coverage.items.length, 9);
+});
+
+await check("coverage: 프롬프트는 끝까지 보기·NOT_CHECKED·NOT_APPLICABLE 규칙과 9개 고정 ID 를 적는다", () => {
+  const s = buildReviewRequest(baseReq()).request.system;
+  assert.ok(s.includes("끝까지"), "끝까지 보기 문구 없음");
+  assert.ok(s.includes("NOT_CHECKED"), "NOT_CHECKED 문구 없음");
+  assert.ok(s.includes("NOT_APPLICABLE"), "NOT_APPLICABLE 문구 없음");
+  assert.ok(s.includes("확인했다고 쓰지 않는다"), "미확인 금지 문구 없음");
+  for (const id of COVERAGE_IDS) assert.ok(s.includes(id), `항목 ID 없음: ${id}`);
 });
 
 if (failures > 0) {
