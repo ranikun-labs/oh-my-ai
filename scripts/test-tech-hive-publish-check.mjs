@@ -1188,6 +1188,20 @@ ok("TH-PC-090 body: a link with a file name but no media id is NOT_RUN by the ex
   assert.equal(fileStep(r, "a&b 메모.md", "body").status, "NOT_RUN");
 });
 
+ok("TH-PC-098 body: only the real href attribute counts; data-href or quoted text containing href= does not, while href in any position with either quote does (RPL-684 PR 925 follow-up)", () => {
+  const decoy = {
+    "data-href before href": `<a data-href="${goodHref}" href="https://example.com/x">a&amp;b 메모.md</a>`,
+    "href inside another attribute value": `<a title='x href="${goodHref}"' href="https://example.com/x">a&amp;b 메모.md</a>`,
+  };
+  for (const [label, html] of Object.entries(decoy)) {
+    const s = linkBodyStep(html);
+    assert.equal(s.status, "FAIL", `${label}: ${s.status} ${s.reason}`);
+  }
+  assert.equal(linkBodyStep(`<a class="x" href="${goodHref}">a&amp;b 메모.md</a>`).status, "PASS", "href after another double-quoted attribute");
+  assert.equal(linkBodyStep(`<a href='${goodHref}' class="x">a&amp;b 메모.md</a>`).status, "PASS", "single-quoted href first");
+  assert.equal(linkBodyStep(`<a class='x' data-x=y href='${goodHref}'>a&amp;b 메모.md</a>`).status, "PASS", "unquoted and single-quoted neighbours");
+});
+
 // MINOR 1: 그림별 상태(보임 / 보이지 않음 / 기록 없음)와 표면별 합치기.
 const obsRow = (surface, observed_at, visible, not_visible) => ({ surface, observed_at, visible, ...(not_visible ? { not_visible } : {}) });
 const renderOf = (observations) => parseRenderObservations({ observations });

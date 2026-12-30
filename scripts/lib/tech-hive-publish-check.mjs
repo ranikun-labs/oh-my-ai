@@ -1056,6 +1056,26 @@ function hrefPointsHere(raw, cid, name) {
   return decoded === name;
 }
 
+// 여는 태그(<a ...>)에서 실제 href 속성 값만 읽는다. 속성을 앞에서부터 하나씩 읽어
+// data-href나 따옴표 값 안의 "href=" 글자는 건너뛴다. 각 단계가 최소 한 글자를 넘어가므로 선형이다.
+// 없으면 null, 값이 없으면 "" 를 돌려준다. 같은 이름이 여럿이면 첫 번째가 이긴다(HTML 파서와 같다).
+function readHrefAttr(open) {
+  const attr = /\s*([^\s=>"'/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/y;
+  const end = open.length - 1; // 닫는 '>'의 위치
+  let pos = 2; // "<a" 다음
+  while (pos < end) {
+    attr.lastIndex = pos;
+    const m = attr.exec(open);
+    if (!m) {
+      pos += 1;
+      continue;
+    }
+    if (m[1].toLowerCase() === "href") return m[2] ?? m[3] ?? m[4] ?? "";
+    pos = attr.lastIndex;
+  }
+  return null;
+}
+
 // 본문에 이 페이지 첨부를 가리키는 실제 <a href>가 있는지. 주석 안 링크와 빈 링크 글자는 제외한다.
 function hasAttachmentLink(html, cid, name) {
   const src = stripHtmlComments(html);
@@ -1065,13 +1085,13 @@ function hasAttachmentLink(html, cid, name) {
     const chunk = src.slice(m.index, m.index + 4000);
     const head = /^<a\s[^>]{0,2000}>/i.exec(chunk);
     if (!head) continue;
-    const href = /\bhref\s{0,5}=\s{0,5}(?:"([^"]{0,2000})"|'([^']{0,2000})')/i.exec(head[0]);
-    if (!href) continue;
+    const href = readHrefAttr(head[0]);
+    if (href === null) continue;
     const after = chunk.slice(head[0].length);
     const end = /<\/a\s{0,10}>/i.exec(after);
     if (!end) continue;
     if (stripTags(after.slice(0, end.index)).trim() === "") continue;
-    if (hrefPointsHere(href[1] ?? href[2], cid, name)) return true;
+    if (hrefPointsHere(href, cid, name)) return true;
   }
   return false;
 }
@@ -1195,13 +1215,6 @@ const summarizeRefs = (cats) => {
   return Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(", ");
 };
 
-/**
- * 단계별 판정. 입력은 CLI가 읽어 넘긴다(이 함수는 I/O를 하지 않는다).
- * manifest: parseVisualManifest 결과. attachments: normalizeAttachments 결과 또는 undefined.
- * body: {html, id, updatedAt} 또는 undefined (updatedAt은 응답 JSON의 수정 시각, HTML이면 null).
- * downloads: Map(name → sha256 또는 null) 또는 undefined. downloadsSameAsLocal: 로컬 원본과 같은 실제 경로인 이름의 Set.
- * local: Map(name → {size, sha256, text}). render: parseRenderObservations 결과 또는 undefined.
- */
 const SCOPE_TEXT = "파일·첨부·본문·다운로드와 PDF 또는 웹 한 화면의 그림 표시까지입니다. 모든 브라우저와 다른 계정 권한은 확인하지 않았습니다.";
 const SURFACES = ["pdf", "web"];
 
@@ -1223,6 +1236,13 @@ function surfaceStates(obs, names) {
   return { SURFACES, latest };
 }
 
+/**
+ * 단계별 판정. 입력은 CLI가 읽어 넘긴다(이 함수는 I/O를 하지 않는다).
+ * manifest: parseVisualManifest 결과. attachments: normalizeAttachments 결과 또는 undefined.
+ * body: {html, id, updatedAt} 또는 undefined (updatedAt은 응답 JSON의 수정 시각, HTML이면 null).
+ * downloads: Map(name → sha256 또는 null) 또는 undefined. downloadsSameAsLocal: 로컬 원본과 같은 실제 경로인 이름의 Set.
+ * local: Map(name → {size, sha256, text}). render: parseRenderObservations 결과 또는 undefined.
+ */
 export function checkVisualPublish({ manifest, attachments, body, downloads, downloadsSameAsLocal, local, render }) {
   const cid = manifest.content_id;
   const all = manifest.files;
