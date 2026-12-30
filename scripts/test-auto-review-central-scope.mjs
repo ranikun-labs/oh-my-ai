@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runCentral } from "./auto-review-central.mjs";
 
 const REPO = "ranikun-labs/platform-services";
@@ -16,7 +16,7 @@ const FAKE = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw"; // 형태만 맞는 가짜 값
 
 const git = (cwd, args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", cwd, ...args], { encoding: "utf8" }).trim();
 
-function makeTarget(content) {
+function makeTarget(file, content) {
   const dir = mkdtempSync(join(tmpdir(), "central-scope-src-"));
   execFileSync("git", ["init", "-q", "-b", "main", dir]);
   git(dir, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
@@ -25,8 +25,8 @@ function makeTarget(content) {
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "base"]);
   const base = git(dir, ["rev-parse", "HEAD"]);
-  mkdirSync(join(dir, "src", "main", "kotlin"), { recursive: true });
-  writeFileSync(join(dir, CHANGED), content);
+  mkdirSync(join(dir, dirname(file)), { recursive: true });
+  writeFileSync(join(dir, file), content);
   git(dir, ["add", "-A"]);
   git(dir, ["commit", "-q", "-m", "head"]);
   const head = git(dir, ["rev-parse", "HEAD"]);
@@ -34,7 +34,7 @@ function makeTarget(content) {
   return { dir, base, head };
 }
 
-function makeFetch(target) {
+function makeFetch(target, file, prev) {
   const counts = { oauth: 0, messages: 0 };
   const fetchImpl = async (url) => {
     const u = String(url);
@@ -46,13 +46,13 @@ function makeFetch(target) {
     }
     if (u.endsWith("/v1/messages")) {
       counts.messages += 1;
-      const text = JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: [CHANGED], findings: [], missing_context: [] });
+      const text = JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: [file], findings: [], missing_context: [] });
       return json({ model: "claude-observed", stop_reason: "end_turn", content: [{ type: "text", text }], usage: { input_tokens: 1, output_tokens: 1 } });
     }
     if (u.includes(`/repos/${OMA}/actions/workflows/`)) {
       return json({ total_count: 1, workflow_runs: [{ id: 999, display_title: `central:${REPO}#${PR}@${target.head}:deep` }] });
     }
-    if (u.includes(`/repos/${REPO}/pulls/${PR}/files`)) return json([{ filename: CHANGED }]);
+    if (u.includes(`/repos/${REPO}/pulls/${PR}/files`)) return json([{ filename: file, ...(prev ? { previous_filename: prev } : {}) }]);
     if (u.endsWith(`/repos/${REPO}/pulls/${PR}`)) {
       return json({ state: "open", merged: false, base: { ref: "dev", sha: target.base }, head: { sha: target.head, repo: { full_name: REPO } }, title: "기능 추가", body: "목적 본문" });
     }
@@ -78,9 +78,9 @@ const env = (target) => ({
   ANTHROPIC_ORGANIZATION_ID: "org-FAKE",
 });
 
-async function scenario(content) {
-  const target = makeTarget(content);
-  const f = makeFetch(target);
+async function scenario(content, file = CHANGED, prev = null) {
+  const target = makeTarget(file, content);
+  const f = makeFetch(target, file, prev);
   const r = await runCentral({ env: env(target), fetchImpl: f.fetchImpl, token: "tok-fake", targetUrlFor: () => target.dir, workRoot: tmpdir() });
   return { result: r.result, counts: f.counts };
 }
@@ -98,4 +98,27 @@ const clean = await scenario(withoutSecret);
 assert.equal(clean.counts.messages, 1, "비밀값 제거 PR: Messages 정확히 1회");
 console.log("PASS deep 일반 코드 비밀값 제거 PR: Messages 정확히 1회");
 
-console.log("OK 2 checks");
+assert.equal(clean.result.status, "COMPLETED", "비밀값 제거 PR: 결과 COMPLETED");
+console.log("PASS deep 일반 코드 비밀값 제거 PR: 결과 COMPLETED");
+
+// 비공개 경로 회귀(deep): 인증 교환·Messages 0회로 끝나야 한다. 대소문자 변형·옛 경로·키 파일·Terraform 상태 포함.
+const PRIVATE = [
+  ["config/.ENV", null],
+  ["config/.env.local", null],
+  ["keys/server.pem", null],
+  ["infra/prod.tfvars", null],
+  ["infra/terraform.tfstate", null],
+  ["infra/terraform.tfstate.backup", null],
+  ["config/Credentials.json", null],
+  ["docs/readme.md", "config/.env"],
+  ["docs/readme.md", "Keys/Server.PEM"],
+];
+for (const [file, prev] of PRIVATE) {
+  const r = await scenario("x=1\n", file, prev);
+  assert.equal(r.counts.oauth, 0, "비공개 경로 인증 교환 0회: " + file);
+  assert.equal(r.counts.messages, 0, "비공개 경로 Messages 0회: " + file);
+  assert.equal(r.result.api_calls, 0, "비공개 경로 api_calls 0: " + file);
+}
+console.log("PASS deep 비공개 경로(대소문자·옛 경로·키·tfstate 포함): 인증 교환·Messages 0회");
+
+console.log("OK " + (2 + 1 + PRIVATE.length) + " checks");

@@ -312,4 +312,32 @@ t("deep 비공개 파일은 막음(호출 0회)", () => {
   assert.equal(r.call, false);
 });
 
+// RPL-541 외부 검수 #921 MINOR: 보호 판정 실패는 light·deep 모두 막음(고위험 허용으로 새지 않는다)
+{
+  const okPolicy = () => ({ delta: {} });
+  const throwing = () => {
+    throw new Error("판정 실패(시험)");
+  };
+  const nonBool = () => "yes";
+  const cases = [
+    ["판정 예외", { judge: throwing, loadPolicy: okPolicy }],
+    ["boolean 아닌 결과", { judge: nonBool, loadPolicy: okPolicy }],
+    ["정책 로드 예외", { judge: () => true, loadPolicy: throwing }],
+    ["정책 없음(null)", { judge: () => true, loadPolicy: () => null }],
+  ];
+  for (const [name, deps] of cases) {
+    t(`보호 판정 실패 막음(light): ${name}`, () => assert.equal(classifyCentralPath("docs/a.md", "light", deps).allowed, false));
+    t(`보호 판정 실패 막음(deep): ${name}`, () => {
+      const c = classifyCentralPath("src/main/App.kt", "deep", deps);
+      assert.equal(c.allowed, false);
+      assert.equal(c.tier, "막음");
+    });
+  }
+  t("보호 판정이 정상 true 면 deep 은 고위험(허용 표시)", () => {
+    const c = classifyCentralPath("src/main/App.kt", "deep", { judge: () => true, loadPolicy: okPolicy });
+    assert.equal(c.tier, "고위험");
+  });
+  t("정상 정책 로드에서 deep 일반 코드는 일반", () => assert.equal(classifyCentralPath("src/main/App.kt", "deep").tier, "일반"));
+}
+
 console.log(`OK ${passed} checks`);
