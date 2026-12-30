@@ -269,23 +269,31 @@ function quotedStartHit(raw) {
 }
 
 // 본문 한 덩어리에서 이름 기반 비밀값 종류를 찾는다. 없으면 null.
-function nameKind(text, fileKind) {
+// 대기는 두 칸으로 나눠 둘 다 살아 있게 한다: name(이름·variable 블록)과 block(키 뒤 다음 줄 값).
+// 한 칸의 종료나 덮어쓰기가 다른 칸을 끝내지 않는다. headerFirst: 첫 줄이 @@ 머리글 텍스트면 설정 파일 모드로 본다.
+function nameKind(text, fileKind, headerFirst = false) {
   const lines = text.split("\n").map((l) => l.replace(/\r$/, ""));
   const strict = strictFlags(lines, fileKind);
-  let pending = null;
+  const slots = { name: null, block: null };
+  const step = (slot) => {
+    const p = slots[slot];
+    if (!p) return null;
+    const r = nextLineKind(p, slotRaw);
+    if (r.done) {
+      slots[slot] = null;
+      return r.kind ?? null;
+    }
+    p.left = (p.left ?? PENDING_LIMIT) - 1;
+    if (p.left <= 0) slots[slot] = null;
+    return null;
+  };
+  let slotRaw = "";
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i].replace(INVISIBLE, "");
-    if (pending) {
-      const r = nextLineKind(pending, raw);
-      if (r.done) {
-        if (r.kind) return r.kind;
-        pending = null;
-      } else {
-        pending.left = (pending.left ?? PENDING_LIMIT) - 1;
-        if (pending.left <= 0) pending = null;
-      }
-    }
-    const mode = lineMode(raw, fileKind, strict[i]);
+    slotRaw = raw;
+    const hit = step("name") ?? step("block");
+    if (hit) return hit;
+    const mode = i === 0 && headerFirst ? lineMode(raw, "config", false) : lineMode(raw, fileKind, strict[i]);
     // 코드·HCL: 이름이 따옴표 안에서 시작하면 닫는 따옴표까지 판정한다(${db.password:V}, URL 쿼리 &password=V).
     if ((mode === "code" || mode === "hcl") && quotedStartHit(raw)) return KIND_ASSIGN;
     for (const m of raw.matchAll(NAME_KEYWORD)) {
@@ -300,11 +308,10 @@ function nameKind(text, fileKind) {
       const res = nameLine(raw, mode, m, kwEnd, right, idx);
       if (res?.kind) return res.kind;
       if (res?.pending) {
-        // 살아 있는 name 대기(variable 블록 등)는 block 대기가 덮어쓰지 못한다.
-        if (pending && pending.kind === "name" && pending.left > 0 && res.pending.kind === "block") continue;
-        pending = { ...res.pending, left: res.pending.left ?? (res.pending.mode === "code" ? 1 : PENDING_LIMIT) };
+        // 새 name·variable 은 name 칸만, 새 block 은 block 칸만 바꾼다. 서로 덮어쓰거나 막지 않는다.
+        const slot = res.pending.kind === "name" ? "name" : "block";
+        slots[slot] = { ...res.pending, left: res.pending.left ?? (res.pending.mode === "code" ? 1 : PENDING_LIMIT) };
       }
-      // (HCL 은 config 와 같은 5줄 대기를 쓰고, 값은 따옴표 안만 본다.)
     }
   }
   return null;
@@ -368,12 +375,12 @@ const DIFF_META = /^(?:index |similarity |rename |copy |new file mode|deleted fi
 const FILE_HEADER = /^(?:--- (?:a\/|b\/|\/dev\/null)|\+\+\+ (?:a\/|b\/|\/dev\/null))/;
 function diffSides(patch) {
   const out = { neu: [], old: [] };
-  let cur = { neu: [], old: [] };
+  let cur = { neu: [], old: [], head: false };
   let inHunk = false;
   const flush = () => {
-    if (cur.neu.length) out.neu.push(cur.neu.join("\n"));
-    if (cur.old.length) out.old.push(cur.old.join("\n"));
-    cur = { neu: [], old: [] };
+    if (cur.neu.length) out.neu.push({ text: cur.neu.join("\n"), headerFirst: cur.head });
+    if (cur.old.length) out.old.push({ text: cur.old.join("\n"), headerFirst: cur.head });
+    cur = { neu: [], old: [], head: false };
   };
   for (const raw of patch.split("\n")) {
     const l = raw.replace(/\r$/, "");
@@ -382,9 +389,11 @@ function diffSides(patch) {
       flush();
       inHunk = true;
       const tail = l.replace(/^@@[^@]*@@ ?/, "");
+      // 머리글 텍스트는 앞뒤 문맥이 없어 heredoc 등을 알 수 없으므로 설정 파일 모드로 본다.
       if (tail !== "") {
         cur.neu.push(tail);
         cur.old.push(tail);
+        cur.head = true;
       }
       continue;
     }
@@ -429,7 +438,7 @@ function findPatchKind(patch, fileKind) {
   if (fmt !== null) return fmt;
   const sides = diffSides(stripped);
   for (const chunk of [...sides.neu, ...sides.old]) {
-    const k = nameKind(chunk, fileKind);
+    const k = nameKind(chunk.text, fileKind, chunk.headerFirst);
     if (k !== null) return k;
   }
   return null;

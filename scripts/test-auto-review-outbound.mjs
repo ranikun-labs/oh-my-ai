@@ -155,6 +155,9 @@ const BLOCK_ROWS = [
   { name: "R7 md 이름과 = 사이 공백 30칸", path: "docs/guide.md", patch: "+password" + " ".repeat(30) + "= " + V },
   // h2: password: | 다음 줄의 = 로 끝난 base64 는 값이다(키로 오인해 버리면 안 된다)
   { name: "R7 블록 스칼라 다음 base64 패딩 값", patch: "+  password: |\n+    Qz7Lm3Vb9Xk2Hd5Pabcd=" },
+  // R8 두 대기 겹침(한 칸이 다른 칸을 막지 않는다)
+  { name: "R8 name 살아 있고 password: 다음 줄 값", path: "deploy/app.yml", patch: "- name: DB_PASSWORD\n  password:\n    " + V },
+  { name: "R8 password: 다음 줄 값 뒤 name 값", path: "deploy/app.yml", patch: "password:\n  - name: DB_PASSWORD\n    value: " + V },
   // R6 추가 차단 행(variable 블록 전체, k8s 주석 끼움, coalesce 식 다음 줄)
   { name: "R6 tf variable 표준 순서", path: "infra/variables.tf", patch: 'variable "db_password" {\n  description = "The database password"\n  type        = string\n  default     = "' + V + '"\n}' },
   { name: "R6 tf variable sensitive·validation 뒤 default", path: "infra/variables.tf", patch: 'variable "db_password" {\n  sensitive = true\n  validation {\n    condition     = length(var.db_password) > 8\n    error_message = "too short"\n  }\n  default = "' + V + '"\n}' },
@@ -242,6 +245,12 @@ const PASS_ROWS = [
   { name: "R3 다이제스트 참조", patch: "+token: ghcr.io/org/app@9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
   // R4 추가 통과 행
   { name: "R4 tf 참조 식", path: "infra/main.tf", patch: "+  password = var.db_password" },
+  // R8 두 대기 겹침 통과 행(값이 참조라 실제 값이 아님)
+  { name: "R8 겹침 통과: name 살아 있고 password: 참조 값", path: "deploy/app.yml", patch: "- name: DB_PASSWORD\n  password:\n    ${DB_PASSWORD:-}" },
+  { name: "R8 겹침 통과: password: 참조 뒤 name", path: "deploy/app.yml", patch: "password:\n  $DB_PASSWORD\n- name: DB_NAME" },
+  // R8 머리글 판정 통과 행(머리글은 설정 파일 모드, 참조·식은 제외)
+  { name: "R8 tf 머리글 resource 와 참조", path: "infra/main.tf", patch: "@@ -1,2 +1,2 @@ resource \"aws_secretsmanager_secret\" \"db_password_2024\" {\n  password = var.db_password" },
+  { name: "R8 kt 머리글 함수 선언", path: "src/a.kt", patch: "@@ -1,2 +1,2 @@ fun issueToken2(userId: Long): String {\n+val x = 1" },
   // R6 추가 통과 행
   { name: "R6 tf default null", path: "infra/variables.tf", patch: 'variable "db_password" {\n  default = null\n}' },
   { name: "R6 tf default 빈 문자열", path: "infra/variables.tf", patch: 'variable "db_password" {\n  default = ""\n}' },
@@ -337,7 +346,12 @@ const genShapes = (row, expectBlock) => {
   if (k >= 0 && expectBlock) {
     // H1 모양: 머리글(@@ 뒤 텍스트)에만 V, 그리고 머리글에 variable/name 줄을 두고 값은 hunk 안에 둔다.
     const head = "@@ -40,2 +40,2 @@ " + lines[k].trim();
-    out.push({ shape: "머리글에만 V", patch: ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path, head, " x = 1"].join("\n") });
+    // 머리글에 넣을 줄에 비밀값 이름이 없으면 이 모양은 만들지 않는다(이름이 patch 어디에도 없어 g2 와 같은 한계).
+    // 이름이 있는데 놓치면 제외하지 않고 실패로 드러낸다.
+    if (!TEST_NAME.test(lines[k])) headerNoName.push(row.name);
+    if (TEST_NAME.test(lines[k])) {
+      out.push({ shape: "머리글에만 V", patch: ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path, head, " x = 1"].join("\n") });
+    }
     out.push({ shape: "머리글 variable·name, 값은 hunk 안", patch: ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path, "@@ -40,21 +40,21 @@ variable \"db_password\" {", ...lines.map((l) => " " + l)].join("\n") });
   }
   if (k < 0) return { path, out, reason: "V 없는 행: 삭제·교체 모양 없음" };
@@ -360,7 +374,12 @@ const genShapes = (row, expectBlock) => {
   }
   return { path, out, reason: null };
 };
+// 시험 쪽 비밀값 이름 목록(검사 모듈의 목록과 같은 단어). 모듈은 내보내지 않으므로 시험에서 따로 둔다.
+const TEST_NAME = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|비밀번호/i;
 const genMiss = [];
+// 머리글에만 V 모양 제외 건수는 단언한다(조용히 늘지 않게). 제외 조건: 머리글에 넣을 줄에 비밀값 이름이 없음.
+const headerNoName = [];
+const HEADER_EXCLUDED_EXPECTED = 41; // 머리글에 넣을 줄에 비밀값 이름이 없는 행 수(39 + R8 겹침 행 2개, 같은 조건)
 let genTotal = 0;
 let genSkipped = [];
 for (const row of genRows) {
@@ -383,9 +402,32 @@ for (const row of genPass) {
   }
 }
 console.log(`생성 차단 시험: ${genTotal}건, 놓침 ${genMiss.length}건${genMiss.length ? ": " + [...new Set(genMiss)].slice(0, 30).join(" / ") : ""}`);
-console.log(`생성 통과 시험: ${genPassTotal}건, 오탐 ${genFalse.length}건${genFalse.length ? ": " + genFalse.slice(0, 10).join(" / ") : ""}`);
+// 줄 위치 시험(설정 파일 경로: .tf 는 따옴표 안 값만 보므로 따옴표 없는 DB_PASSWORD=V 는 시험 대상이 아니다): 패치의 임의 한 줄을 DB_PASSWORD=V 로 바꿔도 막혀야 한다(헤더·문맥·추가·삭제·\ 줄·hunk 여러 개·파일 끝).
+const posBase = ["diff --git a/config/x.env b/config/x.env", "index 1111111..2222222 100644", "--- a/config/x.env", "+++ b/config/x.env", "@@ -1,3 +1,3 @@ header", " ctx one", "-old line", "+new line", "\\ No newline at end of file", "@@ -10,2 +10,2 @@ second", " ctx two", "+added"];
+let posTotal = 0;
+const posMiss = [];
+// 두 경로: config 는 따옴표 없는 DB_PASSWORD=V, .tf 는 따옴표로 감싼 password = "V"(.tf 는 따옴표 안 값만 판정한다)
+for (const [pathX, valueLine] of [["config/x.env", "DB_PASSWORD=" + V], ["infra/x.tf", 'password = "' + V + '"']]) {
+  const base = posBase.map((l) => l.split("config/x.env").join(pathX));
+  for (let i = 0; i < base.length; i++) {
+    for (const repl of [valueLine, "+" + valueLine, " " + valueLine, "-" + valueLine]) {
+      const lines = base.slice();
+      lines[i] = repl;
+      posTotal += 1;
+      if (checkOutbound({ files: [{ path: pathX, patch: lines.join("\n") }], texts: [] }).ok !== false) posMiss.push(pathX + ":" + i + ":" + repl.slice(0, 1));
+    }
+  }
+  const endAdd = [...base, valueLine];
+  posTotal += 1;
+  if (checkOutbound({ files: [{ path: pathX, patch: endAdd.join("\n") }], texts: [] }).ok !== false) posMiss.push(pathX + ":file-end");
+}
+console.log(`줄 위치 차단 시험: ${posTotal}건, 놓침 ${posMiss.length}건${posMiss.length ? ": " + posMiss.join(" ") : ""}`);
+failures += posMiss.length;
+console.log(`생성 통과 시험: ${genPassTotal}건,오탐 ${genFalse.length}건${genFalse.length ? ": " + genFalse.slice(0, 10).join(" / ") : ""}`);
 if (genSkipped.length) console.log(`생성 제외(이유 명시): ${genSkipped.length}행 — ${[...new Set(genSkipped.map((s) => s.split(" (")[1]))].join(", ")}`);
 failures += genMiss.length + genFalse.length;
+console.log(`머리글에만 V 제외(이름 없는 줄): ${headerNoName.length}건 (기대 ${HEADER_EXCLUDED_EXPECTED}건)`);
+if (headerNoName.length !== HEADER_EXCLUDED_EXPECTED) failures += 1;
 
 // ---- 대표 판정: 기존 계약(판정 불가·사유·목적·CI 0회) ----
 let checks = 0;
