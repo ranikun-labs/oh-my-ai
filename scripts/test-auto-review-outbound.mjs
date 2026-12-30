@@ -151,6 +151,10 @@ const BLOCK_ROWS = [
   { name: "R5 yml 블록 스칼라 >-", path: "deploy/app.yml", patch: "+  Password: >-\n+    " + V },
   { name: "R5 md 강조 Password", path: "docs/guide.md", patch: "+**Password:** " + V },
   { name: "R5 json 여러 줄 name value", path: "config/app.json", patch: '+  "name": "DB_PASSWORD",\n+  "value": "' + V + '"' },
+  // R7 추가 차단 행(g3: md 에서 이름과 = 사이 공백 30칸, h2는 통과 행으로 둔다)
+  { name: "R7 md 이름과 = 사이 공백 30칸", path: "docs/guide.md", patch: "+password" + " ".repeat(30) + "= " + V },
+  // h2: password: | 다음 줄의 = 로 끝난 base64 는 값이다(키로 오인해 버리면 안 된다)
+  { name: "R7 블록 스칼라 다음 base64 패딩 값", patch: "+  password: |\n+    Qz7Lm3Vb9Xk2Hd5Pabcd=" },
   // R6 추가 차단 행(variable 블록 전체, k8s 주석 끼움, coalesce 식 다음 줄)
   { name: "R6 tf variable 표준 순서", path: "infra/variables.tf", patch: 'variable "db_password" {\n  description = "The database password"\n  type        = string\n  default     = "' + V + '"\n}' },
   { name: "R6 tf variable sensitive·validation 뒤 default", path: "infra/variables.tf", patch: 'variable "db_password" {\n  sensitive = true\n  validation {\n    condition     = length(var.db_password) > 8\n    error_message = "too short"\n  }\n  default = "' + V + '"\n}' },
@@ -330,6 +334,12 @@ const genShapes = (row, expectBlock) => {
   const out = [];
   out.push({ shape: "새 파일 전체 추가", patch: ["diff --git a/" + path + " b/" + path, "new file mode 100644", "--- /dev/null", "+++ b/" + path, "@@ -0,0 +1," + lines.length + " @@"].concat(lines.map((l) => "+" + l)).join("\n") });
   out.push({ shape: "V가 문맥 줄에만 있음", patch: genDiff(path, lines.map(() => " "), lines) });
+  if (k >= 0 && expectBlock) {
+    // H1 모양: 머리글(@@ 뒤 텍스트)에만 V, 그리고 머리글에 variable/name 줄을 두고 값은 hunk 안에 둔다.
+    const head = "@@ -40,2 +40,2 @@ " + lines[k].trim();
+    out.push({ shape: "머리글에만 V", patch: ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path, head, " x = 1"].join("\n") });
+    out.push({ shape: "머리글 variable·name, 값은 hunk 안", patch: ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path, "@@ -40,21 +40,21 @@ variable \"db_password\" {", ...lines.map((l) => " " + l)].join("\n") });
+  }
   if (k < 0) return { path, out, reason: "V 없는 행: 삭제·교체 모양 없음" };
   out.push({ shape: "V 삭제", patch: genDiff(path, lines.map((_, i) => (i === k ? "-" : " ")), lines) });
   if (expectBlock) {

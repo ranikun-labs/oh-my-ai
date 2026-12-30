@@ -200,7 +200,7 @@ function fenceStrict(lines, fileKind) {
 }
 
 // 문장 줄 판정: 이름 바로 뒤의 구분자(: = => is 은/는, key 허용)에 이어진 첫 값, 따옴표·백틱으로 감싼 값, 표 셀 값만 본다.
-const PROSE_SEP = /^\s{0,8}\*{0,2}\s{0,8}(?:(?:key|keys)\s{1,8})?(?::\*{0,2}|=>|=(?!=)|(?:is|은|는)(?=\s))\s{0,8}\*{0,2}\s{0,8}/i;
+const PROSE_SEP = /^\s{0,40}\*{0,2}\s{0,40}(?:(?:key|keys)\s{1,8})?(?::\*{0,2}|=>|=(?!=)|(?:is|은|는)(?=\s))\s{0,8}\*{0,2}\s{0,8}/i;
 function proseHit(raw, kwEnd, rightLen) {
   const rest = raw.slice(kwEnd + rightLen);
   const { segs } = takeQuoted(rest);
@@ -217,7 +217,8 @@ function proseHit(raw, kwEnd, rightLen) {
 }
 
 // 이름 줄 뒤에 값이 없다고 보고 다음 줄을 볼지(이름만 있는 줄, 블록 스칼라, k8s·HCL 이름 줄)
-const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*[:=]/.test(t);
+// "=" 는 뒤에 내용이 있을 때만 키로 본다(= 로 끝난 base64 패딩 줄은 값이다).
+const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*\S)/.test(t);
 
 function nextLineKind(p, raw) {
   const t = raw.trim();
@@ -376,18 +377,35 @@ function diffSides(patch) {
   };
   for (const raw of patch.split("\n")) {
     const l = raw.replace(/\r$/, "");
+    // 어느 줄도 검사 없이 버리지 않는다. @@ 뒤 머리글 텍스트는 새 hunk 의 첫 줄로 넣는다.
     if (l.startsWith("@@")) {
       flush();
       inHunk = true;
+      const tail = l.replace(/^@@[^@]*@@ ?/, "");
+      if (tail !== "") {
+        cur.neu.push(tail);
+        cur.old.push(tail);
+      }
       continue;
     }
     if (l.startsWith("diff --git ")) {
       flush();
       inHunk = false;
+      cur.neu.push(l);
+      cur.old.push(l);
       continue;
     }
-    if (!inHunk && (DIFF_META.test(l) || FILE_HEADER.test(l))) continue;
-    if (l.startsWith("\\")) continue;
+    // hunk 밖의 헤더 줄(index, rename, 파일 헤더 등)도 양쪽에 그대로 넣어 검사 대상으로 둔다.
+    if (!inHunk && (DIFF_META.test(l) || FILE_HEADER.test(l))) {
+      cur.neu.push(l);
+      cur.old.push(l);
+      continue;
+    }
+    if (l.startsWith("\\")) {
+      cur.neu.push(l);
+      cur.old.push(l);
+      continue;
+    }
     const c = l[0];
     if (c === "+") cur.neu.push(l.slice(1));
     else if (c === "-") cur.old.push(l.slice(1));
