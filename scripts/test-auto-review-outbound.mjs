@@ -635,6 +635,42 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   }
 }
 
+// RPL-541 외부 검수 #921 재지적: 메타 문자가 실제 비밀번호 가운데 섞인 형태는 조각이 짧아져도 막아야 한다.
+{
+  const A = "Xk9" + "mQ2v" + "L7pR4" + "Kd8"; // 가짜 값(조각 이어 붙임)
+  const B = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw";
+  const FN2 = [
+    { fn: (b) => "re.compile(r\"" + b + "\")", path: "src/lib/pattern.py" },
+    { fn: (b) => "new RegExp(\"" + b + "\")", path: "src/lib/p.js" },
+    { fn: (b) => "Regex(\"" + b + "\")", path: "src/main/Pattern.kt" },
+    { fn: (b) => "Pattern.compile(\"" + b + "\")", path: "src/main/Pattern.java" },
+  ];
+  const insert = (v, m, at) => {
+    let out = v;
+    for (const pos of [...at].sort((x, y) => y - x)) out = out.slice(0, pos) + m + out.slice(pos);
+    return out;
+  };
+  const SPECIAL_CASES = [
+    "password=Xk9[mQ2]vL7+pR4Kd8$",
+    "password=" + A.slice(0, 7) + "|" + A.slice(7),
+  ];
+  const META = ["\\", "[", "]", "(", ")", "{", "}", "*", "+", "?", "|", "^", "$", "."];
+  const bodies = [];
+  for (const m of META) {
+    for (const at of [[6], [6, 12], [3, 6, 12]]) {
+      const v = insert(B, m, at);
+      bodies.push("password=" + v);
+      bodies.push("\\b" + "password=" + v);
+    }
+  }
+  for (const f of FN2) {
+    for (const b of [...SPECIAL_CASES, ...bodies]) {
+      const r = checkOutbound({ files: [{ path: f.path, patch: "+" + f.fn(b) }], texts: [] });
+      assert.equal(r.ok, false, "메타 문자 누락: " + f.path + " " + b.length);
+    }
+  }
+}
+
 console.log(`\n대표 판정 ${checks}개 통과`);
 if (failures > 0) {
   console.log(`\n${failures}개 실패(차단 놓침 ${missedBlock}, 오탐 ${falseBlock}, 그 밖 대표 판정 실패 포함)`);

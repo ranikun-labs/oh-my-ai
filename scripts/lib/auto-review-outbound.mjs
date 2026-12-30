@@ -224,9 +224,10 @@ const isKeyLike = (t) => /^-?\s*[A-Za-z_][\w.-]*\s*(?::|=\s*[^\s=])/.test(t);
 // 정규식 정의의 인자 문자열(re.compile, new RegExp, Regex, Pattern.compile)은 이름+값 판정에서 원문 그대로 보지 않고,
 // 정규식 문법이 확실한 부분만 떼어 낸 남은 글자(residual)로 판정한다. 확실한 문법(이스케이프 클래스 \\w\\d\\s\\b 등, 문자 클래스 [...], (? 그룹)이
 // 없거나 특수 문자가 2종 미만이면 원문을 그대로 판정한다(면제하지 않는다). 형식 규칙(findSecretKind 의 formatKind)은 원문에 그대로 적용한다.
-const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'"'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
+const REGEX_CALL_RE = /(re\.compile|new RegExp|\bRegex|Pattern\.compile)\s*\(\s*(r?)(["'`])((?:\\.|(?!\3)[^\\\n])*)\3/g;
 const REGEX_SPECIAL = ["\\", "[", "(", "*", "?", "+", "|", "^", "$"];
 const REGEX_CERTAIN = /\\[wWdDsSbB]|\[|\(\?/;
+const QUOTE_RE = /["'`]/g;
 // 정규식 본문에서 남은 글자를 꺼낸다. 이스케이프 클래스·그룹·수량자·앵커는 나눔 자리로 두고, 이스케이프된 글자·문자 클래스 안의 글자는 되살린다.
 // 문자 클래스 안의 범위(a-z)나 이스케이프 클래스가 있으면 따로 나눈다(클래스 모양이라 값이 아니다).
 function regexResidual(body) {
@@ -266,13 +267,52 @@ function regexResidual(body) {
   }
   return out;
 }
+// (나) 메타 문자를 지우고 이어 붙인 본. 나눔 자리는 이스케이프 클래스, 범위가 든 문자 클래스, (? 그룹 머리뿐이다.
+// 실제 비밀번호의 메타 문자는 값의 일부일 수 있으므로 (가)와 따로 판정한다.
+function regexJoined(body) {
+  let out = "";
+  for (let i = 0; i < body.length; ) {
+    const c = body[i];
+    if (c === "\\") {
+      const n = body[i + 1] ?? "";
+      out += /[wWdDsSbBAzZ]/.test(n) ? " " : n;
+      i += 2;
+      continue;
+    }
+    if (c === "[") {
+      let j = i + 1;
+      if (body[j] === "^") j += 1;
+      let k = j;
+      while (k < body.length && body[k] !== "]") k += body[k] === "\\" ? 2 : 1;
+      const inner = body.slice(j, k);
+      out += /\w-\w|\\[wWdDsSbB]/.test(inner) ? ` ${regexJoined(inner)} ` : regexJoined(inner);
+      i = k + 1;
+      continue;
+    }
+    if (c === "(" && body[i + 1] === "?") {
+      const m = /^\(\?(?:P?<[A-Za-z_]\w*>|<=|<!|[:=!])/.exec(body.slice(i));
+      out += " ";
+      i += m ? m[0].length : 2;
+      continue;
+    }
+    if ("()|^$*+?{}.".includes(c)) {
+      i += 1;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
 function blankRegexArgs(line) {
   return line.replace(REGEX_CALL_RE, (m, _fn, _raw, q, body) => {
     const specials = REGEX_SPECIAL.filter((c) => body.includes(c)).length;
     if (specials < 2 || !REGEX_CERTAIN.test(body)) return m;
     const openAt = m.indexOf(q);
-    const residual = regexResidual(body).replace(/["'"'`]/g, " ");
-    return `${m.slice(0, openAt + 1)}${residual}${q}`;
+    const a = regexResidual(body).replace(QUOTE_RE, " ");
+    const b = regexJoined(body).replace(QUOTE_RE, " ");
+    // (가)와 (나)를 각각 따옴표 쌍으로 나눠 넣는다. 두 본은 서로 이어지지 않고, 줄의 다른 글자는 그대로 판정된다.
+    return `${m.slice(0, openAt + 1)}${a}${q} ${q}${b}${q}`;
   });
 }
 
