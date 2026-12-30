@@ -193,7 +193,7 @@ const TEXT_BLOCK_ROWS = [
   { name: "목적 제목의 비밀번호 할당", texts: [{ label: "PR 제목", text: `password: ${V}` }] },
 ];
 
-  // 알려진 새 차단(의도된 엄격 판정): 숫자와 글자가 섞인 조각(2aby)은 평범한 단어가 아니므로 정규식 면제를 받지 않는다.
+  // 알려진 새 차단(의도된 엄격 판정): 숫자와 글자가 섞인 조각(2aby)은 평범한 단어가 아니므로 정규식 인자 면제가 없으므로 원문 그대로 판정한다.
   assert.equal(checkOutbound({ files: [{ path: "src/lib/p.js", patch: String.raw`+const r = new RegExp("password_hash=\$2[aby]\$\d+");` }], texts: [] }).ok, false, "알려진 새 차단 행");
   // 알려진 새 차단(의도된 엄격 판정): 문자 클래스 안의 낱글자(@$!%*?&)가 조각 이어 붙이기에 들어가 비밀값 모양이 된다. (4) 기준은 조정하지 않는다.
   assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: String.raw`+val p = Regex("password_policy=^(?=.*[a-z])(?=.*\d)[A-Za-z\d@$!%*?&]{8,}$");` }], texts: [] }).ok, false, "알려진 새 차단 행 2");
@@ -586,7 +586,7 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   }
 }
 
-// RPL-541 외부 검수 #921 MAJOR: 정규식 인자를 통째로 면제하면 인자 안의 실제 비밀값이 빠진다.
+// RPL-541 외부 검수 #921 MAJOR: 정규식 인자 면제는 없다. 인자 안의 실제 비밀값도 원문 그대로 판정한다.
 // 정규식 문법이 확실한 부분만 떼고 남은 글자를 비밀값 판정에 넣는다. 차단 표는 놓치면 실패, 통과 표는 막으면 실패다.
 {
   const SV = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw"; // 형태만 맞는 가짜 값(조각 이어 붙임)
@@ -628,7 +628,7 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
   ];
   // base도 막힘(수량자 {8}): 기대값 정정. 정상 정규식 PASS 표에서 뺐다.
   assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: String.raw`+re.compile(r"password=\w+[0-9]{8}")` }], texts: [] }).ok, false, "base 도 막힘 행");
-  // base 도 막는 정규식 줄(기대값 정정): 이름 면제 조건을 넓힌 것과 무관하게 base 와 같이 막힌다.
+  // base 도 막는 정규식 줄(기대값 정정): 정규식 인자는 면제 없이 원문 그대로 판정하므로 base 와 같이 막힌다.
   const KNOWN_BASE_BLOCK = [
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("secret\s*=\s*[A-Za-z0-9_\-]+")` },
     { path: "src/main/Pattern.kt", patch: String.raw`+val r = Regex("password\s*(?:is|=)\s*\w+")` },
@@ -741,24 +741,24 @@ await check("큰 입력: 200KB 한 줄·여러 줄·같은 키워드 반복에�
       assert.equal(checkOutbound({ files: [{ path: x.path, patch: x.patch }], texts: [] }).ok, false, "단어 비밀번호 누락: " + b.slice(0, 12));
     }
   }
-  // 범위 우회: 문자 클래스 범위가 같은 종류의 오름차순이 아니면 면제하지 않는다
+  // 범위 우회: 문자 클래스 범위가 같은 종류의 오름차순이 아니어도 원문 그대로 판정해 차단한다
   for (const range of ["[X-9]", "[m-Q]", "[9-0]"]) {
     const body = "CorrectHorse" + range + "BatteryStaple";
     assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+passwordRegex = Regex(\"" + body + "\")" }], texts: [] }).ok, false, "범위 우회 누락: " + range);
   }
-  // 정규식 변수 이름만으로는 면제하지 않는다(단어 값 차단). 예약어 조각만 있는 정규식은 정규식 변수 이름 조건을 통과하면 면제 유지
-  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }).ok, false, "정규식 변수 이름만으로는 면제하지 않음(base 와 같이 막힘)");
-  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, false, "SECRETS_INHERIT_RE 알려진 오탐: 막힘(로컬·수동 검수로 보냄)");
+  // 정규식 인자 면제는 없다. 정규식 변수 이름이든 예약어 조각이든 원문 그대로 판정한다(단어 값은 차단).
+  assert.equal(checkOutbound({ files: [{ path: "src/main/Pattern.kt", patch: "+val passwordRegex = Regex(\"password\\s*=\\s*[a-z]+\")" }], texts: [] }).ok, false, "정규식 변수 이름 원문 판정(면제 없음, base 와 같이 막힘)");
+  assert.equal(checkOutbound({ files: [{ path: "src/lib/pattern.py", patch: "+SECRETS_INHERIT_RE = re.compile(r\"secrets\\s*[a-z0-9]+\")" }], texts: [] }).ok, false, "SECRETS_INHERIT_RE 원문 판정 알려진 오탐: 막힘(로컬·수동 검수로 보냄)");
 }
 
-// RPL-541 외부 검수 #921 이름 줄 판정: 이름만 있는 줄 다음 정규식 줄은 면제하지 않고, 키워드 든 일반 정규식 줄 다음은 면제한다.
+// RPL-541 외부 검수 #921 이름 줄 판정: 이름만 있는 줄 다음 정규식 줄도, 키워드 든 일반 정규식 줄 다음 정규식 줄도 면제 없이 원문 그대로 판정한다.
 // PR 251 의 연속 정규식 줄 묶음(값 없음)은 확장자 없는 파일 경로에서도 통과한다.
 {
   const WORD_BODY = "CorrectHorse" + "\\w" + "BatteryStaple";
   const ok921 = (patch, path = "src/main/Pattern.kt") => checkOutbound({ files: [{ path, patch }], texts: [] }).ok;
-  // 키워드가 든 일반 정규식 줄 바로 다음의 정규식 줄: 이름만 있는 줄이 아니므로 면제 조건을 그대로 본다(정상 정규식은 통과)
-  assert.equal(ok921('+x = re.compile(r"secrets\\s*[a-z]+")\n+BARE_RE = re.compile(r"\\b(vars|secrets)\\b(?![.\\[])")', "scripts/x.py"), true, "키워드 일반 정규식 줄 다음 통과");
-  // 진짜 이름만 있는 줄 다음의 정규식 줄은 면제하지 않는다(원문 판정 → 단어 비밀번호 차단)
+  // 키워드가 든 일반 정규식 줄 바로 다음의 정규식 줄: 면제 없이 원문 그대로 판정하며 정상 정규식은 통과한다
+  assert.equal(ok921('+x = re.compile(r"secrets\\s*[a-z]+")\n+BARE_RE = re.compile(r"\\b(vars|secrets)\\b(?![.\\[])")', "scripts/x.py"), true, "키워드 일반 정규식 줄 다음 원문 판정 통과");
+  // 이름만 있는 줄 다음의 정규식 줄도 원문 그대로 판정한다(단어 비밀번호 차단)
   assert.equal(ok921('+password:\n+Regex("' + WORD_BODY + '")'), false, "password: 이름만 있는 줄 다음 차단");
   assert.equal(ok921('+"password" =\n+Regex("' + WORD_BODY + '")'), false, "\"password\" = 이름만 있는 줄 다음 차단");
   // PR 251 의 연속 정규식 줄 묶음(값 없음)을 확장자 없는 파일 경로로 본다
