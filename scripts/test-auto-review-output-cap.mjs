@@ -35,7 +35,7 @@ const verdictJson = () =>
     reviewed_files: [PATH],
     findings: [],
     missing_context: [],
-    coverage: COV_IDS.map((item) => ({ item, status: "CHECKED", note: "확인함 — 근거 한글" })),
+    coverage: COV_IDS.map((item) => ({ item, status: "CHECKED", note: "확인함 — 근거 한글 🙂" })),
   });
 
 let passed = 0;
@@ -176,9 +176,17 @@ await check("SSE: 정상 종료는 COMPLETED 이고 추론 토큰과 최종 답 
   assert.ok(!JSON.stringify(r.result).includes(SENTINEL), "thinking 내용은 결과에 없어야 한다");
 });
 
-await check("SSE: 한 바이트씩 나눠 받아도 한 덩어리로 받은 결과와 같다(줄·UTF-8 글자 경계)", async () => {
-  const whole = await run({ AI_REVIEW_MAX_TOKENS: "32000" }, () => withBytes(sseWire(sseText())));
-  const bytes = await run({ AI_REVIEW_MAX_TOKENS: "32000" }, () => streamRes(streamOf(oneByteChunks(sseWire(sseText())))));
+await check("SSE: 한 덩어리 전달과 한 바이트씩 전달은 조각 수만 다르고 결과가 같다(한글·이모지 포함)", async () => {
+  const text = sseWire(sseText());
+  // 본문에 한글과 이모지가 있어야 글자 경계 분할을 실제로 시험한다.
+  assert.match(text, /[가-힣]/u);
+  assert.match(text, /\p{Extended_Pictographic}/u);
+  const wholeChunks = [Buffer.from(text, "utf8")];
+  const byteChunks = oneByteChunks(text);
+  assert.equal(wholeChunks.length, 1);
+  assert.equal(byteChunks.length, Buffer.byteLength(text, "utf8"));
+  const whole = await run({ AI_REVIEW_MAX_TOKENS: "32000" }, () => streamRes(streamOf(wholeChunks)));
+  const bytes = await run({ AI_REVIEW_MAX_TOKENS: "32000" }, () => streamRes(streamOf(byteChunks)));
   const strip = (x) => ({ ...x, api_duration_ms: null });
   assert.deepEqual(strip(bytes.result), strip(whole.result));
   assert.equal(bytes.result.status, "COMPLETED");
@@ -570,6 +578,76 @@ await check("922 기준점 통합(재검수): 정상 스트림 중간에 이벤�
   assert.equal(r.result.api_calls, 1);
   assert.equal(r.apiCalls.length, 1);
   assert.equal(prevRows([renderComment(r.result)]), "");
+});
+
+// ---- RPL-541 PR 923 재검수(MAJOR-01·MINOR-01): 종료 사유는 한 번 정해지면 바뀌지 않고, 잘못된 UTF-8 은 형식 오류 ----
+const msStartWith = (sr) => EV("message_start", { message: { model: "claude-observed-model", ...(sr === undefined ? {} : { stop_reason: sr }), usage: { input_tokens: 1234, output_tokens: 0 } } });
+const mdWith = (sr, usage = { output_tokens: 500 }) => EV("message_delta", { delta: sr === undefined ? {} : { stop_reason: sr }, usage });
+const streamText = (startSr, mdeltas) => msStartWith(startSr) + CBS(0) + CBD(0, TDELTA(verdictJson())) + CBT(0) + mdeltas.join("") + MSTOP;
+const STOP_CASES = [
+  { name: "max_tokens → end_turn", start: undefined, deltas: [mdWith("max_tokens"), mdWith("end_turn")], ok: false, stop: "max_tokens" },
+  { name: "refusal → end_turn", start: undefined, deltas: [mdWith("refusal"), mdWith("end_turn")], ok: false, stop: "refusal" },
+  { name: "end_turn → max_tokens", start: undefined, deltas: [mdWith("end_turn"), mdWith("max_tokens")], ok: false, stop: "end_turn" },
+  { name: "max_tokens → null → end_turn", start: undefined, deltas: [mdWith("max_tokens"), mdWith(null), mdWith("end_turn")], ok: false, stop: "max_tokens" },
+  { name: "message_start refusal → end_turn", start: "refusal", deltas: [mdWith("end_turn")], ok: false, stop: "refusal" },
+  { name: "null → end_turn", start: undefined, deltas: [mdWith(null), mdWith("end_turn")], ok: true, stop: "end_turn" },
+  { name: "end_turn 반복", start: undefined, deltas: [mdWith("end_turn"), mdWith("end_turn")], ok: true, stop: "end_turn" },
+  { name: "end_turn 뒤 usage 만", start: undefined, deltas: [mdWith("end_turn"), mdWith(undefined, { output_tokens: 900 })], ok: true, stop: "end_turn", out: 900 },
+];
+for (const c of STOP_CASES) {
+  await check(`종료 사유 ${c.ok ? "정상" : "ERROR"}: ${c.name}`, async () => {
+    const got = await readSseMessage(streamOf(oneByteChunks(streamText(c.start, c.deltas))));
+    if (c.ok) {
+      assert.equal(got.ok, true, got.kind);
+      assert.equal(got.message.stop_reason, c.stop);
+      if (c.out !== undefined) assert.equal(got.message.usage.output_tokens, c.out);
+    } else {
+      assert.equal(got.ok, false);
+      assert.equal(got.kind, STREAM_KIND.ORDER);
+      assert.equal(got.partial.stop_reason, c.stop);
+    }
+  });
+}
+for (const c of STOP_CASES.slice(0, 2)) {
+  await check(`종료 사유 ERROR 전체 경로(COMPLETED·기준점 없음): ${c.name}`, async () => {
+    const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => streamRes(streamOf(oneByteChunks(streamText(c.start, c.deltas)))));
+    assert.equal(r.result.status, "ERROR");
+    assert.equal(r.result.verdict, null);
+    assert.equal(r.result.api_calls, 1);
+    assert.equal(r.apiCalls.length, 1);
+    const md = renderComment(r.result);
+    assert.equal(md.includes("COMPLETED"), false);
+    assert.equal(md.includes("MERGE_READY"), false);
+    assert.equal(prevRows([md]), "");
+  });
+}
+const RAW_UTF8 = Buffer.from(streamText(undefined, [mdWith("end_turn")]), "utf8");
+const insertByte = (buf, marker, byte) => {
+  const i = buf.indexOf(Buffer.from(marker, "utf8"));
+  assert.ok(i > 0, "시험 마커 없음");
+  return Buffer.concat([buf.subarray(0, i), Buffer.from([byte]), buf.subarray(i)]);
+};
+await check("UTF-8: note 안의 잘못된 바이트(0xFF)는 형식 오류 ERROR, 호출 1회", async () => {
+  const got = await readSseMessage(streamOf([insertByte(RAW_UTF8, "근거", 0xff)]));
+  assert.equal(got.ok, false);
+  assert.equal(got.kind, STREAM_KIND.MALFORMED);
+  const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => streamRes(streamOf([insertByte(RAW_UTF8, "근거", 0xff)])));
+  assert.equal(r.result.status, "ERROR");
+  assert.match(r.result.reason, /형식 오류/);
+  assert.equal(r.apiCalls.length, 1);
+});
+await check("UTF-8: 스트림 끝에서 글자가 잘리면 형식 오류 ERROR(연결 끊김과 구분)", async () => {
+  const cut = Buffer.concat([RAW_UTF8, Buffer.from([0xea, 0xb0])]);
+  const got = await readSseMessage(streamOf([cut]));
+  assert.equal(got.kind, STREAM_KIND.MALFORMED);
+  const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => streamRes(streamOf([cut])));
+  assert.equal(r.result.status, "ERROR");
+  assert.match(r.result.reason, /형식 오류/);
+  assert.equal(r.apiCalls.length, 1);
+});
+await check("UTF-8: 정상 다중 바이트 글자의 바이트 경계 분할은 허용한다", async () => {
+  const got = await readSseMessage(streamOf(oneByteChunks(RAW_UTF8.toString("utf8"))));
+  assert.equal(got.ok, true, got.kind);
 });
 
 console.log(`\n${passed} 개 시험 통과(워크플로 포함)`);
