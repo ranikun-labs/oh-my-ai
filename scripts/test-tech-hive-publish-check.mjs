@@ -1044,4 +1044,33 @@ ok("TH-PC-080 CLI visual: a symlinked download to the local original is NOT_RUN,
   assert.match(r.stdout, /같은 경로/);
 });
 
+// ── RPL-684 회귀(코디네이터 지시): 본문에 남은 첨부 예정 표시는 manifest 밖이어도 COMPLETE가 될 수 없다 ──
+ok("TH-PC-081 visual: an attach-pending marker naming a file outside the manifest, or a broken marker, keeps body FAIL and PARTIAL (RPL-684)", () => {
+  const good = { attachments: normalizeAttachments(attachmentsFor()), downloads: downloadsFor(), render: parseRenderObservations(renderObj()) };
+  for (const marker of ["[시각 자료 첨부 예정: other.png]", "[시각 자료 첨부 예정: fig.png", "[시각 자료 첨부 예정:]"]) {
+    const report = runVisual({ ...good, body: { html: `${bodyHtml()}\n<p>${marker}</p>`, id: "900001" } });
+    assert.equal(report.verdict, "PARTIAL", marker);
+    assert.equal(stepOf(report, "body").status, "FAIL", marker);
+    assert.match(stepOf(report, "body").detail, /manifest에 없는 첨부 예정 표시가 남아 있음/);
+    assert.ok(report.findings.some((f) => f.kind === "body" && /manifest에 없는/.test(f.detail)), marker);
+    assert.ok(report.resume, "resume must not look empty");
+    assert.ok(report.resume.advice.some((a) => /manifest에 추가해 올리거나/.test(a.text)), marker);
+  }
+  const named = runVisual({ ...good, body: { html: `${bodyHtml()}\n<p>[시각 자료 첨부 예정: other.png]</p>`, id: "900001" } });
+  assert.match(stepOf(named, "body").detail, /other\.png/);
+  assert.deepEqual(named.resume.unlisted_markers, ["other.png"]);
+  // 표시가 없으면 기존처럼 COMPLETE다.
+  const clean = runVisual({ ...good, body: fullBody(), render: parseRenderObservations(renderObj()) });
+  assert.equal(clean.verdict, "COMPLETE");
+});
+
+ok("TH-PC-082 CLI visual: a leftover marker for a file outside the manifest exits 3 and names it (RPL-684)", () => {
+  const inputs = cliInputs();
+  const bodyFile = writeTmp("body-marker.html", `${bodyHtml()}\n<p>[시각 자료 첨부 예정: other.png]</p>`);
+  const r = runCli(["visual", "--manifest", visFile("manifest.json"), "--attachments", inputs.attachments, "--body", bodyFile, "--downloads", inputs.downloads, "--render", inputs.render]);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.match(r.stdout, /body: FAIL/);
+  assert.match(r.stdout, /manifest 밖 표시 other\.png/);
+});
+
 console.log(`tech-hive publish check: ${passed} PASS (offline fixtures; real Confluence write and rendering NOT_RUN)`);

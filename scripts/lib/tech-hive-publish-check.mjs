@@ -918,16 +918,22 @@ function visualElements(prose) {
   return els;
 }
 
-// 첨부 예정 표시의 파일 이름 목록.
-function pendingVisualNames(text) {
+// 첨부 예정 표시: {name, closed}. 닫는 대괄호가 없거나 200자를 넘어 떨어져 있으면 closed false다.
+// 이름 조각은 200자로 자른다(표시가 많은 입력에서도 선형 시간).
+function pendingVisualMarkers(text) {
   const out = [];
   let close = -2; // 캐시: 닫는 대괄호 위치(-1은 없음). 같은 위치를 반복해서 찾지 않는다.
   for (const at of indexesAll(text, PENDING_VISUAL)) {
     const start = at + PENDING_VISUAL.length;
     if (close !== -1 && close < start) close = text.indexOf("]", start);
-    out.push((close === -1 ? text.slice(start, start + 200) : text.slice(start, close)).trim());
+    if (close === -1 || close - start > 200) out.push({ name: text.slice(start, start + 200).trim(), closed: false });
+    else out.push({ name: text.slice(start, close).trim(), closed: true });
   }
   return out;
+}
+
+function pendingVisualNames(text) {
+  return pendingVisualMarkers(text).map((m) => m.name);
 }
 
 function draftVisuals(prose) {
@@ -1170,13 +1176,22 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
     }
   }
 
+  const bodyUnlisted = []; // 본문에 남은 manifest 밖 또는 깨진 첨부 예정 표시
   if (!body) {
     for (const f of all) rec("body", f.name, "NOT_RUN", "본문 미제공", ADVICE.body);
   } else if (body.id !== null && body.id !== undefined && String(body.id) !== cid) {
     for (const f of all) rec("body", f.name, "FAIL", "본문의 페이지 ID가 content_id와 다름", ADVICE.body);
   } else {
     const html = body.html;
-    const pending = pendingVisualNames(html);
+    const markers = pendingVisualMarkers(html);
+    const pending = markers.map((m) => m.name);
+    // 본문에 첨부 예정 표시가 하나라도 남으면 body는 FAIL이다. manifest에 없는 이름, 이름이 깨진 표시도 포함한다.
+    const listed = new Set(all.map((f) => f.name));
+    for (const m of markers) {
+      if (!m.closed || !m.name || !listed.has(m.name)) {
+        bodyUnlisted.push({ name: m.name, label: m.closed && m.name ? m.name : "(이름이 깨진 표시)" });
+      }
+    }
     const figures = figureSpans(html);
     const figureMedia = figures.flatMap((span) => mediaTags(span.full));
     const cardMedia = mediaTags(html).filter((m) => !figures.some((s) => m.at >= s.start && m.at < s.end));
@@ -1230,11 +1245,13 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
     const items = all.filter((f) => applies(step, f)).map((f) => ({ name: f.name, ...status[f.name][step] }));
     const failed = items.filter((x) => x.status === "FAIL");
     const notRun = items.filter((x) => x.status === "NOT_RUN");
+    const extra = step === "body" ? bodyUnlisted.map((m) => `manifest에 없는 첨부 예정 표시가 남아 있음: ${m.label}`) : [];
     let value = "PASS";
-    if (failed.length > 0) value = "FAIL";
+    if (failed.length > 0 || extra.length > 0) value = "FAIL";
     else if (notRun.length > 0 || items.length === 0) value = "NOT_RUN";
-    const problems = [...failed, ...notRun];
-    const detail = problems.length === 0 ? "모든 파일 통과" : problems.map((x) => `${x.name}: ${x.reason}`).join("; ");
+    const problems = [...failed, ...notRun].map((x) => `${x.name}: ${x.reason}`);
+    const parts = [...problems, ...extra];
+    const detail = parts.length === 0 ? "모든 파일 통과" : parts.join("; ");
     return { step, status: value, detail };
   });
 
@@ -1245,6 +1262,9 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
       const s = status[f.name][step];
       if (s.status !== "PASS") findings.push({ kind: step, label: f.name, detail: s.reason });
     }
+  }
+  for (const m of bodyUnlisted) {
+    findings.push({ kind: "body", label: m.label, detail: "manifest에 없는 첨부 예정 표시가 남아 있음" });
   }
 
   // 재개: 처음 PASS가 아닌 단계의 파일만. 안내는 파일별 상태에 맞춘다.
@@ -1261,7 +1281,11 @@ export function checkVisualPublish({ manifest, attachments, body, downloads, dow
       from_step: from,
       files: files.map((f) => f.name),
       steps_for_these_files: rerun,
-      advice: files.map((f) => ({ file: f.name, text: status[f.name][from].advice || "이 단계부터 이 파일만 다시 확인하세요." })),
+      advice: [
+        ...files.map((f) => ({ file: f.name, text: status[f.name][from].advice || "이 단계부터 이 파일만 다시 확인하세요." })),
+        ...bodyUnlisted.map((m) => ({ file: m.label, text: "그 파일을 manifest에 추가해 올리거나, 필요 없는 표시면 본문에서 지우세요" })),
+      ],
+      unlisted_markers: bodyUnlisted.map((m) => m.label),
     };
   }
 
@@ -1293,7 +1317,8 @@ export function formatVisualReport(report) {
   ];
   if (report.body_time_check === "미확인") out.push("본문 수정 시각 미확인: 렌더 관찰과 시각을 비교하지 못했습니다(판정은 유지).");
   if (report.resume) {
-    out.push(`재개: 단계 ${report.resume.from_step}, 파일 ${report.resume.files.join(", ") || "없음"}`);
+    const unlisted = report.resume.unlisted_markers?.length ? `, manifest 밖 표시 ${report.resume.unlisted_markers.join(", ")}` : "";
+    out.push(`재개: 단계 ${report.resume.from_step}, 파일 ${report.resume.files.join(", ") || "없음"}${unlisted}`);
     for (const a of report.resume.advice) out.push(`  - ${a.file}: ${a.text}`);
   }
   return out.join("\n");
