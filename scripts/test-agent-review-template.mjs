@@ -262,4 +262,34 @@ assert.equal(noEvidence.split("\n").filter((l) => l.startsWith("- ")).length, BU
 const r1NoEvidence = fill(sectionOf(tpl, "## R1 (첫 검수", "## Delta R<n>"), { ...SAMPLE, COMPLETION_RULES: noEvidence });
 assert.deepEqual(missingItems(r1NoEvidence), [EVIDENCE], "dropped evidence item must be detected");
 
+// 14. 독립성 판단: 새 대화 여부가 아니라 대상 PR의 작성·설계·범위 결정 참여로 판단한다.
+// 첫 검수·이어하기(같은 세션, 인계)·재검수 본문은 공통 "역할과 독립성:" 줄을 정확히 한 번 갖고, 새 대화를 요구하는 문구가 없어야 한다.
+const INDEPENDENCE_LINE = "역할과 독립성: 당신은 대상 PR의 독립 검수자다. 해당 PR의 작성·설계·범위 결정에 참여하지 않았어야 한다. 기존 독립 검수 세션의 재사용은 허용한다. 검수자로서 지적이나 수정안을 낸 것은 참여로 보지 않는다. 독립성을 충족하지 못하면 \"독립성 미충족\"이라고 적고 판정하지 않는다. 이 세션에서 본 다른 PR의 확인·지적·판정은 이 PR의 것으로 세지 않는다.";
+const NEW_CHAT_WORDS = ["새 대화이고", "새 대화가 아니거나", "새 대화여야", "새 대화 필수"];
+const independenceProblems = (t) => {
+  const problems = [];
+  const lines = t.split("\n").filter((l) => l.startsWith("역할과 독립성:"));
+  if (lines.length !== 1) problems.push(`역할과 독립성 줄 ${lines.length}개 (1개여야 함)`);
+  else if (lines[0] !== INDEPENDENCE_LINE) problems.push("역할과 독립성 줄 문구가 공통 줄과 다름");
+  for (const w of NEW_CHAT_WORDS) if (t.includes(w)) problems.push(`새 대화 요구 문구: ${w}`);
+  if (t.includes("새 대화")) problems.push("새 대화 문구가 본문에 남음");
+  return problems;
+};
+const INDEPENDENT_BODIES = [["외부 첫 검수", first], ["외부 이어하기(같은 세션)", sameSession], ["외부 이어하기(인계)", handoff], ["외부 재검수", re]];
+for (const [label, t] of INDEPENDENT_BODIES) {
+  assert.deepEqual(independenceProblems(t), [], `${label}: independence line must be the common one, once, with no new-chat wording`);
+}
+// 음성 시험: 판단 조건을 빼거나 새 대화 문구를 넣은 본문은 실패해야 한다.
+assert.notDeepEqual(independenceProblems(first.replace(INDEPENDENCE_LINE, "역할과 독립성: 독립 검수자다.")), [], "dropped independence condition must be detected");
+assert.notDeepEqual(independenceProblems(re.replace(INDEPENDENCE_LINE, "")), [], "missing independence line must be detected");
+assert.notDeepEqual(independenceProblems(sameSession.replace(INDEPENDENCE_LINE, `${INDEPENDENCE_LINE} 새 대화이고 작성에 참여하지 않은 세션이어야 한다.`)), [], "new-chat wording must be detected");
+// 세션 선택 안내 항목: 외부 요청문 안내 목록에 정확히 한 번 있고, 새 대화 필수가 아니라 재사용 우선임을 적는다.
+const SESSION_CHOICE = external.split("\n").filter((l) => l.startsWith("- 세션 선택:"));
+assert.equal(SESSION_CHOICE.length, 1, "session choice item must appear once in the external guide");
+for (const needle of ["새 대화 여부는 독립성 조건이 아니다", "같은 PR의 이어하기와 재검수는 기존 검수 세션을 먼저 쓴다", "다른 PR도 기존 독립 검수 세션에서 검수할 수 있다", "컨텍스트 오염, 실행 중단, 역할 충돌", "HEAD, Coverage, 지적, 증거는 PR마다 따로 관리한다"]) {
+  assert.ok(SESSION_CHOICE[0].includes(needle), `session choice item missing: ${needle}`);
+}
+// 기존 이어하기 1회 뒤 인계 규칙은 그대로 있어야 한다.
+assert.ok(external.includes("같은 세션에서 미확인 범위만 이어하기 1회를 요청한다") && external.includes("다른 독립 검수 세션에 인계한다"), "continue-then-handoff rule must stay");
+
 console.log(`passed: RPL-541 agent-review template completion gate (${BULLETS.length} items, 5 bodies, 1 two-PR body, 2 record parses, 1 reference refusal, 2 handoff variants, 1 handoff refusal, 1 negative)`);
