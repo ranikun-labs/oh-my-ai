@@ -42,7 +42,7 @@ function makeTargetRepo() {
 }
 
 const verdictText = (paths) =>
-  JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: paths, findings: [], missing_context: [] });
+  JSON.stringify({ verdict: "MERGE_READY", blocker: 0, major: 0, minor: 0, reviewed_files: paths, findings: [], missing_context: [], coverage: ["logic", "contract", "authz", "idempotency", "concurrency", "data", "regression", "deploy_rollback", "tests"].map((item) => ({ item, status: "CHECKED", note: "확인" })) });
 
 // 가짜 fetch. 라우팅은 URL 로 한다. 호출 기록은 counts 에 남긴다.
 function makeFetch(o) {

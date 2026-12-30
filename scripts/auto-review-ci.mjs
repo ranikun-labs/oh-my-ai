@@ -17,7 +17,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isAdvisoryBlockedPath } from "./lib/auto-review.mjs";
-import { buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
+import { COVERAGE_ITEMS, buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
@@ -77,6 +77,10 @@ function base(extra) {
     model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
+    // RPL-541 coverage: 프롬프트 버전, 호출 소요 시간(ms, 호출 전후 시각 차이. 호출이 없었으면 null), 확인 범위(응답 검증을 통과한 뒤에만 채운다).
+    prompt_version: null,
+    api_duration_ms: null,
+    coverage: null,
     cost: "UNKNOWN",
     api_calls: 0,
     exchange_failed: false,
@@ -207,8 +211,10 @@ function headMergeBase(git, baseSha, headSha) {
 
 // RPL-541 중앙 실행(auto-review-central.mjs): pathBlocked 를 주면 oh-my-ai 참고 검수 허용 목록 대신 그 판정을 쓴다.
 // beforeCall 을 주면 WIF 토큰 교환 직전에 한 번 await 한다. ok !== true 면 호출 0회로 BLOCKED 가 된다.
-export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync, pathBlocked, beforeCall } = {}) {
+export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync, pathBlocked, beforeCall, clock = () => Date.now() } = {}) {
   let secrets = [];
+  // RPL-541 coverage: 호출 소요 시간. 유료 호출이 실제로 시작된 뒤에만 값이 생긴다(그 전 결과는 null).
+  let apiMs = null;
   const ctx = {
     repo: isValidRepo(repo) ? repo : null,
     pr: Number.isInteger(pr) && pr > 0 ? pr : null,
@@ -218,7 +224,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   };
   // RPL-541 실패 장부 후속: 유료 호출(api_calls 1) 없이 끝난 결과는 범위를 검수한 것으로 적지 않는다(NONE).
   const out = (extra) => {
-    const merged = { ...ctx, ...extra };
+    const merged = { ...ctx, api_duration_ms: apiMs, ...extra };
     if ((extra.api_calls ?? 0) !== 1) merged.scope = { kind: "NONE", prev_head: null, reason: "유료 호출 전에 막힘", merge_base: ctx.scope.merge_base };
     return scrub(base(merged), secrets);
   };
@@ -298,6 +304,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
     ctx.diff_context = built.blocked ? { lines: null, fallback: true, exhausted: true } : { lines: DIFF_CONTEXT_FALLBACK_LINES, fallback: true };
   }
   if (built.blocked) return out({ status: "BLOCKED", reason: built.reason });
+  ctx.prompt_version = built.meta.promptVersion;
 
   const missing = WIF_VARS.filter((k) => typeof env[k] !== "string" || env[k].trim() === "");
   if (missing.length > 0) return out({ status: "NOT_RUN", reason: `WIF 설정 없음(${missing.join(", ")})` });
@@ -314,6 +321,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   if (!ex.ok) return out({ status: "NOT_RUN", reason: `WIF 인증 실패: ${ex.reason}`, exchange_failed: true });
 
   let res;
+  const callStart = clock();
   try {
     res = await fetchImpl(API_URL, {
       method: "POST",
@@ -321,7 +329,9 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       body: JSON.stringify(built.request),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
+    apiMs = Math.max(0, clock() - callStart);
   } catch {
+    apiMs = Math.max(0, clock() - callStart);
     // 오류 원문은 싣지 않는다.
     return out({ status: "ERROR", reason: "네트워크 오류", api_calls: 1, failure: classifyApiFailure({ networkError: true }) });
   }
@@ -355,16 +365,22 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
     }
     const c = parsed.counts;
-    // RPL-541 품질: 맥락 목록이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE 다. 못 본 부분이 있는 HEAD 가 DELTA 기준점이 되지 않게 하고, 지적과 verdict 는 그대로 보인다.
+    // RPL-541 품질: 맥락 목록이나 미확인 항목(NOT_CHECKED)이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE 다. 못 본 부분이 있는 HEAD 가 DELTA 기준점이 되지 않게 하고, 지적과 verdict 는 그대로 보인다.
     const hasMissing = parsed.missingContext.length > 0;
+    const hasNotChecked = parsed.coverage.not_checked > 0;
+    const incomplete = hasMissing || hasNotChecked;
     // 사유는 verdict 가 아니라 확정 결함(blocker+major) 유무로 고른다.
     const confirmedDefects = parsed.counts.blocker + parsed.counts.major > 0;
-    const inconclusiveReason = !confirmedDefects
-      ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요"
-      : "확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요";
+    const inconclusiveReason = hasMissing
+      ? (!confirmedDefects
+        ? "맥락 부족으로 판정 불가, 로컬 독립 검수 필요"
+        : "확정 지적은 있으나 일부 맥락 부족, 로컬 독립 검수 필요")
+      : (confirmedDefects
+        ? "확정 지적은 있으나 일부 항목 미확인, 로컬 독립 검수 필요"
+        : "미확인 항목이 있어 판정 불가, 로컬 독립 검수 필요");
     return out({
-      status: hasMissing ? "INCONCLUSIVE" : "COMPLETED",
-      reason: hasMissing ? inconclusiveReason : parsed.reason,
+      status: incomplete ? "INCONCLUSIVE" : "COMPLETED",
+      reason: incomplete ? inconclusiveReason : parsed.reason,
       api_calls: 1,
       verdict: parsed.verdict,
       findings: c,
@@ -372,6 +388,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       finding_details: parsed.findings,
       finding_details_omitted: parsed.findingsOmitted,
       missing_context: parsed.missingContext,
+      coverage: parsed.coverage,
       // scope 는 ctx 에서 이미 들어가 있다(out 이 ctx 를 합친다).
       // 관측 모델은 응답 model 필드만, 관측 강도는 항상 null(UNKNOWN).
       model: { requested: model, observed: parsed.model },
@@ -483,6 +500,23 @@ function renderMissingContext(r) {
   return ["", "### 필요한 맥락 (AI가 쓴 글이며 확인되지 않음)", ...list.map((x, i) => `${i + 1}. \`${sanitizeField(x, 200)}\``)];
 }
 
+// RPL-541 coverage: 확인 범위 줄과 미확인 항목 목록. 검수가 끝난 결과(COMPLETED·INCONCLUSIVE)만 개수를 쓰고, 나머지는 검수되지 않았다고 적는다.
+// 이 값은 AI 가 스스로 적은 보고이며, 실제로 봤다는 증명이 아니라는 문구를 붙인다.
+function coverageLines(r) {
+  const c = r.coverage;
+  if (!(r.status === "COMPLETED" || r.status === "INCONCLUSIVE") || !c || !Array.isArray(c.items)) return ["- 확인 범위: 없음(검수되지 않음)"];
+  const total = COVERAGE_ITEMS.length;
+  const lines = [`- 확인 범위: ${total}개 중 확인 ${c.checked}, 해당 없음 ${c.not_applicable}, 미확인 ${c.not_checked} (AI 자기 보고이며 실제로 봤다는 증명이 아니다)`];
+  for (const i of c.items.filter((x) => x.status === "NOT_CHECKED")) {
+    const label = COVERAGE_ITEMS.find((x) => x.id === i.item)?.label ?? i.item;
+    lines.push(`  - 미확인 ${sanitizeField(label, 60)}: ${codeText(i.note, 120)}`);
+  }
+  return lines;
+}
+
+// RPL-541 coverage: API 소요 시간. 호출이 없었으면 UNKNOWN(null)이다.
+const durationText = (ms) => (Number.isInteger(ms) && ms >= 0 ? `${ms} ms` : "UNKNOWN");
+
 export function renderComment(r) {
   return [
     // 숨은 마커: 워크플로가 같은 HEAD 의 재호출을 막는 데 쓴다.
@@ -498,11 +532,14 @@ export function renderComment(r) {
     purposeLine(r),
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
+    ...coverageLines(r),
     `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
     `- 관측 모델: ${codeText(r.model?.observed, 100)}`,
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
     `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
-    "- 비용 금액: UNKNOWN",
+    `- 프롬프트 버전: ${show(r.prompt_version)}`,
+    `- API 소요 시간: ${durationText(r.api_duration_ms)}`,
+    "- 비용: UNKNOWN(토큰 수로 계산)",
     ...renderMissingContext(r),
     ...renderFindings(r),
     "",
