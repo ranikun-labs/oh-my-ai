@@ -127,4 +127,14 @@ for (const [file, prev] of PRIVATE) {
 }
 console.log("PASS deep 비공개 경로(대소문자·옛 경로·키·tfstate 포함): 인증 교환·Messages 0회");
 
-console.log("OK " + (2 + 1 + PRIVATE.length) + " checks");
+// 정규식 인자 안의 비밀값이 든 일반 코드 PR: runCentral 수준에서 인증 교환·Messages 0회
+{
+  const SECRET_RX = "Qz7Lm3" + "Vb9Xk2" + "Hd5Pqw";
+  const rx = await scenario("package x\n\nval passwordPattern = Regex(\"" + SECRET_RX + "(?:x)[*\")\n");
+  assert.equal(rx.counts.oauth, 0, "정규식 안 비밀값 PR: 인증 교환 0회");
+  assert.equal(rx.counts.messages, 0, "정규식 안 비밀값 PR: Messages 0회");
+  assert.equal(rx.result.api_calls, 0, "정규식 안 비밀값 PR: api_calls 0");
+  console.log("PASS deep 정규식 인자 안 비밀값 PR: 인증 교환·Messages 0회");
+}
+
+console.log("OK " + (2 + 1 + PRIVATE.length + 1) + " checks");
