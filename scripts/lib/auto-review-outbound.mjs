@@ -82,9 +82,8 @@ const EXAMPLE_WORD = /^(?:example|sample|dummy|placeholder|changeme|your|test|fa
 // 파일 경로·저장소 경로·버전·dev-identity-e2e·platform-tls-2024·RPL-541 같은 이름을 제외한다.
 // 한 단어 안에 대소문자·숫자가 섞이면 제외하지 않는다. 특수문자(+ = $ ! @ 등)가 있으면 제외하지 않는다(/가 든 base64 AWS 키 포함).
 const NAME_WORD = /^(?:[a-z]+|[A-Z]+|\d+|(?=.*\d)(?=.*[a-z])[a-z0-9]{1,4})$/;
-const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function isIdentifierLike(value) {
-  if (UUID_SHAPE.test(value)) return true;
+  // UUID 모양은 식별자로 제외하지 않는다. 이름 뒤 UUID 값도 비밀값일 수 있다.
   if (!/^[A-Za-z0-9._\-/#]+$/.test(value)) return false;
   const words = value.split(/[-_./#]+/);
   if (!words.every((w) => w !== "" && NAME_WORD.test(w))) return false;
@@ -141,7 +140,7 @@ function judgeTail(tail0, mode) {
   tail = tail.replace(/\$\{[A-Za-z_]\w*:-?/g, " ");
   const { segs, rest } = takeQuoted(tail);
   if (segs.some((seg) => judgeChunk(seg, true))) return true;
-  if (mode === "code") return false;
+  if (mode === "code" || mode === "hcl") return false;
   return rest.split(DELIM).some((piece) => piece !== "" && judgeChunk(piece, false));
 }
 
@@ -152,11 +151,12 @@ function lineMode(raw, fileKind, strict) {
     return /^(?:\/\/|#|\/\*|\*|--|;)/.test(body) ? "config" : "code";
   }
   // HCL(.tf): 실제 문자열 값은 항상 따옴표 안에 있으므로 따옴표 안만 본다. 따옴표 없는 식(참조·비교·삼항·함수 호출)은 참조로 둔다. heredoc 안은 설정 파일처럼 엄격하게 본다.
-  if (fileKind === "hcl") return strict ? "config" : "code";
+  if (fileKind === "hcl") return strict ? "config" : "hcl";
   if (fileKind === "prose") {
     if (strict) return "config";
     // "키: 값" 또는 "키=값" 줄(목록 기호 포함)은 설정 파일처럼 엄격하게 본다.
-    if (/^[+\- ]*[-*]?\s*[A-Za-z_][\w.\-]*\s*[:=]\s*\S/.test(raw)) return "config";
+    // 공백 반복이 겹치지 않도록 각 부분의 길이를 고정한다(긴 공백 줄에서 되돌아가기 방지).
+    if (/^[+\- ]?\s{0,8}[-*]?\s{0,8}[A-Za-z_][\w.\-]{0,80}\s{0,8}[:=]\s{0,8}\S/.test(raw)) return "config";
     return "prose";
   }
   return "config";
@@ -200,7 +200,7 @@ function fenceStrict(lines, fileKind) {
 }
 
 // 문장 줄 판정: 이름 바로 뒤의 구분자(: = => is 은/는, key 허용)에 이어진 첫 값, 따옴표·백틱으로 감싼 값, 표 셀 값만 본다.
-const PROSE_SEP = /^\s*(?:(?:key|keys)\s+)?(?::|=>|=(?!=)|(?:is|은|는)(?=\s))\s*/i;
+const PROSE_SEP = /^\s*\*{0,2}\s*(?:(?:key|keys)\s+)?(?::\*{0,2}|=>|=(?!=)|(?:is|은|는)(?=\s))\s*\*{0,2}\s*/i;
 function proseHit(raw, kwEnd, rightLen) {
   const rest = raw.slice(kwEnd + rightLen);
   const { segs } = takeQuoted(rest);
@@ -224,7 +224,7 @@ function nextLineKind(p, raw) {
   if (t === "") return { done: false };
   if (p.kind === "name") {
     if (/^(?:-\s*)?name\s*[:=]/i.test(t) || /^variable\s/.test(t) || /^\}/.test(t)) return { done: true, kind: null };
-    const vm = /(?:^|[\s,{])(?:value|default)\s*[:=]\s*(.*)$/i.exec(t);
+    const vm = /(?:^|[\s,{"'])(?:value|default)["']?\s*[:=]\s*(.*)$/i.exec(t);
     if (vm) return { done: true, kind: judgeTail(` ${vm[1]}`, p.mode) ? KIND_ASSIGN : null };
     return { done: false };
   }
@@ -247,9 +247,19 @@ function nameLine(raw, mode, m, kwEnd, right, idx) {
   if (mode === "code") {
     return /(?:[=:(+])\s*$/.test(raw.trimEnd()) ? { pending: { kind: "block", mode } } : null;
   }
-  if (/\bname\s*[:=]\s*["']?$/i.test(beforeKey) || /^variable\s/.test(body)) return { pending: { kind: "name", mode } };
-  if (/^\s*["'`]?\s*[:=]?\s*[|>]?\s*$/.test(tail)) return { pending: { kind: "block", mode } };
+  if (/\bname["']?\s*[:=]\s*["']?$/i.test(beforeKey) || /^variable\s/.test(body)) return { pending: { kind: "name", mode } };
+  if (/^\s*["'`]?\s*[:=]?\s*(?:[|>][-+]?)?\s*$/.test(tail)) return { pending: { kind: "block", mode } };
   return null;
+}
+
+const KW_ONE = new RegExp(NAME_KEYWORD.source, "i");
+function quotedStartHit(raw) {
+  for (const q of raw.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`/g)) {
+    const body = q[1] ?? q[2] ?? q[3] ?? "";
+    const k = KW_ONE.exec(body);
+    if (k && judgeChunk(body.slice(k.index + k[0].length), true)) return true;
+  }
+  return false;
 }
 
 // 본문 한 덩어리에서 이름 기반 비밀값 종류를 찾는다. 없으면 null.
@@ -270,6 +280,8 @@ function nameKind(text, fileKind) {
       }
     }
     const mode = lineMode(raw, fileKind, strict[i]);
+    // 코드·HCL: 이름이 따옴표 안에서 시작하면 닫는 따옴표까지 판정한다(${db.password:V}, URL 쿼리 &password=V).
+    if ((mode === "code" || mode === "hcl") && quotedStartHit(raw)) return KIND_ASSIGN;
     for (const m of raw.matchAll(NAME_KEYWORD)) {
       const idx = m.index;
       const kwEnd = idx + m[0].length;
@@ -282,6 +294,7 @@ function nameKind(text, fileKind) {
       const res = nameLine(raw, mode, m, kwEnd, right, idx);
       if (res?.kind) return res.kind;
       if (res?.pending) pending = { ...res.pending, left: res.pending.mode === "code" ? 1 : PENDING_LIMIT };
+      // (HCL 은 config 와 같은 5줄 대기를 쓰고, 값은 따옴표 안만 본다.)
     }
   }
   return null;
