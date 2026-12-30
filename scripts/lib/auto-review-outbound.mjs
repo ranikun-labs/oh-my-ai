@@ -85,9 +85,11 @@ const NAME_WORD = /^(?:[a-z]+|[A-Z]+|\d+|(?=.*\d)(?=.*[a-z])[a-z0-9]{1,4})$/;
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function isIdentifierLike(value) {
   if (UUID_SHAPE.test(value)) return true;
-  if (!/^[A-Za-z0-9._\-/]+$/.test(value)) return false;
-  const words = value.split(/[-_./]+/);
-  return words.every((w) => w !== "" && NAME_WORD.test(w));
+  if (!/^[A-Za-z0-9._\-/#]+$/.test(value)) return false;
+  const words = value.split(/[-_./#]+/);
+  if (!words.every((w) => w !== "" && NAME_WORD.test(w))) return false;
+  // 글자와 숫자가 섞인 짧은 단어(e2e·v2·db1)는 한 개까지만 허용한다. 두 개 이상이면 x7kq-9mpz-2lvb 처럼 무작위 값이다.
+  return words.filter((w) => /\d/.test(w) && /[a-z]/i.test(w)).length <= 1;
 }
 
 // 조각 하나가 실제 값처럼 보이는지. 따옴표 안이면 quoted=true.
@@ -149,6 +151,8 @@ function lineMode(raw, fileKind, strict) {
     const body = raw.replace(/^[+\- ]+/, "").trimStart();
     return /^(?:\/\/|#|\/\*|\*|--|;)/.test(body) ? "config" : "code";
   }
+  // HCL(.tf): 실제 문자열 값은 항상 따옴표 안에 있으므로 따옴표 안만 본다. 따옴표 없는 식(참조·비교·삼항·함수 호출)은 참조로 둔다. heredoc 안은 설정 파일처럼 엄격하게 본다.
+  if (fileKind === "hcl") return strict ? "config" : "code";
   if (fileKind === "prose") {
     if (strict) return "config";
     // "키: 값" 또는 "키=값" 줄(목록 기호 포함)은 설정 파일처럼 엄격하게 본다.
@@ -160,6 +164,27 @@ function lineMode(raw, fileKind, strict) {
 
 // 코드 울타리(```, ~~~)가 짝이 맞는 문서만 문장 모드로 본다. 짝이 안 맞거나 울타리 안의 줄은 엄격하게 본다.
 const FENCE = /^[+\- ]*(?:```|~~~)/;
+// .tf 의 heredoc(<<EOF ... EOF) 안 줄은 엄격하게 본다.
+const HEREDOC_OPEN = /<<-?\s*["']?([A-Za-z_]\w*)/;
+function heredocStrict(lines) {
+  let marker = null;
+  return lines.map((l) => {
+    const body = l.replace(/^[+\- ]/, "");
+    if (marker !== null) {
+      if (body.trim() === marker) marker = null;
+      return true;
+    }
+    const m = HEREDOC_OPEN.exec(body);
+    if (m) marker = m[1];
+    return false;
+  });
+}
+
+function strictFlags(lines, fileKind) {
+  if (fileKind === "hcl") return heredocStrict(lines);
+  return fenceStrict(lines, fileKind);
+}
+
 function fenceStrict(lines, fileKind) {
   if (fileKind !== "prose") return lines.map(() => false);
   const count = lines.filter((l) => FENCE.test(l)).length;
@@ -218,6 +243,10 @@ function nameLine(raw, mode, m, kwEnd, right, idx) {
   // 값이 다음 줄에 있을 수 있는 모양: k8s·HCL 이름 줄, variable 블록, 키만 있는 줄(블록 스칼라 포함)
   const beforeKey = raw.slice(0, idx - left.length);
   const body = raw.replace(/^[\s+\-]+/, ""); // diff 접두사·들여쓰기를 뗀 줄 머리
+  // 코드 파일은 이름 줄이 구분자(= : ( +)나 이어붙이기로 끝날 때만, 바로 다음 줄 하나만 본다.
+  if (mode === "code") {
+    return /(?:[=:(+])\s*$/.test(raw.trimEnd()) ? { pending: { kind: "block", mode } } : null;
+  }
   if (/\bname\s*[:=]\s*["']?$/i.test(beforeKey) || /^variable\s/.test(body)) return { pending: { kind: "name", mode } };
   if (/^\s*["'`]?\s*[:=]?\s*[|>]?\s*$/.test(tail)) return { pending: { kind: "block", mode } };
   return null;
@@ -226,7 +255,7 @@ function nameLine(raw, mode, m, kwEnd, right, idx) {
 // 본문 한 덩어리에서 이름 기반 비밀값 종류를 찾는다. 없으면 null.
 function nameKind(text, fileKind) {
   const lines = text.split("\n").map((l) => l.replace(/\r$/, ""));
-  const strict = fenceStrict(lines, fileKind);
+  const strict = strictFlags(lines, fileKind);
   let pending = null;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i].replace(INVISIBLE, "");
@@ -252,7 +281,7 @@ function nameKind(text, fileKind) {
       }
       const res = nameLine(raw, mode, m, kwEnd, right, idx);
       if (res?.kind) return res.kind;
-      if (res?.pending) pending = { ...res.pending, left: PENDING_LIMIT };
+      if (res?.pending) pending = { ...res.pending, left: res.pending.mode === "code" ? 1 : PENDING_LIMIT };
     }
   }
   return null;
@@ -269,8 +298,11 @@ function formatKind(text) {
 }
 
 // 본문에서 비밀값 종류를 찾는다. fileKind: "code" 또는 "config"(모르면 설정 파일로 본다). 원문과 보이지 않는 문자를 지운 본을 모두 본다.
+// 키워드가 이 개수를 넘는 입력은 시간 안에 판정할 수 없으므로 판정 불가로 보고 막는다(checkOutbound 가 판정 불가로 바꾼다).
+const MAX_KEYWORD_HITS = 5000;
 export function findSecretKind(text, fileKind = "config") {
   const stripped = text.replace(INVISIBLE, "");
+  if ((stripped.match(NAME_KEYWORD) ?? []).length > MAX_KEYWORD_HITS) throw new Error("keyword density over limit");
   const forms = stripped === text ? [text] : [text, stripped];
   for (const t of forms) {
     const kind = formatKind(t) ?? nameKind(t, fileKind);
@@ -284,6 +316,7 @@ export function fileKindOf(path) {
   const m = /\.([A-Za-z0-9]+)$/.exec(path);
   if (m && CODE_EXT.has(m[1].toLowerCase())) return "code";
   if (m && /^(?:md|txt)$/i.test(m[1])) return "prose";
+  if (m && /^tf$/i.test(m[1])) return "hcl";
   return "config";
 }
 

@@ -131,6 +131,12 @@ const BLOCK_ROWS = [
   { name: "R3 AWS 시크릿 키 코드", path: "src/a.kt", patch: '+val awsSecret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"' },
   { name: "R3 소문자·숫자 무작위 값", patch: "+password: k3j9x2m7q4w8z1" },
   { name: "R3 하이픈 무작위 값", patch: "+token: x7Kq-9mPz-2LvB" },
+  // R4 추가 차단 행(HCL·여러 줄·# 키·짧은 영숫자 무작위 값)
+  { name: "R4 tf 따옴표 password", path: "infra/main.tf", patch: `+  password = "${V}"` },
+  { name: "R4 tf heredoc 안 대입", path: "infra/main.tf", patch: "+data = <<EOF\n+DB_PASSWORD=" + V + "\n+EOF" },
+  { name: "R4 코드 다음 줄 값", path: "src/a.kt", patch: '+val password =\n+    "' + V + '"' },
+  { name: "R4 소문자 숫자 무작위 하이픈 4덩이", patch: "+token: x7kq-9mpz-2lvb-4tzn" },
+  { name: "R4 # 이 든 무작위 비밀번호", patch: "+password: Qz7#Lm3Vb9Xk2" },
 ];
 
 // 코드 파일 규칙(따옴표 안 값만). path 를 따로 준다.
@@ -210,6 +216,13 @@ const PASS_ROWS = [
   { name: "R3 시험 코드 경로 식별자", path: "src/test/a.test.ts", patch: '+const token = "tests/fixtures/dev-identity-e2e";' },
   { name: "R3 UUID 식별자", patch: "+token: 3f2a1b9c-7d4e-4f10-8a2b-9c0d1e2f3a4b" },
   { name: "R3 다이제스트 참조", patch: "+token: ghcr.io/org/app@9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
+  // R4 추가 통과 행
+  { name: "R4 tf 참조 식", path: "infra/main.tf", patch: "+  password = var.db_password" },
+  { name: "R4 tf 삼항·비교 식", path: "infra/main.tf", patch: '+  token = var.enabled ? aws_ssm.x[0].value : "none-set-2024"' },
+  { name: "R4 코드 대입 다음 줄 참조", path: "src/a.kt", patch: "+val password =\n+    jwtService.issueAccessToken2(user1)" },
+  { name: "R4 # 키 이름 단어열", patch: "+token: USER#123" },
+  { name: "R4 # 키 이름 소문자 단어열", patch: "+token: TENANT#abc" },
+  { name: "R4 짧은 영숫자 단어 하나", patch: "+token: dev-db1-main" },
 ];
 
 const TEXT_PASS_ROWS = [
