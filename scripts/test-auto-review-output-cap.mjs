@@ -502,4 +502,74 @@ await check("922 기준점 통합: 출력 상한 잘림·스트림 끊김·순�
   }
 });
 
+// ---- RPL-541 PR 923 재검수: event 줄과 JSON type 이름 불일치, data 없는 이벤트, type 형식 ----
+const VALID_STREAM = () => MSTART + CBS(0) + CBT(0) + MDELTA() + MSTOP;
+const KNOWN8 = ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "error", "ping"];
+const NAMES9 = [...KNOWN8, "future_thing"];
+const one = (eventLine, data) => readSseMessage(streamOf(oneByteChunks(`${eventLine === null ? "" : `event: ${eventLine}\n`}data: ${data}\n\n`)));
+await check("이름×type 9x9: 서로 다른 쌍은 모두 이벤트 종류 불일치 ERROR(알려진 8종 + 모르는 이름)", async () => {
+  for (const name of NAMES9) {
+    for (const type of NAMES9) {
+      if (name === type) continue;
+      const got = await one(name, JSON.stringify({ type }));
+      assert.equal(got.ok, false, `${name}/${type}`);
+      assert.equal(got.kind, STREAM_KIND.KIND_MISMATCH, `${name}/${type}`);
+    }
+  }
+});
+await check("이름×type: 같은 쌍은 event 줄을 빼고 보낸 것과 같은 결과다(기존 동작 유지)", async () => {
+  for (const name of NAMES9) {
+    const same = await one(name, JSON.stringify({ type: name }));
+    const bare = await one(null, JSON.stringify({ type: name }));
+    assert.equal(same.ok, bare.ok, name);
+    assert.equal(same.kind, bare.kind, name);
+  }
+});
+await check("이벤트 종류 불일치: message_stop 뒤에도 적용된다(예: event ping + type error)", async () => {
+  const got = await readSseMessage(streamOf(oneByteChunks(VALID_STREAM() + "event: ping\ndata: {\"type\":\"error\"}\n\n")));
+  assert.equal(got.kind, STREAM_KIND.KIND_MISMATCH);
+});
+await check("이벤트 종류 불일치 사유에는 받은 이벤트 이름과 원문을 싣지 않는다", async () => {
+  const got = await one("SENTINEL-NAME-0999", JSON.stringify({ type: "ping" }));
+  assert.equal(got.kind, STREAM_KIND.KIND_MISMATCH);
+  assert.equal(JSON.stringify(got).includes("SENTINEL-NAME-0999"), false);
+});
+await check("data 없는 알려진 이벤트(error 포함)는 형식 오류, data 없는 ping·모르는 이벤트는 무시", async () => {
+  for (const name of ["error", "message_start", "content_block_delta", "message_stop"]) {
+    const got = await readSseMessage(streamOf(oneByteChunks(`event: ${name}\n\n`)));
+    assert.equal(got.kind, STREAM_KIND.MALFORMED, name);
+  }
+  const ignored = await readSseMessage(streamOf(oneByteChunks(VALID_STREAM() + "event: future_thing\n\n")));
+  assert.equal(ignored.ok, true);
+  const pingNoData = await readSseMessage(streamOf(oneByteChunks("event: ping\n\n" + VALID_STREAM())));
+  assert.equal(pingNoData.ok, true);
+  const tailNoData = await readSseMessage(streamOf(oneByteChunks(VALID_STREAM() + "event: message_start\n")));
+  assert.equal(tailNoData.kind, STREAM_KIND.MALFORMED);
+});
+await check("type 형식: 이름도 type 도 없으면 형식 오류, type 이 문자열이 아니거나 빈 값이면 형식 오류", async () => {
+  assert.equal((await readSseMessage(streamOf(oneByteChunks('data: {"x":1}\n\n')))).kind, STREAM_KIND.MALFORMED);
+  assert.equal((await one("message_start", JSON.stringify({ type: 5 }))).kind, STREAM_KIND.MALFORMED);
+  assert.equal((await one(null, JSON.stringify({ type: null }))).kind, STREAM_KIND.MALFORMED);
+  assert.equal((await one(null, JSON.stringify({ type: "" }))).kind, STREAM_KIND.MALFORMED);
+});
+await check("정상 스트림 유지: event 줄이 없는 정상 스트림은 그대로 통과한다", async () => {
+  const bare = VALID_STREAM().replace(/event: [^\n]*\n/g, "");
+  const got = await readSseMessage(streamOf(oneByteChunks(bare)));
+  assert.equal(got.ok, true, got.kind);
+});
+await check("922 기준점 통합(재검수): 정상 스트림 중간에 이벤트 종류 불일치를 끼우면 ERROR·호출 1회·기준점 불인정", async () => {
+  const good = sseWire(sseText());
+  const cut = good.indexOf("\n\n") + 2;
+  const bad = good.slice(0, cut) + "event: error\ndata: {\"type\":\"ping\"}\n\n" + good.slice(cut);
+  const ok = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => withBytes(good));
+  assert.equal(ok.result.status, "COMPLETED", ok.result.reason);
+  assert.equal(prevRows([renderComment(ok.result)]), `1 ${HEAD} ${MB}`);
+  const r = await runMb({ AI_REVIEW_MAX_TOKENS: "16000" }, () => withBytes(bad));
+  assert.equal(r.result.status, "ERROR");
+  assert.match(r.result.reason, /이벤트 종류 불일치/);
+  assert.equal(r.result.api_calls, 1);
+  assert.equal(r.apiCalls.length, 1);
+  assert.equal(prevRows([renderComment(r.result)]), "");
+});
+
 console.log(`\n${passed} 개 시험 통과(워크플로 포함)`);
