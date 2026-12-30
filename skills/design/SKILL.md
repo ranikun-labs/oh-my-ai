@@ -37,7 +37,7 @@ metadata:
 
 ## 0. 프로필 결정 (가장 먼저, 결정적 규칙)
 
-출력 첫 줄에 `프로필: <internal|external> · 근거: <값>`을 적는다. 모델 판단으로 정하지 않고 아래 순서로 정한다.
+출력 첫 줄에 `프로필: <internal|external> · 근거: <값>`을 적는다. 이 줄은 작업 보고에만 쓰고, 고객에게 주는 산출물(문서·화면·파일)에는 넣지 않는다. 모델 판단으로 정하지 않고 아래 순서로 정한다.
 
 정본 관계(이 한 곳만 적용 순서를 정한다):
 - 프로필 판정 값(`internal`|`external`): 아래 1~5번이 정한다. 6·7번은 1~5번을 적용할 대상을 정하는 보조 규칙이며 판정 값을 만들지 않는다. 첫 줄에 쓰는 표시는 출력 형식을 따르며, 외부 산출물이면 6번에 따라 `external`로 쓴다.
@@ -137,6 +137,7 @@ metadata:
    - `references/ds-canon-map.md`를 읽고, 화면을 만들기 전에 제품이 `@ranikun-labs/react-ui`와 Theme에 의존하는지 확인한다.
    - 있으면 react-ui의 기존 export와 Theme 토큰을 로컬 사본·새 값보다 먼저 쓴다. 로컬로 만든 부분은 이유를 기록한다.
    - 제품의 AI 지침이 DS와 모순되면(예: 패키지가 없다고 적힘) `CONFLICTED` 드리프트로 보고한다. 제품 담당이 고칠 때까지 제품 지침을 따르고 조용히 덮어쓰지 않는다.
+   - 코드를 고쳤으면 바꾼 문구·클래스·버전을 저장소에서 검색해, 이를 참조하는 기존 테스트와 고정 파일(스냅샷·버전 고정 등)을 찾아 그 테스트만 실행한다. 실행하지 못하면 `NOT_RUN`과 이유를 쓴다.
    - Skill 파일이 있다는 것과 런타임이 실제로 적용했다는 것은 다르다. 적용은 관찰한 근거로만 적는다.
 6. 실제 관찰: 375와 넓은 폭에서 렌더링하고 스크린샷을 직접 연 뒤, `references/evidence.md`의 '렌더 검토 절차'(여덟 관점)로 소견을 적는다. 렌더하지 못하면 시각 항목은 `NOT_RUN`이고 이유를 쓴다. 코드만 보고 "잘 보일 것"이라고 단언하지 않는다. 자동 측정 PASS는 시각 품질 PASS가 아니다(판정 형식은 `references/verdict-format.md`).
 7. 개선: 관찰된 문제만 1라운드 고친다. 새 요구를 임의로 추가하지 않는다. 고친 뒤 같은 폭에서 다시 렌더링해 소견을 갱신한다. 이 1라운드가 반복 상한이다. 전과 후의 "나아진 것 / 잃은 것" 기준은 `references/evidence.md` 렌더 검토 절차 4번을 따른다.
@@ -227,7 +228,7 @@ metadata:
 - `references/graphic.md`: 장식 그래픽·브랜드 그래픽 작업
 - `references/motion.md`: 모션·전환 작업
 - `references/media.md`: 미디어·영상 작업
-- `references/pilot-io.md`: Finance 그래픽 시범(RPL-445) 입출력 계약. 시범 작업일 때만 읽는다.
+- `references/pilot-io.md`: Finance 그래픽 시범 입출력 계약. 시범 작업일 때만 읽는다.
 - `references/tools.md`: 도구 가용성과 대체 경로. 외부 도구를 쓰기 전에만 읽는다.
 - `references/case-index.md`: design-system 사례를 조회하는 방법(정본 HEAD 확인 → `docs/cases/README.md`)을 볼 때
 - `references/ds-canon-map.md`, `references/profiles.md`, `references/external-interface.md`: DS 정본 연결·프로필·외부 입출력 계약. 제작 전 연결 확인과 external 요청 때만 읽는다
