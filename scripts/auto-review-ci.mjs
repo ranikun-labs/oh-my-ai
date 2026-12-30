@@ -17,7 +17,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isAdvisoryBlockedPath } from "./lib/auto-review.mjs";
-import { COVERAGE_ITEMS, buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
+import { COVERAGE_ITEMS, MAX_OUTPUT_ALLOWED, STOP_REASONS, buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
+import { readSseMessage } from "./lib/auto-review-stream.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
 
 export const API_URL = "https://api.anthropic.com/v1/messages";
@@ -47,6 +48,8 @@ export const PURPOSE_REASON = Object.freeze({
 });
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const TIMEOUT_MS = 120000;
+// RPL-541 deep output cap: 스트리밍 응답(4096 초과 상한)의 전체 제한. 연결·읽기 전체가 이 안에 끝나야 한다.
+export const STREAM_TIMEOUT_MS = 900000;
 const ADVISORY_HEADLINE = "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님";
 
 function defaultGit(args) {
@@ -77,6 +80,11 @@ function base(extra) {
     model: { requested: null, observed: null },
     effort: { requested: null, observed: null },
     usage: { input_tokens: null, output_tokens: null },
+    // RPL-541 deep output cap: 추론 토큰과 최종 답 토큰(출력 - 추론). 추론 토큰을 모르면 둘 다 UNKNOWN 이다.
+    reasoning: { thinking_tokens: null, answer_tokens: null },
+    // RPL-541 deep output cap: 요청한 출력 상한(설정이 없으면 4096)과 종료 사유(정해진 목록 밖이면 UNKNOWN).
+    output_cap: { requested: null },
+    stop_reason: null,
     // RPL-541 coverage: 프롬프트 버전, 호출 소요 시간(ms, 호출 전후 시각 차이. 호출이 없었으면 null), 확인 범위(응답 검증을 통과한 뒤에만 채운다).
     prompt_version: null,
     api_duration_ms: null,
@@ -291,9 +299,17 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   const effort = effortRaw === "" ? EFFORT_DEFAULT : effortRaw;
   if (!EFFORT_ALLOWED.includes(effort)) return out({ status: "NOT_RUN", reason: "추론 강도 설정 오류(AI_REVIEW_EFFORT)" });
   ctx.effort = { requested: effort, observed: null };
+  // RPL-541 deep output cap: 출력 상한(AI_REVIEW_MAX_TOKENS). 비어 있으면 4096, 허용 값(4096·16000·32000) 밖이면 호출 0회로 NOT_RUN 이다(조용히 바꾸지 않는다).
+  const maxRaw = typeof env.AI_REVIEW_MAX_TOKENS === "string" ? env.AI_REVIEW_MAX_TOKENS.trim() : "";
+  const maxOutput = maxRaw === "" ? String(MAX_TOKENS) : maxRaw;
+  if (!MAX_OUTPUT_ALLOWED.includes(maxOutput)) return out({ status: "NOT_RUN", reason: "출력 상한 설정 오류(AI_REVIEW_MAX_TOKENS)" });
+  const maxOutputTokens = Number(maxOutput);
+  // 4096 을 넘는 상한은 스트리밍으로 받는다(긴 비스트리밍 응답은 머리글 대기 시간 제한에 걸린다). 4096 은 이전 방식 그대로다.
+  const streamed = maxOutputTokens > MAX_TOKENS;
+  ctx.output_cap = { requested: maxOutputTokens };
   const scopeOf = () => (ctx.scope.kind === "DELTA" ? { kind: "DELTA", prevHead: ctx.scope.prev_head } : null);
   const purposeArg = purposeRead.status === "전달" ? purposeRead.text : null;
-  const requestFor = (patchFiles) => buildReviewRequest({ pr: ctx.pr, headSha, files: patchFiles, model, effort, maxInputBytes: MAX_INPUT_BYTES, maxTokens: MAX_TOKENS, scope: scopeOf(), purpose: purposeArg });
+  const requestFor = (patchFiles) => buildReviewRequest({ pr: ctx.pr, headSha, files: patchFiles, model, effort, maxInputBytes: MAX_INPUT_BYTES, maxTokens: maxOutputTokens, scope: scopeOf(), purpose: purposeArg, stream: streamed });
   let built = requestFor(files);
   if (!built.blocked) ctx.diff_context = { lines: DIFF_CONTEXT_LINES, fallback: false };
   // 입력 상한(명시 필드 overLimit)을 넘었을 때만 문맥을 3줄로 줄여 한 번 더 만든다. 그래도 넘으면 BLOCKED, 호출 0회.
@@ -327,21 +343,30 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       method: "POST",
       headers: { authorization: `Bearer ${ex.token}`, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json" },
       body: JSON.stringify(built.request),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(streamed ? STREAM_TIMEOUT_MS : TIMEOUT_MS),
     });
-    apiMs = Math.max(0, clock() - callStart);
   } catch {
     apiMs = Math.max(0, clock() - callStart);
     // 오류 원문은 싣지 않는다.
     return out({ status: "ERROR", reason: "네트워크 오류", api_calls: 1, failure: classifyApiFailure({ networkError: true }) });
   }
 
+  // 스트리밍이면 SSE 를 끝까지 읽어 비스트리밍 응답과 같은 모양으로 모은다. HTTP 오류는 JSON 본문이라 그대로 읽는다.
   let payload = null;
-  try {
-    payload = await res.json();
-  } catch {
-    payload = null;
+  let streamFailure = null;
+  if (res.ok === true && streamed) {
+    const got = await readSseMessage(res.body);
+    if (got.ok) payload = got.message;
+    else streamFailure = got;
+  } else {
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
   }
+  // API 소요 시간은 응답 머리글이 아니라 본문을 끝까지 읽은 뒤까지로 잰다.
+  apiMs = Math.max(0, clock() - callStart);
   const intOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
   // 토큰 수는 예외가 나도 얻을 수 있는 만큼 읽는다(호출은 이미 1회 끝났다).
   const readUsage = (p) => {
@@ -351,9 +376,26 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       return { input_tokens: null, output_tokens: null };
     }
   };
+  // RPL-541 deep output cap: 추론 토큰은 usage.output_tokens_details.thinking_tokens 가 있을 때만 안다. 최종 답 토큰은 출력에서 추론을 뺀 값이고, 추론을 모르면 UNKNOWN 이다.
+  const readReasoning = (p) => {
+    try {
+      const output = intOrNull(p?.usage?.output_tokens);
+      const thinking = intOrNull(p?.usage?.output_tokens_details?.thinking_tokens);
+      const answer = thinking !== null && output !== null && output >= thinking ? output - thinking : null;
+      return { thinking_tokens: thinking, answer_tokens: answer };
+    } catch {
+      return { thinking_tokens: null, answer_tokens: null };
+    }
+  };
+  // 종료 사유는 정해진 목록 값만 그대로 쓰고, 그 밖이거나 없으면 null(UNKNOWN)이다.
+  const stopOf = (p) => (STOP_REASONS.includes(p?.stop_reason) ? p.stop_reason : null);
   // RPL-541 R1: 응답을 받은 뒤의 처리(검증·정리·결과 만들기)가 어떤 예외를 내도 호출 1회, 마커, 토큰 수를 남긴다.
   // 예외 원문은 결과·코멘트에 싣지 않는다(고정 사유만).
   try {
+    if (streamFailure) {
+      // 스트림이 중간에 끊겼다. 부분 답은 판정에 쓰지 않고, 받은 토큰과 종료 사유만 남긴다. 재호출은 없다.
+      return out({ status: "ERROR", reason: `응답이 중간에 끊김(검수 미완료, 요금이 발생했을 수 있음): ${streamFailure.kind}`, api_calls: 1, usage: readUsage(streamFailure.partial), reasoning: readReasoning(streamFailure.partial), stop_reason: stopOf(streamFailure.partial), model: { requested: model, observed: typeof streamFailure.partial.model === "string" ? streamFailure.partial.model : null } });
+    }
     if (!res.ok) {
       const message = typeof payload?.error?.message === "string" ? payload.error.message : "";
       return out({ status: "ERROR", reason: `API 오류 상태 ${res.status}`, api_calls: 1, failure: classifyApiFailure({ status: res.status, message }) });
@@ -362,7 +404,7 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
     const parsed = parseReviewResponse(payload, built.meta.changedPaths);
     const usage = readUsage(payload);
     if (parsed.status !== "OK") {
-      return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, model: { requested: model, observed: parsed.model } });
+      return out({ status: "ERROR", reason: `응답 검증 실패: ${parsed.reason}`, api_calls: 1, usage, reasoning: readReasoning(payload), stop_reason: stopOf(payload), model: { requested: model, observed: parsed.model } });
     }
     const c = parsed.counts;
     // RPL-541 품질: 맥락 목록이나 미확인 항목(NOT_CHECKED)이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE 다. 못 본 부분이 있는 HEAD 가 DELTA 기준점이 되지 않게 하고, 지적과 verdict 는 그대로 보인다.
@@ -394,6 +436,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
       model: { requested: model, observed: parsed.model },
       effort: { requested: effort, observed: parsed.effortObserved },
       usage,
+      reasoning: readReasoning(payload),
+      stop_reason: stopOf(payload),
     });
   } catch {
     return out({ status: "ERROR", reason: "응답 처리 중 예외(원문은 기록하지 않음)", api_calls: 1, usage: readUsage(payload), model: { requested: model, observed: null } });
@@ -536,6 +580,10 @@ export function renderComment(r) {
     `- 요청 모델: ${codeText(r.model?.requested, 100)}`,
     `- 관측 모델: ${codeText(r.model?.observed, 100)}`,
     `- 토큰: 입력 ${show(r.usage?.input_tokens)} / 출력 ${show(r.usage?.output_tokens)}`,
+    `- 출력 상한: 요청 ${show(r.output_cap?.requested)}`,
+    `- 종료 사유: ${show(r.stop_reason)}`,
+    `- 추론 토큰: ${show(r.reasoning?.thinking_tokens)}`,
+    `- 최종 답 토큰: ${show(r.reasoning?.answer_tokens)}`,
     `- 추론 강도: 요청 ${show(r.effort?.requested)} / 실제 ${show(r.effort?.observed)}`,
     `- 프롬프트 버전: ${show(r.prompt_version)}`,
     `- API 소요 시간: ${durationText(r.api_duration_ms)}`,
