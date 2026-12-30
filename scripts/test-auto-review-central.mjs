@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-541 중앙 실행 판정 시험. 가짜 facts·가짜 transport 만 쓴다. 네트워크·실제 모델 호출 없음.
 import assert from "node:assert/strict";
-import { CENTRAL_REPOS, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, classifyCentralPath, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const HEAD = "a".repeat(40);
 const OTHER = "c".repeat(40);
@@ -243,5 +243,69 @@ const MINOR9_BLOCKED = [
   "docs/dev-release-pipeline.md",
 ];
 for (const p of MINOR9_BLOCKED) t(`MINOR-9 차단(허용 목록 문서라도 단어 차단): ${p}`, () => assert.equal(isCentralBlockedPath(p), true, p));
+
+// RPL-541 범위 확대: 깊이별 등급(light 는 기존 허용 목록, deep 은 막음·고위험·일반 3등급)
+const DEEP_TABLE = [
+  ["src/main/kotlin/App.kt", "일반"],
+  ["docs/a.md", "일반"],
+  ["src/test/x.kt", "일반"],
+  ["config/app.yml", "일반"],
+  ["Dockerfile", "일반"],
+  ["scripts/run", "일반"],
+  ["bin/tool", "일반"],
+  ["scripts/run.mjs", "일반"],
+  ["src/auth/Login.kt", "고위험"],
+  [".github/workflows/ci.yml", "고위험"],
+  ["infra/main.tf", "고위험"],
+  ["db/V1__x.sql", "고위험"],
+  ["logo.png", "막음"],
+  ["config/.env", "막음"],
+  ["keys/server.pem", "막음"],
+  ["tools/run", "막음"],
+  ["data/x.unknownext", "막음"],
+];
+for (const [p, tier] of DEEP_TABLE) {
+  t(`deep 등급 ${tier}: ${p}`, () => {
+    const c = classifyCentralPath(p, "deep");
+    assert.equal(c.tier, tier, p);
+    assert.equal(c.allowed, tier !== "막음", p);
+  });
+}
+t("deep 대소문자 변형: 고위험 판정은 대소문자 무시", () => assert.equal(classifyCentralPath("src/AUTH/x.kt", "deep").tier, "고위험"));
+t("deep 대소문자 변형: 확장자는 대소문자 무시해 일반", () => assert.equal(classifyCentralPath("src/main/A.KT", "deep").tier, "일반"));
+t("light 는 일반 코드 차단(기존 허용 목록)", () => {
+  assert.equal(classifyCentralPath("src/main/kotlin/App.kt", "light").allowed, false);
+  assert.equal(classifyCentralPath("scripts/run.mjs", "light").allowed, false);
+  assert.equal(classifyCentralPath("docs/a.md", "light").allowed, true);
+});
+t("deep 경로 우회(.., 역슬래시, 절대 경로)는 막음", () => {
+  for (const p of ["src/../secret.kt", "src\\x.kt", "/etc/x.kt", "a//b.kt"]) assert.equal(classifyCentralPath(p, "deep").allowed, false, p);
+});
+t("이름 변경의 옛 경로가 막힘이면 전체가 막힘", () => {
+  const j = judgeCentralPaths(["docs/x.md", "config/.env"], "deep");
+  assert.equal(j.ok, false);
+  assert.ok(j.reasons[0].includes("막음"));
+});
+t("deep 고위험은 허용되고 고위험 목록으로 표시", () => {
+  const j = judgeCentralPaths(["src/auth/Login.kt", "docs/a.md"], "deep");
+  assert.equal(j.ok, true);
+  assert.deepEqual(j.high_risk, ["src/auth/Login.kt"]);
+});
+t("막힘 사유는 등급과 파일 경로 최대 3개", () => {
+  const j = judgeCentralPaths(["a.png", "b.png", "c.png", "d.png"], "deep");
+  assert.equal(j.ok, false);
+  assert.ok(j.reasons[0].includes("막음"));
+  assert.equal((j.reasons[0].match(/막음 /g) ?? []).length, 3);
+  assert.equal(j.reasons[0].includes("d.png"), false);
+});
+t("deep 결정: 고위험 파일 수가 결정 객체에 남는다", () => {
+  const r = decideCentralRun({ repo: REPO, pr: 12, depth: "deep", head: HEAD, facts: okFacts, paths: ["src/auth/Login.kt", "docs/a.md"], priorRuns: [] });
+  assert.equal(r.call, true);
+  assert.equal(r.highRisk.length, 1);
+});
+t("deep 비공개 파일은 막음(호출 0회)", () => {
+  const r = decideCentralRun({ repo: REPO, pr: 12, depth: "deep", head: HEAD, facts: okFacts, paths: ["src/main/a.kt", "config/credentials.json"], priorRuns: [] });
+  assert.equal(r.call, false);
+});
 
 console.log(`OK ${passed} checks`);
