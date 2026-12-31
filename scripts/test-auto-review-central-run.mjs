@@ -430,18 +430,18 @@ await t("로그: 시작·끝 표시 줄이 순서대로 있고 본문은 그 사
 
 await t("로그 모델 일치: 요청과 관측이 같으면 예", () => {
   const lines = logLines(renderLogBlock("", { model: { requested: "claude-x-1", observed: "claude-x-1" } }));
-  assert.ok(lines.includes(`${PREFIX}- 모델 일치: 예`));
+  assert.ok(lines.includes(`${PREFIX}- 모델 식별자 문자열 일치: 예`));
 });
 
 await t("로그 모델 일치: 다르면 아니오", () => {
   const lines = logLines(renderLogBlock("", { model: { requested: "claude-x-1", observed: "claude-x-2" } }));
-  assert.ok(lines.includes(`${PREFIX}- 모델 일치: 아니오`));
+  assert.ok(lines.includes(`${PREFIX}- 모델 식별자 문자열 일치: 아니오`));
 });
 
 await t("로그 모델 일치: 하나라도 비어 있거나 없으면 UNKNOWN", () => {
   for (const r of [{ model: { requested: "a", observed: null } }, { model: { requested: "", observed: "a" } }, { model: { requested: "  ", observed: "  " } }, {}, null]) {
     const lines = logLines(renderLogBlock("", r));
-    assert.ok(lines.includes(`${PREFIX}- 모델 일치: UNKNOWN`), JSON.stringify(r));
+    assert.ok(lines.includes(`${PREFIX}- 모델 식별자 문자열 일치: UNKNOWN`), JSON.stringify(r));
   }
 });
 
@@ -462,14 +462,56 @@ await t("main 하위 프로세스: 상태 줄 뒤에 결과 블록이 나오고,
   assert.equal(lines[0], "auto-review-central: BLOCKED");
   assert.equal(lines[1], `${PREFIX}===== 결과 시작 =====`);
   assert.ok(lines.some((l) => l.startsWith(`${PREFIX}- 상태: BLOCKED`)));
-  assert.ok(lines.includes(`${PREFIX}- 모델 일치: UNKNOWN`));
+  assert.ok(lines.includes(`${PREFIX}- 모델 식별자 문자열 일치: UNKNOWN`));
   assert.ok(lines.includes(`${PREFIX}===== 결과 끝 =====`));
   assert.ok(!r.stdout.includes("<!--"));
   const text = readFileSync(summary, "utf8");
   assert.ok(text.startsWith(`- 대상 저장소·PR: ${REPO}#${PR}\n- 고위험 파일: UNKNOWN개.`), text.slice(0, 200));
   assert.ok(text.includes("- 상태: BLOCKED"));
+  assert.ok(text.includes("- 요청 모델: ") && text.includes("- 관측 모델: "));
   assert.ok(text.includes("<!-- auto-review-advisory"));
   assert.ok(!text.includes("[검수]"));
+  assert.ok(!r.stdout.includes("- 요청 모델: UNKNOWN"));
+  assert.ok(lines.includes(`${PREFIX}- 요청 모델: (로그에서 가림)`));
+});
+
+// ---- RPL-541 MINOR-1·MINOR-2 (외부 검수): 로그의 모델 값 가림, 일치 줄 이름 ----
+await t("가림: 요청·관측 모델 줄은 값 대신 고정 문구이고, 요청과 다른 관측 모델명도 로그에 없다", () => {
+  const md = "- 요청 모델: claude-req-AAA\n- 관측 모델: claude-obs-BBB\n";
+  const out = renderLogBlock(md, { model: { requested: "claude-req-AAA", observed: "claude-obs-BBB" } });
+  const lines = logLines(out);
+  assert.ok(lines.includes(`${PREFIX}- 요청 모델: (로그에서 가림)`));
+  assert.ok(lines.includes(`${PREFIX}- 관측 모델: (로그에서 가림)`));
+  assert.ok(!out.includes("claude-req-AAA") && !out.includes("claude-obs-BBB"));
+});
+await t("가림: 표시용으로 잘리거나 감싸진 모델 값도 두 줄 전체가 고정 문구로 바뀐다", () => {
+  const md = "- 관측 모델: `claude-obs-BB…` (표시 변형)\n";
+  const out = renderLogBlock(md, { model: { requested: "claude-req-AAA", observed: "claude-obs-BBB" } });
+  assert.ok(logLines(out).includes(`${PREFIX}- 관측 모델: (로그에서 가림)`));
+  assert.ok(!out.includes("claude-obs"));
+});
+await t("가림: 값이 비었거나 UNKNOWN이어도 같은 고정 문구를 쓴다", () => {
+  const md = "- 요청 모델: UNKNOWN\n- 관측 모델: \n";
+  const lines = logLines(renderLogBlock(md, { model: { requested: "", observed: null } }));
+  assert.ok(lines.includes(`${PREFIX}- 요청 모델: (로그에서 가림)`));
+  assert.ok(lines.includes(`${PREFIX}- 관측 모델: (로그에서 가림)`));
+});
+await t("가림: 지적 본문의 모델 식별자도 가리고, 긴 식별자가 짧은 식별자의 앞부분이어도 모두 가려진다", () => {
+  const md = "지적: claude-x-long 과 claude-x 를 혼동\n";
+  const out = renderLogBlock(md, { model: { requested: "claude-x", observed: "claude-x-long" } });
+  assert.ok(!out.includes("claude-x"), out);
+  assert.ok(logLines(out).includes(`${PREFIX}지적: (모델 식별자 가림) 과 (모델 식별자 가림) 를 혼동`));
+});
+await t("일치 줄: 새 이름 '- 모델 식별자 문자열 일치'를 쓰고 예전 이름은 쓰지 않는다", () => {
+  const out = renderLogBlock("", { model: { requested: "a-1", observed: "a-1" } });
+  assert.ok(logLines(out).includes(`${PREFIX}- 모델 식별자 문자열 일치: 예`));
+  assert.ok(!out.includes("- 모델 일치:"));
+});
+await t("요약 유지: renderComment 는 요청·관측 모델 줄을 그대로 낸다(가림은 로그 블록에서만)", async () => {
+  const { renderComment } = await import("./auto-review-ci.mjs");
+  const md = renderComment({ status: "COMPLETED", model: { requested: "claude-req-AAA", observed: "claude-obs-BBB" } });
+  assert.ok(md.includes("- 요청 모델:") && md.includes("claude-req-AAA"));
+  assert.ok(md.includes("- 관측 모델:") && md.includes("claude-obs-BBB"));
 });
 
 console.log(`OK ${passed} checks`);
