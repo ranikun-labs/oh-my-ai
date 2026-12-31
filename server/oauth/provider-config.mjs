@@ -18,6 +18,7 @@ import { accountReasonCode, logRefusal, OAUTH_TOKEN_EVENT } from "./refusal-log.
 import { BIND_COOKIE_NAME } from "./bind.mjs";
 import { StorageUnavailableError } from "./dynamo-adapter.mjs";
 import { hasDocumentScope, supportedScopes } from "./document-scopes.mjs";
+import { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI } from "./official-clients.mjs";
 
 // 계정 판정이 "이 계정으로는 발급·갱신하지 않는다"로 보는 사유. 이 사유면 findAccount는 undefined를 돌려 발급을 거부한다.
 // 그 밖의 거부(유휴·절대 수명, 차단 시각)는 grant를 폐기하고 invalid_grant를 던진다. 읽기 실패는 StorageUnavailableError(503)다.
@@ -64,9 +65,8 @@ export function normalizeClientMetadata(meta, { documentScopes = false } = {}) {
 // redirect_uri 허용 목록 (RPL-448 §4). 이 밖의 URI는 등록도 인가 요청도 거부한다.
 //   - Claude 콜백: 정확히 일치해야 한다.
 //   - 루프백: http, 호스트 127.0.0.1·localhost·[::1], 포트는 무시(oidc-provider native 규칙), 경로·쿼리는 등록 값과 같아야 한다.
-export const CLAUDE_CALLBACK_URI = "https://claude.ai/api/mcp/auth_callback";
-// ChatGPT Custom MCP 고정 콜백(Owner 2026-12-16 승인, V0.1). 정확히 일치만 허용한다. 접두사·와일드카드·쿼리 허용 금지.
-export const CHATGPT_CALLBACK_URI = "https://chatgpt.com/connector_platform_oauth_redirect";
+//   - ChatGPT 콜백: 정확히 일치해야 한다. 두 값의 원본은 official-clients.mjs다.
+export { CHATGPT_CALLBACK_URI, CLAUDE_CALLBACK_URI };
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export function isLoopbackRedirectUri(uri) {
@@ -84,7 +84,8 @@ const DAY = 24 * 60 * 60;
 
 /**
  * @param {object} options
- * @param {Array<object>} options.clients 정적 클라이언트 등록 목록 (CIMD는 이 PR 범위 밖, NOT_RUN)
+ * @param {Array<object>} options.clients 정적 클라이언트 등록 목록
+ * @param {boolean} [options.officialClients] 공식 앱 주소 등록이 켜졌는지(RPL-605). 켜지면 CIMD 지원을 알리고 토큰 인증 방식을 none으로 한정한다.
  * @param {string} options.resourceId MCP 리소스 식별자(aud)
  * @param {{jwks: object, cookieKeys: string[]}} options.keys loadProviderKeys 결과
  * @param {Function} options.adapter adapterFor(model) 팩토리
@@ -157,7 +158,7 @@ export function buildInteractionPolicy(consent, { loginFreshSeconds = LOGIN_FRES
   return policy;
 }
 
-export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, authStartRecorder, documentScopes = false }) {
+export function createProviderConfig({ clients, resourceId, keys, adapter, consent, accountStore, lifetimes = {}, now = () => Math.floor(Date.now() / 1000), interactionBase, authStartRecorder, documentScopes = false, officialClients = false }) {
   if (!Array.isArray(clients) || clients.length === 0) throw new Error("클라이언트 등록이 없다");
   if (authStartRecorder !== undefined && typeof authStartRecorder !== "function") throw new Error("인가 시작 기록 주입이 함수가 아니다");
   const normalized = clients.map((c) => normalizeClientMetadata(c, { documentScopes }));
@@ -214,6 +215,9 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     },
     clients: normalized,
     adapter,
+    // RPL-605: 공식 앱은 client_id_metadata_document_supported를 보고 자기 주소를 client_id로 보낸다. 라이브러리의 CIMD 기능(외부 문서 가져오기)은
+    // 아래 features에서 계속 꺼 두고, 광고만 더한다. none만 광고해야 앱이 private_key_jwt나 다른 문서를 고르지 않는다.
+    ...(officialClients === true ? { clientAuthMethods: ["none"], discovery: { client_id_metadata_document_supported: true } } : {}),
     jwks: keys.jwks,
     cookies: {
       keys: keys.cookieKeys,
@@ -269,7 +273,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     // 다른 경로(RT 재사용 탐지 등)의 grant 폐기 기본값은 그대로 둔다. 근거: oidc-provider 9.16.1 lib/helpers/defaults.js:566-570(route === 'revocation'으로 구분).
     revokeGrantPolicy: (ctx) => ctx.oidc.route !== "revocation",
     features: {
-      // CIMD는 지원하지 않는다(1차). 광고를 끄고 ack를 고정한다. 실제 수용·SSRF 방어는 2차 작업이다(NOT_RUN).
+      // 문서를 가져오는 CIMD 기능은 켜지 않는다. 공식 앱 두 개는 고정 등록으로 받는다(official-clients.mjs, RPL-605).
       clientIdMetadataDocument: { enabled: false, ack: "draft-03" },
       devInteractions: { enabled: false },
       introspection: { enabled: false },

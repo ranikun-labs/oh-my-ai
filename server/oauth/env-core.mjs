@@ -2,6 +2,7 @@
 // 조립(assemble.mjs)과 조립 전 PRM 응답(lambda-handler.mjs)이 같은 판정을 쓴다.
 
 import { documentScopesSince } from "./document-scopes.mjs";
+import { isOfficialClientId, officialClientsEnabled } from "./official-clients.mjs";
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -23,6 +24,8 @@ export const OAUTH_OPTIONAL_ENV_NAMES = Object.freeze({
   handoffTable: "OAUTH_HANDOFF_TABLE",
   // RPL-605: ChatGPT 전용 정적 공개 클라이언트 식별자. 없으면 ChatGPT 클라이언트를 등록하지 않는다(fail-closed).
   chatgptClientId: "OAUTH_CHATGPT_CLIENT_ID",
+  // RPL-605: 공식 앱 주소를 client_id로 받는 스위치(official-clients.mjs). 정확히 "on"일 때만 켜진다. 발효 전, 기본 꺼짐.
+  officialClientIds: "OAUTH_OFFICIAL_CLIENT_IDS",
 });
 
 // 클라이언트 식별자 형식(G3 로그인 쿼리 형식과 같다, login-start.mjs CLIENT_ID_RE와 동일).
@@ -80,5 +83,8 @@ export function readOAuthCoreEnv(env, now) {
   const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
   if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
   const chatgptClientId = chatgptClientIdRaw;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, documentScopes: since !== null, documentScopesSince: since };
+  // RPL-605: 스위치가 켜졌는데 기존 고정 식별자가 공식 주소와 같으면 같은 앱이 두 번 등록된다. 설정 오류로 닫는다(503).
+  const officialClients = officialClientsEnabled(env[OAUTH_OPTIONAL_ENV_NAMES.officialClientIds]);
+  if (officialClients && isOfficialClientId(clientId)) return null;
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, officialClients, documentScopes: since !== null, documentScopesSince: since };
 }

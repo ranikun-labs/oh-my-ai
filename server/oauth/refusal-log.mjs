@@ -159,6 +159,15 @@ export function onGrantError(ctx, err, opts = {}) {
   }
 }
 
+/**
+ * /authorize 거절의 오류 코드를 요청 범위에 남긴다(RPL-605). 등록되지 않은 client_id(invalid_client)와 redirect_uri(invalid_redirect_uri)를 구분한다.
+ * 고정 목록의 코드만 쓰고 주소·식별자·설명문은 남기지 않는다. 줄은 logHttpRefusal이 쓴다.
+ */
+export function onAuthorizationError(ctx, err) {
+  const st = scope.getStore();
+  if (st && OAUTH_ERROR_CODES.includes(err?.error)) st.authorizationError = err.error;
+}
+
 /** 인스턴스 공통 상한(종류별)을 거쳐 표준 오류로 한 줄 쓴다. 창이 넘어가면 생략 표시를 다시 쓴다. */
 function emitRefusal(rec, bucket, opts = {}) {
   // 표준 출력은 응답 채널로 남긴다. 사유 줄은 표준 오류로 쓴다(CloudWatch에는 같이 남는다).
@@ -214,9 +223,11 @@ export function oauthErrorCode(body) {
 export function logHttpRefusal(status, path, body, opts = {}) {
   try {
     if (!Number.isInteger(status) || status < 400 || status > 499) return;
+    const fromBody = oauthErrorCode(body);
     const rec = {
       level: "info", event: HTTP_REFUSAL_EVENT, status,
-      route: httpRouteKind(path, opts.loginCallbackPath), error: oauthErrorCode(body),
+      route: httpRouteKind(path, opts.loginCallbackPath),
+      error: fromBody === "unknown" ? scope.getStore()?.authorizationError ?? "unknown" : fromBody,
     };
     emitRefusal(rec, "anon", opts);
   } catch {
