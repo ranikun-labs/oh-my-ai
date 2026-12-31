@@ -242,7 +242,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 ## DEV Lambda 자동 배포 (RPL-647, 기본 꺼짐)
 
 - 대상: OAuth 함수(`devai-oauth`)와 MCP 함수(`devai-mcp`). 자동 배포 호출자는 `.github/workflows/dev-lambda-auto-deploy.yml`, 되돌리기 호출자는 `.github/workflows/dev-lambda-rollback.yml`이다.
-- 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `ffa9bed`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
+- 배포 본체는 platform-infra의 재사용 워크플로이며 커밋 `412c089e`로 고정했다. 입력·상태값·되돌리기 절차는 platform-infra `docs/dev-lambda-release.md` 12절이 정본이다.
 - 동작: dev에 push될 때마다 스위치가 켜져 있으면 전체 시험(baseline과 같은 명령)을 돌리고, 같은 커밋에서 두 함수 ZIP을 한 번씩 빌드해 배포를 요청한다. 경로 필터는 없다. 바뀌지 않은 함수는 도구가 `already_deployed`로 끝낸다.
 - 스위치가 꺼져 있으면 시험·빌드·배포·되돌리기를 시작하지 않는다. summary에 "SKIPPED"만 남으며, 이는 성공이 아니다.
 
@@ -261,20 +261,21 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 
 1. Owner가 켜기를 승인하고, 실계정 시험이 끝났다고 확인했다.
 2. 두 함수에 별칭 `live`가 있고 공개 API 연결이 `live`를 가리킨다. 지금은 별칭이 없어 재사용 워크플로가 쓰기 전에 멈춘다(platform-infra 문서 12.5절). 이 전환은 AWS 변경이라 Owner 승인 뒤 사람이 한다.
-3. 재사용 워크플로의 호출 역할, 신뢰 정책(환경 이름과 워크플로 커밋 고정), S3 아티팩트 버킷이 준비됐다(platform-infra 문서 5절·7절).
-4. 환경 두 개(`dev-lambda-devai-oauth`, `dev-lambda-devai-mcp`)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다.
-   - 배포 브랜치는 `dev`만 허용한다.
-   - 필수 검토자 유무는 Owner가 정한다.
+3. 고정 커밋 `412c089e`의 공용 워크플로가 쓰는 제품별 역할 `dev-lambda-release-devai-oauth`, `dev-lambda-release-devai-mcp`, S3 아티팩트 버킷, 신뢰 정책(환경 `dev-lambda`와 워크플로 커밋 고정)이 준비됐다(platform-infra 문서 5절·7절).
+4. 공용 환경 `dev-lambda`(저장소당 1개)를 스위치보다 먼저 만든다. 환경이 없으면 GitHub가 보호 규칙 없이 만들 수 있다. 이미 있으면 보호 규칙을 덮어쓰지 않는다.
+   - 배포 브랜치는 `dev`만 허용한다(코드도 호출 ref가 `refs/heads/dev`일 때만 진행한다).
+   - 배포마다 검토자 승인은 없다. 스위치(`DEV_LAMBDA_RELEASE_ENABLED`)와 제품별 역할이 경계다.
+   - 새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
 5. 스위치를 켜기 전에 되돌리기 workflow(`dev-lambda-rollback.yml`)를 dev 브랜치에서 한 번 실행한다. 스위치가 꺼져 있으므로 결과는 SKIPPED(되돌리지 않음)여야 한다. 이 결과로 workflow가 실행되는지 확인한다.
 6. 변수는 읽는 작업 위치에 맞춰 넣는다.
    - 저장소 변수(repository): `DEV_LAMBDA_RELEASE_ENABLED`(스위치, 마지막에 `true`). 자동 배포와 되돌리기가 함께 읽는다. 같은 이름을 환경에 두지 않는다.
    - 저장소 변수(repository): `DEV_LAMBDA_AUTO_DEPLOY_HOLD`(보류). 빈 값 또는 `false`가 평소다. `true`면 자동 배포만 SKIPPED(보류 중)로 끝나고 되돌리기는 영향받지 않는다. 그 밖의 값은 안전하게 배포하지 않는다(보류). 배포 직전 조건에서도 다시 본다.
    - 저장소 변수(repository): `DEV_LAMBDA_DEVAI_OAUTH_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_OAUTH_DB_APPLIED_SHA_PARAMETER`, `DEV_LAMBDA_DEVAI_MCP_DB_PATH_REGEX`, `DEV_LAMBDA_DEVAI_MCP_DB_APPLIED_SHA_PARAMETER`. 호출자 작업이 `with`로 읽는다. 비어 있으면 릴리스가 거절된다(fail closed).
-   - 환경 변수(각 `dev-lambda-devai-*` 환경): `DEV_LAMBDA_RELEASER_ROLE_ARN`, `DEV_LAMBDA_ARTIFACT_BUCKET`, `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`. 재사용 워크플로의 배포·되돌리기 작업이 환경을 지정해 읽는다. 환경마다 값이 다를 수 있다.
+   - 저장소 변수(repository): `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`, `DEV_LAMBDA_ARTIFACT_BUCKET`. `DEV_AWS_ACCOUNT_ID`는 환경을 붙이지 않은 확인 작업이 먼저 읽으므로 환경에만 두면 배포와 되돌리기가 거절된다. 역할 주소는 공용 도구가 계산하므로 `DEV_LAMBDA_RELEASER_ROLE_ARN`은 넣지 않는다.
 
 ### 켜는 순서
 
-1. 담당별로 준비한다. Owner는 승인과 검토자 유무를 정한다. 인프라 담당은 역할·버킷·신뢰 정책을 만든다. 저장소 관리자는 환경과 변수를 넣는다.
+1. 담당별로 준비한다. Owner는 켜기를 승인한다. 인프라 담당은 역할·버킷·신뢰 정책을 만든다. 저장소 관리자는 저장소 변수를 넣는다. 배포 환경은 공용 `dev-lambda` 하나이며 제품별 환경 이름을 만들지 않는다.
 2. 두 함수의 현재 `live` 버전을 기록한다(읽기만: `aws lambda get-alias`).
 3. 저장소 변수 `DEV_LAMBDA_RELEASE_ENABLED`를 `true`로 준다.
 4. 다음 dev push에서 Owner가 첫 실행을 지켜본다. 시험, 빌드, 함수별 summary 줄을 확인한다.
@@ -286,11 +287,12 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
 - 되돌리는 순서(스위치가 켜져 있을 때). 되돌린 뒤 무관한 dev push가 문제 버전을 다시 배포하지 않게 한다.
   1. 보류를 켠다: `DEV_LAMBDA_AUTO_DEPLOY_HOLD=true`.
   2. Actions에서 진행 중인 자동 배포 실행이 끝났는지 확인한다. 끝나기 전에 되돌리면 두 실행이 겹친다.
-  3. `DEV Lambda rollback (manual)` workflow를 실행한다. Run workflow의 브랜치는 `dev`만 쓴다. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다. 환경 `dev-lambda-devai-*`의 승인이 필요하면 승인한다.
+  3. `DEV Lambda rollback (manual)` workflow를 실행한다. Run workflow의 브랜치는 `dev`만 쓴다. `product`(devai-oauth 또는 devai-mcp), `rollback_version`(게시된 숫자 버전), `reason`(한 줄, 200바이트 이하)을 적는다. `confirm_config_diff`는 대상 버전과 현재 설정이 다르고 사람이 확인했을 때만 `true`로 한다. 공용 환경 `dev-lambda`에는 배포마다 검토자 승인이 없으므로 승인 단계는 없다.
   4. 고친 커밋을 dev에 병합한다.
   5. 보류를 해제한다: `DEV_LAMBDA_AUTO_DEPLOY_HOLD=false`.
   6. 다음 dev push에서 고친 커밋이 배포된다.
 - 되돌리기는 별칭 `live`만 옮긴다. 코드는 바꾸지 않으며, 대상 버전이 현재 데이터 형식과 맞는지는 실행하는 사람이 먼저 확인한다. 보류 변수는 되돌리기에 영향을 주지 않는다.
+- 옛 실행(예전 커밋의 자동 배포·되돌리기)을 다시 실행하지 않는다. 예전 고정 버전이 돌거나 옛 이름의 환경이 보호 없이 생길 수 있다.
 - 되돌리기 결과 판단:
   - 대기 중인 되돌리기는 새 배포 요청에 밀려 취소될 수 있다. 취소되면 다시 실행한다.
   - 상태가 `blocked_db_migration`이면 별칭은 옮기지 않은 것이다. 전제(별칭, 승인, 역할)를 확인한 뒤 다시 실행한다.
@@ -299,7 +301,7 @@ server/deploy/lambda-pilot.sh check-config --account <ID> --name <함수 이름>
   1. 현재 별칭을 읽는다: `aws lambda get-alias --function-name <함수 이름> --name live`. 출력의 `FunctionVersion`과 `RevisionId`를 기록한다.
   2. 되돌릴 게시 버전으로 옮긴다: `aws lambda update-alias --function-name <함수 이름> --name live --function-version <되돌릴 버전> --revision-id <1에서 읽은 RevisionId>`.
   3. 다시 읽어 `FunctionVersion`이 되돌릴 버전인지 확인한다.
-  - 함수 이름은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/ffa9bed34fe34138038c3175a44ca75629a4c92f/docs/dev-lambda-release.md) 12.3절 표에서 확인한다.
+  - 함수 이름은 platform-infra의 [`docs/dev-lambda-release.md`](https://github.com/ranikun-labs/platform-infra/blob/412c089e18b2f91de3cac9dcca904140fddd0448/docs/dev-lambda-release.md) 12.3절 표에서 확인한다.
 
 ### 알려진 한계
 

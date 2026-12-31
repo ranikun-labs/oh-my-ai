@@ -18,7 +18,7 @@ const WF_REL = ".github/workflows/dev-lambda-auto-deploy.yml";
 const BASE_REL = ".github/workflows/baseline-all-tests.yml";
 const DOC_REL = "server/deploy/README.md";
 const ROLLBACK_REL = ".github/workflows/dev-lambda-rollback.yml";
-const REUSABLE_PIN = "ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@ffa9bed34fe34138038c3175a44ca75629a4c92f";
+const REUSABLE_PIN = "ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@412c089e18b2f91de3cac9dcca904140fddd0448";
 const WF_TEXT = fs.readFileSync(path.join(ROOT, WF_REL), "utf8");
 const BASE_TEXT = fs.readFileSync(path.join(ROOT, BASE_REL), "utf8");
 const DOC = fs.readFileSync(path.join(ROOT, DOC_REL), "utf8");
@@ -207,11 +207,10 @@ test("운영 문서 절: 켜는 조건, 순서, 되돌리기, 확인 방법, 결
   for (const k of ["SUCCESS", "SKIPPED", "BLOCKED", "FAILED"]) assert.ok(sec.includes(k), `결과 표시 ${k}`);
   assert.match(sec, /DEV Lambda rollback \(manual\)/);
   assert.match(sec, /dev-lambda-rollback\.yml/);
-  assert.match(sec, /DEV_LAMBDA_RELEASER_ROLE_ARN/);
-  assert.match(sec, /환경 변수/);
-  assert.match(sec, /dev-lambda-devai-oauth/);
-  assert.match(sec, /dev-lambda-devai-mcp/);
-  assert.match(sec, /검토자 유무는 Owner/);
+  assert.match(sec, /dev-lambda-release-devai-oauth/);
+  assert.match(sec, /dev-lambda-release-devai-mcp/);
+  assert.match(sec, /공용 환경 `dev-lambda`/);
+  assert.match(sec, /배포마다 검토자 승인은 없다/);
   assert.match(sec, /스위치를 끈 상태에서 되돌려야/);
   assert.match(sec, /docs\/dev-lambda-release\.md\)/);
   assert.match(sec, /already_deployed/);
@@ -536,4 +535,16 @@ test("공개 파일에 계정 번호·역할 ARN·비밀 이름·함수 이름�
     assert.doesNotMatch(t, /arn:aws/, `${rel}: ARN 금지`);
     assert.doesNotMatch(t, /dev-platform-(oauth|mcp)|ranikun-(platform|finance|carelog)-dev/, `${rel}: 함수 이름 금지`);
   }
+});
+
+test("운영 문서: DEV_AWS_ACCOUNT_ID는 저장소 변수, 옛 역할 변수·dev-lambda-devai-* 환경 안내 없음, 옛 실행 재실행 금지", () => {
+  const RB_TEXT = fs.readFileSync(path.join(ROOT, ROLLBACK_REL), "utf8");
+  assert.match(DOC, /저장소 변수\(repository\):[^\n]*DEV_AWS_ACCOUNT_ID/);
+  assert.match(DOC, /DEV_LAMBDA_ARTIFACT_BUCKET/);
+  assert.match(DOC, /AWS_REGION/);
+  const oldRole = DOC.split("\n").filter((l) => l.includes("DEV_LAMBDA_RELEASER_ROLE_ARN") && !l.includes("넣지 않는다"));
+  assert.equal(oldRole.length, 0, "문서에 옛 역할 변수 안내가 남아 있다");
+  assert.ok(!DOC.includes("dev-lambda-devai-*"), "문서에 옛 dev-lambda-devai-* 환경 안내가 남아 있다");
+  assert.ok(!RB_TEXT.includes("환경 승인"), "되돌리기 header에 옛 환경 승인 문구가 남아 있다");
+  assert.match(DOC, /옛 실행[^\n]*다시 실행하지 않는다/);
 });
