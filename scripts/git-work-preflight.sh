@@ -111,6 +111,126 @@ import(pathToFileURL(require("node:path").resolve(process.argv[1])).href)
 ' "$(dirname -- "${BASH_SOURCE[0]}")/lib/remote-redaction.mjs" >/dev/null 2>&1
 }
 
+# RPL-685: GitHub reads use REST GET (gh api) to save the shared API budget.
+# The body goes to GH_API_BODY, not stdout, so a rate-limit flag survives into the caller.
+# Error text is only inspected for the limit signal and is never printed.
+GH_API_BODY=''
+GH_API_LIMIT_HIT='false'
+gh_api_get() {
+  local host="$1" path="$2" out_file err_text
+  local -a api_args=()
+  GH_API_BODY=''
+  GH_API_LIMIT_HIT='false'
+  if [ -n "$host" ] && [ "$host" != 'github.com' ]; then api_args=(--hostname "$host"); fi
+  out_file="$(mktemp)" || return 1
+  if err_text="$(cd "$repository" && gh api ${api_args[@]+"${api_args[@]}"} "$path" 2>&1 >"$out_file")"; then
+    GH_API_BODY="$(cat "$out_file")"
+    rm -f "$out_file"
+    return 0
+  fi
+  rm -f "$out_file"
+  if grep -Eq 'HTTP 429' <<< "$err_text" || { grep -Eq 'HTTP 403' <<< "$err_text" && grep -Eiq 'rate limit' <<< "$err_text"; }; then
+    GH_API_LIMIT_HIT='true'
+  fi
+  return 1
+}
+
+# Only a GitHub limit signal gets the GitHub 한도 wording; a plain 403 keeps the original reason.
+github_query_failed() {
+  if [ "$GH_API_LIMIT_HIT" = 'true' ]; then
+    hard_stop NOT_VERIFIABLE "GitHub API rate limit reached (GitHub 한도 소진): $1"
+  fi
+  hard_stop NOT_VERIFIABLE "$1"
+}
+
+# REST repository JSON -> the field shape the existing identity checks already read.
+REPO_SHAPE_JS='
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  try {
+    const r = JSON.parse(input);
+    if (!r || typeof r.node_id !== "string" || typeof r.full_name !== "string" || typeof r.html_url !== "string" || typeof r.default_branch !== "string" || typeof r.fork !== "boolean") throw new Error("incomplete repository response");
+    const parent = r.parent && typeof r.parent.node_id === "string" ? { id: r.parent.node_id, nameWithOwner: r.parent.full_name } : null;
+    process.stdout.write(JSON.stringify({ id: r.node_id, nameWithOwner: r.full_name, isFork: r.fork, parent, defaultBranchRef: { name: r.default_branch }, url: r.html_url }));
+  } catch (_) {
+    process.exitCode = 1;
+  }
+});
+'
+
+# Remote URL -> host, owner, repo. Unknown shapes exit 1 (fail-closed). Non-github.com hosts keep their host.
+REMOTE_TARGET_JS='
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  const raw = input.trim();
+  const m = /^(?:https?|ssh):\/\/(?:[^\/@]+@)?([^\/:@]+)\/([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/i.exec(raw)
+    || /^(?:[^\/@:]+@)?([^\/:@]+):([^\/]+)\/([^\/]+?)(?:\.git)?\/?$/.exec(raw);
+  const name = /^[A-Za-z0-9_.-]+$/;
+  if (!m) { process.exitCode = 1; return; }
+  const host = m[1].toLowerCase(), owner = m[2], repo = m[3];
+  if (!/^[A-Za-z0-9.-]+$/.test(host) || !name.test(owner) || !name.test(repo) || owner === "." || owner === ".." || repo === "." || repo === "..") { process.exitCode = 1; return; }
+  process.stdout.write(`${host}\t${owner}\t${repo}`);
+});
+'
+
+# Same relation rule as before; the third field is nameWithOwner, used for the PR owner query.
+REPO_RELATION_JS='
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  try {
+    const repo = JSON.parse(input);
+    const canonicalId = process.argv[1];
+    if (!repo || typeof repo.id !== "string" || typeof repo.nameWithOwner !== "string" || typeof repo.isFork !== "boolean") throw new Error("incomplete repository response");
+    let relation = "UNRELATED_REPOSITORY";
+    if (repo.id === canonicalId) relation = "SAME_CANONICAL_REPOSITORY";
+    else if (repo.isFork === true && repo.parent && repo.parent.id === canonicalId) relation = "VERIFIED_FORK_OF_CANONICAL";
+    process.stdout.write(`${relation}\t${repo.id}\t${repo.nameWithOwner}`);
+  } catch (_) {
+    process.exitCode = 1;
+  }
+});
+'
+
+# Array of REST PR-list pages -> one record per PR number in the shape the PR parser reads.
+# Exit 3 when a page holds 100 records: more may exist, so the state cannot be confirmed (fail-closed).
+PR_SHAPE_JS='
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  try {
+    const pages = JSON.parse(input);
+    if (!Array.isArray(pages)) throw new Error("PR pages are not an array");
+    const seen = new Map();
+    for (const records of pages) {
+      if (!Array.isArray(records)) throw new Error("PR response is not an array");
+      if (records.length >= 100) { process.exitCode = 3; return; }
+      for (const r of records) {
+        if (!r || typeof r.number !== "number") throw new Error("PR number missing");
+        const state = r.merged_at ? "MERGED" : r.state === "closed" ? "CLOSED" : r.state === "open" ? "OPEN" : "UNKNOWN";
+        seen.set(r.number, {
+          state,
+          isDraft: r.draft,
+          headRefName: r.head ? r.head.ref : undefined,
+          baseRefName: r.base ? r.base.ref : undefined,
+          headRefOid: r.head ? r.head.sha : undefined,
+          headRepository: r.head && r.head.repo ? { id: r.head.repo.node_id } : null,
+        });
+      }
+    }
+    process.stdout.write(JSON.stringify([...seen.values()]));
+  } catch (_) {
+    process.exitCode = 1;
+  }
+});
+'
+
 report_field() {
   printf '%s: %s\n' "$1" "$(safe_report_value "$2")"
 }
@@ -341,7 +461,8 @@ current_branch="$(git -C "$repository" rev-parse --abbrev-ref HEAD 2>/dev/null)"
 current_head="$(git -C "$repository" rev-parse HEAD 2>/dev/null)" || hard_stop NOT_VERIFIABLE 'Current HEAD cannot be verified'
 append_executed 'Current branch and HEAD=VERIFIED'
 
-canonical_repository_json="$(cd "$repository" && gh repo view "$canonical_repository" --json id,nameWithOwner,isFork,parent,defaultBranchRef,url 2>/dev/null)" || hard_stop NOT_VERIFIABLE 'Canonical Repository cannot be queried'
+gh_api_get '' "repos/${canonical_repository}" || github_query_failed 'Canonical Repository cannot be queried'
+canonical_repository_json="$(printf '%s' "$GH_API_BODY" | node -e "$REPO_SHAPE_JS")" || hard_stop NOT_VERIFIABLE 'Canonical Repository cannot be queried'
 canonical_repository_meta="$(printf '%s' "$canonical_repository_json" | node -e '
 let input = "";
 process.stdin.setEncoding("utf8");
@@ -382,30 +503,18 @@ remote_url_is_ambiguous "$push_remote_url" && hard_stop NOT_VERIFIABLE 'Configur
 configured_push_url="$(sanitize_remote_url "$push_remote_url")"
 
 repository_relation() {
-  local target="$1" target_json
-  target_json="$(cd "$repository" && gh repo view "$target" --json id,nameWithOwner,isFork,parent,url 2>/dev/null)" || return 1
-  printf '%s' "$target_json" | node -e '
-let input = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => { input += chunk; });
-process.stdin.on("end", () => {
-  try {
-    const repo = JSON.parse(input);
-    const canonicalId = process.argv[1];
-    if (!repo || typeof repo.id !== "string" || typeof repo.nameWithOwner !== "string" || typeof repo.isFork !== "boolean") throw new Error("incomplete repository response");
-    let relation = "UNRELATED_REPOSITORY";
-    if (repo.id === canonicalId) relation = "SAME_CANONICAL_REPOSITORY";
-    else if (repo.isFork === true && repo.parent && repo.parent.id === canonicalId) relation = "VERIFIED_FORK_OF_CANONICAL";
-    process.stdout.write(`${relation}\t${repo.id}`);
-  } catch (_) {
-    process.exitCode = 1;
-  }
-});
-' "$canonical_repository_id"
+  local target="$1" target_parts host owner repo
+  REL_META=''
+  target_parts="$(printf '%s' "$target" | node -e "$REMOTE_TARGET_JS")" || return 1
+  IFS=$'\t' read -r host owner repo <<< "$target_parts"
+  gh_api_get "$host" "repos/${owner}/${repo}" || return 1
+  REL_META="$(printf '%s' "$GH_API_BODY" | node -e "$REPO_SHAPE_JS" | node -e "$REPO_RELATION_JS" "$canonical_repository_id")" || return 1
 }
 
-fetch_repository_meta="$(repository_relation "$(mask_remote_user "$configured_fetch_url")")" || hard_stop NOT_VERIFIABLE 'Configured Fetch Repository relation cannot be verified'
-IFS=$'\t' read -r fetch_repository_relation fetch_repository_id <<< "$fetch_repository_meta"
+if ! repository_relation "$(mask_remote_user "$configured_fetch_url")"; then
+  github_query_failed 'Configured Fetch Repository relation cannot be verified'
+fi
+IFS=$'\t' read -r fetch_repository_relation fetch_repository_id _ <<< "$REL_META"
 if [ "$fetch_repository_relation" = 'UNRELATED_REPOSITORY' ]; then
   repository_verification='UNRELATED_REPOSITORY'
   hard_stop CONFLICTED 'Configured Fetch Repository is unrelated to the Canonical Repository'
@@ -413,8 +522,10 @@ fi
 repository_verification="$fetch_repository_relation"
 append_executed "Local Repository identity=${repository_verification}"
 
-push_repository_meta="$(repository_relation "$(mask_remote_user "$configured_push_url")")" || hard_stop NOT_VERIFIABLE 'Configured Push Repository relation cannot be verified'
-IFS=$'\t' read -r push_repository_relation push_repository_id <<< "$push_repository_meta"
+if ! repository_relation "$(mask_remote_user "$configured_push_url")"; then
+  github_query_failed 'Configured Push Repository relation cannot be verified'
+fi
+IFS=$'\t' read -r push_repository_relation push_repository_id push_repository_full_name <<< "$REL_META"
 if [ "$push_repository_relation" = 'UNRELATED_REPOSITORY' ]; then
   repository_verification='UNRELATED_REPOSITORY'
   hard_stop CONFLICTED 'Configured Push Repository is unrelated to the Canonical Repository'
@@ -633,7 +744,31 @@ if [ "$consumer" = 'jira-work' ] && [ -n "$issue_key" ]; then
   fi
 fi
 
-pr_json="$(cd "$repository" && gh pr list --repo "$canonical_repository" --head "$expected_branch_name" --state all --json state,isDraft,headRefName,baseRefName,headRefOid,headRepository 2>/dev/null)" || { pr_status='NOT_VERIFIABLE'; hard_stop NOT_VERIFIABLE 'Canonical GitHub PR state cannot be queried'; }
+# RPL-685: a fork PR is listed under the canonical repository with head=<fork owner>:<branch>,
+# so query both owners when the push owner differs, then de-duplicate by PR number.
+[ -n "$push_repository_full_name" ] || hard_stop NOT_VERIFIABLE 'Configured Push Repository owner cannot be verified'
+canonical_owner="${canonical_repository%%/*}"
+push_owner="${push_repository_full_name%%/*}"
+pr_owners=("$canonical_owner")
+if [ "$push_owner" != "$canonical_owner" ]; then pr_owners+=("$push_owner"); fi
+pr_bodies=()
+for pr_owner in "${pr_owners[@]}"; do
+  pr_head_query="$(printf '%s' "${pr_owner}:${expected_branch_name}" | node -e 'process.stdout.write(encodeURIComponent(require("node:fs").readFileSync(0, "utf8")))')" || hard_stop NOT_VERIFIABLE 'GitHub PR query cannot be encoded'
+  if ! gh_api_get '' "repos/${canonical_repository}/pulls?state=all&per_page=100&head=${pr_head_query}"; then
+    pr_status='NOT_VERIFIABLE'
+    github_query_failed 'Canonical GitHub PR state cannot be queried'
+  fi
+  pr_bodies+=("$GH_API_BODY")
+done
+pr_pages_json="[$(IFS=,; printf '%s' "${pr_bodies[*]}")]"
+if pr_json="$(printf '%s' "$pr_pages_json" | node -e "$PR_SHAPE_JS")"; then
+  :
+else
+  pr_rc=$?
+  pr_status='NOT_VERIFIABLE'
+  if [ "$pr_rc" -eq 3 ]; then hard_stop NOT_VERIFIABLE 'GitHub PR query returned 100 or more records; a partial list cannot confirm the PR state'; fi
+  hard_stop NOT_VERIFIABLE 'GitHub PR response is malformed or unsupported'
+fi
 append_executed 'GitHub PR metadata JSON=QUERIED (state, headRefName, baseRefName, headRefOid, headRepository)'
 pr_metadata="$(printf '%s' "$pr_json" | node -e '
 let input = "";

@@ -188,8 +188,9 @@ test("git-work-preflight 실제 실행: 보고서에 남지 않고, 모호한 �
   const bin = path.join(base, "bin");
   fs.mkdirSync(bin);
   const seen = path.join(base, "gh-args");
-  const reply = JSON.stringify({ id: "R1", nameWithOwner: "o/r", isFork: false, parent: null, defaultBranchRef: { name: "main" }, url: "file:///nonexistent" });
-  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${seen}'\nprintf '%s' '${reply}'\n`, { mode: 0o755 });
+  // REST shape (gh api repos/<o>/<r>): the repository reply. The PR list (pulls) answers an empty page.
+  const reply = JSON.stringify({ node_id: "R1", full_name: "o/r", fork: false, parent: null, default_branch: "main", html_url: "file:///nonexistent" });
+  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${seen}'\ncase "$*" in\n  *pulls*) printf '%s' '[]' ;;\n  *) printf '%s' '${reply}' ;;\nesac\n`, { mode: 0o755 });
   const run = (u, key = "remote.origin.url") => {
     withOrigin("https://github.com/o/r");
     spawnSync("git", ["-C", repo, "config", "--unset-all", "remote.origin.pushurl"], { env });

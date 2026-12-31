@@ -83,12 +83,17 @@ Repository and ref input are usable:
 
 - `git check-ref-format --branch`, `git rev-parse`, `git status`, `git ls-files -v --stage -z`, `git config --null --get-regexp`, `git config --type=bool --get`, `git check-attr --stdin -z`, `git sparse-checkout check-rules -z`, `git branch --list`, `git branch -vv`, `git remote get-url`, `git remote get-url --push`
 - `git ls-remote`, `git rev-list`, `git merge-base`, `git log`
-- `gh repo view`, `gh pr list`, `gh pr view`
+- `gh api` REST GET only: `repos/<owner>/<repo>` and `repos/<canonical>/pulls?state=all&per_page=100&head=<owner>:<branch>` (RPL-685; no `gh repo view`, `gh pr list`, or GraphQL-backed calls)
 
 The Runtime reports executed Evidence separately from supplied Evidence. An
 unexecuted query is `NOT_CHECKED`, not a successful absence result. It parses
-`gh pr list` with Node.js JSON parsing, so PR state never depends on JSON key
-order; malformed, unavailable, or multiple records fail closed as appropriate.
+the REST responses with Node.js JSON parsing, so PR state never depends on JSON
+key order. A page of 100 records, a malformed or unavailable response, or
+multiple records fail closed. A fork PR is listed under the canonical repository
+with the fork owner in `head`, so the Runtime queries the push owner too when it
+differs from the canonical owner. A rate-limit response (HTTP 429, or HTTP 403
+with a rate-limit message) stops only this lookup and is reported as a GitHub
+limit; it is never retried automatically and no token or error text is printed.
 
 Working Tree inspection checks initialized submodules recursively using local
 Git state. It checks each worktree for tracked, staged, unmerged, and untracked
@@ -108,9 +113,10 @@ For a Feature Branch, Local Base SHA is the merge base between current HEAD and
 the authoritative canonical Base SHA. This detects a stale integration point
 without treating a cached Push Remote Base as canonical truth.
 
-The Runtime resolves Canonical Repository identity with `gh repo view`, queries
-the authoritative Base with `git ls-remote` against that canonical repository,
-and always queries PR state with `gh pr list --repo <canonical owner/repo>`.
+The Runtime resolves Canonical Repository identity with `gh api repos/<canonical
+owner/repo>`, queries the authoritative Base with `git ls-remote` against that
+canonical repository, and always queries PR state with `gh api
+repos/<canonical owner/repo>/pulls?...` (REST GET).
 It never assumes a remote named `origin` is canonical truth.
 
 The configured remote is resolved into exactly one Fetch URL and exactly one

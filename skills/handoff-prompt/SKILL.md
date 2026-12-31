@@ -136,7 +136,7 @@ git branch            # 현재 브랜치
 git status            # worktree 상태
 git log --oneline -3  # 최근 커밋
 git rev-parse HEAD    # observed_head에 적을 전체 SHA
-gh pr list            # 열린 PR 목록
+gh api 'repos/<owner>/<repo>/pulls?state=open&per_page=100'   # 열린 PR 목록(REST, RPL-685)
 ```
 
 Context Checkpoint 결과는 advisory다.
