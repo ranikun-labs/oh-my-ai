@@ -224,22 +224,34 @@ const LOG_LINE_BREAK = /\r\n|\n|\r|\u2028|\u2029/;
 const LOG_CONTROL = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F]/g; // 탭(\u0009)은 남긴다. 줄 나누기는 위에서 먼저 나뉜다.
 const LOG_HIDDEN_MARKER = /^\s*<!--[\s\S]*-->\s*$/; // 워크플로가 중복 판정에 쓰는 숨은 마커. 로그에는 남기지 않는다.
 const modelText = (v) => (typeof v === "string" && v.trim() !== "" ? v : null);
+// 로그에서 모델 값은 GitHub 마스킹에만 기대지 않고 고정 문구로 바꾼다. 요청·관측 두 줄 전체를 교체하므로
+// renderComment 의 표시용 변형(잘림·감싸기)도 함께 빠진다.
+const LOG_MODEL_LINE = /^- (요청|관측) 모델:/;
+const LOG_MODEL_MASK = "(로그에서 가림)";
+const LOG_ID_MASK = "(모델 식별자 가림)";
 export function renderLogBlock(md, result) {
   const req = modelText(result?.model?.requested);
   const obs = modelText(result?.model?.observed);
-  // 모델 이름은 로그에서 ***로 가려지므로 값을 출력하지 않고 같은지만 적는다.
+  // 문자열 일치일 뿐 같은 모델이라는 증명이 아니다. 별칭을 쓰면 아니오가 나올 수 있다.
   const match = !req || !obs ? "UNKNOWN" : req === obs ? "예" : "아니오";
+  // 본문 안의 요청·관측 모델 식별자 원문은 문자열 치환으로 가린다. 긴 식별자부터 바꿔 짧은 것이 앞부분을 먼저 가리지 않게 한다.
+  const ids = [...new Set([req, obs].filter((v) => v !== null))].sort((a, b) => b.length - a.length);
+  const maskIds = (line) => ids.reduce((s, id) => s.split(id).join(LOG_ID_MASK), line);
   const body = String(md ?? "")
     .trimEnd()
     .split(LOG_LINE_BREAK)
     .map((line) => line.replace(LOG_CONTROL, " "))
     .filter((line) => !LOG_HIDDEN_MARKER.test(line))
+    .map((line) => {
+      const m = LOG_MODEL_LINE.exec(line);
+      return m ? `- ${m[1]} 모델: ${LOG_MODEL_MASK}` : maskIds(line);
+    })
     // 레거시 워크플로 명령 형식 ##[ 는 줄 중간에서도 해석될 수 있어 공백을 넣어 끊는다.
     .map((line) => line.replaceAll("##[", "## ["));
   return [
     "===== 결과 시작 =====",
     ...body,
-    `- 모델 일치: ${match}`,
+    `- 모델 식별자 문자열 일치: ${match}`,
     "===== 결과 끝 =====",
   ].map((line) => `${LOG_PREFIX}${line}`).join("\n");
 }
