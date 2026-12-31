@@ -7,17 +7,36 @@
 //   light: 허용 목록(docs/**.md, src/test/**) 안이고 단어 차단과 기존 보호 판정을 통과한 파일만 허용한다(기존 규칙 그대로).
 //   deep: 막음(정규화 실패·비공개 파일·텍스트가 아닌 파일·알 수 없는 확장자) / 고위험(차단 단어·.github/·Terraform·SQL·보호 판정) / 일반(알려진 텍스트).
 //   고위험은 검수를 받되 결과에 "필수 독립 검수와 Owner 확인을 대체하지 않음"을 표시한다.
-// - 특정 저장소·PR·파일 이름은 이 코드에 적지 않는다.
+// - 허용 저장소 목록(CENTRAL_REPOS)과 저장소별 대상 브랜치(centralAllowedBases)만 명시한다. 와일드카드·조직 전체 허용은 없다.
+//   PR 파일 이름은 이 코드에 적지 않는다.
 import { isProtectedAutoPath, loadAutoReviewPolicy } from "./auto-review.mjs";
 import { privatePathKind } from "./auto-review-outbound.mjs";
 
+// 중앙 검수 대상 공개 저장소 목록. oh-my-ai 자신(라벨 경로가 담당)과 비공개 저장소는 넣지 않는다.
 export const CENTRAL_REPOS = Object.freeze([
   "ranikun-labs/platform-services",
   "ranikun-labs/platform-infra",
   "ranikun-labs/harness-foundation-docs",
+  "ranikun-labs/oh-my-ai-fe",
+  "ranikun-labs/design-system",
+  "ranikun-labs/finance-harness-be",
+  "ranikun-labs/finance-harness-fe",
+  "ranikun-labs/finance-harness-docs",
+  "ranikun-labs/finance-harness-architecture",
+  "ranikun-labs/carelog-be",
+  "ranikun-labs/carelog-fe",
+  "ranikun-labs/carelog-architecture",
+  "ranikun-labs/shared-ai-architecture",
+  "ranikun-labs/react-product-foundation",
 ]);
 export const CENTRAL_DEPTHS = Object.freeze(["light", "deep"]);
 export const CENTRAL_BASE_BRANCH = "dev";
+// 저장소별 대상 브랜치. 기본은 dev 이고, 명시한 저장소만 다른 브랜치를 더한다(design-system: main 에 실제로 PR).
+const CENTRAL_BRANCH_OVERRIDES = Object.freeze({ "ranikun-labs/design-system": Object.freeze(["dev", "main"]) });
+export function centralAllowedBases(repo) {
+  if (!CENTRAL_REPOS.includes(repo)) return null;
+  return CENTRAL_BRANCH_OVERRIDES[repo] ?? Object.freeze([CENTRAL_BASE_BRANCH]);
+}
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 // 대상 저장소용 차단(대소문자 무시). 인증·권한·IAM·OAuth·토큰·비밀·identity·migration·DB schema·삭제/erase/withdrawal·배포 워크플로·Terraform·보안 설정.
@@ -114,7 +133,7 @@ export function isCentralBlockedPath(p, depth) {
 // 입력 검사. repo 는 허용 목록 문자열과 정확히 같아야 하고, pr 은 양의 정수(숫자 문자열 허용), depth 는 light|deep 이다.
 export function parseCentralInput({ repo, pr, depth, head } = {}) {
   const reasons = [];
-  if (!CENTRAL_REPOS.includes(repo)) reasons.push("저장소가 허용 목록(platform-services·platform-infra·harness-foundation-docs) 밖");
+  if (!CENTRAL_REPOS.includes(repo)) reasons.push("저장소가 허용 목록 밖");
   // PR 번호는 첫 자리가 1~9이고 최대 9자리인 숫자 문자열(또는 그 숫자)만 받는다. 0·앞자리 0·부호·공백·문자는 막는다.
   const prText = typeof pr === "number" && Number.isSafeInteger(pr) ? String(pr) : typeof pr === "string" ? pr : "";
   const prOk = /^[1-9][0-9]{0,8}$/.test(prText);
@@ -131,12 +150,14 @@ export function parseCentralInput({ repo, pr, depth, head } = {}) {
 // facts: { state, merged, baseRef, fork, visibility, headSha }. merged 는 참고용(검수 대상 열림 요건과 별개로 기록만 한다).
 export function judgeCentralFacts(facts, input) {
   const reasons = [];
+  if (!input || typeof input !== "object") return { ok: false, reasons: ["입력 없음(판정 불가)"] };
   if (!facts || typeof facts !== "object") return { ok: false, reasons: ["대상 PR 사실 조회 실패(판정 불가)"] };
   if (facts.state !== "open") reasons.push("대상 PR 이 열려 있지 않음");
-  if (facts.baseRef !== CENTRAL_BASE_BRANCH) reasons.push(`대상 브랜치가 ${CENTRAL_BASE_BRANCH} 가 아님`);
+  const allowed = centralAllowedBases(input.repo);
+  if (!allowed || !allowed.includes(facts.baseRef)) reasons.push("대상 브랜치가 허용 목록 밖");
   if (facts.fork !== false) reasons.push("포크 PR(또는 확인 불가)");
   if (facts.visibility !== "public") reasons.push("저장소가 공개가 아니거나 확인 불가");
-  if (!input || facts.headSha !== input.head) reasons.push("GitHub 의 현재 HEAD 가 입력 HEAD 와 다름(또는 확인 불가)");
+  if (facts.headSha !== input.head) reasons.push("GitHub 의 현재 HEAD 가 입력 HEAD 와 다름(또는 확인 불가)");
   return { ok: reasons.length === 0, reasons };
 }
 

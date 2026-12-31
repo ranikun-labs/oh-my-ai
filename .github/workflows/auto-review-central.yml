@@ -1,4 +1,5 @@
-# RPL-541 중앙 실행: Owner 가 저장소·PR·HEAD·깊이를 골라 다른 저장소(Platform) PR 1건을 AI 참고 검수한다.
+# RPL-541 중앙 실행: Owner 가 저장소·PR·HEAD·깊이를 골라 조직의 다른 공개 저장소 PR 1건을 AI 참고 검수한다.
+# 저장소 목록은 scripts/lib/auto-review-central.mjs 의 CENTRAL_REPOS 와 정확히 같아야 한다(시험이 확인한다).
 # 결과는 이 워크플로의 실행 요약(GITHUB_STEP_SUMMARY)에만 남는다. 대상 저장소에는 아무것도 쓰지 않는다. required check 가 아니다.
 # 라벨 워크플로(auto-review-advisory.yml)와 별도 파일이다. 연결 규칙(federation rule)은 이 파일 경로와 workflow_dispatch 이벤트를 따로 허용해야 한다(운영 세션 몫).
 name: auto-review-central
@@ -7,13 +8,24 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: "대상 저장소(허용 목록 3개뿐)"
+        description: "대상 저장소(허용 목록 14개뿐, 목록 밖은 호출 0회로 막힘)"
         type: choice
         required: true
         options:
           - ranikun-labs/platform-services
           - ranikun-labs/platform-infra
           - ranikun-labs/harness-foundation-docs
+          - ranikun-labs/oh-my-ai-fe
+          - ranikun-labs/design-system
+          - ranikun-labs/finance-harness-be
+          - ranikun-labs/finance-harness-fe
+          - ranikun-labs/finance-harness-docs
+          - ranikun-labs/finance-harness-architecture
+          - ranikun-labs/carelog-be
+          - ranikun-labs/carelog-fe
+          - ranikun-labs/carelog-architecture
+          - ranikun-labs/shared-ai-architecture
+          - ranikun-labs/react-product-foundation
       pr:
         description: "대상 PR 번호(숫자)"
         type: string

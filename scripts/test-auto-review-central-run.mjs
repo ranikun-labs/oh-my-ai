@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCentral } from "./auto-review-central.mjs";
+import { CENTRAL_REPOS } from "./lib/auto-review-central.mjs";
 
 const REPO = "ranikun-labs/platform-services";
 const OMA = "ranikun-labs/oh-my-ai";
@@ -116,9 +117,11 @@ await t("워크플로: workflow_dispatch 만 있고 pull_request_target·pull_re
   assert.doesNotMatch(wfCode, /pull_request/);
 });
 
-await t("워크플로: 저장소 choice 는 허용 3개뿐이다", () => {
-  for (const r of ["ranikun-labs/platform-services", "ranikun-labs/platform-infra", "ranikun-labs/harness-foundation-docs"]) assert.ok(wfCode.includes(`- ${r}`), r);
-  assert.equal((wfCode.match(/^\s+- ranikun-labs\//gm) ?? []).length, 3);
+await t("워크플로: 저장소 choice 목록은 CENTRAL_REPOS 와 정확히 같다(순서 무관, 중복 없음)", () => {
+  const options = [...wfCode.matchAll(/^\s+- (ranikun-labs\/\S+)$/gm)].map((m) => m[1]);
+  assert.deepEqual([...options].sort(), [...CENTRAL_REPOS].sort());
+  assert.equal(new Set(options).size, options.length);
+  assert.equal(CENTRAL_REPOS.length, 14);
 });
 
 await t("워크플로: 권한은 contents read, id-token write, actions read 세 개뿐이다", () => {

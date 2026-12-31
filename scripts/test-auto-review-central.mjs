@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-541 중앙 실행 판정 시험. 가짜 facts·가짜 transport 만 쓴다. 네트워크·실제 모델 호출 없음.
 import assert from "node:assert/strict";
-import { CENTRAL_REPOS, classifyCentralPath, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, classifyCentralPath, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const HEAD = "a".repeat(40);
 const OTHER = "c".repeat(40);
@@ -17,8 +17,24 @@ function t(name, fn) {
 }
 const run = (over = {}) => decideCentralRun({ repo: REPO, pr: 12, depth: "light", head: HEAD, facts: okFacts, paths: okPaths, priorRuns: [], ...over });
 
-t("허용 목록은 저장소 3개뿐이다", () => {
-  assert.deepEqual([...CENTRAL_REPOS].sort(), ["ranikun-labs/harness-foundation-docs", "ranikun-labs/platform-infra", "ranikun-labs/platform-services"]);
+t("허용 목록은 저장소 14개이고 oh-my-ai 와 대소문자·비슷한 다른 이름을 거절한다", () => {
+  assert.equal(CENTRAL_REPOS.length, 14);
+  assert.ok(!CENTRAL_REPOS.includes("ranikun-labs/oh-my-ai"));
+  for (const bad of ["ranikun-labs/oh-my-ai", "ranikun-labs/Carelog-BE", "RANIKUN-LABS/carelog-be", "ranikun-labs/oh-my-ai-be"]) {
+    assert.equal(run({ repo: bad }).call, false, bad);
+  }
+});
+
+t("design-system 은 main 을 허용하고, 다른 저장소의 main 과 oh-my-ai-fe 의 main 은 거절한다", () => {
+  const mainFacts = { ...okFacts, baseRef: "main" };
+  assert.equal(run({ repo: "ranikun-labs/design-system", facts: mainFacts }).call, true);
+  assert.equal(run({ repo: "ranikun-labs/design-system", facts: { ...okFacts, baseRef: "release" } }).call, false);
+  assert.equal(run({ repo: "ranikun-labs/oh-my-ai-fe", facts: mainFacts }).call, false);
+  assert.equal(run({ repo: "ranikun-labs/oh-my-ai-fe", facts: okFacts }).call, true);
+});
+
+t("입력이 없으면 사실 판정도 막는다(fail-closed)", () => {
+  assert.equal(judgeCentralFacts(okFacts, null).ok, false);
 });
 
 t("허용 목록 밖 저장소는 호출 0회", () => {
@@ -43,10 +59,10 @@ t("비공개 저장소는 호출 0회", () => {
   assert.ok(r.reasons.some((x) => x.includes("공개")));
 });
 
-t("dev 가 아닌 대상 브랜치는 호출 0회", () => {
+t("dev 가 아닌 대상 브랜치는 호출 0회(다른 저장소의 main 포함)", () => {
   const r = run({ facts: { ...okFacts, baseRef: "main" } });
   assert.equal(r.call, false);
-  assert.ok(r.reasons.some((x) => x.includes("dev")));
+  assert.ok(r.reasons.some((x) => x.includes("허용 목록 밖")));
 });
 
 t("닫힌 PR 은 호출 0회", () => {
