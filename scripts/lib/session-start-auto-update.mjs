@@ -1305,9 +1305,10 @@ function spawnDetached(argv, env) {
   }
 }
 
-// 이 체크아웃이 oh-my-ai 자신인지 식별한다. ~/.claude/CLAUDE.md 링크는 임의 저장소를 가리킬 수 있으므로
+// 설치된 CLI 링크 또는 기존 Claude 지침 링크로 체크아웃 후보를 찾는다.
+// 두 링크가 서로 다른 체크아웃을 가리키면 자동 갱신하지 않는다.
 // 링크 위치만으로는 대상을 정하지 않는다. 세 조건을 모두 만족해야 한다.
-//   1) 링크 대상이 <repo>/claude/CLAUDE.md 이고, 그 저장소의 최상위가 <repo> 자신이다.
+//   1) CLI·Claude 링크가 각각 설치 계약의 경로를 가리키고, Git 최상위가 그 체크아웃 자신이다.
 //   2) 저장소 루트 마커 파일이 모두 있다 (1차 조건: 파일 이름만 같은 저장소를 걸러낸다).
 //   3) 실제로 fetch 할 주소(insteadOf 적용 후, 한 개뿐인 값)를 정규화한 값이 정식 원격과 같다 (2차 조건).
 //      설정 파일에 보이는 주소가 아니라 fetch 주소로 판단해야 한다. 두 값이 다르면 보이는 것과 다른 저장소에서 받기 때문이다.
@@ -1357,12 +1358,25 @@ function resolveFetchUrl(repo, env, timeoutMs) {
 }
 
 function resolveRepo(home, env, timeoutMs, canonicalOrigin) {
-  const link = path.join(home, ".claude", "CLAUDE.md");
   try {
-    if (!fs.lstatSync(link).isSymbolicLink()) return null;
-    const target = fs.realpathSync(link);
-    const repo = path.dirname(path.dirname(target));
-    if (path.join(repo, "claude", "CLAUDE.md") !== target) return null;
+    const candidates = [];
+    for (const [link, suffix] of [
+      [path.join(home, ".local", "bin", "oh-my-ai"), path.join("scripts", "oh-my-ai.mjs")],
+      [path.join(home, ".claude", "CLAUDE.md"), path.join("claude", "CLAUDE.md")],
+    ]) {
+      let stat;
+      try { stat = fs.lstatSync(link); } catch (error) {
+        if (error.code === "ENOENT") continue;
+        return null;
+      }
+      if (!stat.isSymbolicLink()) continue;
+      const target = fs.realpathSync(link);
+      const repo = path.dirname(path.dirname(target));
+      if (path.join(repo, suffix) !== target) return null;
+      candidates.push(repo);
+    }
+    if (!candidates.length || candidates.some((repo) => repo !== candidates[0])) return null;
+    const repo = candidates[0];
     const top = git(repo, ["rev-parse", "--show-toplevel"], env, timeoutMs);
     if (!top.ok || fs.realpathSync(top.stdout) !== fs.realpathSync(repo)) return null;
     if (!IDENTITY_MARKERS.every((marker) => fs.existsSync(path.join(repo, marker)))) return null;

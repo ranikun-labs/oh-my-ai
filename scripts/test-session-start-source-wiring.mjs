@@ -206,6 +206,21 @@ try {
     return `startup hook ${out.ms}ms, opted out ${plain.ms}ms, background ${background}ms`;
   });
 
+  test("codex: startup uses the installed CLI and preserves personal Claude instructions", () => {
+    const f = installedFixture("codex-cli-only");
+    const instructions = path.join(f.home, ".claude", "CLAUDE.md");
+    fs.unlinkSync(instructions);
+    fs.writeFileSync(instructions, "personal instructions\n");
+    const bin = path.join(f.home, ".local", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.symlinkSync(path.join(f.clone, "scripts", "oh-my-ai.mjs"), path.join(bin, "oh-my-ai"));
+    assert.match(sessionStart(f, "codex", event("startup")).message, /갱신 준비/);
+    waitForBackground(f);
+    assert.equal(state(f).install_status, "succeeded", log(f));
+    assert.equal(head(f), f.target);
+    assert.equal(fs.readFileSync(instructions, "utf8"), "personal instructions\n");
+  });
+
   test("codex: startup is passed through, other sources are not; a version that fails its trial is not applied", () => {
     const f = installedFixture("codex", (author) => fs.writeFileSync(path.join(author, "setup.sh"), "#!/bin/bash\nexit 1\n"));
     const before = everything(f);
