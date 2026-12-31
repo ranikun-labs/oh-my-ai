@@ -4,7 +4,7 @@
 // - 결과는 병합 자격 없는 advisory 다(advisory:true, receipt_recorded:false). 검수 영수증(review-receipt)을 쓰지 않는다.
 // RPL-541 품질: PR 제목·본문은 이벤트 파일(GITHUB_EVENT_PATH)에서만 읽는 '목적'이며 작성자의 주장이다. API 로 다시 읽지 않고, 결과·코멘트·로그에 본문을 싣지 않는다.
 // RPL-541 품질: diff 문맥은 -U10 이 기본이고, 요청이 입력 상한을 넘을 때만 -U3 로 다시 만든다. 맥락 목록(missing_context)이 하나라도 있으면 판정과 무관하게 INCONCLUSIVE(판정 불가)로 기록하며 정상 완료가 아니다.
-// - 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL).
+// - 중앙 실행(pathBlocked 를 준 경우)은 변경 파일 중 하나라도 보호 경로면 API 를 호출하지 않는다(BLOCKED → MANUAL). 라벨 경로는 보호 경로로 막지 않고 개수만 표시한다(RPL-541, Owner 2026-12-31). 비밀값·비공개 자료 검사는 그대로다.
 // - 인증은 Workload Identity Federation(WIF)만 쓴다. GitHub OIDC 요청 토큰 → JWT → Anthropic 단기 access token 교환 → Bearer 로 Messages 호출. 장기 API Key 는 읽지도 쓰지도 않는다.
 // - 토큰 교환은 모든 가드(보호 경로·모델·입력)를 통과한 뒤에만 한다. 교환 재시도 0회, 토큰은 디스크에 쓰지 않는다.
 // - GitHub 요청 토큰, JWT, access token 은 결과·코멘트·stdout 어디에도 싣지 않는다(scrub).
@@ -16,7 +16,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { isAdvisoryBlockedPath } from "./lib/auto-review.mjs";
+import { isProtectedAutoPath, loadAutoReviewPolicy } from "./lib/auto-review.mjs";
 import { COVERAGE_ITEMS, MAX_OUTPUT_ALLOWED, STOP_REASONS, buildReviewRequest, clipPurpose, classifyApiFailure, clipText, neutralizeText, parseReviewResponse, sanitizeField } from "./lib/auto-review-request.mjs";
 import { readSseMessage } from "./lib/auto-review-stream.mjs";
 import { isValidRepo } from "./lib/auto-review-advisory.mjs";
@@ -217,7 +217,7 @@ function headMergeBase(git, baseSha, headSha) {
   }
 }
 
-// RPL-541 중앙 실행(auto-review-central.mjs): pathBlocked 를 주면 oh-my-ai 참고 검수 허용 목록 대신 그 판정을 쓴다.
+// RPL-541 중앙 실행(auto-review-central.mjs): pathBlocked 를 주면 그 판정으로 막는다. 주지 않으면(라벨 경로) 막지 않고 보호 경로 개수만 protected_files 에 적는다.
 // beforeCall 을 주면 WIF 토큰 교환 직전에 한 번 await 한다. ok !== true 면 호출 0회로 BLOCKED 가 된다.
 export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, prevMergeBase, env = {}, fetchImpl, git = defaultGit, policy, readFile = readFileSync, pathBlocked, beforeCall, clock = () => Date.now() } = {}) {
   let secrets = [];
@@ -233,6 +233,8 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   // RPL-541 실패 장부 후속: 유료 호출(api_calls 1) 없이 끝난 결과는 범위를 검수한 것으로 적지 않는다(NONE).
   const out = (extra) => {
     const merged = { ...ctx, api_duration_ms: apiMs, ...extra };
+    // 라벨 경로만 보호 경로 개수를 낸다(중앙 결과 JSON 은 그대로 둔다). 정책을 못 읽었으면 null(UNKNOWN).
+    if (!pathBlocked) merged.protected_files = ctx.protected_files ?? null;
     if ((extra.api_calls ?? 0) !== 1) merged.scope = { kind: "NONE", prev_head: null, reason: "유료 호출 전에 막힘", merge_base: ctx.scope.merge_base };
     return scrub(base(merged), secrets);
   };
@@ -251,11 +253,16 @@ export async function runAutoReviewCi({ repo, pr, headSha, baseSha, prevSha, pre
   }
   if (fullNames.length === 0) return out({ status: "BLOCKED", reason: "변경 파일 확인 불가" });
 
-  // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다. RPL-541 DESIGN: 판정은 참고 검수 허용 목록을 반영한 isAdvisoryBlockedPath 다.
-  const blockedBy = pathBlocked ?? ((p) => (policy === undefined ? isAdvisoryBlockedPath(p) : isAdvisoryBlockedPath(p, policy)));
-  const prot = fullNames.filter((p) => blockedBy(p));
-  if (prot.length > 0) {
-    return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
+  // 보호 경로 검사는 Delta 여도 항상 PR 전체 파일 기준이다. 중앙 실행만 pathBlocked 로 막는다.
+  if (pathBlocked) {
+    const prot = fullNames.filter((p) => pathBlocked(p));
+    if (prot.length > 0) {
+      return out({ status: "BLOCKED", reason: `보호 경로 포함(AUTO 불가, MANUAL): ${prot.slice(0, 3).join(", ")}` });
+    }
+  } else {
+    // 라벨 경로: 보호 경로 개수만 센다(PR 전체 파일 기준, 차단하지 않음). 정책을 못 읽으면 UNKNOWN(null).
+    const pol = policy === undefined ? loadAutoReviewPolicy() : policy;
+    ctx.protected_files = pol && typeof pol === "object" && !Array.isArray(pol) ? fullNames.filter((p) => isProtectedAutoPath(p, pol)).length : null;
   }
 
   // PR 목적(작성자 주장). 목적을 못 읽으면 목적 없이 진행하고 사유를 남긴다.
@@ -492,6 +499,13 @@ function scopeLine(r) {
   return "- 검수 범위: UNKNOWN";
 }
 
+// RPL-541 Owner 2026-12-31: 라벨 경로의 보호 경로 개수 줄. 값이 없으면 UNKNOWN 이고 차단 사유가 아니다. 중앙 결과(키 없음)에는 넣지 않는다.
+function protectedLine(r) {
+  if (!Object.hasOwn(r, "protected_files")) return [];
+  const n = r.protected_files;
+  return [`- 보호 경로 파일: ${Number.isInteger(n) ? `${n}개` : "UNKNOWN"}. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음`];
+}
+
 // RPL-541 MINOR-1: 다음 실행이 기준점으로 읽는 합류점 줄. 값은 git 이 낸 전체 SHA 또는 UNKNOWN 이다(모델 글이 들어가지 않는다).
 function mergeBaseLine(r) {
   const mb = r.scope?.merge_base;
@@ -574,6 +588,7 @@ export function renderComment(r) {
     diffContextLine(r),
     mergeBaseLine(r),
     purposeLine(r),
+    ...protectedLine(r),
     `- verdict: ${show(r.verdict)}`,
     `- findings 수: ${show(r.findings_count)}${r.findings ? ` (blocker ${r.findings.blocker}, major ${r.findings.major}, minor ${r.findings.minor})` : ""}`,
     ...coverageLines(r),
