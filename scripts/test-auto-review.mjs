@@ -4,11 +4,6 @@
 // 검증 대상: 모드 선택(MANUAL 기본), 실행 전 가드(고정 HEAD·보호 경로·독립성·중복·예산), 실패 분류, 인정 조건(PoC 에서는 인정 안 함).
 import assert from "node:assert/strict";
 import { resolveAutoReviewMode, guardAutoReview, runAutoReview, evaluateEvidenceAcceptance, PROTECTED_AUTO_PATHS, isProtectedAutoPath } from "./lib/auto-review.mjs";
-import * as AR from "./lib/auto-review.mjs";
-import { existsSync } from "node:fs";
-
-// 구현 전에도 이 파일이 로드되도록 네임스페이스로 가져온다. 함수가 없으면 해당 시험만 실패한다.
-const isAdvisoryBlockedPath = (...args) => AR.isAdvisoryBlockedPath(...args);
 
 const HEAD = "a".repeat(40);
 const SCOPE = { scope: "PR", id: "123", owner: "owner-login" };
@@ -284,78 +279,15 @@ await check("인정: 관측 모델 값이 UNKNOWN 이면 관측 증거로 보지
   assert.ok(r.missing.includes("runtime_observed_reasoning"));
 });
 
-// RPL-541 DESIGN: 참고용 CI AI 검수 허용 목록(isAdvisoryBlockedPath). 병합 보호·필수 독립 검수·AUTO 증거 경계는 바꾸지 않는다.
-// 목록 정본은 코드 상수다. 이 시험은 목록을 여기에 따로 적어 두고 코드와 맞춘다(약화 금지: 아래 목록은 줄이지 않는다).
-const DESIGN_ALLOWED = [
-  "scripts/test-design-agent.mjs",
-  "scripts/test-design-agent-content.mjs",
-  "scripts/test-design-agent-copy.mjs",
-  "scripts/test-design-agent-craft.mjs",
-  "scripts/test-design-agent-defects.mjs",
-  "scripts/test-design-agent-expert.mjs",
-  "scripts/test-design-agent-external.mjs",
-  "scripts/test-design-agent-knowledge.mjs",
-  "scripts/test-design-agent-link.mjs",
-  "scripts/test-design-agent-plan.mjs",
-  "scripts/test-design-agent-required.mjs",
-  "scripts/test-design-agent-truth.mjs",
-];
-const REAL_POLICY = AR.loadAutoReviewPolicy();
-await check("참고 검수 허용: 목록 12개는 보호 판정이 true 여도 새 함수에서 허용(false)하고, 기존 보호는 그대로 true", () => {
-  assert.equal(DESIGN_ALLOWED.length, 12);
-  for (const p of DESIGN_ALLOWED) {
-    assert.equal(isProtectedAutoPath(p), true, `기존 보호가 바뀜: ${p}`);
-    assert.equal(isAdvisoryBlockedPath(p), false, `허용 목록인데 차단됨: ${p}`);
-  }
-});
-await check("참고 검수 허용: 목록 12개 파일이 저장소에 실제로 있다", () => {
-  for (const p of DESIGN_ALLOWED) {
-    assert.ok(existsSync(new URL(`../${p}`, import.meta.url)), `저장소에 없음: ${p}`);
-  }
-});
-await check("참고 검수 차단: 목록 밖 이름·변형·경로 변형은 모두 차단(true)한다", () => {
-  for (const p of [
-    "scripts/test-design-agent-new.mjs",
-    "scripts/Test-Design-Agent-Plan.mjs",
-    "scripts/test-design-agent-PLAN.mjs",
-    "./scripts/test-design-agent-plan.mjs",
-    "scripts/../scripts/test-design-agent-plan.mjs",
-    "/scripts/test-design-agent-plan.mjs",
-    "scripts\\test-design-agent-plan.mjs",
-    "scripts/test-design-agent-plan.mjs/",
-    "docs/contracts/test-design-agent-plan.mjs",
-  ]) {
-    assert.equal(isAdvisoryBlockedPath(p), true, `통과함: ${JSON.stringify(p)}`);
-  }
-});
-await check("참고 검수 차단: 기존 보호 시험 파일(검증·외부·계약·경계·AUTO·모델 정책)은 계속 차단", () => {
-  for (const p of [
-    "scripts/test-design-evidence-check.mjs",
-    "scripts/test-external-sources.mjs",
-    "scripts/test-git-rules-contract.mjs",
-    "scripts/test-merge-boundary.mjs",
-    "scripts/test-merge-boundary-epic.mjs",
-    "scripts/test-auto-review.mjs",
-    "scripts/test-auto-review-ci.mjs",
-    "scripts/test-model-policy.mjs",
-  ]) {
-    assert.equal(isAdvisoryBlockedPath(p), true, `통과함: ${p}`);
-  }
-});
-await check("참고 검수 차단: 정책이 없거나 형식이 틀리면 목록 파일도 차단(fail-closed)", () => {
-  for (const pol of [null, {}, { delta: {} }, "not-object"]) {
-    assert.equal(isAdvisoryBlockedPath("scripts/test-design-agent-plan.mjs", pol), true, `정책 ${JSON.stringify(pol)} 에서 통과함`);
-  }
-});
-await check("참고 검수 차단: 정책 owner_confirm_paths 에 목록 파일이 들어가면 차단", () => {
-  const pol = structuredClone(REAL_POLICY);
-  pol.delta.owner_confirm_paths = [...pol.delta.owner_confirm_paths, "scripts/test-design-agent-plan.mjs"];
-  assert.equal(isAdvisoryBlockedPath("scripts/test-design-agent-plan.mjs", pol), true);
-  assert.equal(isAdvisoryBlockedPath("scripts/test-design-agent-plan.mjs", REAL_POLICY), false, "실제 정책에서는 허용돼야 한다");
-});
-await check("참고 검수: 기존 isProtectedAutoPath 의 정책 미지정 기본 판정은 바뀌지 않는다(목록 파일은 보호)", () => {
+// RPL-541 Owner 2026-12-31: 라벨 경로의 참고 검수 허용 목록은 없앴다. 보호 판정 자체(isProtectedAutoPath)는 그대로 둔다.
+await check("보호 판정 불변: 디자인 시험 파일도 정책 미지정 기본 판정은 보호(true)이고, 일반 문서는 비보호다", () => {
   assert.equal(isProtectedAutoPath("scripts/test-design-agent-plan.mjs"), true);
   assert.equal(isProtectedAutoPath("docs/readme.md"), false);
+});
+await check("보호 판정 불변: 워크플로·계약 경계·AUTO 가드 파일은 계속 보호(true)다", () => {
+  for (const p of [".github/workflows/auto-review-advisory.yml", "scripts/lib/auto-review-ci.mjs", "docs/contracts/auto-review.md", "scripts/lib/merge-boundary.mjs"]) {
+    assert.equal(isProtectedAutoPath(p), true, `보호가 빠짐: ${p}`);
+  }
 });
 
 if (failures > 0) {

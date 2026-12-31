@@ -76,8 +76,9 @@ function harness(response, paths = ["src/foo.mjs"], exch = {}) {
     if (response instanceof Error) throw response;
     return response;
   };
-  const run = (env = WIF_ENV, p = paths) =>
-    runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env, fetchImpl, git: fakeGit(p) });
+  // extra 는 추가 옵션(예: 중앙 실행의 pathBlocked). 생략하면 라벨 경로와 같다.
+  const run = (env = WIF_ENV, p = paths, extra = {}) =>
+    runAutoReviewCi({ repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env, fetchImpl, git: fakeGit(p), ...extra });
   const messages = () => calls.filter((c) => c.url === API_URL);
   const exchanges = () => calls.filter((c) => c.url === OAUTH_URL);
   const oidc = () => calls.filter((c) => c.url.startsWith(TOKEN_REQ_URL));
@@ -179,13 +180,70 @@ await t("마커가 renderComment 첫 줄에 HEAD 와 함께 들어간다", async
   assert.equal(lines[1], "ADVISORY — 병합 자격 없음, 독립 검수 영수증 아님");
 });
 
-await t("보호 경로면 OIDC 요청·토큰 교환·Messages 모두 0회, BLOCKED", async () => {
+// RPL-541 Owner 2026-12-31: 라벨 경로는 보호 경로로 막지 않고 검수한 뒤 개수만 표시한다.
+await t("라벨 경로: 보호 파일(.github/workflows)이 있어도 막지 않고 검수 1회 진행, 개수 1개를 표시한다", async () => {
   const p = ["src/foo.mjs", ".github/workflows/x.yml"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run();
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(h.messages().length, 1);
+  assert.equal(r.api_calls, 1);
+  assert.equal(r.protected_files, 1);
+  assert.ok(renderComment(r).includes("- 보호 경로 파일: 1개. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음"));
+});
+
+// 정본 판정: 시험 파일(test 글롭)은 보호 목록에서 빠지므로 6개 중 5개가 보호다(PR #931 과 같은 구성).
+await t("라벨 경로: 워크플로·계약·가드·lib·시험 등 6개 파일이 섞인 PR 도 호출 1회로 진행하고 정본 기준 보호 5개로 표시한다", async () => {
+  const p = [".github/workflows/auto-review-advisory.yml", "docs/contracts/auto-review.md", "scripts/lib/merge-boundary.mjs", "scripts/test-auto-review.mjs", "scripts/auto-review-ci.mjs", "scripts/lib/auto-review.mjs"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run();
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(h.messages().length, 1);
+  assert.equal(r.protected_files, 5);
+  assert.ok(renderComment(r).includes("- 보호 경로 파일: 5개."));
+});
+
+await t("라벨 경로: 정책을 못 읽으면 보호 경로 개수는 UNKNOWN 이고 차단하지 않는다", async () => {
+  const p = ["scripts/lib/merge-boundary.mjs", "src/foo.mjs"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run(WIF_ENV, p, { policy: null });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.protected_files, null);
+  assert.equal(h.messages().length, 1);
+  assert.ok(renderComment(r).includes("- 보호 경로 파일: UNKNOWN. 이 결과는 참고 의견이며"));
+});
+
+await t("중앙 경로(pathBlocked): 보호 경로면 OIDC·교환·Messages 0회 BLOCKED, 결과 JSON 에 개수 키와 개수 줄이 없다", async () => {
+  const p = ["src/foo.mjs", "scripts/lib/merge-boundary.mjs"];
+  const h = harness(okResponse(p), p);
+  const r = await h.run(WIF_ENV, p, { pathBlocked: (x) => x.startsWith("scripts/lib/") });
+  assert.equal(h.calls.length, 0);
+  assert.equal(r.status, "BLOCKED");
+  assert.match(r.reason, /보호 경로/);
+  assert.equal("protected_files" in r, false);
+  assert.ok(!renderComment(r).includes("- 보호 경로 파일:"));
+});
+
+await t("라벨 경로: 비밀값이 든 보호 파일(scripts/ci 아래)은 OIDC·교환·Messages 0회, BLOCKED", async () => {
+  const aws = ["AKIA", "QZ7LM3VB9XK2HD5P"].join("");
+  const cap = captureFetch();
+  const r = await runAutoReviewCi({
+    repo: REPO, pr: 541, headSha: HEAD, baseSha: BASE, env: WIF_ENV, fetchImpl: cap.fetchImpl,
+    git: (args) => (args.includes("--name-only") ? "scripts/ci/x.mjs\0" : `+const k = "${aws}";\n`),
+  });
+  assert.equal(cap.bodies.length, 0, "비밀값 파일인데 Messages 호출이 있었다");
+  assert.equal(r.status, "BLOCKED");
+  assert.equal(r.api_calls, 0);
+  assert.ok(!JSON.stringify(r).includes(aws), "결과에 비밀값 원문이 있다");
+});
+
+await t("라벨 경로: .env 파일은 보호 여부와 무관하게 호출 0회, BLOCKED", async () => {
+  const p = [".env", "src/foo.mjs"];
   const h = harness(okResponse(p), p);
   const r = await h.run();
   assert.equal(h.calls.length, 0);
   assert.equal(r.status, "BLOCKED");
-  assert.match(r.reason, /보호 경로/);
+  assert.equal(r.api_calls, 0);
 });
 
 await t("잘못된 입력(짧은 SHA)은 호출 0회, BLOCKED", async () => {
@@ -604,7 +662,7 @@ await t("악성 파일 이름(백틱·줄바꿈)은 변경 파일 목록에 없�
 await t("reason 의 변경 파일 경로가 코멘트에서 무력화된다(결과 JSON reason 값은 원문 그대로)", async () => {
   const paths = [".github/workflows/@evil.yml"];
   const h = harness(okResponse(paths), paths);
-  const r = await h.run();
+  const r = await h.run(WIF_ENV, paths, { pathBlocked: () => true });
   assert.equal(r.status, "BLOCKED");
   assert.match(r.reason, /@evil\.yml/);
   const md = renderComment(r);
@@ -682,7 +740,7 @@ await t("결과 JSON 의 reason 원문은 바뀌지 않는다(위험 이름 포�
   const name = RISKY_NAMES[0];
   const paths = [".github/workflows/" + name];
   const h = harness(okResponse(paths), paths);
-  const r = await h.run();
+  const r = await h.run(WIF_ENV, paths, { pathBlocked: () => true });
   assert.equal(r.status, "BLOCKED");
   assert.ok(r.reason.includes(name), "결과 reason 원문이 바뀜");
 });
@@ -1084,11 +1142,11 @@ function captureFetch() {
   };
   return { bodies, fetchImpl };
 }
-async function scopeRun(repo, { head, prev, mb, base, failIf, policy } = {}) {
+async function scopeRun(repo, { head, prev, mb, base, failIf, policy, pathBlocked } = {}) {
   const cap = captureFetch();
   const r = await runAutoReviewCi({
     repo: REPO, pr: 541, headSha: head, baseSha: base, prevSha: prev, prevMergeBase: mb, env: WIF_ENV, fetchImpl: cap.fetchImpl,
-    git: realGit(repo.dir, failIf), policy,
+    git: realGit(repo.dir, failIf), policy, pathBlocked,
   });
   return { r, body: cap.bodies.at(-1) ?? null, bodies: cap.bodies };
 }
@@ -1160,13 +1218,25 @@ await t("FULL: delta 의 git 호출이 실패하면 전체 검수로 돌아가�
   assert.match(r.scope.reason, /git 오류/);
 });
 
-await t("BLOCKED: 보호 파일이 이전 커밋에만 있어도 Delta 가 아니라 PR 전체로 판정해 BLOCKED 가 된다", async () => {
+await t("라벨 경로 DELTA: 보호 파일이 이전 커밋에만 있어도 막지 않고, 개수는 Delta 가 아니라 PR 전체 기준 1개다", async () => {
   const repo = mkRepo();
   const b0 = repo.commit({ "README.md": "base\n" }, "base");
   repo.g("checkout", "-q", "-b", "feat");
   const p1 = repo.commit({ "scripts/lib/auto-review.mjs": "// 바뀐 보호 파일\n" }, "protected earlier");
   const h1 = repo.commit({ "src/b.mjs": "b\n" }, "later plain");
   const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, base: b0 });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.protected_files, 1);
+  assert.equal(bodies.length, 1, "라벨 경로인데 Messages 호출이 없었다");
+});
+
+await t("중앙 경로 DELTA: 보호 파일이 이전 커밋에만 있어도 PR 전체로 판정해 BLOCKED, 호출 0회", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "scripts/lib/auto-review.mjs": "// 바뀐 보호 파일\n" }, "protected earlier");
+  const h1 = repo.commit({ "src/b.mjs": "b\n" }, "later plain");
+  const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, base: b0, pathBlocked: (p) => p.startsWith("scripts/lib/") });
   assert.equal(r.status, "BLOCKED");
   assert.match(r.reason, /보호 경로/);
   assert.equal(bodies.length, 0, "보호 경로인데 Messages 호출이 있었다");
@@ -1572,7 +1642,7 @@ await t("NOTE: 범위 판정 전에 막힌 결과의 범위 줄은 PR 전체가 
   const b0 = repo.commit({ "README.md": "base\n" }, "base");
   repo.g("checkout", "-q", "-b", "feat");
   const h1 = repo.commit({ "scripts/lib/auto-review.mjs": "// 보호\n" }, "protected");
-  const { r, bodies } = await scopeRun(repo, { head: h1, base: b0 });
+  const { r, bodies } = await scopeRun(repo, { head: h1, base: b0, pathBlocked: (p) => p.startsWith("scripts/lib/") });
   assert.equal(r.status, "BLOCKED");
   assert.equal(bodies.length, 0);
   const lines = scopeLinesOf(renderComment(r));
@@ -1710,7 +1780,7 @@ await t("RPL-541 두 라벨 순서: 같은 HEAD 의 첫 실행 표시(STARTED·C
   const started = runStep(reserve, { values: baseValues }).calls[0].body;
   const done = renderComment(await harness(okResponse(["src/foo.mjs"])).run());
   const err = renderComment(await harness(failResponse(400, "x")).run());
-  const blocked = renderComment(await harness(okResponse([".github/workflows/x.yml"]), [".github/workflows/x.yml"]).run());
+  const blocked = renderComment(await harness(okResponse(["src/foo.mjs"])).run(WIF_ENV, ["src/foo.mjs"], { pathBlocked: () => true }));
   const notRun = renderComment(await harness(okResponse(["src/foo.mjs"])).run(withoutKey(WIF_ENV, "ANTHROPIC_FEDERATION_RULE_ID")));
   assert.match(err, /- 상태: ERROR/);
   assert.match(blocked, /- 상태: BLOCKED/);
@@ -2182,22 +2252,34 @@ await t("참고 검수 허용: 디자인 코드 + 허용 시험 PR 은 OIDC·교
   assert.equal(r.api_calls, 1);
 });
 
-await t("참고 검수 차단: 허용 시험 + 보호 파일 혼합 PR 은 BLOCKED, 어떤 통신도 0회", async () => {
+await t("라벨 경로: 디자인 시험 파일과 보호 파일이 섞인 PR 은 검수 1회 진행하고 정본 기준 보호 파일 2개를 표시한다", async () => {
   const p = ["scripts/test-design-agent-plan.mjs", "scripts/lib/merge-boundary.mjs"];
   const h = harness(okResponse(p), p);
   const r = await h.run();
-  assert.equal(r.status, "BLOCKED");
-  assert.match(r.reason, /보호 경로/);
-  assert.equal(h.calls.length, 0, "혼합 PR 인데 통신이 있었다");
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(h.messages().length, 1);
+  assert.equal(r.protected_files, 2);
 });
 
-await t("참고 검수 DELTA: 이번 변경분은 허용 시험뿐이어도 PR 전체에 보호 파일이 있으면 BLOCKED, 호출 0회", async () => {
+await t("라벨 경로 DELTA: 이번 변경분에 보호 파일이 없어도 PR 전체 기준으로 개수 1개를 표시하고 검수 1회 진행한다", async () => {
   const repo = mkRepo();
   const b0 = repo.commit({ "README.md": "base\n" }, "base");
   repo.g("checkout", "-q", "-b", "feat");
   const p1 = repo.commit({ "scripts/lib/merge-boundary.mjs": "// 이전 커밋의 보호 파일\n" }, "protected earlier");
-  const h1 = repo.commit({ "scripts/test-design-agent-plan.mjs": "// 이번 변경분은 허용 시험\n" }, "allowed later");
+  const h1 = repo.commit({ "scripts/test-design-agent-plan.mjs": "// 이번 변경분은 시험\n" }, "later");
   const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, mb: b0, base: b0 });
+  assert.equal(r.status, "COMPLETED", r.reason);
+  assert.equal(r.protected_files, 2);
+  assert.equal(bodies.length, 1);
+});
+
+await t("중앙 경로 DELTA: 이번 변경분에 보호 파일이 없어도 PR 전체에 보호 파일이 있으면 BLOCKED, 호출 0회", async () => {
+  const repo = mkRepo();
+  const b0 = repo.commit({ "README.md": "base\n" }, "base");
+  repo.g("checkout", "-q", "-b", "feat");
+  const p1 = repo.commit({ "scripts/lib/merge-boundary.mjs": "// 이전 커밋의 보호 파일\n" }, "protected earlier");
+  const h1 = repo.commit({ "scripts/test-design-agent-plan.mjs": "// 이번 변경분은 시험\n" }, "later");
+  const { r, bodies } = await scopeRun(repo, { head: h1, prev: p1, mb: b0, base: b0, pathBlocked: (p) => p.startsWith("scripts/lib/") });
   assert.equal(r.status, "BLOCKED");
   assert.match(r.reason, /보호 경로/);
   assert.equal(bodies.length, 0, "보호 파일이 PR 전체에 있는데 Messages 호출이 있었다");
