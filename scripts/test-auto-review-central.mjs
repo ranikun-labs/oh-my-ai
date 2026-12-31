@@ -356,6 +356,16 @@ t("deep 비공개 파일은 막음(호출 0회)", () => {
   t("정상 정책 로드에서 deep 일반 코드는 일반", () => assert.equal(classifyCentralPath("src/main/App.kt", "deep").tier, "일반"));
 }
 
+// RPL-541 텍스트 형식 보완(deep): 새로 허용한 텍스트 형식과 계속 막는 형식.
+t("deep 텍스트 보완: mts·cts·jsonc·sha256·VERSION·.nvmrc 등은 일반, svg·.env.example·이미지는 계속 막는다", () => {
+  for (const p of ["src/a.mts", "src/b.cts", "tsconfig.jsonc", "MANIFEST.sha256", "VERSION", ".nvmrc", ".node-version", ".prettierignore", "src/main/resources/META-INF/spring.factories"]) {
+    assert.deepEqual(classifyCentralPath(p, "deep").tier, "일반", p);
+  }
+  for (const p of ["assets/logo.svg", "config/.env.example", "img/a.png", "fonts/a.woff2"]) {
+    assert.equal(classifyCentralPath(p, "deep").allowed, false, p);
+  }
+});
+
 const PR = 12;
 
 // RPL-541 중앙 DELTA: 기준점 줄 생성·찾기·후보 고르기(순수 함수).

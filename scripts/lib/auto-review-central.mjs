@@ -59,9 +59,12 @@ const TEXT_EXT = new Set([
   "kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "scss", "html", "vue", "svelte",
   "json", "yml", "yaml", "toml", "properties", "xml", "md", "txt", "sh", "py", "gradle", "graphql", "proto",
   "go", "rs", "cs", "swift", "scala", "dart", "rb", "php", "ini", "cfg", "conf", "csv", "tf", "hcl", "sql",
+  // RPL-541 텍스트 형식 보완: 모듈 설정·JSON with comments·sha256 매니페스트(내용은 해시 목록 텍스트)
+  "mts", "cts", "jsonc", "sha256",
 ]);
 // 확장자 없이도 일반으로 보는 이름(대소문자 그대로 비교).
-const TEXT_NAMES = new Set(["Dockerfile", "Makefile", "gradlew", "CODEOWNERS", ".gitignore", ".editorconfig"]);
+// RPL-541 텍스트 형식 보완: 버전 파일·런타임 버전 고정·포매터 무시 목록·스프링 자동 설정 목록.
+const TEXT_NAMES = new Set(["Dockerfile", "Makefile", "gradlew", "CODEOWNERS", ".gitignore", ".editorconfig", "VERSION", ".nvmrc", ".node-version", ".prettierignore", "spring.factories"]);
 // 텍스트가 아닌 파일(이미지·압축·실행·폰트·미디어). deep 에서 막는다.
 const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|tar|jar|war|ear|class|so|dylib|dll|exe|bin|woff2?|ttf|otf|eot|mp[34]|mov|wav)$/i;
 
