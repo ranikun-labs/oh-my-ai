@@ -199,7 +199,7 @@ export async function assembleOAuthLambda(env, deps) {
           if (grantGeneration === null || record?.consentedAt === undefined || grantGeneration.consentedAt !== record.consentedAt
             || grantGeneration.consentVersion === undefined || grantGeneration.consentVersion !== record.consentVersion) return false;
         }
-        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopesSince: cfg.documentScopesSince });
+        const ok = isValidConsent(record, status, { now: now(), accountId, clientId, resource, scope, forReuse: true, documentScopesSince: cfg.documentScopesSince, documentScopes: cfg.documentScopes });
         // O472-R15-M01: 재사용을 판정한 동의 버전과 현재 에폭을 같은 요청의 스냅샷에 남긴다. 발급 쓰기가 이 값과 같은지 조건으로 본다.
         if (ok === true && typeof record.consentVersion === "string" && record.consentVersion !== "") {
           issuanceSnapshotScope.getStore()?.set(issuanceKey(accountId, clientId), { version: record.consentVersion, epoch: await consentStore.readClientEpoch(clientId) });
@@ -210,6 +210,7 @@ export async function assembleOAuthLambda(env, deps) {
     const service = await createOAuthService({
       issuer: cfg.issuer,
       documentScopesSince: cfg.documentScopesSince,
+      documentScopes: cfg.documentScopes,
       clients,
       resourceId: cfg.resourceId,
       getParameter: deps.getParameter,
@@ -311,7 +312,7 @@ export async function assembleOAuthLambda(env, deps) {
       : undefined;
     const consentHandler = cfg.consentPath
       ? createConsentHandler({
-        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopesSince: cfg.documentScopesSince,
+        provider: service.provider, base: cfg.consentPath, consentStore, accountStatusOf: (id) => readStore.getAccountStatus(id), now, reconsentUrl: cfg.reconsentUrl, loginStart, documentScopesSince: cfg.documentScopesSince, documentScopes: cfg.documentScopes,
       })
       : undefined;
     const interactionHandler = deps.interactionHandler ?? (async (ctx) => {

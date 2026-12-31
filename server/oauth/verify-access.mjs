@@ -10,7 +10,7 @@
 // 원문 토큰·저장소 오류 내용은 응답·로그에 넣지 않는다.
 import crypto from "node:crypto";
 import { judgeAccount, ACCOUNT_ACTIVE as ACCOUNT_ACTIVE_STATUS } from "./account-policy.mjs";
-import { afterSince, withoutDocumentScopes } from "./document-scopes.mjs";
+import { afterSince, documentScopeSetOf, withoutDocumentScopes } from "./document-scopes.mjs";
 
 export const MCP_KIND = "mcp-access";
 export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
@@ -24,7 +24,7 @@ export const ACCOUNT_ACTIVE = ACCOUNT_ACTIVE_STATUS;
  * @param {() => number} [options.now] 서버 시계 (epoch 초)
  * @returns {(rawToken: string) => Promise<{ok: true, accountId: string, clientId: string, grantId: string, scope: string} | {ok: false, status: 401|503, reason: string}>}
  */
-export function createAccessVerifier({ store, resourceId, requiredScope, documentScopesSince = null, now = () => Math.floor(Date.now() / 1000) }) {
+export function createAccessVerifier({ store, resourceId, requiredScope, documentScopesSince = null, documentScopes = "on", now = () => Math.floor(Date.now() / 1000) }) {
   if (!store || typeof store.getAccessRecord !== "function" || typeof store.getGrant !== "function" || typeof store.getAccountStatus !== "function") {
     throw new Error("검증기 저장소 주입이 없다");
   }
@@ -83,7 +83,7 @@ export function createAccessVerifier({ store, resourceId, requiredScope, documen
 
     // 토큰은 갱신으로 새로 나올 수 있으므로 발급 시각만으로는 옛 동의를 가려내지 못한다. grant의 동의 시각이 없거나 틀려도 문서 권한만 닫는다.
     const documentsOk = afterSince(rec.issuedAt, documentScopesSince) && afterSince(grant.consentedAt, documentScopesSince);
-    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: documentsOk ? rec.scope : withoutDocumentScopes(rec.scope) };
+    return { ok: true, accountId: rec.accountId, clientId: rec.clientId, grantId: rec.grantId, scope: withoutDocumentScopes(rec.scope, documentsOk ? documentScopeSetOf(documentScopes) : []) };
   };
 }
 

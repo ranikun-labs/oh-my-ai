@@ -190,7 +190,7 @@ export function createProviderConfig({ clients, resourceId, keys, adapter, conse
     } catch (err) {
       throw err instanceof StorageUnavailableError ? err : new StorageUnavailableError(err);
     }
-    const granted = supportedScopes(true).filter((s) => s === MCP_SCOPE || consented.includes(s));
+    const granted = supportedScopes(documentScopes).filter((s) => s === MCP_SCOPE || consented.includes(s));
     source.scope = [...source.scopes].filter((s) => granted.includes(s)).join(" "); // 라이브러리가 새 refresh token에 이 값을 옮긴다
     return granted.join(" ");
   };

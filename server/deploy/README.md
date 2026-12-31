@@ -203,7 +203,7 @@ MCP 함수가 OAuth Access Token을 DynamoDB로 검증하게 하는 설정을 `l
 - 실행 역할은 `--role-arn`으로 이미 있는 역할을 지정한다(예: platform-infra U-10 `mcp_resource` 역할). 지정하면 스크립트는 역할을 만들거나 정책을 쓰지 않고, `destroy`도 그 역할을 지우지 않는다. 이 역할에는 토큰 검증용 DynamoDB 읽기 권한이 있어야 한다. 이 스크립트는 그 권한을 확인하지 않는다(Owner 확인 필요).
 - 쓰기 전 거부: 켜진 상태에서 `OAUTH_MCP_AUTH`와 위 필수 값 4개 중 하나가 없거나 형식이 틀리거나, `--role-arn`·`--name`이 없으면 AWS 쓰기 없이 중단한다. 역할 계정이 `--account`와 다르면 AWS를 부르기 전에 중단한다.
 - 끄기: `OAUTH_MCP_AUTH=off`로 배포하면 OAuth 키를 넣지 않는다. 플래그를 주지 않으면 함수에 있던 설정을 유지한다.
-- 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`, `OHMYAI_DOCUMENT_HUB_TOOLS`(둘 다 `on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
+- 문서 허브 (RPL-633, 발효 전, 기본 꺼짐): `OAUTH_DOCUMENT_SCOPES`(`on`·`crud`·`off`), `OHMYAI_DOCUMENT_HUB_TOOLS`(`on` 또는 `off`), `OHMYAI_DOCUMENT_HUB_FUNCTION`(함수 이름), `OAUTH_DOCUMENT_SCOPES_SINCE`(기준 시각, epoch 초 10자리)를 환경변수로 준다. 주지 않으면 함수에 있던 값을 유지한다.
   - OAuth 배포는 꺼짐→켜짐과 새 함수 켜기에 `OAUTH_DOCUMENT_NOTICE_DATE=YYYY-MM-DD`(공개한 개인정보 안내의 시행일)도 준다. 기준은 UTC 날짜이고 오늘 이전이거나 오늘이어야 한다. 이미 켜진 재배포와 끄기에는 필요 없다. 이 값은 함수 환경에 넣지 않는다.
   - 시범 배포(lambda-pilot.sh)의 `--document-notice-date YYYY-MM-DD`는 문서 도구를 처음 켜거나 `OHMYAI_DOCUMENT_HUB_FUNCTION`을 바꿀 때 필요하다. 기준은 UTC 날짜이고(한국 시간 날짜와 하루 차이가 날 수 있다), 오늘 이전이거나 오늘이어야 한다. 도구 스위치·문서 권한·OAuth 모드·함수 이름이 모두 같은 재배포는 면제된다.
   - 쓰기 전 거부: 도구만 켜고 권한이나 함수 이름이 없을 때, OAuth가 꺼졌는데 둘 중 하나가 켜져 있을 때, 형식이 틀릴 때, `OAUTH_DOCUMENT_*`·`OHMYAI_DOCUMENT_*` 중 스크립트가 모르는 설정이 있을 때 중단한다.

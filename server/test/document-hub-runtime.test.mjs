@@ -59,14 +59,19 @@ function fakeHub() {
 }
 
 const replying = reply => ({ calls: [], async call(request) { this.calls.push(request); return typeof reply === "function" ? reply(request) : reply; } });
-const run = async (hub, name, args, caller = ALICE, options = {}) => tagged(`document_hub_${name}`, await createDocumentHubHandlers({ hub, ...options }).get(`document_hub_${name}`)(args, caller));
+const run = async (hub, name, args, caller = callerFor(name), options = {}) => tagged(`document_hub_${name}`, await createDocumentHubHandlers({ hub, ...options }).get(`document_hub_${name}`)(args, caller));
 const newDoc = (over = {}) => ({ title: "제목", category_id: CAT, content: "본문", request_id: "req-1", ...over });
 const ARGS = {
   category_list: {}, category_create: { name: "업무", request_id: "r" }, search: {},
   get: { document_id: CAT }, create: newDoc(), usage: {},
+  update: { document_id: CAT, expected_version: 1, title: "새 제목" }, delete: { document_id: CAT, expected_version: 1, expected_title: "제목" },
 };
 const NAMES = Object.keys(ARGS);
-const CREATES = ["category_create", "create"];
+// 보낸 뒤 일시 오류는 저장 여부를 모르므로 쓰기(생성·고치기·지우기) 전체가 결과 모름이다(RPL-633).
+// 고치기·지우기는 documents:update·documents:delete 권한이 있는 연결로 시험한다(RPL-633).
+const ALICE_CRUD = { ...ALICE, scope: `${ALICE.scope} documents:update documents:delete` };
+const callerFor = name => (/(update|delete)$/.test(name) ? ALICE_CRUD : ALICE);
+const CREATES = ["category_create", "create", "update", "delete"];
 const outageCode = name => (CREATES.includes(name) ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
 
 // 결과가 어느 도구에서 나왔는지 기록한다(run·직접 호출에서 붙인다). 기대 안내 문구를 도구별로 계산하는 데 쓴다.
@@ -272,7 +277,7 @@ describe("허브 오류", () => {
     for (const name of NAMES) {
       let signal;
       const hub = { call: (_, options) => { signal = options.signal; return new Promise(() => {}); } };
-      assertError(await run(hub, name, ARGS[name], ALICE, { timeoutMs: 5 }), outageCode(name));
+      assertError(await run(hub, name, ARGS[name], callerFor(name), { timeoutMs: 5 }), outageCode(name));
       assert.equal(signal.aborted, true);
     }
   });

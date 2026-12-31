@@ -178,9 +178,9 @@ url = "http://127.0.0.1:8787/mcp"
 - 실제 함수 URL에서는 검증하지 않았다 (NOT_RUN). 배포는 Owner 승인 사항이다.
 - zip 패키징 방법은 다음 단계다. 이 변경은 의존성과 빌드 스크립트를 추가하지 않는다.
 
-## 도구: 문서 허브 6개 (발효 전, 기본 꺼짐, RPL-633)
+## 도구: 문서 허브 6개 + 고치기·지우기 2개 (발효 전, 기본 꺼짐, RPL-633)
 
-로그인해 연결한 사람이 자기 문서를 찾고(`document_hub_search`), 읽고(`document_hub_get`), 새로 저장한다(`document_hub_create`). 카테고리 목록과 생성, 사용량 도구가 더 있다. 고치기, 지우기, 옮기기, 이름 바꾸기는 없다. 입력과 출력은 [도구 계약](../contracts/document-hub-tools.schema.json)이 정한다.
+로그인해 연결한 사람이 자기 문서를 찾고(`document_hub_search`), 읽고(`document_hub_get`), 새로 저장한다(`document_hub_create`). 카테고리 목록과 생성, 사용량 도구가 더 있다. 고치기, 지우기, 옮기기, 이름 바꾸기는 없다. 고치기(`document_hub_update`)와 지우기(`document_hub_delete`)는 `OAUTH_DOCUMENT_SCOPES=crud`일 때만 목록에 보인다. 옮기기, 이름 바꾸기, 여러 건 처리, 강제 덮어쓰기는 없다. 입력과 출력은 [도구 계약](../contracts/document-hub-tools.schema.json)이 정한다.
 
 - 켜는 조건: 로그인 방식(`OAUTH_MCP_AUTH`)이 켜져 있고 아래 두 값이 모두 맞을 때만 등록한다. 하나라도 틀리면 도구 목록과 안내문이 지금과 같다. 고정 토큰 방식과 로컬 서버에서는 켜지지 않는다.
   - `OHMYAI_DOCUMENT_HUB_TOOLS`: 정확히 `on`
@@ -188,7 +188,9 @@ url = "http://127.0.0.1:8787/mcp"
 - 베타 모드의 허용 목록(`BETA_TOOL_NAMES`)과 따로 정한다. 이 스위치를 켜면 베타 모드에서도 보인다.
 - 배포: `lambda-pilot.sh`가 이 두 값과 `OAUTH_DOCUMENT_SCOPES`, `OAUTH_DOCUMENT_SCOPES_SINCE`를 받는다. 주지 않으면 함수에 있던 값을 유지한다. 빠지거나 틀린 값, 모르는 문서 허브 설정이 있으면 쓰기 전에 멈춘다. 자세한 것은 `deploy/README.md`에 있다.
 - 필요한 AWS 권한(적용하지 않음): MCP 함수 역할에 `lambda:InvokeFunction`, 대상은 `arn:aws:lambda:<리전>:111122223333:function:<허브 함수>:mcp` 하나.
-- 권한: 토큰의 `documents:read`, `documents:create`만 본다. 없으면 `RECONNECT_REQUIRED`이고 허브를 부르지 않는다. 기존 도구에는 영향이 없다.
+- 권한 단계(`OAUTH_DOCUMENT_SCOPES`): `on`은 `documents:read`·`documents:create`(도구 6개), `crud`는 여기에 `documents:update`·`documents:delete`를 더한다(도구 8개). 그 밖의 값은 꺼짐이다. 권한이 모자라면 `RECONNECT_REQUIRED`이고 허브를 부르지 않는다. 기존 도구에는 영향이 없다.
+- `on`에서 `crud`로 바꿀 때 기준 시각(`OAUTH_DOCUMENT_SCOPES_SINCE`)은 그대로 둔다. 기존 동의에는 고치기·지우기 권한이 없으므로 이용자가 다시 동의해야 생긴다. `crud`에서 `on`으로 내리면 MCP 서버를 먼저 내린다.
+- 고치기·지우기: `expected_version`(과 지우기의 `expected_title`)이 맞을 때만 바꾼다. 고치기는 `old_text`가 정확히 한 번 나올 때만 부분 수정하고, `content`(전체 교체)와 함께 쓰지 않는다. 응답을 잃으면 `RESULT_UNKNOWN`이며 같은 요청을 자동으로 다시 보내지 않고 문서를 다시 읽거나 찾아서 확인하라고 안내한다. 지우기는 되돌릴 수 없다.
 - 실패: 자동으로 다시 보내지 않는다. 응답을 잃은 생성은 `RESULT_UNKNOWN`이며 같은 `request_id`로 다시 보내면 된다. 쓰기가 멈춰 있으면 생성은 `WRITES_PAUSED`(저장되지 않음)를 돌려주고, 조회 도구는 일시 오류로 거른다. 정상적인 중단은 장애 기록으로 남기지 않는다. 허브는 최대 5초, 함수의 남은 시간이 더 짧으면 1초를 남기고 그만 기다린다.
 - 로그: 허브가 답을 주지 못했을 때(`document_hub_call_failed`)와 켜졌는데 도구를 준비하지 못했을 때(`document_hub_prepare_failed`)만 한 줄을 남긴다. 동작 이름, 고정 코드(`HUB_TIMEOUT`, `HUB_ACCESS_DENIED` 등), 걸린 시간뿐이다. 이용자 글, 계정, `request_id`, 요청과 응답은 남기지 않는다.
 

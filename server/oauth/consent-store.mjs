@@ -313,11 +313,11 @@ export function consentTtl(consentedAt) {
 const scopeIncludes = (scopeText, required) => typeof scopeText === "string" && scopeText.split(/\s+/).includes(required);
 // 저장된 동의가 요청한 권한을 모두 담는지 본다. 문서 권한(RPL-633, 발효 전, 기본 꺼짐)은 스위치가 켜졌고 기준 시각(since) 뒤의 동의일 때만 인정한다.
 // 켜져 있어도 모르는 권한이 섞였거나 mcp:read가 없는 요청은 담지 않은 것으로 본다.
-function consentCovers({ scope: recordScope, consentedAt }, requested, since) {
+function consentCovers({ scope: recordScope, consentedAt }, requested, since, documentScopes) {
   const tokens = typeof requested === "string" ? requested.split(" ") : [];
   if (!hasDocumentScope(tokens)) return scopeIncludes(recordScope, requested);
   if (!afterSince(consentedAt, since)) return false;
-  const known = supportedScopes(true);
+  const known = supportedScopes(documentScopes); // 스위치 단계보다 넓은 권한은 인정하지 않는다(RPL-633)
   return tokens.includes(DEFAULT_SCOPE) && tokens.every((t) => known.includes(t) && scopeIncludes(recordScope, t));
 }
 
@@ -899,11 +899,11 @@ const appliedBy = (item, { consentRef, consentedAt }) => item !== undefined
  * @param {boolean} [opts.forReuse=false] true면 AS 세션 재사용(R 8시간 적용). refresh 판정은 false다.
  * @returns {boolean}
  */
-export function isValidConsent(record, status, { now, accountId, clientId, resource, scope = DEFAULT_SCOPE, forReuse = false, documentScopesSince = null }) {
+export function isValidConsent(record, status, { now, accountId, clientId, resource, scope = DEFAULT_SCOPE, forReuse = false, documentScopesSince = null, documentScopes = false }) {
   if (!record || typeof record !== "object") return false;
   if (!isNumber(record.consentedAt)) return false; // tombstone 포함
   if (record.accountId !== accountId || record.clientId !== clientId || record.resource !== resource) return false;
-  if (!consentCovers(record, scope, documentScopesSince)) return false;
+  if (!consentCovers(record, scope, documentScopesSince, documentScopes)) return false;
 
   const cutoffs = [];
   for (const v of [status?.mcpRevokedAfter, record.disconnectedAt]) {

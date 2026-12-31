@@ -1,7 +1,7 @@
 // OAuth 설정 중 서비스를 열지 말지를 정하는 부분 (RPL-547). 외부 의존성이 없다.
 // 조립(assemble.mjs)과 조립 전 PRM 응답(lambda-handler.mjs)이 같은 판정을 쓴다.
 
-import { documentScopesSince } from "./document-scopes.mjs";
+import { documentScopesLevel, documentScopesSince } from "./document-scopes.mjs";
 
 export const OAUTH_ENV_NAMES = Object.freeze({
   issuer: "OAUTH_ISSUER",
@@ -80,5 +80,5 @@ export function readOAuthCoreEnv(env, now) {
   const chatgptClientIdRaw = nonEmpty(env, OAUTH_OPTIONAL_ENV_NAMES.chatgptClientId);
   if (chatgptClientIdRaw !== null && (!CLIENT_ID_RE.test(chatgptClientIdRaw) || chatgptClientIdRaw === clientId)) return null;
   const chatgptClientId = chatgptClientIdRaw;
-  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, documentScopes: since !== null, documentScopesSince: since };
+  return { issuer, resourceId, clientId, tokenTable, accountStatusTable, consentTable, providerJwk, cookieKeys, reconsentUrl, origin, originInvalid, chatgptClientId, documentScopes: documentScopesLevel(env, now) ?? false, documentScopesSince: since };
 }

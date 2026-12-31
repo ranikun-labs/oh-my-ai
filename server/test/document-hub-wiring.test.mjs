@@ -12,7 +12,11 @@ import { SERVER_INSTRUCTIONS, createMcpServer } from "../src/app.mjs";
 import { createLambdaHandler } from "../src/lambda.mjs";
 
 const contract = JSON.parse(fs.readFileSync(new URL("../../contracts/document-hub-tools.schema.json", import.meta.url), "utf8"));
-const HUB_TOOLS = contract.tools.map(t => t.name);
+// "on" 단계의 도구(읽기·만들기)만 HUB_TOOLS다. 고치기·지우기는 crud 단계 시험에서만 본다(RPL-633).
+const READ_CREATE = ["documents:read", "documents:create"];
+const HUB_TOOLS = contract.tools.filter(t => t.required_scopes.every(s => READ_CREATE.includes(s))).map(t => t.name);
+const CRUD_ONLY_TOOLS = contract.tools.filter(t => !HUB_TOOLS.includes(t.name)).map(t => t.name);
+const CRUD_SINCE = "1700000000";
 const BASE_TOOLS = ["model_policy", "tech_hive_check_draft", "harness_route", "harness_procedure", "harness_check"];
 const HOST = "mcp.example.test";
 const FN = "example-document-hub";
@@ -142,7 +146,7 @@ function assertError(result, code, extra = {}) {
   assert.ok(fullName, "도구 이름을 알 수 없는 결과다");
   assert.equal(next_action, expectedAction(fullName, code, extra.field), `${fullName} ${code}`);
 }
-const outage = name => (name.endsWith("create") ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
+const outage = name => (/(create|update|delete)$/.test(name) ? "RESULT_UNKNOWN" : "TEMPORARILY_UNAVAILABLE");
 const shortContext = (ms) => { const end = Date.now() + ms; return { getRemainingTimeInMillis: () => end - Date.now() }; };
 
 describe("스위치", () => {
@@ -178,12 +182,23 @@ describe("스위치", () => {
     const { tools } = await rpc(makeHandler(), "alice", "tools/list");
     assert.deepEqual(tools.map(t => t.name), [...BASE_TOOLS, ...HUB_TOOLS]);
     assert.deepEqual(tools.slice(0, 5), (await rpc(makeHandler(OFF), "alice", "tools/list")).tools);
-    for (const [i, t] of contract.tools.entries()) {
+    for (const [i, t] of contract.tools.filter(d => HUB_TOOLS.includes(d.name)).entries()) {
       assert.deepEqual(tools[5 + i], {
         name: t.name, title: t.title, description: t.description, inputSchema: t.input, outputSchema: t.output, annotations: t.annotations,
       });
     }
     assert.deepEqual(await names(makeHandler({ ...ON, OH_MY_AI_BETA_MODE: "1" })), [...BASE_TOOLS.slice(2), ...HUB_TOOLS]);
+  });
+
+  test("crud 단계에서만 고치기·지우기 두 개가 더 보인다. on이거나 기준 시각이 틀리면 6개다", async () => {
+    const crud = { ...ON, OAUTH_DOCUMENT_SCOPES: "crud", OAUTH_DOCUMENT_SCOPES_SINCE: CRUD_SINCE };
+    assert.deepEqual(await names(makeHandler(crud)), [...BASE_TOOLS, ...HUB_TOOLS, ...CRUD_ONLY_TOOLS]);
+    assert.deepEqual(CRUD_ONLY_TOOLS, ["document_hub_update", "document_hub_delete"]);
+    const onOnly = { ...ON, OAUTH_DOCUMENT_SCOPES: "on", OAUTH_DOCUMENT_SCOPES_SINCE: CRUD_SINCE };
+    assert.deepEqual(await names(makeHandler(onOnly)), [...BASE_TOOLS, ...HUB_TOOLS]);
+    for (const bad of ["1700000000000", "9999999999", "CRUD", " crud"]) {
+      assert.deepEqual(await names(makeHandler({ ...crud, OAUTH_DOCUMENT_SCOPES_SINCE: bad })), [...BASE_TOOLS, ...HUB_TOOLS], bad);
+    }
   });
 
   test("고정 토큰 방식과 로컬 서버에서는 켜도 등록하지 않는다", async () => {
@@ -464,9 +479,9 @@ describe("글과 안내", () => {
     assertError(await call(makeHandler(), "alice", "document_hub_usage", {}), "TEMPORARILY_UNAVAILABLE");
   });
 
-  test("서버가 부를 수 있는 허브 동작은 조회와 생성 여섯 가지뿐이다", () => {
+  test("서버가 부를 수 있는 허브 동작은 조회·생성·고치기·지우기 여덟 가지뿐이다", () => {
     const source = fs.readFileSync(new URL("../document-hub/tools.mjs", import.meta.url), "utf8");
     assert.deepEqual([...source.matchAll(/operation: "([^"]+)"/g)].map(m => m[1]).sort(),
-      ["category.create", "category.list", "document.create", "document.get", "document.search", "usage.get"]);
+      ["category.create", "category.list", "document.create", "document.delete", "document.get", "document.search", "document.update", "usage.get"]);
   });
 });
