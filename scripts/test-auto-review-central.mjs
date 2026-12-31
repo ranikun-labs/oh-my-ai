@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // RPL-541 중앙 실행 판정 시험. 가짜 facts·가짜 transport 만 쓴다. 네트워크·실제 모델 호출 없음.
 import assert from "node:assert/strict";
-import { CENTRAL_REPOS, classifyCentralPath, decideCentralRun, isCentralAllowedPath, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, centralBaselineCandidates, centralBaselineLine, classifyCentralPath, decideCentralRun, findCentralBaseline, isCentralAllowedPath, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
 
 const HEAD = "a".repeat(40);
 const OTHER = "c".repeat(40);
@@ -356,4 +356,70 @@ t("deep 비공개 파일은 막음(호출 0회)", () => {
   t("정상 정책 로드에서 deep 일반 코드는 일반", () => assert.equal(classifyCentralPath("src/main/App.kt", "deep").tier, "일반"));
 }
 
+const PR = 12;
+
+// RPL-541 중앙 DELTA: 기준점 줄 생성·찾기·후보 고르기(순수 함수).
+const BHEAD = "b".repeat(40);
+const BMB = "c".repeat(40);
+const goodResult = (over = {}) => ({
+  status: "COMPLETED",
+  verdict: "MERGE_READY",
+  repo: REPO,
+  pr: PR,
+  head_sha: BHEAD,
+  scope: { kind: "FULL", merge_base: BMB },
+  prompt_version: "auto-review-prompt-v4",
+  coverage: { checked: 9, not_applicable: 0, not_checked: 0, items: Array.from({ length: 9 }, (_, i) => ({ item: `i${i}`, status: "CHECKED" })) },
+  ...over,
+});
+const BLINE = `auto-review-central-baseline: v1 repo=${REPO} pr=${PR} head=${BHEAD} depth=deep merge_base=${BMB} prompt=auto-review-prompt-v4`;
+const lineOf = (r, depth = "deep") => centralBaselineLine({ result: r, repo: REPO, pr: PR, head: BHEAD, depth, promptVersion: "auto-review-prompt-v4" });
+const expectB = { repo: REPO, pr: PR, head: BHEAD, depth: "deep", promptVersion: "auto-review-prompt-v4" };
+
+t("기준점 줄: 적격 결과만 정확한 형식으로 만들고, 부적격은 null(INCONCLUSIVE·BLOCKED·합류점 없음·확인 범위 불량)", () => {
+  assert.equal(lineOf(goodResult()), BLINE);
+  assert.equal(lineOf(goodResult({ verdict: "CHANGES_REQUIRED" })), BLINE);
+  assert.equal(lineOf(goodResult({ status: "INCONCLUSIVE" })), null);
+  assert.equal(lineOf(goodResult({ status: "BLOCKED", verdict: null })), null);
+  assert.equal(lineOf(goodResult({ verdict: "BLOCKED" })), null);
+  assert.equal(lineOf(goodResult({ scope: { kind: "FULL", merge_base: "UNKNOWN" } })), null);
+  assert.equal(lineOf(goodResult({ prompt_version: "auto-review-prompt-v3" })), null);
+  assert.equal(lineOf(goodResult({ coverage: { checked: 8, not_applicable: 0, not_checked: 1, items: Array(9).fill({}) } })), null);
+  assert.equal(lineOf(goodResult({ coverage: { checked: 0, not_applicable: 9, not_checked: 0, items: Array(9).fill({}) } })), null);
+  assert.equal(lineOf(goodResult({ head_sha: "d".repeat(40) })), null);
+  assert.equal(lineOf(goodResult(), "deep"), BLINE);
+  assert.equal(centralBaselineLine({ result: goodResult(), repo: REPO, pr: PR, head: BHEAD, depth: "light", promptVersion: "auto-review-prompt-v4" }).includes("depth=light"), true);
+  assert.equal(/claude|모델/i.test(BLINE), false);
+});
+
+t("기준점 찾기: 정확히 1개 줄만 인정, 타임스탬프 허용, [검수] 접두어 위조·2개·형식 불일치는 무시", () => {
+  assert.equal(findCentralBaseline(`2026-12-31T00:00:00.1234567Z ${BLINE}\n`, expectB), BMB);
+  assert.equal(findCentralBaseline(`${BLINE}\r\nother\r\n`, expectB), BMB);
+  assert.equal(findCentralBaseline(`[검수] ${BLINE}`, expectB), null);
+  assert.equal(findCentralBaseline(`2026-12-31T00:00:00.1Z [검수] ${BLINE}`, expectB), null);
+  assert.equal(findCentralBaseline(`${BLINE}\n${BLINE}`, expectB), null);
+  assert.equal(findCentralBaseline(BLINE, { ...expectB, head: "d".repeat(40) }), null);
+  assert.equal(findCentralBaseline(BLINE, { ...expectB, depth: "light" }), null);
+  assert.equal(findCentralBaseline(BLINE, { ...expectB, promptVersion: "auto-review-prompt-v5" }), null);
+  assert.equal(findCentralBaseline(`x${BLINE}`, expectB), null);
+  assert.equal(findCentralBaseline(null, expectB), null);
+});
+
+t("기준점 후보: 같은 저장소·PR·깊이, 다른 HEAD, 작은 실행 번호, success, dev 만, 최신순 최대 5개", () => {
+  const T = (id, over = {}) => ({ id, display_title: `central:${REPO}#${PR}@${BHEAD}:deep`, conclusion: "success", head_branch: "dev", ...over });
+  const runs = [
+    T(100), // 현재 HEAD 와 같음 → 제외
+    { ...T(90), display_title: `central:${REPO}#${PR}@${"e".repeat(40)}:deep` },
+    { ...T(91), display_title: `central:${REPO}#${PR}@${"e".repeat(40)}:light` }, // 깊이 다름
+    { ...T(92), display_title: `central:${REPO}#${PR + 1}@${"e".repeat(40)}:deep` }, // PR 다름
+    { ...T(93, { conclusion: "failure" }) },
+    { ...T(94, { head_branch: "main" }) },
+    { ...T(200), display_title: `central:${REPO}#${PR}@${"e".repeat(40)}:deep` }, // 현재보다 큰 번호
+  ].map((r, i) => (i === 1 ? { ...r, id: 95 } : r));
+  const cands = centralBaselineCandidates(runs, { repo: REPO, pr: PR, head: BHEAD, depth: "deep", currentRunId: 150 });
+  assert.deepEqual(cands, [{ id: 95, head: "e".repeat(40) }]);
+  const many = Array.from({ length: 8 }, (_, i) => ({ id: 10 + i, display_title: `central:${REPO}#${PR}@${"e".repeat(40)}:deep`, conclusion: "success", head_branch: "dev" }));
+  assert.equal(centralBaselineCandidates(many, { repo: REPO, pr: PR, head: BHEAD, depth: "deep", currentRunId: 150 }).length, 5);
+  assert.equal(centralBaselineCandidates(many, { repo: REPO, pr: PR, head: BHEAD, depth: "deep", currentRunId: 150 })[0].id, 17);
+});
 console.log(`OK ${passed} checks`);

@@ -178,6 +178,63 @@ export function judgeCentralPaths(paths, depth) {
       };
 }
 
+// RPL-541 중앙 DELTA 기준점 줄. 실행이 끝나면 main 이 stdout 에 쓰고, 다음 실행이 job 로그에서 찾아 기준점으로 쓴다.
+// 적격 조건은 라벨 경로(auto-review-advisory.yml 의 이전 검수 HEAD 찾기)와 같다: COMPLETED, verdict MERGE_READY·CHANGES_REQUIRED,
+// 합류점 전체 SHA, 프롬프트 v4 이상, 확인 범위 9개 중 확인 1개 이상·미확인 0개·확인+해당 없음 9개.
+// 모델 이름은 쓰지 않는다(라벨 경로와 달리 depth·프롬프트 버전으로 비교한다).
+const BASELINE_PREFIX = "auto-review-central-baseline: v1 ";
+const PROMPT_RE = /^auto-review-prompt-v([0-9]+)$/;
+export function centralBaselineLine({ result, repo, pr, head, depth, promptVersion }) {
+  if (!result || typeof result !== "object") return null;
+  if (result.status !== "COMPLETED") return null;
+  if (result.verdict !== "MERGE_READY" && result.verdict !== "CHANGES_REQUIRED") return null;
+  if (result.repo !== repo || result.pr !== pr || result.head_sha !== head) return null;
+  if (!CENTRAL_DEPTHS.includes(depth) || typeof promptVersion !== "string") return null;
+  const mb = result.scope?.merge_base;
+  if (typeof mb !== "string" || !FULL_SHA.test(mb)) return null;
+  const pv = typeof result.prompt_version === "string" ? PROMPT_RE.exec(result.prompt_version) : null;
+  if (!pv || Number(pv[1]) < 4 || result.prompt_version !== promptVersion) return null;
+  const c = result.coverage;
+  const total = 9;
+  if (!c || !Array.isArray(c.items) || c.items.length !== total) return null;
+  if (!(c.checked >= 1) || c.not_checked !== 0 || c.checked + c.not_applicable !== total) return null;
+  return `${BASELINE_PREFIX}repo=${repo} pr=${pr} head=${head} depth=${depth} merge_base=${mb} prompt=${promptVersion}`;
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// 로그에서 기준점 줄을 찾는다. 타임스탬프를 떼고 줄 전체가 정확히 맞아야 하며, 정확히 1개여야 한다.
+// [검수] 접두어 줄은 모델·PR 글이 만들 수 있으므로 절대 인정하지 않는다. 찾지 못하면 null.
+export function findCentralBaseline(logText, expect) {
+  if (typeof logText !== "string" || !expect) return null;
+  const re = new RegExp(
+    `^${escapeRe(BASELINE_PREFIX)}repo=${escapeRe(expect.repo)} pr=${expect.pr} head=${expect.head} depth=${expect.depth} merge_base=([0-9a-f]{40}) prompt=${escapeRe(expect.promptVersion)}$`,
+  );
+  const found = [];
+  for (const raw of logText.split(/\r\n|\n|\r/)) {
+    const line = raw.replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z /, "");
+    if (line.startsWith("[검수] ")) continue;
+    const m = re.exec(line);
+    if (m) found.push(m[1]);
+  }
+  return found.length === 1 ? found[0] : null;
+}
+
+// 기준점 후보: 같은 저장소·PR·깊이, 다른 HEAD, 현재보다 작은 실행 번호, 성공, dev 실행만 최신순으로 최대 5개.
+export const CENTRAL_BASELINE_CANDIDATES = 5;
+export function centralBaselineCandidates(runs, { repo, pr, head, depth, currentRunId }) {
+  if (!Array.isArray(runs)) return [];
+  const out = [];
+  for (const r of runs) {
+    if (!r || typeof r.display_title !== "string" || !Number.isSafeInteger(r.id)) continue;
+    const m = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/.exec(r.display_title);
+    if (!m) continue;
+    if (m[1] !== repo || m[2] !== String(pr) || m[4] !== depth || m[3] === head) continue;
+    if (!(r.id < currentRunId) || r.conclusion !== "success" || r.head_branch !== "dev") continue;
+    out.push({ id: r.id, head: m[3] });
+  }
+  return out.sort((a, b) => b.id - a.id).slice(0, CENTRAL_BASELINE_CANDIDATES);
+}
+
 // 중복 호출 방지 키. 외부 저장소에는 표시 댓글을 남기지 않으므로 실행 이름(run-name)에 이 값을 넣고 이전 실행을 조회한다.
 // 깊이와 무관한 같은 저장소·PR·HEAD 키(RPL-541 A). light 와 deep 이 같은 HEAD 에 유료 호출을 두 번 하지 않게 중복 판정은 이 키로 한다.
 export function centralHeadKey(input) {
