@@ -108,6 +108,43 @@ function test(name, fn) {
   }
 }
 
+test("Codex 단독: CLI 링크만으로 관리 checkout을 찾는다", () => {
+  const f = fixture("codex-only");
+  fs.unlinkSync(path.join(f.home, ".claude", "CLAUDE.md"));
+  fs.writeFileSync(path.join(f.home, ".claude", "CLAUDE.md"), "user instructions\n");
+  fs.mkdirSync(path.join(f.home, ".local", "bin"), { recursive: true });
+  fs.symlinkSync(path.join(f.clone, "scripts", "oh-my-ai.mjs"), path.join(f.home, ".local", "bin", "oh-my-ai"));
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+  assert.equal(fs.readFileSync(path.join(f.home, ".claude", "CLAUDE.md"), "utf8"), "user instructions\n");
+});
+
+test("양쪽 링크가 서로 다른 checkout이면 갱신하지 않는다", () => {
+  const f = fixture("mismatched-links");
+  const other = path.join(f.root, "other");
+  git(f.root, "clone", "-q", f.origin, other);
+  fs.mkdirSync(path.join(f.home, ".local", "bin"), { recursive: true });
+  fs.symlinkSync(path.join(other, "scripts", "oh-my-ai.mjs"), path.join(f.home, ".local", "bin", "oh-my-ai"));
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), false);
+  const before = f.head();
+  assert.equal(session(f).status, null);
+  assert.equal(f.head(), before);
+});
+
+test("Claude 단독과 같은 checkout을 가리키는 양쪽 링크는 허용한다", () => {
+  const f = fixture("matching-links");
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+  fs.mkdirSync(path.join(f.home, ".local", "bin"), { recursive: true });
+  fs.symlinkSync(path.join(f.clone, "scripts", "oh-my-ai.mjs"), path.join(f.home, ".local", "bin", "oh-my-ai"));
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), true);
+});
+
+test("잘못된 CLI 링크는 Claude 링크가 있더라도 거부한다", () => {
+  const f = fixture("invalid-cli-link");
+  fs.mkdirSync(path.join(f.home, ".local", "bin"), { recursive: true });
+  fs.symlinkSync(path.join(f.clone, "VERSION"), path.join(f.home, ".local", "bin", "oh-my-ai"));
+  assert.equal(recordManagedHead({ env: f.env, canonicalOrigin: f.origin }), false);
+});
+
 test("dev: origin/dev 로만 옮기고 사용자 설정은 그대로다", () => {
   const f = fixture("dev");
   f.channel("dev");
