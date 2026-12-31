@@ -74,6 +74,8 @@ Immediately before a write, confirm that the current session has a connected sup
 
 Do not change status, resolution, assignee, parent, record owner, or Writer ownership unless separate explicit authority names the exact field and value and the owning workflow permits it. Never transition Jira to Done without verified acceptance. Do not bypass `jira-ticket`'s create-only boundary or `jira-work`'s explicit readiness gate.
 
+For a Confluence page that carries figures or screens, also apply the visual asset section of the [Tech Hive publishing procedure](../tech-hive/references/publishing.md) (RPL-684). Such a page is complete only when the `visual` check exits 0.
+
 ## 4. Write once and verify by scoped readback
 
 After all gates pass, send only the approved delta to the supported connector/API. Do not use direct endpoints, store credentials, or claim that a Skill or connector enforces server-side policy. Do not retry a write when its response or acknowledgement is missing, timed out, or ambiguous. Perform a read-only check of the exact target and affected fields if possible; report `UNKNOWN` if the resulting state cannot be established. Never send a second write merely because the first acknowledgement was unclear.

@@ -1,0 +1,9 @@
+{
+  "observations": [
+    {
+      "surface": "pdf",
+      "observed_at": "2026-12-30T04:42:00Z",
+      "visible": ["fig.png", "diagram.png"]
+    }
+  ]
+}

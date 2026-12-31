@@ -13,6 +13,32 @@
 - The check compares content units (headings, table cells, diagram labels, formulas, code, UI blocks, numbers, links, prose sentences), not section presence. Report the result in three groups: actual omission, format-only change, rendering unverified. Restore omissions instead of overriding the gate. After the write, run the same `check` against the read-back stored body; Confluence rendering stays NOT_RUN until viewed.
 - Jira keeps only the compact title, goal, scope, acceptance and a link to the detailed research; do not copy the research body into Jira.
 
+## Visual assets on any Confluence page (RPL-684)
+- Scope: any Confluence publication with figures, such as Tech Hive research, design drafts, product screens or architecture. A document without visuals keeps the existing Markdown or Confluence HTML path; never add figures to force a format.
+- Renderers only: use the existing browser screenshot or Mermaid renderer. Do not use an image-generation model. Keep each HTML source as one file with its styles and fonts inlined: no relative CSS, script, image or font reference (`#` and `data:` are fine).
+- Order: prepare files, then create the approved page or use the existing page ID, then run the command that `createConfluenceAttachment` returns in the approved shell, then record the media ID from the upload response in the manifest, then `updateConfluenceContent` to place each figure and its source card in the body, then re-read the attachment list and the stored body, then download and compare hashes, then view the PDF or web page, then run `node scripts/tech-hive-publish-check.mjs visual --manifest <json> [--attachments <json>] [--body <file>] [--downloads <dir>] [--render <json>] [--json]`.
+- Before upload, run `visual` once with only the manifest: the prepare step shows whether each file is ready. Media IDs may be absent until the upload response gives them; a file without one is NOT_RUN in the body step, so COMPLETE is impossible until it is recorded.
+- Body input: pass the `getConfluenceContent` response JSON (`data.body.value`, `data.id`, `data.metadata.version.createdAt`). If the edit time is missing or unreadable, no render observation counts as evidence for the current body: the render step is NOT_RUN, the verdict is PARTIAL, `pdf 화면 확인`/`web 화면 확인` cannot be PASS, and the advice asks for the JSON as `--body`. A render observed before `createdAt` is likewise NOT_RUN.
+- Render observations: each `observations` item has `surface` (`pdf` or `web`), `observed_at`, `visible` and optional `not_visible` (file names; the same name cannot be in both lists of one observation, else exit 2). Per figure the latest explicit record on a surface wins; at the same time `not_visible` wins. PDF and web are never mixed: a figure passes when one surface shows all figures; otherwise the surface with most confirmed figures is used (tie: pdf), and figures without a record there stay NOT_RUN. A figure explicitly not visible on any surface is FAIL. `pdf_check` and `web_screen_check` each give PASS (all figures visible), FAIL (a figure explicitly not visible) or NOT_RUN.
+- Body links: a source file is body PASS only through its media card (media ID plus `contentId-<id>`) or a real `<a href>` to this page's attachment (`/wiki/download/attachments/<id>/<file name>`, relative or `https://*.atlassian.net`). A file name written only as text is FAIL. Links in HTML comments, empty link text, other pages or files, and other hosts do not count.
+- COMPLETE prints the scope line: the file, attachment, body and download checks plus one PDF or web screen; other browsers and other account permissions are not checked (`scope` in JSON).
+- A figure that exists only as a local path (`![x](fig.png)`, `<img src="./fig.png">`, `data:` image) is not published. Replace it with an attached figure, or with `[시각 자료 첨부 예정: <file name>]` while the page waits for its attachment. `check` accepts the marker as "first attach" (render unverified). `visual` fails while it remains, so the marker must be replaced before COMPLETE.
+- Resume advice is per file: attach NOT_RUN means list the attachments again and do not upload again; a duplicate name needs a person to check; a missing or different upload needs an upload now.
+- Secrets and privacy: the upload or download command, its address and any auth data stay out of files, logs, Jira, Confluence and Git. Check the space permission and the attachment visibility before upload. Do not move private material to a public place.
+- Re-uploading the same name makes a new version with a new media ID. Update the body and re-check download and render for that file.
+- Partial failure: keep the page ID, do not create a new page, and re-run only the steps and files named in `resume`. If a response is unclear, re-read the attachment list before resending. The ledger for page, catalog and Jira links (RPL-197) is unchanged.
+- COMPLETE only when `visual` exits 0. Its output always prints `web 화면 확인` and `다른 계정 권한 확인: NOT_RUN`. Without Node, check the same items by hand: mark the checker NOT_RUN and the final status UNVERIFIED.
+- Runtime support:
+
+| Runtime | Upload, body, download, PDF view | Logged-in web view |
+| --- | --- | --- |
+| Claude Code Cloud | Confirmed in the 2026-12-30 PoC | NOT_RUN |
+| Claude Code Local | UNKNOWN | UNKNOWN |
+| Codex | UNKNOWN | UNKNOWN |
+| ChatGPT Web or any runtime without a shell | Shell upload not supported (the command cannot run); connector-native attachment UNKNOWN | NOT_RUN |
+
+  For an unsupported or unknown runtime, return the draft and the file list, then stop.
+
 ## Mutate only if permitted
 - Check actual connected capabilities for page/catalog reads and intended writes, current permissions and concurrency/version tokens. Follow connector authoring guidance. For existing pages use `../../work-record-sync/SKILL.md` from this reference directory via authorized source resolution, retaining its scoped approval/readback rules. Do not bypass the creation workflow for new records. No global permission or preapproved tool grant is added by this skill.
 - Reread before mutation; if version/identity/approved content materially changes, stop and reconcile. Preserve unrelated body, fields, views, and existing formatting. Use conditional updates when supported. If the connector lacks a safe update or required workflow, return a draft with the exact blocker.

@@ -3,6 +3,9 @@
 //   check    --draft <file> [--original <file>] [--json]   exit 0 PASS, 1 BLOCK, 2 usage
 //   register --original <file> (--content-id <id> | --parent-id <id> --title <t>) [--ttl-hours <n>]
 //   hook     Claude PreToolUse: reads the hook JSON on stdin.
+//   visual   --manifest <json> [--attachments <json>] [--body <file>] [--downloads <dir>] [--render <json>] [--json]
+//            RPL-684 step checker for figures and their sources. COMPLETE exit 0, PARTIAL exit 3, bad input exit 2.
+//            Relative manifest paths are resolved from the manifest's folder. Output never includes URLs or commands.
 // Hook contract: deny only a Tech Hive publish that is declared (registered
 // manifest, or target IDs from ~/.config/oh-my-ai/tech-hive.json or
 // OH_MY_AI_TECH_HIVE_TARGET_IDS) and fails the check.
@@ -12,7 +15,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkPublishDraft, formatReport } from "./lib/tech-hive-publish-check.mjs";
+import {
+  VisualInputError,
+  checkPublishDraft,
+  checkVisualPublish,
+  formatReport,
+  formatVisualReport,
+  normalizeAttachments,
+  parseRenderObservations,
+  parseVisualManifest,
+} from "./lib/tech-hive-publish-check.mjs";
 
 const CONFLUENCE_WRITE = /^mcp__.+__(createConfluenceContent|updateConfluenceContent|createConfluencePage|updateConfluencePage)$/;
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
@@ -31,8 +43,112 @@ function usage(message) {
   if (message) process.stderr.write(`${message}\n`);
   process.stderr.write("usage: tech-hive-publish-check.mjs check --draft <file> [--original <file>] [--json]\n"
     + "       tech-hive-publish-check.mjs register --original <file> (--content-id <id> | --parent-id <id> --title <t>) [--ttl-hours <n>]\n"
-    + "       tech-hive-publish-check.mjs hook < claude-pre-tool-use.json\n");
+    + "       tech-hive-publish-check.mjs hook < claude-pre-tool-use.json\n"
+    + "       tech-hive-publish-check.mjs visual --manifest <json> [--attachments <json>] [--body <file>] [--downloads <dir>] [--render <json>] [--json]\n");
   process.exit(2);
+}
+
+// 입력 오류 메시지에는 경로를 넣지 않는다(파일 이름·이유만).
+function die(message) {
+  process.stderr.write(`${message}\n`);
+  process.exit(2);
+}
+
+function readJsonFile(file, what) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return die(`${what}: JSON을 읽을 수 없습니다`);
+  }
+}
+
+const sha256 = (buffer) => crypto.createHash("sha256").update(buffer).digest("hex");
+
+// 본문 파일: getConfluenceContent 응답 JSON(data.body.value, data.id) 또는 HTML 그대로.
+function readBodyFile(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    return die("본문 파일을 읽을 수 없습니다");
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { html: raw, id: null };
+  }
+  const value = parsed?.data?.body?.value ?? parsed?.body?.value;
+  if (typeof value !== "string") die("본문 파일: getConfluenceContent 응답에 data.body.value가 없습니다");
+  const id = parsed?.data?.id ?? parsed?.id ?? null;
+  const updatedAt = parsed?.data?.metadata?.version?.createdAt ?? null;
+  return { html: value, id: id === null ? null : String(id), updatedAt: typeof updatedAt === "string" ? updatedAt : null };
+}
+
+function cmdVisual(args) {
+  const manifestPath = option(args, "--manifest");
+  if (!manifestPath) usage("--manifest is required");
+  let manifest;
+  try {
+    manifest = parseVisualManifest(readJsonFile(manifestPath, "manifest"));
+  } catch (error) {
+    if (error instanceof VisualInputError) die(`manifest 오류: ${error.message}`);
+    throw error;
+  }
+  const baseDir = path.dirname(path.resolve(manifestPath));
+  const local = new Map();
+  const localPaths = new Map();
+  for (const f of manifest.files) {
+    const full = path.isAbsolute(f.path) ? f.path : path.resolve(baseDir, f.path);
+    localPaths.set(f.name, full);
+    let size = null;
+    let digest = null;
+    let text = null;
+    try {
+      if (fs.statSync(full).isFile()) {
+        const buffer = fs.readFileSync(full);
+        size = buffer.length;
+        digest = sha256(buffer);
+        if (size > 0 && /\.(html?|svg)$/i.test(f.name)) text = buffer.toString("utf8");
+      }
+    } catch {
+      // 없는 파일은 prepare 단계 FAIL로 남긴다.
+    }
+    local.set(f.name, { size, sha256: digest, text });
+  }
+  const attachPath = option(args, "--attachments");
+  const attachments = attachPath ? normalizeOrDie(() => normalizeAttachments(readJsonFile(attachPath, "첨부 목록"))) : undefined;
+  const bodyPath = option(args, "--body");
+  const body = bodyPath ? readBodyFile(bodyPath) : undefined;
+  const downloadsDir = option(args, "--downloads");
+  // 내려받은 파일이 로컬 원본과 같은 실제 경로(심볼릭 링크 포함)면 내려받은 증거가 아니다.
+  const downloadsSameAsLocal = new Set();
+  const downloads = downloadsDir
+    ? new Map(manifest.files.map((f) => {
+      const file = path.join(downloadsDir, f.name);
+      try {
+        if (!fs.statSync(file).isFile()) return [f.name, null];
+        if (fs.realpathSync(file) === fs.realpathSync(localPaths.get(f.name))) downloadsSameAsLocal.add(f.name);
+        return [f.name, sha256(fs.readFileSync(file))];
+      } catch {
+        return [f.name, null];
+      }
+    }))
+    : undefined;
+  const renderPath = option(args, "--render");
+  const render = renderPath ? normalizeOrDie(() => parseRenderObservations(readJsonFile(renderPath, "렌더 관찰"))) : undefined;
+  const report = checkVisualPublish({ manifest, attachments, body, downloads, downloadsSameAsLocal, local, render });
+  process.stdout.write(args.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : `${formatVisualReport(report)}\n`);
+  process.exit(report.verdict === "COMPLETE" ? 0 : 3);
+}
+
+function normalizeOrDie(fn) {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof VisualInputError) die(`입력 오류: ${error.message}`);
+    throw error;
+  }
 }
 
 function cmdCheck(args) {
@@ -214,5 +330,6 @@ if (isMain) {
   if (command === "check") cmdCheck(rest);
   else if (command === "register") cmdRegister(rest);
   else if (command === "hook") runHookCli();
+  else if (command === "visual") cmdVisual(rest);
   else usage(command ? `unknown command: ${command}` : "");
 }
