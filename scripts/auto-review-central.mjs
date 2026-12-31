@@ -309,17 +309,22 @@ export function renderLogBlock(md, result) {
   ].map((line) => `${LOG_PREFIX}${line}`).join("\n");
 }
 
-async function main() {
-  const token = process.env.GITHUB_TOKEN ?? "";
-  const { result, exitCode, highRiskCount, input, baselineRunId, runsBase } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+// 실행 요약 본문. 이전 실행 줄은 최종 결과가 DELTA 이고 기준 실행 번호가 있을 때만 쓴다.
+export function buildSummaryMd({ result, highRiskCount, baselineRunId, runsBase }) {
   // 실행 요약에 대상 저장소와 PR 번호를 먼저 보인다(형식이 맞는 값만, 아니면 UNKNOWN).
   const target = `- 대상 저장소·PR: ${result.repo ?? "UNKNOWN"}#${result.pr ?? "UNKNOWN"}`;
   const scope = `- 고위험 파일: ${highRiskCount}개. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음`;
   // 이전 중앙 검수 이후 변경분만 검수했을 때만 이전 실행 링크를 적는다(이전 지적의 종결은 이 결과로 확인되지 않는다).
-  const prevLine = result.scope?.kind === "DELTA" && baselineRunId !== null && runsBase
+  const prevLine = result.scope?.kind === "DELTA" && baselineRunId !== null && baselineRunId !== undefined && runsBase
     ? `- 이전 검수 실행: ${runsBase}${baselineRunId} (이전 지적이 닫혔는지는 이 결과로 확인되지 않음)\n`
     : "";
-  const md = `${target}\n${scope}\n${prevLine}\n${renderComment(result)}`;
+  return `${target}\n${scope}\n${prevLine}\n${renderComment(result)}`;
+}
+
+async function main() {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const { result, exitCode, highRiskCount, input, baselineRunId, runsBase } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+  const md = buildSummaryMd({ result, highRiskCount, baselineRunId, runsBase });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
   if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
   // 다음 실행이 job 로그에서 읽는 기계용 기준점 줄. 로그 블록 밖에 쓴다(적격 조건이 아니면 쓰지 않는다).

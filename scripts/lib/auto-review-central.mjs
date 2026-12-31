@@ -214,7 +214,8 @@ export function findCentralBaseline(logText, expect) {
   );
   const found = [];
   for (const raw of logText.split(/\r\n|\n|\r/)) {
-    const line = raw.replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z /, "");
+    // 실제 로그는 줄 맨 앞에 BOM 이 붙을 수 있고, 각 줄에 타임스탬프가 붙는다.
+    const line = raw.replace(/^\uFEFF/, "").replace(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z /, "");
     if (line.startsWith("[검수] ")) continue;
     const m = re.exec(line);
     if (m) found.push(m[1]);
