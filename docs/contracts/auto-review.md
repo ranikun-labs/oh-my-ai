@@ -66,7 +66,7 @@ PR을 올릴 때 위에서부터 보고 처음 맞는 줄을 고른다. 애매�
 
 | 순서 | PR | 선택 | 부르는 이름 |
 | --- | --- | --- | --- |
-| 1 | 인증·권한·객체 소유권·DB·Migration·데이터 손실, high·gate·expert 등급, 필수 독립 검수가 필요한 PR(보호 경로 포함) | 로컬 독립 검수(`/agent-review`). CI DEEP은 추가 참고로만 함께 쓸 수 있고, CI LIGHT은 쓰지 않는다 | LOCAL DEEP |
+| 1 | 인증·권한·객체 소유권·DB·Migration·데이터 손실, high·gate·expert 등급, 필수 독립 검수가 필요한 PR. 파일이 보호 경로에 있다는 것만으로 이 줄을 고르지 않고 변경의 실제 위험으로 고른다 | 로컬 독립 검수(`/agent-review`). CI DEEP은 추가 참고로만 함께 쓸 수 있고, CI LIGHT는 쓰지 않는다 | LOCAL DEEP |
 | 2 | 다른 코드·계약·문서와 대조해야 판단할 수 있음 | 로컬 독립 검수(`/agent-review`) | LOCAL DEEP |
 | 3 | low 등급이고 변경 내용만 봐도 판단할 수 있음 | 라벨 `ai-review` | CI LIGHT |
 | 4 | standard 등급이고 변경 내용만 봐도 판단할 수 있음 | 라벨 `ai-review-deep` | CI DEEP |
