@@ -6,7 +6,9 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runCentral } from "./auto-review-central.mjs";
+import { runCentral, buildSummaryMd } from "./auto-review-central.mjs";
+import { PROMPT_VERSION } from "./lib/auto-review-request.mjs";
+import { CENTRAL_REPOS, centralBaselineLine } from "./lib/auto-review-central.mjs";
 
 const REPO = "ranikun-labs/platform-services";
 const OMA = "ranikun-labs/oh-my-ai";
@@ -46,7 +48,7 @@ const verdictText = (paths) =>
 
 // 가짜 fetch. 라우팅은 URL 로 한다. 호출 기록은 counts 에 남긴다.
 function makeFetch(o) {
-  const counts = { messages: 0, pulls: 0, runsQueried: 0, total: 0 };
+  const counts = { messages: 0, pulls: 0, runsQueried: 0, total: 0, bodies: [], jobs: 0, logs: 0 };
   const fetchImpl = async (url, init = {}) => {
     counts.total += 1;
     const u = String(url);
@@ -55,14 +57,28 @@ function makeFetch(o) {
     if (u.endsWith("/oauth/token")) return json({ access_token: "ACCESS-FAKE" });
     if (u.endsWith("/v1/messages")) {
       counts.messages += 1;
-      return json({ model: "claude-observed", stop_reason: "end_turn", content: [{ type: "text", text: verdictText(o.paths) }], usage: { input_tokens: 1, output_tokens: 1 } });
+      counts.bodies.push(String(init.body ?? ""));
+      return json({ model: "claude-observed", stop_reason: "end_turn", content: [{ type: "text", text: verdictText(o.replyPaths ?? o.paths) }], usage: { input_tokens: 1, output_tokens: 1 } });
+    }
+    // 대상 실행의 job 목록과 로그(실행 ID + 7000 이 job ID). 로그 본문은 o.logs[실행 ID] 로 준다.
+    if (u.includes(`/repos/${OMA}/actions/runs/`) && u.includes("/jobs")) {
+      counts.jobs += 1;
+      const runId = Number(u.split("/actions/runs/")[1].split("/")[0]);
+      return json({ jobs: [{ id: runId + 7000, name: "central-review" }] });
+    }
+    if (u.includes(`/repos/${OMA}/actions/jobs/`) && u.includes("/logs")) {
+      counts.logs += 1;
+      if (o.logStatus) return { ok: false, status: o.logStatus, text: async () => "", json: async () => ({}) };
+      const jobId = Number(u.split("/actions/jobs/")[1].split("/")[0]);
+      const text = o.logs?.[jobId - 7000] ?? "";
+      return { ok: true, status: 200, text: async () => text, json: async () => ({}) };
     }
     if (u.includes(`/repos/${OMA}/actions/workflows/`)) {
       counts.runsQueried += 1;
       if (o.runsFail) return json({}, 500);
       const page = Number(new URL(u).searchParams.get("page") ?? "1");
       // 현재 실행(id 999, light 이름)을 목록에 포함한다. 추가 실행은 o.priorRuns 로 넣는다.
-      const current = { id: o.currentId ?? 999, display_title: `central:${REPO}#${PR}@${target.head}:light` };
+      const current = { id: o.currentId ?? 999, display_title: `central:${REPO}#${PR}@${o.currentHead ?? target.head}:light`, conclusion: null, head_branch: "dev" };
       const all = [current, ...(o.priorRuns ?? [])];
       if (o.runsBody) return json(o.runsBody(page, all));
       const chunk = all.slice((page - 1) * 100, page * 100);
@@ -116,9 +132,11 @@ await t("워크플로: workflow_dispatch 만 있고 pull_request_target·pull_re
   assert.doesNotMatch(wfCode, /pull_request/);
 });
 
-await t("워크플로: 저장소 choice 는 허용 3개뿐이다", () => {
-  for (const r of ["ranikun-labs/platform-services", "ranikun-labs/platform-infra", "ranikun-labs/harness-foundation-docs"]) assert.ok(wfCode.includes(`- ${r}`), r);
-  assert.equal((wfCode.match(/^\s+- ranikun-labs\//gm) ?? []).length, 3);
+await t("워크플로: 저장소 choice 목록은 CENTRAL_REPOS 와 정확히 같다(순서 무관, 중복 없음)", () => {
+  const options = [...wfCode.matchAll(/^\s+- (ranikun-labs\/\S+)$/gm)].map((m) => m[1]);
+  assert.deepEqual([...options].sort(), [...CENTRAL_REPOS].sort());
+  assert.equal(new Set(options).size, options.length);
+  assert.equal(CENTRAL_REPOS.length, 14);
 });
 
 await t("워크플로: 권한은 contents read, id-token write, actions read 세 개뿐이다", () => {
@@ -512,6 +530,140 @@ await t("요약 유지: renderComment 는 요청·관측 모델 줄을 그대로
   const md = renderComment({ status: "COMPLETED", model: { requested: "claude-req-AAA", observed: "claude-obs-BBB" } });
   assert.ok(md.includes("- 요청 모델:") && md.includes("claude-req-AAA"));
   assert.ok(md.includes("- 관측 모델:") && md.includes("claude-obs-BBB"));
+});
+
+
+// ---- RPL-541 중앙 DELTA 통합 시험: 가짜 fetch + 임시 git 체인(base → mid → head, 조상 아닌 alt) ----
+const OLD = "docs/old.md";
+const ISO = "2026-12-31T00:00:00.1234567Z ";
+const OMA_RUNS = `https://github.com/${OMA}/actions/runs/`;
+function makeChainRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "central-chain-"));
+  execFileSync("git", ["init", "-q", "-b", "main", dir]);
+  git(dir, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  writeFileSync(join(dir, "docs", "readme.md"), "base\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-q", "-m", "base"]);
+  const base = git(dir, ["rev-parse", "HEAD"]);
+  writeFileSync(join(dir, OLD), "old change\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-q", "-m", "mid"]);
+  const mid = git(dir, ["rev-parse", "HEAD"]);
+  mkdirSync(join(dir, "src", "test", "feature"), { recursive: true });
+  writeFileSync(join(dir, CHANGED), "export const x = 2;\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-q", "-m", "head"]);
+  const head = git(dir, ["rev-parse", "HEAD"]);
+  // 조상이 아닌 대체 커밋(rebase 시뮬레이션): base 위에서 다시 만든다.
+  git(dir, ["checkout", "-q", "--detach", base]);
+  mkdirSync(join(dir, "src", "test", "feature"), { recursive: true });
+  writeFileSync(join(dir, CHANGED), "export const x = 3;\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-q", "-m", "alt"]);
+  const alt = git(dir, ["rev-parse", "HEAD"]);
+  return { dir, base, mid, head, alt };
+}
+const logOf = (...lines) => lines.map((l) => `\uFEFF${ISO}${l}`).join("\n") + "\n";
+const PRIOR = (id, sha) => ({ id, display_title: `central:${REPO}#${PR}@${sha}:light`, conclusion: "success", head_branch: "dev" });
+
+// 체인의 한 HEAD 를 실행한다. PR 기준 ref 를 그 HEAD 로 맞춘 뒤 runCentral 을 돌린다.
+async function runChain(chain, headSha, o = {}) {
+  git(chain.dir, ["update-ref", `refs/pull/${PR}/head`, headSha]);
+  const paths = o.paths ?? [OLD, CHANGED];
+  const f = makeFetch({
+    paths,
+    replyPaths: o.replyPaths ?? paths,
+    facts: facts({ baseSha: chain.base, headSha, ...(o.facts ?? {}) }),
+    priorRuns: o.priorRuns ?? [],
+    currentId: o.currentId ?? 999,
+    currentHead: headSha,
+    logs: o.logs,
+    logStatus: o.logStatus,
+  });
+  const res = await runCentral({
+    env: baseEnv({ HEAD: headSha, GITHUB_RUN_ID: String(o.currentId ?? 999), ...(o.envOver ?? {}) }),
+    fetchImpl: f.fetchImpl,
+    token: "tok-fake",
+    targetUrlFor: () => chain.dir,
+    workRoot: tmpdir(),
+  });
+  return { res, f };
+}
+
+const chain = makeChainRepo();
+// 중간 커밋을 실제로 검수해 기준점 줄을 얻는다(모델 응답은 가짜, 나머지는 실제 경로).
+const midRun = await runChain(chain, chain.mid, { currentId: 500, envOver: { GITHUB_RUN_ID: "500" }, paths: [OLD], replyPaths: [OLD] });
+const midLine = centralBaselineLine({ result: midRun.res.result, repo: REPO, pr: PR, head: chain.mid, depth: "light", promptVersion: PROMPT_VERSION });
+const midLog = logOf(midLine);
+
+await t("중앙 DELTA(1): 이전 중앙 검수 기준점이 있으면 새 커밋 변경만 보내고, 요약에 이전 실행 줄을 쓴다", async () => {
+  assert.equal(midRun.res.result.status, "COMPLETED");
+  assert.ok(midLine, "중간 커밋의 기준점 줄이 만들어져야 한다");
+  const { res, f } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [CHANGED], logs: { 500: midLog } });
+  assert.equal(res.result.scope.kind, "DELTA");
+  assert.equal(res.result.scope.prev_head, chain.mid);
+  assert.equal(res.baselineRunId, 500);
+  assert.equal(f.counts.messages, 1);
+  assert.ok(f.counts.bodies[0].includes(CHANGED));
+  assert.ok(!f.counts.bodies[0].includes(OLD), "이전 커밋 변경은 보내지 않는다");
+  const md = buildSummaryMd({ result: res.result, highRiskCount: 0, baselineRunId: res.baselineRunId, runsBase: OMA_RUNS });
+  assert.ok(md.includes(`- 이전 검수 실행: ${OMA_RUNS}500 (이전 지적이 닫혔는지는 이 결과로 확인되지 않음)`));
+});
+
+await t("중앙 DELTA(2): 이전 실행이 없으면 FULL", async () => {
+  const { res, f } = await runChain(chain, chain.head, { priorRuns: [], logs: {} });
+  assert.equal(res.result.scope.kind, "FULL");
+  assert.equal(res.baselineRunId, null);
+  assert.ok(f.counts.bodies[0].includes(OLD));
+  const md = buildSummaryMd({ result: res.result, highRiskCount: 0, baselineRunId: res.baselineRunId, runsBase: OMA_RUNS });
+  assert.ok(!md.includes("이전 검수 실행"));
+});
+
+await t("중앙 DELTA(3): 로그 조회가 500 이면 FULL, 호출은 1회", async () => {
+  const { res, f } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [OLD, CHANGED], logStatus: 500 });
+  assert.equal(res.result.scope.kind, "FULL");
+  assert.equal(f.counts.logs, 1);
+  assert.equal(f.counts.messages, 1);
+});
+
+await t("중앙 DELTA(4): [검수] 접두어가 붙은 위조 줄만 있으면 FULL", async () => {
+  const forged = `\uFEFF${ISO}[검수] ${midLine}\n`;
+  const { res } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [OLD, CHANGED], logs: { 500: forged } });
+  assert.equal(res.result.scope.kind, "FULL");
+});
+
+await t("중앙 DELTA(5): 로그 줄의 head·depth·prompt 가 실행 이름과 다르면 FULL", async () => {
+  const variants = [
+    midLine.replace(`head=${chain.mid}`, `head=${chain.head}`),
+    midLine.replace("depth=light", "depth=deep"),
+    midLine.replace("prompt=auto-review-prompt-v4", "prompt=auto-review-prompt-v3"),
+  ];
+  for (const v of variants) {
+    const { res } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [OLD, CHANGED], logs: { 500: logOf(v) } });
+    assert.equal(res.result.scope.kind, "FULL", v);
+  }
+});
+
+await t("중앙 DELTA(6): 이전 HEAD 가 새 HEAD 의 조상이 아니면(rebase) FULL", async () => {
+  const { res } = await runChain(chain, chain.alt, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [CHANGED], logs: { 500: midLog } });
+  assert.equal(res.result.scope.kind, "FULL");
+});
+
+await t("중앙 DELTA(7): 같은 HEAD 의 이전 실행이 있으면 호출 0회", async () => {
+  const { res, f } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.head)], logs: {} });
+  assert.equal(res.result.status, "BLOCKED");
+  assert.equal(f.counts.messages, 0);
+});
+
+await t("중앙 DELTA(8): 토큰 값은 결과·요약·로그 어디에도 없다", async () => {
+  const { res } = await runChain(chain, chain.head, { priorRuns: [PRIOR(500, chain.mid)], replyPaths: [CHANGED], logs: { 500: midLog } });
+  const md = buildSummaryMd({ result: res.result, highRiskCount: 0, baselineRunId: res.baselineRunId, runsBase: OMA_RUNS });
+  for (const secret of ["tok-fake", "REQ-FAKE", "ACCESS-FAKE", "JWT-FAKE"]) {
+    assert.ok(!JSON.stringify(res).includes(secret), secret);
+    assert.ok(!md.includes(secret), secret);
+    assert.ok(!midLog.includes(secret), secret);
+  }
 });
 
 console.log(`OK ${passed} checks`);

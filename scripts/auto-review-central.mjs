@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { exitCodeFor, renderComment, runAutoReviewCi } from "./auto-review-ci.mjs";
-import { CENTRAL_REPOS, centralDedupeKey, centralHeadKey, decideCentralRun, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { CENTRAL_REPOS, centralBaselineCandidates, centralBaselineLine, centralDedupeKey, centralHeadKey, decideCentralRun, findCentralBaseline, isCentralBlockedPath, judgeCentralFacts, judgeCentralPaths, parseCentralInput } from "./lib/auto-review-central.mjs";
+import { PROMPT_VERSION } from "./lib/auto-review-request.mjs";
 
 const API = "https://api.github.com";
 const CENTRAL_WORKFLOW_FILE = "auto-review-central.yml";
@@ -86,7 +87,8 @@ export async function readChangedFiles({ fetchImpl, token, repo, pr }) {
 // - central: 로 시작하지 않는 실행 이름은 null 로 막는다. central: 로 시작하고 형식이 틀린 이름은 건너뛴다(위 주석 참고).
 export const RUN_TITLE_RE = /^central:([^#\s]+\/[^#\s]+)#([1-9][0-9]{0,8})@([0-9a-f]{40}):(light|deep)$/;
 const RUN_PAGE_MAX = 10;
-export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRunId }) {
+// 실행 목록 전체(검증 통과본)를 읽는다. 실패·불일치·현재 실행 누락이면 null. readPriorRuns 와 기준점 조회가 같은 목록을 쓴다.
+export async function readRunList({ fetchImpl, token, oma, currentRunId }) {
   const cur = Number(currentRunId);
   if (!Number.isSafeInteger(cur) || cur <= 0) return null;
   const all = [];
@@ -107,6 +109,13 @@ export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRun
     ids.add(r.id);
   }
   if (!ids.has(cur)) return null;
+  return all;
+}
+
+// 목록에서 중복 호출 판정용 이전 실행 ID 를 고른다. 목록이 null 이면 null(판정 불가).
+export function priorRunsFrom(all, headKey, currentRunId) {
+  const cur = Number(currentRunId);
+  if (!Array.isArray(all) || !Number.isSafeInteger(cur) || cur <= 0) return null;
   const blocking = [];
   for (const r of all) {
     if (r.id === cur) continue;
@@ -121,6 +130,41 @@ export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRun
     if (`central:${m[1]}#${m[2]}@${m[3]}` === headKey && r.id < cur) blocking.push(String(r.id));
   }
   return blocking;
+}
+
+// 기존 계약 유지: 이전 실행 ID 목록(또는 판정 불가 null). 내부는 실행 목록 조회와 고르기로 나뉜다.
+export async function readPriorRuns({ fetchImpl, token, oma, headKey, currentRunId }) {
+  const all = await readRunList({ fetchImpl, token, oma, currentRunId });
+  return all === null ? null : priorRunsFrom(all, headKey, currentRunId);
+}
+
+// RPL-541 중앙 DELTA: 같은 목록의 후보 실행 job 로그에서 기준점 줄을 찾는다(추가 목록 조회 없음, 로그 크기 상한 있음).
+// 후보 하나의 조회·형식 실패는 그 후보만 건너뛴다. 찾지 못하면 null → 호출자는 전체 검수(FULL)로 간다.
+const LOG_CAP_BYTES = 2 * 1024 * 1024;
+async function ghText(fetchImpl, path, token) {
+  const headers = { accept: "application/vnd.github+json", "user-agent": "auto-review-central" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetchImpl(`${API}/${path}`, { method: "GET", headers });
+  if (!res || !res.ok) throw new Error("GitHub 로그 조회 실패");
+  const text = await res.text();
+  if (typeof text !== "string" || text.length > LOG_CAP_BYTES) throw new Error("로그 크기 상한 초과");
+  return text;
+}
+export async function readDeltaBaseline({ fetchImpl, token, oma, all, input, currentRunId, promptVersion }) {
+  const cands = centralBaselineCandidates(all, { repo: input.repo, pr: input.pr, head: input.head, depth: input.depth, currentRunId: Number(currentRunId) });
+  for (const c of cands) {
+    try {
+      const jobs = await ghGet(fetchImpl, `repos/${oma}/actions/runs/${c.id}/jobs?per_page=100`, token);
+      const job = Array.isArray(jobs?.jobs) ? jobs.jobs.find((j) => j?.name === "central-review") : null;
+      if (!job || !Number.isSafeInteger(job.id)) continue;
+      const log = await ghText(fetchImpl, `repos/${oma}/actions/jobs/${job.id}/logs`, token);
+      const mb = findCentralBaseline(log, { repo: input.repo, pr: input.pr, head: c.head, depth: input.depth, promptVersion });
+      if (mb) return { runId: c.id, prevSha: c.head, prevMergeBase: mb };
+    } catch {
+      // 후보 하나의 실패는 기준점 없음과 같다(다른 후보를 본다).
+    }
+  }
+  return null;
 }
 
 // 대상 저장소 git 객체만 가져온다. 체크아웃하지 않고, 훅·서브모듈·외부 diff 를 끈다. 예외는 호출자가 판정 불가로 막는다.
@@ -144,7 +188,11 @@ function fetchTargetObjects({ dir, url, pr, baseSha, headSha }) {
 export async function runCentral(args) {
   const holder = { high: "UNKNOWN" };
   const out = await runCentralCore({ ...args, holder });
-  return { ...out, highRiskCount: holder.high };
+  const parsed = parseCentralInput({ repo: args.env?.REPO, pr: args.env?.PR, depth: args.env?.DEPTH, head: args.env?.HEAD });
+  const oma = args.env?.GITHUB_REPOSITORY ?? "ranikun-labs/oh-my-ai";
+  // 실행 요약의 이전 실행 링크용. 형식이 틀리면 링크를 만들지 않는다.
+  const runsBase = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(oma) ? `https://github.com/${oma}/actions/runs/` : null;
+  return { ...out, highRiskCount: holder.high, input: parsed.ok ? parsed.input : null, runsBase };
 }
 async function runCentralCore({ env, fetchImpl, token, targetUrlFor = (repo) => `https://github.com/${repo}.git`, workRoot = tmpdir(), holder }) {
   const repo = env.REPO;
@@ -174,9 +222,12 @@ async function runCentralCore({ env, fetchImpl, token, targetUrlFor = (repo) => 
   const facts = await safe(() => readFacts({ fetchImpl, token, repo, pr: input.pr }));
   const paths = await safe(() => readChangedFiles({ fetchImpl, token, repo, pr: input.pr }));
   if (Array.isArray(paths)) holder.high = judgeCentralPaths(paths, depth).high_risk.length;
-  const priorRuns = await safe(() => readPriorRuns({ fetchImpl, token, oma, headKey: centralHeadKey(input), currentRunId: env.GITHUB_RUN_ID }));
+  const runList = await safe(() => readRunList({ fetchImpl, token, oma, currentRunId: env.GITHUB_RUN_ID }));
+  const priorRuns = runList === null ? null : priorRunsFrom(runList, centralHeadKey(input), env.GITHUB_RUN_ID);
   const decision = decideCentralRun({ repo, pr: input.pr, depth, head, facts, paths, priorRuns });
   if (!decision.call) return { result: blockedResult(input, decision.reasons), exitCode: 0, dedupeKey: key };
+  // RPL-541 중앙 DELTA: 호출을 하기로 한 뒤에만 기준점을 찾는다(추가 조회는 실행 목록의 후보 로그뿐). 실패·없음이면 null → 전체 검수.
+  const baseline = await safe(() => readDeltaBaseline({ fetchImpl, token, oma, all: runList, input, currentRunId: env.GITHUB_RUN_ID, promptVersion: PROMPT_VERSION }));
 
   const work = mkdtempSync(join(workRoot, "auto-review-central-"));
   try {
@@ -207,9 +258,11 @@ async function runCentralCore({ env, fetchImpl, token, targetUrlFor = (repo) => 
       git,
       pathBlocked: (p) => isCentralBlockedPath(p, depth),
       beforeCall,
+      prevSha: baseline?.prevSha ?? null,
+      prevMergeBase: baseline?.prevMergeBase ?? null,
     });
     holder.high = decision.highRisk.length;
-    return { result, exitCode: exitCodeFor(result), dedupeKey: key };
+    return { result, exitCode: exitCodeFor(result), dedupeKey: key, baselineRunId: baseline?.runId ?? null };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -256,15 +309,27 @@ export function renderLogBlock(md, result) {
   ].map((line) => `${LOG_PREFIX}${line}`).join("\n");
 }
 
-async function main() {
-  const token = process.env.GITHUB_TOKEN ?? "";
-  const { result, exitCode, highRiskCount } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+// 실행 요약 본문. 이전 실행 줄은 최종 결과가 DELTA 이고 기준 실행 번호가 있을 때만 쓴다.
+export function buildSummaryMd({ result, highRiskCount, baselineRunId, runsBase }) {
   // 실행 요약에 대상 저장소와 PR 번호를 먼저 보인다(형식이 맞는 값만, 아니면 UNKNOWN).
   const target = `- 대상 저장소·PR: ${result.repo ?? "UNKNOWN"}#${result.pr ?? "UNKNOWN"}`;
   const scope = `- 고위험 파일: ${highRiskCount}개. 이 결과는 참고 의견이며 필수 독립 검수와 Owner 확인을 대체하지 않음`;
-  const md = `${target}\n${scope}\n\n${renderComment(result)}`;
+  // 이전 중앙 검수 이후 변경분만 검수했을 때만 이전 실행 링크를 적는다(이전 지적의 종결은 이 결과로 확인되지 않는다).
+  const prevLine = result.scope?.kind === "DELTA" && baselineRunId !== null && baselineRunId !== undefined && runsBase
+    ? `- 이전 검수 실행: ${runsBase}${baselineRunId} (이전 지적이 닫혔는지는 이 결과로 확인되지 않음)\n`
+    : "";
+  return `${target}\n${scope}\n${prevLine}\n${renderComment(result)}`;
+}
+
+async function main() {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const { result, exitCode, highRiskCount, input, baselineRunId, runsBase } = await runCentral({ env: process.env, fetchImpl: fetch, token });
+  const md = buildSummaryMd({ result, highRiskCount, baselineRunId, runsBase });
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
   if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
+  // 다음 실행이 job 로그에서 읽는 기계용 기준점 줄. 로그 블록 밖에 쓴다(적격 조건이 아니면 쓰지 않는다).
+  const baseline = input ? centralBaselineLine({ result, repo: input.repo, pr: input.pr, head: input.head, depth: input.depth, promptVersion: PROMPT_VERSION }) : null;
+  if (baseline) process.stdout.write(`${baseline}\n`);
   process.stdout.write(`auto-review-central: ${result.status}\n`);
   process.stdout.write(`${renderLogBlock(md, result)}\n`);
   process.exitCode = exitCode;
