@@ -444,6 +444,62 @@ test("빠진 유형 안내: stdout 과 종료 코드는 안내가 나지 않는 
   }
 });
 
+// RPL-683: 결정 기록 파일의 결정 하나를 조회하고 그 절만 읽는다.
+const decRoot = path.join(base, "dec-root");
+const decisionLog = [
+  "---", "title: Decision Log", "status: draft", "---", "", "# Decision Log", "",
+  "## DEC-016 — 갈래어 권한 분리", "", "**Status:** accepted", "", "열여섯 본문", "",
+  "## DEC-017 — 갈래어 긴 결정", "", "**Status:** accepted", "", "나".repeat(20500), "",
+  "## DEC-020 — 갈래어 시험", "", "**Status:** experiment", "", "스물 본문", "",
+  "## DEC-045 — 갈래어 거절", "", "**Status:** rejected", "", "마흔다섯 본문", "",
+  "## DEC-219 — 갈래어 문장형", "", "- 상태: 발효 방향 승인. 발효 전이다.", "", "이백십구 본문", "",
+].join("\n");
+makeRepo(decRoot, "docs-e", {
+  "docs/decisions/decision-log.md": decisionLog,
+  "adr/ADR-0050-x.md": doc({ id: "ADR-0050", type: "adr", status: "accepted" }, "ADR-0050 갈래어 문서"),
+});
+makeRepo(decRoot, "docs-f", { "adr/ADR-0051-x.md": doc({ id: "ADR-0051", type: "adr", status: "accepted" }, "ADR-0051 갈래어 문서") });
+
+test("RPL-683: resolve 는 결정을 모든 저장소의 문서 뒤에 붙이고 안내 명령으로 그 결정만 열린다", () => {
+  const r = resolve(decRoot, ["--topic", "갈래어", "--offline", "--root", decRoot]);
+  const j = JSON.parse(r.out);
+  assert.deepEqual(j.results.map(x => [x.id, x.eligibility]), [["ADR-0050", "effective"], ["ADR-0051", "effective"], ["DEC-016", "effective"], ["DEC-017", "effective"], ["DEC-219", "uncertain"]]);
+  assert.ok(j.results.every(x => x.verified === false));
+  assert.deepEqual(j.excluded.map(x => [x.id, x.reason]), [["decision-log", "draft_hidden"], ["DEC-020", "decision_not_accepted"], ["DEC-045", "decision_not_accepted"]]);
+  const text = resolve(decRoot, ["--topic", "갈래어", "--offline", "--root", decRoot, "--format", "text"]).out;
+  assert.match(text, /docs-e DEC-020 \(미확인\) — decision_not_accepted \(결정 상태: experiment\)/);
+  assert.match(text, /docs-e DEC-219 .*사유: decision_status_unreadable/);
+});
+
+test("RPL-683: show 는 고정 커밋에서 그 결정의 절만 내고, 불확실은 경고와 함께, 제외는 본문 없이 낸다", () => {
+  const ok = showJson(decRoot, ["DEC-016"]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.deepEqual([ok.doc.id, ok.doc.eligibility, ok.doc.path], ["DEC-016", "effective", "docs/decisions/decision-log.md"]);
+  assert.equal(ok.doc.body.trim(), "## DEC-016 — 갈래어 권한 분리\n\n**Status:** accepted\n\n열여섯 본문");
+  assert.equal(ok.doc.body_chars, ok.doc.body.length);
+  const unsure = show(decRoot, ["DEC-219", "--offline", "--format", "text"]);
+  assert.equal(unsure.code, 0);
+  assert.match(unsure.out, /decision_status_unreadable[\s\S]*불확실:[\s\S]*이백십구 본문/);
+  const hidden = showJson(decRoot, ["DEC-020"]);
+  assert.deepEqual([hidden.code, hidden.doc.body, hidden.doc.reason], [1, null, "decision_not_accepted"]);
+  assert.match(hidden.doc.errors[0], /experiment.*--include-draft/);
+  assert.match(showJson(decRoot, ["DEC-020", "--include-draft"]).doc.body, /스물 본문/);
+  const rejected = showJson(decRoot, ["DEC-045", "--include-draft"]);
+  assert.deepEqual([rejected.code, rejected.doc.body], [1, null]);
+  assert.equal(showJson(decRoot, ["DEC-999"]).code, 1);
+  // 파일 자체는 지금까지처럼 초안이라 숨는다.
+  assert.equal(showJson(decRoot, ["decision-log"]).doc.reason, "draft_hidden");
+});
+
+test("RPL-683: 긴 결정은 절 길이 기준으로 자르고 이어 읽으면 원문과 같다", () => {
+  const first = showJson(decRoot, ["DEC-017"]).doc;
+  assert.equal(first.truncated, true);
+  const rest = showJson(decRoot, ["DEC-017", "--offset", String(first.next_offset)]).doc;
+  assert.equal(first.commit, rest.commit);
+  assert.ok(decisionLog.includes(first.body + rest.body));
+  assert.ok((first.body + rest.body).startsWith("## DEC-017") && !(first.body + rest.body).includes("DEC-020"));
+});
+
 test("readBlob 은 없는 저장소·객체에서 null 을 돌려준다(F5)", () => {
   assert.equal(readBlob(path.join(base, "no-such-repo"), "0123456789012345678901234567890123456789", "x.md"), null);
   assert.equal(readBlob(path.join(root, "docs-a"), "0123456789012345678901234567890123456789", "x.md"), null);

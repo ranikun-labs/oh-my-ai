@@ -698,6 +698,193 @@ export function judgeRepo(repoId, docs, opts, keys) {
   return { results, excluded };
 }
 
+// ---------- 결정 기록 파일의 결정 하나하나 (RPL-683) ----------
+// decision-log.md 는 파일 하나에 결정 여러 개를 담는다. 파일 자체의 판정과 목록(manifest)은 그대로 두고 "## DEC-<번호> — 제목" 절을 따로 판정한다.
+// 결정이 effective 여도 그것이 가리키는 계약 문서의 발효를 뜻하지 않는다. 읽지 못하거나 애매하면 유효로 추정하지 않는다(uncertain).
+const DECISION_HEADING = /^(DEC-\d+) — \S/;
+const DECISION_ID = /DEC-\d+/g;
+const HIDDEN_DECISION = /^ {0,3}#{1,2}[ \t]+[*_]*DEC-\d/;
+const NOT_IN_FORCE = /^[`"']?(?:(?:draft|proposed|candidate|in[_ -]review|not[_ -](?:accepted|approved|effective)|superseded|deprecated|retired|rejected|deferred|experiment|open|pending|unconfirmed|withdrawn)(?![a-z])|초안|제안|후보|검토|보류|거절|기각|폐기|대체|미승인|미발효|발효 전|승인 전)/i;
+const STATE_NAME = /lifecycle|status|상태|document_review/;
+const RELATION_NAME = /^(?:partial(?:ly)?_)?(supersedes|superseded_by)$/;
+// 승인 전이거나 채택하지 않은 결정 상태(STATUS_MAP 에 없는 것). rejected 는 따로 본다.
+const NOT_ACCEPTED = new Set(["deferred", "experiment", "open"]);
+
+// "칸 이름: 값" 줄 하나를 읽는다. 앞의 인용·목록·강조 기호는 떼고, 이름은 소문자에 공백·하이픈을 _ 로 맞춘다. 칸이 아니면 빈 이름이다.
+function fieldOf(text) {
+  const at = text.search(/[:：]/);
+  if (at < 0 || at > 160) return { name: "", value: "" };
+  const name = text.slice(0, at).replace(/^[\s>*+-]+/, "").replace(/[\s*]+$/, "").toLowerCase().replace(/[\s-]+/g, "_");
+  return { name, value: text.slice(at + 1).replace(/^[\s*]+/, "").trimEnd() };
+}
+const isStatusField = text => /^(?:status|상태)$/.test(fieldOf(text).name);
+
+// 결정 기록 원문을 H1·H2 절로 나눈다. 코드 펜스와 HTML 주석 안의 제목은 절로 보지 않는다.
+// 반환: [{ heading, start, end, lines: [{ text, hidden }], broken }]. broken 은 펜스·주석이 닫히지 않았거나 그 안에 결정 제목이 묻힌 절이다.
+// 뒤 결정의 펜스가 앞의 열린 펜스를 닫으면 닫힌 것처럼 보이므로, 묻힌 결정 제목도 애매한 것으로 본다. 그 줄 번호는 cut 이다.
+function splitSections(text) {
+  const lines = text.split("\n");
+  const skip = lines.length - bodyAfterFrontmatter(text).length;
+  const sections = [];
+  let cur = null;
+  let fence = null;
+  let comment = false;
+  for (let i = skip; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+    let hidden = fence !== null || comment;
+    if (fence !== null) {
+      const close = /^ {0,3}(`{3,}|~{3,})$/.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+    } else if (comment) {
+      if (line.includes("-->")) comment = false;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && (open[1][0] === "~" || !open[2].includes("`"))) {
+        fence = open[1];
+        hidden = true;
+      } else if (/^ {0,3}<!--/.test(line)) {
+        comment = !line.includes("-->");
+        hidden = true;
+      }
+    }
+    const h = hidden ? null : /^ {0,3}#{1,2}[ \t]+(\S.*)$/.exec(line);
+    if (h) {
+      if (cur) cur.end = i;
+      cur = { heading: h[1], start: i, end: lines.length, lines: [], broken: false, cut: null };
+      sections.push(cur);
+    } else if (cur) {
+      cur.lines.push({ text: line, hidden });
+      if (hidden && cur.cut === null && HIDDEN_DECISION.test(line)) Object.assign(cur, { cut: i, broken: true });
+    }
+  }
+  if (cur && (fence !== null || comment)) cur.broken = true;
+  return sections;
+}
+
+// 절 안의 구조화된 대체 필드. 값은 코드 펜스 안에도 적혀 있어 펜스를 가리지 않고 읽는다.
+// 반환: { by: 비어 있지 않은 superseded_by 값들, targets: supersedes 가 가리키는 결정 id 들 }
+function relationsOf(lines) {
+  const by = [];
+  const targets = [];
+  const isItem = t => /^\s*[-*+]\s/.test(t);
+  for (let i = 0; i < lines.length; i++) {
+    const { name, value: inline } = fieldOf(lines[i].text);
+    const kind = RELATION_NAME.exec(name)?.[1];
+    if (!kind) continue;
+    const values = [inline];
+    let next = i + 1;
+    if (!inline) while (next < lines.length && !lines[next].text.trim()) next += 1;
+    // 목록 항목과 이어진 줄까지 값으로 본다. 빈 줄·제목·펜스·다음 "키:" 줄에서 끝난다.
+    if (inline || next === i + 1 || /^\s*(?:[-*+]\s|[^\s\w]*[A-Z]+-\d)/.test(lines[next]?.text ?? "")) {
+      for (; next < lines.length; next++) {
+        const t = lines[next].text;
+        if (!t.trim() || /^\s*(?:#|```|~~~|---)/.test(t) || RELATION_NAME.test(fieldOf(t).name) || (!isItem(t) && /^(?!DEC-\d)\S[^:：]{0,40}[:：]/.test(t))) break;
+        values.push(t.replace(/^\s*[-*+]\s+/, "").trim());
+      }
+    }
+    const found = values.filter(v => v && !/^\[\s*\]/.test(v) && !isNoneItem(v));
+    if (kind === "supersedes") targets.push(...found.flatMap(v => v.match(DECISION_ID) ?? []));
+    else by.push(...found);
+  }
+  return { by, targets };
+}
+
+// 상태 값 하나를 판정한다. 값이 정확히 accepted·accepted_with_constraints 일 때만 effective 다.
+function judgeDecisionStatus(raw) {
+  const key = raw.toLowerCase();
+  const mapped = STATUS_MAP[key];
+  if (mapped === "superseded") return { eligibility: "excluded", reason: "superseded_status", status: mapped };
+  if (mapped === "deprecated") return { eligibility: "excluded", reason: "deprecated", status: mapped };
+  if (key === "rejected") return { eligibility: "excluded", reason: "decision_not_accepted", status: null };
+  if (mapped === "draft" || NOT_ACCEPTED.has(key)) return { eligibility: "draft", reason: "decision_not_accepted", status: "draft" };
+  if (raw === "accepted" || raw === "accepted_with_constraints") return { eligibility: "effective", reason: null, status: "accepted" };
+  return { eligibility: "uncertain", reason: /^accepted/i.test(raw) ? "decision_status_note" : "unmapped_status", status: null };
+}
+
+// 결정 기록 파일들의 결정을 판정한다. logs: [{ doc, text, judged(파일 자체의 judge 결과) }], docIds: 목록에 있는 문서 id.
+// 대체 관계와 id 중복은 같은 저장소의 결정 기록 전체에서 본다.
+function judgeDecisions(logs, docIds) {
+  const count = new Map();
+  const supersededBy = new Map();
+  const statusReplaced = new Set();
+  const parsed = [];
+  for (const log of logs) {
+    for (const s of splitSections(log.text)) {
+      const own = /^[*_]*(DEC-\d+)/.exec(s.heading)?.[1] ?? null;
+      if (own) count.set(own, (count.get(own) ?? 0) + 1);
+      const relations = relationsOf(s.lines);
+      for (const t of relations.targets) if (t !== own) supersededBy.set(t, [...(supersededBy.get(t) ?? []), ...(own ? [own] : [])]);
+      for (const { text } of s.lines) {
+        if (!isStatusField(text) || !text.replaceAll("대체하지", "").includes("대체")) continue;
+        for (const t of text.match(DECISION_ID) ?? []) if (t !== own) statusReplaced.add(t);
+      }
+      if (DECISION_HEADING.test(s.heading)) parsed.push({ ...log, ...s, id: own, by: relations.by });
+    }
+  }
+  const out = new Map();
+  for (const s of parsed) {
+    const key = `${s.doc.path}\0${s.id}`;
+    // 같은 id 의 절이 여럿이면 항목은 하나로 내고 제목은 모두 매칭에 쓴다.
+    if (out.has(key)) {
+      out.get(key).headings.push(s.heading);
+      continue;
+    }
+    const headEnd = s.lines.findIndex(l => !l.hidden && /^ {0,3}#{3,6}[ \t]/.test(l.text));
+    const head = (headEnd < 0 ? s.lines : s.lines.slice(0, headEnd)).filter(l => !l.hidden);
+    const statusLines = head.filter(l => isStatusField(l.text));
+    const raw = statusLines.length === 1 ? /^ {0,3}\*\*Status:\*\*\s*(.*)$/.exec(statusLines[0].text)?.[1].trim() : null;
+    const by = [...new Set([...s.by.flatMap(v => v.match(DECISION_ID) ?? []), ...(supersededBy.get(s.id) ?? [])])].sort();
+    // 펜스 안의 목록 항목("- Status: candidate")은 저장 항목 예시라 상태 칸으로 보지 않는다.
+    const conflict = s.lines.some(l => {
+      const { name, value } = fieldOf(l.text);
+      return l !== statusLines[0] && STATE_NAME.test(name) && NOT_IN_FORCE.test(value) && !(l.hidden && /^\s*[-*+]\s/.test(l.text));
+    });
+    const uncertain = (reason, status = null) => ({ eligibility: "uncertain", reason, status });
+    let j;
+    if (count.get(s.id) > 1 || docIds.has(s.id)) j = uncertain("duplicate_decision_id");
+    else if (s.broken || !raw) j = uncertain("decision_status_unreadable");
+    else {
+      j = judgeDecisionStatus(raw);
+      if (j.eligibility === "effective" || j.eligibility === "uncertain") {
+        if (s.by.length || supersededBy.has(s.id) || statusReplaced.has(s.id)) j = uncertain("decision_relation", j.status);
+        else if (conflict) j = uncertain("decision_status_conflict", j.status);
+      }
+    }
+    // 파일 자체가 폐기·대체됐으면 결정도 제외하고, 파일 판정이 불확실하거나 부분 유효면 유효로 내지 않는다.
+    if (s.judged.eligibility === "excluded") j = { ...j, eligibility: "excluded", reason: s.judged.reason };
+    else if (j.eligibility === "effective" && !["effective", "draft"].includes(s.judged.eligibility)) j = uncertain(s.judged.reason ?? "decision_relation", j.status);
+    out.set(key, { ...j, id: s.id, path: s.doc.path, type: s.doc.type, title: s.heading, headings: [s.heading], superseded_by: by, ...(raw && raw !== j.status ? { status_raw: raw } : {}) });
+  }
+  return [...out.values()];
+}
+
+// 결정 항목을 기존 결과 항목 형식으로 만든다. 주제 검색어(keys)나 결정 id 하나(opts.decisionId, show 용)가 있을 때만 부른다.
+function selectDecisions(repoId, decisions, opts, keys) {
+  const results = [];
+  const excluded = [];
+  for (const d of decisions) {
+    if (!opts.types.includes(d.type)) continue;
+    if (opts.decisionId && d.id !== opts.decisionId) continue;
+    const matched = keys.filter(k => [d.id, ...d.headings].some(f => f.toLowerCase().includes(k)));
+    if (keys.length && matched.length === 0) continue;
+    const base = { repo: repoId, id: d.id, path: d.path, type: d.type, title: d.title, status: d.status, ...(d.status_raw !== undefined ? { status_raw: d.status_raw } : {}) };
+    if (d.eligibility === "excluded" || (d.eligibility === "draft" && !opts.includeDraft)) {
+      excluded.push({ ...base, reason: d.reason, superseded_by: d.superseded_by, evidence: { superseded_by: d.superseded_by, superseded_scope: null, remaining_valid_scope: null } });
+    } else {
+      results.push({ ...base, eligibility: d.eligibility, ...(d.reason ? { reason: d.reason } : {}), effective_scope: null, superseded_by: d.superseded_by, matched });
+    }
+  }
+  return { results, excluded };
+}
+
+// 결정 기록 원문에서 결정 하나의 본문만 잘라 낸다. 같은 id 의 절이 여럿이면 모두 이어 붙인다. 없으면 null.
+// 닫히지 않은 펜스·주석에 다른 결정이 묻혀 있으면 그 앞에서 자른다.
+export function decisionBody(text, id) {
+  const lines = text.split("\n");
+  const own = splitSections(text).filter(s => DECISION_HEADING.exec(s.heading)?.[1] === id);
+  return own.length ? own.map(s => lines.slice(s.start, s.cut ?? s.end).join("\n")).join("\n") : null;
+}
+
 // effective_from(발효일, frontmatter 키 하나만 읽는다. RPL-573 §12.3).
 // 반환: { value: "YYYY-MM-DD" | null, invalid: boolean }. 키 없음·null·~·빈 값은 invalid가 아니다.
 const EFFECTIVE_FROM_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -717,7 +904,9 @@ export function readEffectiveFrom(text) {
 // ref 는 메시지에 쓰는 이름(예: origin/main). 반환: { state, warnings: [{code, message}], judged }
 //  - state: ok | manifest_missing | structure_error | drift
 //  - warnings: 목록 경고(manifest_warning), 문서 누락(doc_missing), 그리고 state 가 ok 가 아니면 그 사유 1건. 순서 고정.
-//  - judged: ok 일 때만 { results, excluded }, 아니면 null
+//  - judged: ok 일 때만 { results, excluded, decisions? }, 아니면 null
+//    decisions(RPL-683): 결정 기록 파일에서 맞은 결정 { results, excluded }. 맞은 것이 없으면 없다.
+//    호출자는 이것을 모든 저장소의 문서 뒤에 붙인다(기존 문서의 순서와 서버 상한 안의 자리를 바꾸지 않는다).
 // v2 (true): MCP 스키마 v2용. 항목에 effective_from 과 내부 표지 effective_from_invalid 를 붙이고,
 //   doc_missing 문서를 excluded 에 reason "source_removed" 로 남긴다. CLI 는 이 옵션을 쓰지 않아 출력이 그대로다.
 //   effective_from_invalid 경고는 여기서 만들지 않는다. 응답에 실제로 나온 항목을 본 서버가 고른다.
@@ -742,6 +931,7 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false, ins
 
   const docs = [];
   const missing = [];
+  const logs = [];
   const dateByPath = new Map();
   for (const d of built.manifest.documents) {
     if (!source.exists(d.path)) {
@@ -754,10 +944,18 @@ export function judgeSnapshot({ repoId, ref, source, opts, keys, v2 = false, ins
     if (v2) dateByPath.set(d.path, readEffectiveFrom(text));
     const unparsed = built.unparsedSupersededBy.get(d.path);
     docs.push({ ...d, title: readTitle(text), headings: readHeadings(text), ...(unparsed ? { unparsed_relation: unparsed } : {}) });
+    if (RECORD_FILES[baseName(d.path)]) logs.push({ doc: docs.at(-1), text });
   }
   // doc_missing 문서는 판정 대상에서만 빠진다. 대체 그래프는 나머지로 만든다.
   const judged = judgeRepo(repoId, docs, opts, keys);
   inspect?.({ source, docs, judged, unlisted: built.unlisted });
+  if (logs.length && (keys.length || opts.decisionId)) {
+    const byId = new Map(docs.map(d => [d.id, d]));
+    const cyclic = cyclicIds(docs, byId);
+    const judgedLogs = logs.map(l => ({ ...l, judged: judge(l.doc, byId, cyclic) }));
+    const decisions = selectDecisions(repoId, judgeDecisions(judgedLogs, new Set(byId.keys())), opts, keys);
+    if (decisions.results.length || decisions.excluded.length) judged.decisions = decisions;
+  }
   if (!v2) return { state: "ok", warnings, judged };
 
   for (const r of [...judged.results, ...judged.excluded]) {

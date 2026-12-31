@@ -308,7 +308,7 @@ function renderText(doc, guide) {
   lines.push(`excluded (${doc.excluded.length}):`);
   for (const e of doc.excluded) {
     const mark = e.verified ? "" : " (미확인)";
-    lines.push(`  ${e.repo} ${e.id}${mark} — ${e.reason}${e.superseded_by?.length ? ` (대체자: ${e.superseded_by.join(", ")})` : ""}`);
+    lines.push(`  ${e.repo} ${e.id}${mark} — ${e.reason}${e.reason === "decision_not_accepted" ? ` (결정 상태: ${e.status_raw})` : ""}${e.superseded_by?.length ? ` (대체자: ${e.superseded_by.join(", ")})` : ""}`);
   }
   lines.push(`warnings (${doc.warnings.length}):`);
   for (const w of doc.warnings) lines.push(`  [${w.repo ?? "-"}] ${w.code}: ${w.message}`);
@@ -351,6 +351,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
   const results = [];
   const excluded = [];
   const missing = [];
+  const decisions = { results: [], excluded: [] };
   // --types 없이 주제로 찾을 때만 모든 유형을 한 번에 판정하고, 기본 유형이 아닌 문서는 결과에서 떼어 안내에만 쓴다.
   // 같은 판정을 나눠 쓰므로 fetch·트리 풀기가 늘지 않는다. parseArgs 는 --types 가 없으면 DEFAULT_TYPES 를 그대로 넘긴다.
   const splitTypes = opts.types === DEFAULT_TYPES && keys.length > 0;
@@ -367,7 +368,7 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
     if (splitTypes && r.judged) {
       const shown = d => opts.types.includes(d.type);
       hidden.push(...r.judged.results.filter(d => !shown(d)));
-      r.judged = { results: r.judged.results.filter(shown), excluded: r.judged.excluded.filter(shown) };
+      r.judged = { ...r.judged, results: r.judged.results.filter(shown), excluded: r.judged.excluded.filter(shown) };
     }
     coverage[repo.id] = r.coverage;
     if (r.missingClone) missing.push(repo);
@@ -378,8 +379,13 @@ export function runKnowledgeResolve(args, { out, err, cwd = process.cwd(), env =
       const verified = r.coverage.state === "ok";
       results.push(...r.judged.results.map(x => ({ ...x, verified })));
       excluded.push(...r.judged.excluded.map(x => ({ ...x, verified })));
+      for (const kind of ["results", "excluded"]) decisions[kind].push(...(r.judged.decisions?.[kind] ?? []).map(x => ({ ...x, verified })));
     }
   }
+
+  // 결정 기록 파일의 결정(RPL-683)은 모든 문서 뒤에 붙인다. 기존 문서의 순서는 바뀌지 않는다.
+  results.push(...decisions.results);
+  excluded.push(...decisions.excluded);
 
   // --sort relevance 는 --topic 이 있을 때만 의미가 있다. topic 이 없으면 기준이 없으므로 순서를 바꾸지 않는다.
   // 옵션을 주지 않으면 이 줄을 타지 않아 출력이 기존과 바이트 단위로 같다.

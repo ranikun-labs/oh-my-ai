@@ -2,11 +2,12 @@
 // resolve 와 같은 판정(processRepo → judgeSnapshot)을 거친 뒤, 판정이 가리킨 고정 커밋(manifest_sha)에서
 // git 객체로 본문을 읽는다. 로컬 작업 트리 파일은 읽지 않는다. 경로 인자는 받지 않는다(id 만).
 // 조회에서 보이지 않는 문서(초안·제외·drift·레포 실패)는 본문을 내지 않고 같은 사유를 보고한다(종료 1).
+// 결정 기록 파일 안의 결정(DEC-<번호>)은 그 절의 본문만 낸다(RPL-683).
 // 긴 본문은 --offset(글자 = 그래핌 단위)으로 이어 읽는다. 자른 자리는 항상 글자 경계다.
 import path from "node:path";
 import { gitRunFailure } from "./knowledge-local.mjs";
 import { DEFAULT_ROOT, EXIT_TMP_UNWRITABLE, REPO_CONFIG, SHOW_ID_RE, TmpDirError, git, loadRepoConfig, missingCloneGuide, processRepo, shellQuote } from "./knowledge-resolve.mjs";
-import { TYPES } from "./knowledge-core.mjs";
+import { TYPES, decisionBody } from "./knowledge-core.mjs";
 
 export const SHOW_MAX_CHARS = 20000;
 export const EXIT_NOT_VISIBLE = 1;
@@ -75,6 +76,7 @@ export function graphemesOf(text) {
 function visibleReason(x) {
   if (x.reason === "draft_hidden") return "초안이라 숨김(--include-draft로 본다)";
   if (x.reason === "partial_hidden") return "--no-partial로 숨김";
+  if (x.reason === "decision_not_accepted") return `${x.reason}, 채택되지 않은 결정(상태: ${x.status_raw})${x.status === "draft" ? ". --include-draft로 본다" : ""}`;
   return x.reason;
 }
 
@@ -157,10 +159,11 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   }
   const selected = repos.filter(r => !o.repos || o.repos.includes(r.id));
   const root = path.resolve(cwd, o.root ?? env.OHMYAI_DOCS_ROOT ?? DEFAULT_ROOT);
-  const opts = { offline: o.offline, types: o.types, includeDraft: o.includeDraft, noPartial: o.noPartial };
+  const opts = { offline: o.offline, types: o.types, includeDraft: o.includeDraft, noPartial: o.noPartial, decisionId: o.id };
 
   const coverage = {};
   const candidates = [];
+  const decisions = [];
   const checked = [];
   const failedRepos = [];
   const missing = [];
@@ -187,7 +190,11 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
     const commit = r.coverage.manifest_sha;
     for (const x of r.judged.results) if (x.id === o.id) candidates.push({ ...x, verified, commit, visible: true });
     for (const x of r.judged.excluded) if (x.id === o.id) candidates.push({ ...x, verified, commit, visible: false });
+    for (const x of r.judged.decisions?.results ?? []) decisions.push({ ...x, verified, commit, visible: true, section: true });
+    for (const x of r.judged.decisions?.excluded ?? []) decisions.push({ ...x, verified, commit, visible: false, section: true });
   }
+  // 같은 id 의 문서가 있으면 지금까지처럼 그 문서를 보여 준다. 결정 절은 문서가 없을 때만 본다.
+  if (candidates.length === 0) candidates.push(...decisions);
 
   const base = { schema_version: 1, id: o.id, coverage, warnings, failed_repos: failedRepos, searched_types: o.types };
   const finish = (doc, code, guide = null) => {
@@ -229,7 +236,8 @@ export function runKnowledgeShow(args, { out, err, cwd = process.cwd(), env = pr
   }
 
   let failure = null;
-  const text = readBody(path.join(root, c.repo), c.commit, c.path, reason => { failure = reason; });
+  const blob = readBody(path.join(root, c.repo), c.commit, c.path, reason => { failure = reason; });
+  const text = c.section && blob ? decisionBody(blob, c.id) : blob;
   if (text === null || text === undefined) {
     return finish(blank({ ...meta, read_failed: true, errors: [`고정 커밋 ${c.commit.slice(0, 12)}에서 본문을 읽지 못했다(git 객체 읽기 실패${failure ? `: ${failure}` : ""}). 내용을 추정하지 않는다.`] }), EXIT_NOT_VISIBLE);
   }
