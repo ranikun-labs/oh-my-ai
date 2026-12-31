@@ -381,4 +381,95 @@ await t("C: 재실행(run_attempt 2)은 조회 없이 BLOCKED(회귀 유지)", a
   assert.equal(f.counts.runsQueried, 0);
 });
 
+// ---- RPL-541 로그 결과 블록: 접두어·마커 제거·모델 일치 (실행 로그에 남는 출력) ----
+const { renderLogBlock } = await import("./auto-review-central.mjs");
+const PREFIX = "[검수] ";
+const logLines = (out) => out.split("\n");
+
+await t("로그: 모든 줄 앞에 고정 접두어가 붙는다(빈 줄·CRLF 줄 나누기 포함)", () => {
+  const out = renderLogBlock("첫 줄\r\n\n셋째\r넷째\u2028다섯째\u2029", { model: { requested: "a", observed: "a" } });
+  const lines = logLines(out);
+  assert.ok(lines.length >= 8, String(lines.length));
+  for (const l of lines) assert.ok(l.startsWith(PREFIX), JSON.stringify(l));
+  for (const s of ["첫 줄", "셋째", "넷째", "다섯째"]) assert.ok(lines.includes(`${PREFIX}${s}`), s);
+});
+
+await t("로그: ::add-mask::·\\r::warning·##[error]·U+2028·ANSI 입력이 워크플로 명령이 되지 못한다", () => {
+  const md = "::add-mask::SECRET\r::warning::hit\n##[error]bad\u2028::stop-commands::tok\u2029\u001b[31mred\u001b[0m\u0007 end";
+  const out = renderLogBlock(md, { model: {} });
+  assert.doesNotMatch(out, /[\r\u2028\u2029\u001b\u0007]/);
+  // 명령은 줄 맨 앞(0열)에서만 해석되므로, 모든 줄이 접두어로 시작하고 0열에 :: 나 ##[ 가 없으면 된다.
+  for (const l of logLines(out)) {
+    assert.ok(l.startsWith(PREFIX), l);
+    assert.ok(!l.startsWith("::") && !l.startsWith("##["), l);
+  }
+  assert.ok(!out.includes("##["));
+  assert.ok(out.includes(`${PREFIX}## [error]bad`));
+  assert.ok(out.includes("::add-mask::SECRET"));
+  assert.ok(out.includes("red"));
+});
+
+await t("로그: 탭은 제어 문자로 보지 않아 남긴다", () => {
+  const out = renderLogBlock("a\tb", { model: {} });
+  assert.ok(out.includes(`${PREFIX}a\tb`));
+});
+
+await t("로그: 숨은 HTML 마커 줄은 빠지고 본문은 남는다", () => {
+  const out = renderLogBlock("<!-- auto-review-advisory head=abc -->\n- 상태: COMPLETED\n", { model: {} });
+  assert.ok(!out.includes("<!--"));
+  assert.ok(logLines(out).includes(`${PREFIX}- 상태: COMPLETED`));
+});
+
+await t("로그: 시작·끝 표시 줄이 순서대로 있고 본문은 그 사이에 든다", () => {
+  const lines = logLines(renderLogBlock("본문", { model: {} }));
+  const s = lines.indexOf(`${PREFIX}===== 결과 시작 =====`);
+  const e = lines.indexOf(`${PREFIX}===== 결과 끝 =====`);
+  assert.ok(s >= 0 && e > s);
+  assert.equal(lines[s + 1], `${PREFIX}본문`);
+});
+
+await t("로그 모델 일치: 요청과 관측이 같으면 예", () => {
+  const lines = logLines(renderLogBlock("", { model: { requested: "claude-x-1", observed: "claude-x-1" } }));
+  assert.ok(lines.includes(`${PREFIX}- 모델 일치: 예`));
+});
+
+await t("로그 모델 일치: 다르면 아니오", () => {
+  const lines = logLines(renderLogBlock("", { model: { requested: "claude-x-1", observed: "claude-x-2" } }));
+  assert.ok(lines.includes(`${PREFIX}- 모델 일치: 아니오`));
+});
+
+await t("로그 모델 일치: 하나라도 비어 있거나 없으면 UNKNOWN", () => {
+  for (const r of [{ model: { requested: "a", observed: null } }, { model: { requested: "", observed: "a" } }, { model: { requested: "  ", observed: "  " } }, {}, null]) {
+    const lines = logLines(renderLogBlock("", r));
+    assert.ok(lines.includes(`${PREFIX}- 모델 일치: UNKNOWN`), JSON.stringify(r));
+  }
+});
+
+await t("로그: 모델 이름 자체는 결과 블록에 직접 쓰지 않는다", () => {
+  const out = renderLogBlock("", { model: { requested: "claude-secret-name", observed: "claude-secret-name" } });
+  assert.ok(!out.includes("claude-secret-name"));
+});
+
+await t("main 하위 프로세스: 상태 줄 뒤에 결과 블록이 나오고, 요약 파일은 이전처럼 마커를 유지하며 접두어가 없다", () => {
+  const dir = mkdtempSync(join(tmpdir(), "central-log-"));
+  const summary = join(dir, "summary.md");
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./auto-review-central.mjs", import.meta.url))], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, REPO, PR: String(PR), HEAD: target.head, DEPTH: "light", GITHUB_RUN_ATTEMPT: "2", GITHUB_RUN_ID: "5", GITHUB_STEP_SUMMARY: summary },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.split("\n");
+  assert.equal(lines[0], "auto-review-central: BLOCKED");
+  assert.equal(lines[1], `${PREFIX}===== 결과 시작 =====`);
+  assert.ok(lines.some((l) => l.startsWith(`${PREFIX}- 상태: BLOCKED`)));
+  assert.ok(lines.includes(`${PREFIX}- 모델 일치: UNKNOWN`));
+  assert.ok(lines.includes(`${PREFIX}===== 결과 끝 =====`));
+  assert.ok(!r.stdout.includes("<!--"));
+  const text = readFileSync(summary, "utf8");
+  assert.ok(text.startsWith(`- 대상 저장소·PR: ${REPO}#${PR}\n- 고위험 파일: UNKNOWN개.`), text.slice(0, 200));
+  assert.ok(text.includes("- 상태: BLOCKED"));
+  assert.ok(text.includes("<!-- auto-review-advisory"));
+  assert.ok(!text.includes("[검수]"));
+});
+
 console.log(`OK ${passed} checks`);

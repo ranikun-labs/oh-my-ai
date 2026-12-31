@@ -215,6 +215,35 @@ async function runCentralCore({ env, fetchImpl, token, targetUrlFor = (repo) => 
   }
 }
 
+// RPL-541 로그 결과 블록: 실행 로그(gh api .../jobs/{id}/logs)에 같은 결과를 남긴다. 이 저장소는 공개라 로그도 공개다.
+// 대상 PR·모델 응답에서 온 글이 줄 맨 앞의 워크플로 명령(::warning, ::add-mask, ::stop-commands 등)이 되지 못하게
+// 모든 줄에 고정 접두어를 붙인다. 줄 나누기는 \r\n·\n·\r·U+2028·U+2029 모두 줄 끝으로 본다.
+// 입력은 이미 neutralizeText·scrub 을 거친 renderComment 결과(md)만 쓴다. 새 비밀값 검사는 하지 않는다.
+const LOG_PREFIX = "[검수] ";
+const LOG_LINE_BREAK = /\r\n|\n|\r|\u2028|\u2029/;
+const LOG_CONTROL = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F]/g; // 탭(\u0009)은 남긴다. 줄 나누기는 위에서 먼저 나뉜다.
+const LOG_HIDDEN_MARKER = /^\s*<!--[\s\S]*-->\s*$/; // 워크플로가 중복 판정에 쓰는 숨은 마커. 로그에는 남기지 않는다.
+const modelText = (v) => (typeof v === "string" && v.trim() !== "" ? v : null);
+export function renderLogBlock(md, result) {
+  const req = modelText(result?.model?.requested);
+  const obs = modelText(result?.model?.observed);
+  // 모델 이름은 로그에서 ***로 가려지므로 값을 출력하지 않고 같은지만 적는다.
+  const match = !req || !obs ? "UNKNOWN" : req === obs ? "예" : "아니오";
+  const body = String(md ?? "")
+    .trimEnd()
+    .split(LOG_LINE_BREAK)
+    .map((line) => line.replace(LOG_CONTROL, " "))
+    .filter((line) => !LOG_HIDDEN_MARKER.test(line))
+    // 레거시 워크플로 명령 형식 ##[ 는 줄 중간에서도 해석될 수 있어 공백을 넣어 끊는다.
+    .map((line) => line.replaceAll("##[", "## ["));
+  return [
+    "===== 결과 시작 =====",
+    ...body,
+    `- 모델 일치: ${match}`,
+    "===== 결과 끝 =====",
+  ].map((line) => `${LOG_PREFIX}${line}`).join("\n");
+}
+
 async function main() {
   const token = process.env.GITHUB_TOKEN ?? "";
   const { result, exitCode, highRiskCount } = await runCentral({ env: process.env, fetchImpl: fetch, token });
@@ -225,6 +254,7 @@ async function main() {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${md}\n`);
   if (process.env.OUT_DIR) writeFileSync(join(process.env.OUT_DIR, "auto-review-central.md"), md);
   process.stdout.write(`auto-review-central: ${result.status}\n`);
+  process.stdout.write(`${renderLogBlock(md, result)}\n`);
   process.exitCode = exitCode;
 }
 
