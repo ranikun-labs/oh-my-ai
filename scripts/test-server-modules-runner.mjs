@@ -16,6 +16,10 @@ const BETA = "test-beta-modules.mjs";
 // 허용된 건너뜀 이름은 실제 시험 원문에서 가져온다. 원문과 러너 목록이 어긋나면 "정상" 시험이 실패한다.
 const SKIPS = readFileSync(join(here, "..", "server", "test", "oauth-assembly.test.mjs"), "utf8")
   .split("\n").filter((line) => /^\s*test\.skip\(/.test(line)).join("\n");
+// DynamoDB Local 묶음도 이름을 원문에서 가져와, 엔진이 없는 CI처럼 묶음 전체를 건너뛰게 한다.
+const DDB = "oauth-ddb-local-atomicity.test.mjs";
+const DDB_SKIPS = [...readFileSync(join(here, "..", "server", "test", DDB), "utf8").matchAll(/^describe\(("[^"]+"), \{ skip: SKIP \}/gm)]
+  .map(([, name]) => `describe(${name}, { skip: "엔진 없음" }, () => { test("안", () => {}); });`).join("\n");
 
 function makeRepo(t, files = {}, pkg = {}) {
   const root = mkdtempSync(join(tmpdir(), "server-runner-"));
@@ -26,7 +30,8 @@ function makeRepo(t, files = {}, pkg = {}) {
   }
   const all = {
     "beta-a.test.mjs": PASS, "beta-numeric-conditions.test.mjs": "export const helper = 1;\n",
-    "b.test.mjs": PASS, "oauth-assembly.test.mjs": `${PASS}${SKIPS}\n`, ...files,
+    "b.test.mjs": PASS, "oauth-assembly.test.mjs": `${PASS}${SKIPS}\n`,
+    [DDB]: `import { describe } from "node:test";\n${PASS}${DDB_SKIPS}\n`, ...files,
   };
   for (const [name, body] of Object.entries(all)) {
     if (body === null) continue;
@@ -54,9 +59,9 @@ test("정상: 하위 폴더까지 실행하고 파일·시험 수를 출력과 �
   const root = makeRepo(t, { "sub/beta-c.test.mjs": PASS });
   const result = run(root);
   assert.equal(result.status, 0, result.output);
-  assert.match(result.output, /시험 파일 5개 = beta 2개 \+ 이 러너 3개/);
+  assert.match(result.output, /시험 파일 6개 = beta 2개 \+ 이 러너 4개/);
   assert.match(result.output, /sub\/beta-c\.test\.mjs: 실행 1, 통과 1/);
-  assert.match(readFileSync(join(root, "summary.md"), "utf8"), /파일 3\/3개, 시험 5건 \(통과 3, 실패 0, 건너뜀 2/);
+  assert.match(readFileSync(join(root, "summary.md"), "utf8"), /파일 4\/4개, 시험 6건 \(통과 4, 실패 0, 건너뜀 2/);
   assert.equal(run(root, BETA).status, 0);
 });
 
@@ -91,7 +96,7 @@ test("실패해야 함: 허용한 건너뜀이 사라지면 목록을 정리하�
 });
 
 test("실패해야 함: 맡은 파일이 0개", (t) => {
-  assertFails(run(makeRepo(t, { "b.test.mjs": null, "oauth-assembly.test.mjs": null })), /실행할 시험 파일이 없다/);
+  assertFails(run(makeRepo(t, { "b.test.mjs": null, "oauth-assembly.test.mjs": null, [DDB]: null })), /실행할 시험 파일이 없다/);
   assertFails(run(makeRepo(t, { "beta-a.test.mjs": null, "beta-numeric-conditions.test.mjs": null }), BETA), /실행할 시험 파일이 없다/);
 });
 
